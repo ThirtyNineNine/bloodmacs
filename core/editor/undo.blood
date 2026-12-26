@@ -417,3 +417,101 @@ pub fn UndoLog.pop_undo_group(mut log: UndoLog, mut out: Vec<UndoEntry>) -> bool
     }
     !out.is_empty()
 }
+
+// =========================================================================
+// GNU Emacs 32.0.50 `buffer-undo-list` Lisp-List Recording Primitives
+// (`emacs/src/undo.c`: used by Lisp `primitive-undo` / `undo` / `undo-more`)
+// =========================================================================
+
+/// Records an undo boundary (`nil`) onto a Lisp `buffer-undo-list` (1:1 with `Fundo_boundary`).
+/// No-op when undo is disabled (`list_val == t`) or when the list is empty or already at a boundary.
+pub fn lisp_record_boundary(mut vm: runtime.gc.Vm, list_val: u64) -> Result<u64, runtime.pool.HeapError> {
+    if list_val == runtime.value.V_T || list_val == runtime.value.V_NIL {
+        return .Ok(list_val)
+    }
+    if runtime.value.is_cons(list_val) && vm.car_fast(list_val) == runtime.value.V_NIL {
+        return .Ok(list_val)
+    }
+    vm.alloc_cons(runtime.value.V_NIL, list_val)
+}
+
+/// Records point position `pt` onto `buffer-undo-list` unless undo is disabled or top is already an integer.
+pub fn lisp_record_point(mut vm: runtime.gc.Vm, list_val: u64, pt: u64) -> Result<u64, runtime.pool.HeapError> {
+    if list_val == runtime.value.V_T {
+        return .Ok(list_val)
+    }
+    if runtime.value.is_cons(list_val) && runtime.value.is_fix(vm.car_fast(list_val)) {
+        return .Ok(list_val)
+    }
+    vm.alloc_cons(runtime.value.mk_fix(pt.to_i64()), list_val)
+}
+
+/// Records first-change marker `(t . 0)` onto `buffer-undo-list` when an unmodified buffer is edited.
+pub fn lisp_record_first_change(mut vm: runtime.gc.Vm, list_val: u64) -> Result<u64, runtime.pool.HeapError> {
+    if list_val == runtime.value.V_T {
+        return .Ok(list_val)
+    }
+    let entry = vm.alloc_cons(runtime.value.V_T, runtime.value.mk_fix(0))?
+    vm.alloc_cons(entry, list_val)
+}
+
+/// Records insertion of `[beg, end)` onto `buffer-undo-list`, coalescing contiguous sequential
+/// `(prev_beg . beg)` -> `(prev_beg . end)` in place (1:1 with `emacs/src/undo.c:record_insert`).
+pub fn lisp_record_insert(mut vm: runtime.gc.Vm, list_val: u64, beg: u64, end: u64) -> Result<u64, runtime.pool.HeapError> {
+    if list_val == runtime.value.V_T || beg >= end {
+        return .Ok(list_val)
+    }
+    if runtime.value.is_cons(list_val) {
+        let head = vm.car_fast(list_val)
+        if runtime.value.is_cons(head) {
+            let h_car = vm.car_fast(head)
+            let h_cdr = vm.cdr_fast(head)
+            if runtime.value.is_fix(h_car) && runtime.value.is_fix(h_cdr) {
+                if runtime.value.as_fix(h_cdr) == beg.to_i64() {
+                    let hi = runtime.value.as_cons_idx(head)
+                    vm.cons[hi].cdr = runtime.value.mk_fix(end.to_i64())
+                    return .Ok(list_val)
+                }
+            }
+        }
+    }
+    let pair = vm.alloc_cons(runtime.value.mk_fix(beg.to_i64()), runtime.value.mk_fix(end.to_i64()))?
+    vm.alloc_cons(pair, list_val)
+}
+
+/// Records deletion of `text` at `pos` onto `buffer-undo-list` (`(TEXT . POS)` or `(TEXT . -POS)`).
+pub fn lisp_record_delete(
+    mut vm: runtime.gc.Vm,
+    list_val: u64,
+    pos: u64,
+    text: [u8],
+    multibyte: bool,
+    before_pt: bool,
+) -> Result<u64, runtime.pool.HeapError> {
+    if list_val == runtime.value.V_T || text.len() == 0 {
+        return .Ok(list_val)
+    }
+    let sv = vm.alloc_bytes(text, multibyte)?
+    let signed_pos: i64 = if before_pt { -(pos.to_i64()) } else { pos.to_i64() }
+    let entry = vm.alloc_cons(sv, runtime.value.mk_fix(signed_pos))?
+    vm.alloc_cons(entry, list_val)
+}
+
+/// Records a text-property change `(nil PROP OLD-VAL BEG . END)` onto `buffer-undo-list`.
+pub fn lisp_record_prop_change(
+    mut vm: runtime.gc.Vm,
+    list_val: u64,
+    beg: u64,
+    end: u64,
+    prop: u64,
+    old_val: u64,
+) -> Result<u64, runtime.pool.HeapError> {
+    if list_val == runtime.value.V_T || beg >= end {
+        return .Ok(list_val)
+    }
+    let c3 = vm.alloc_cons(runtime.value.mk_fix(beg.to_i64()), runtime.value.mk_fix(end.to_i64()))?
+    let c2 = vm.alloc_cons(old_val, c3)?
+    let c1 = vm.alloc_cons(prop, c2)?
+    let entry = vm.alloc_cons(runtime.value.V_NIL, c1)?
+    vm.alloc_cons(entry, list_val)
+}

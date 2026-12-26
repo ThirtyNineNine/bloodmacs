@@ -570,6 +570,8 @@ priv const SKIP_POSIX_GRAPH: u32 = 2048
 priv const SKIP_POSIX_PRINT: u32 = 4096
 priv const SKIP_POSIX_ASCII: u32 = 8192
 priv const SKIP_POSIX_NONASCII: u32 = 16384
+priv const SKIP_POSIX_UNIBYTE: u32 = 32768
+priv const SKIP_POSIX_MULTIBYTE: u32 = 65536
 
 priv struct SkipSet {
     pub ascii: Vec<u8>
@@ -590,21 +592,22 @@ priv fn match_posix_name(spec: [u8], pos: u64, name: [u8]) -> bool {
 }
 
 priv fn apply_posix_class_skip(mut ascii: Vec<u8>, kind: u32) {
-    if kind == SKIP_POSIX_NONASCII { return }
+    if kind == SKIP_POSIX_NONASCII
+        || kind == SKIP_POSIX_WORD
+        || kind == SKIP_POSIX_SPACE
+        || kind == SKIP_POSIX_UNIBYTE
+        || kind == SKIP_POSIX_MULTIBYTE
+    {
+        return
+    }
     for c in 0..128u64 {
         let b = c.to_u8()
         let hit = if kind == SKIP_POSIX_ALPHA {
             (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
         } else if kind == SKIP_POSIX_DIGIT {
             b >= '0' && b <= '9'
-        } else if kind == SKIP_POSIX_SPACE {
-            b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12u8 || b == 11u8
         } else if kind == SKIP_POSIX_ALNUM {
             (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
-        } else if kind == SKIP_POSIX_WORD {
-            // GNU Emacs standard-syntax-table word constituents (a-z, A-Z, 0-9, $, %; NOT '_')
-            (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
-                || b == '$' || b == '%'
         } else if kind == SKIP_POSIX_UPPER {
             b >= 'A' && b <= 'Z'
         } else if kind == SKIP_POSIX_LOWER {
@@ -631,28 +634,41 @@ priv fn apply_posix_class_skip(mut ascii: Vec<u8>, kind: u32) {
     }
 }
 
-priv fn skip_posix_matches_unicode(mask: u32, cp: u32) -> bool {
+priv fn skip_is_unicode_letter(cp: u32) -> bool {
+    if cp >= 0xFDFCu32 && cp <= 0xFDFFu32 { return false }
+    match text.unicode_props.char_category(cp) {
+        .Lu | .Ll | .Lt | .Lm | .Lo => true,
+        _ => false,
+    }
+}
+
+priv fn skip_posix_matches_char(mask: u32, cp: u32, tbl: editor.syntax.SyntaxTable, multibyte: bool) -> bool {
     if mask == 0 { return false }
+    if (mask & SKIP_POSIX_WORD) != 0 && tbl.class_of(cp) == editor.syntax.SYNTAX_WORD { return true }
+    if (mask & SKIP_POSIX_SPACE) != 0 && tbl.class_of(cp) == editor.syntax.SYNTAX_WHITESPACE { return true }
+    if (mask & SKIP_POSIX_UNIBYTE) != 0 {
+        if !multibyte || cp < 128 { return true }
+    }
+    if (mask & SKIP_POSIX_MULTIBYTE) != 0 {
+        if multibyte && cp >= 128 && cp < 4194176 { return true }
+    }
+    if cp < 128 { return false }
     // Raw Emacs 8-bit bytes (0x3FFF80..0x3FFFFF) are not Unicode letters/word chars.
     if cp >= 4194176 {
         return (mask & SKIP_POSIX_NONASCII) != 0
     }
-    if (mask & SKIP_POSIX_NONASCII) != 0 && cp >= 128 { return true }
-    if (mask & SKIP_POSIX_UPPER) != 0 && editor.casefiddle.is_upper_char(cp) { return true }
-    if (mask & SKIP_POSIX_LOWER) != 0 && editor.casefiddle.is_lower_char(cp) { return true }
-    if (mask & SKIP_POSIX_ALPHA) != 0
-        && (editor.casefiddle.is_upper_char(cp) || editor.casefiddle.is_lower_char(cp))
-    {
+    if (mask & SKIP_POSIX_NONASCII) != 0 { return true }
+    let cat = text.unicode_props.char_category(cp)
+    if (mask & SKIP_POSIX_UPPER) != 0 && cat == .Lu { return true }
+    if (mask & SKIP_POSIX_LOWER) != 0 && cat == .Ll { return true }
+    if (mask & SKIP_POSIX_ALPHA) != 0 && skip_is_unicode_letter(cp) { return true }
+    if (mask & SKIP_POSIX_ALNUM) != 0 && (skip_is_unicode_letter(cp) || cat == .Nd) { return true }
+    if (mask & SKIP_POSIX_BLANK) != 0 && (cp == 160 || cp == 5760 || (cp >= 8192 && cp <= 8202) || cp == 8239 || cp == 8287 || cp == 12288) {
         return true
     }
-    if (mask & SKIP_POSIX_ALNUM) != 0 && editor.casefiddle.is_word_char(cp) { return true }
-    if (mask & SKIP_POSIX_WORD) != 0 && editor.casefiddle.is_word_char(cp) { return true }
-    if (mask & (SKIP_POSIX_SPACE | SKIP_POSIX_BLANK)) != 0
-        && (cp == 160 || (cp >= 8192 && cp <= 8202) || cp == 12288)
-    {
-        return true
-    }
-    if (mask & (SKIP_POSIX_GRAPH | SKIP_POSIX_PRINT)) != 0 && cp >= 128 { return true }
+    if (mask & SKIP_POSIX_PUNCT) != 0 && tbl.class_of(cp) == editor.syntax.SYNTAX_PUNCT { return true }
+    if (mask & SKIP_POSIX_GRAPH) != 0 && cat != .Cc && cat != .Zs && cat != .Zl && cat != .Zp { return true }
+    if (mask & SKIP_POSIX_PRINT) != 0 && cat != .Cc { return true }
     false
 }
 
@@ -669,21 +685,23 @@ priv fn parse_skip_spec(spec: [u8]) -> SkipSet {
     while i < spec.len() {
         // Optional POSIX classes inside skip-chars spec (supported in GNU Emacs 24+)
         if spec[i] == '[' && i + 1 < spec.len() && spec[i + 1] == ':' {
-            if match_posix_name(spec, i, b"alpha") { posix_mask = posix_mask | SKIP_POSIX_ALPHA; apply_posix_class_skip(mut ascii, SKIP_POSIX_ALPHA); i += 9; continue }
-            if match_posix_name(spec, i, b"digit") { posix_mask = posix_mask | SKIP_POSIX_DIGIT; apply_posix_class_skip(mut ascii, SKIP_POSIX_DIGIT); i += 9; continue }
-            if match_posix_name(spec, i, b"space") { posix_mask = posix_mask | SKIP_POSIX_SPACE; apply_posix_class_skip(mut ascii, SKIP_POSIX_SPACE); i += 9; continue }
-            if match_posix_name(spec, i, b"alnum") { posix_mask = posix_mask | SKIP_POSIX_ALNUM; apply_posix_class_skip(mut ascii, SKIP_POSIX_ALNUM); i += 9; continue }
-            if match_posix_name(spec, i, b"word")  { posix_mask = posix_mask | SKIP_POSIX_WORD; apply_posix_class_skip(mut ascii, SKIP_POSIX_WORD); i += 8; continue }
-            if match_posix_name(spec, i, b"upper") { posix_mask = posix_mask | SKIP_POSIX_UPPER; apply_posix_class_skip(mut ascii, SKIP_POSIX_UPPER); i += 9; continue }
-            if match_posix_name(spec, i, b"lower") { posix_mask = posix_mask | SKIP_POSIX_LOWER; apply_posix_class_skip(mut ascii, SKIP_POSIX_LOWER); i += 9; continue }
-            if match_posix_name(spec, i, b"xdigit") { posix_mask = posix_mask | SKIP_POSIX_XDIGIT; apply_posix_class_skip(mut ascii, SKIP_POSIX_XDIGIT); i += 10; continue }
-            if match_posix_name(spec, i, b"blank") { posix_mask = posix_mask | SKIP_POSIX_BLANK; apply_posix_class_skip(mut ascii, SKIP_POSIX_BLANK); i += 9; continue }
-            if match_posix_name(spec, i, b"punct") { posix_mask = posix_mask | SKIP_POSIX_PUNCT; apply_posix_class_skip(mut ascii, SKIP_POSIX_PUNCT); i += 9; continue }
-            if match_posix_name(spec, i, b"cntrl") { posix_mask = posix_mask | SKIP_POSIX_CNTRL; apply_posix_class_skip(mut ascii, SKIP_POSIX_CNTRL); i += 9; continue }
-            if match_posix_name(spec, i, b"graph") { posix_mask = posix_mask | SKIP_POSIX_GRAPH; apply_posix_class_skip(mut ascii, SKIP_POSIX_GRAPH); i += 9; continue }
-            if match_posix_name(spec, i, b"print") { posix_mask = posix_mask | SKIP_POSIX_PRINT; apply_posix_class_skip(mut ascii, SKIP_POSIX_PRINT); i += 9; continue }
-            if match_posix_name(spec, i, b"ascii") { posix_mask = posix_mask | SKIP_POSIX_ASCII; apply_posix_class_skip(mut ascii, SKIP_POSIX_ASCII); i += 9; continue }
-            if match_posix_name(spec, i, b"nonascii") { posix_mask = posix_mask | SKIP_POSIX_NONASCII; i += 12; continue }
+            if match_posix_name(spec, i, b"alpha")     { posix_mask = posix_mask | SKIP_POSIX_ALPHA;     apply_posix_class_skip(mut ascii, SKIP_POSIX_ALPHA);     i += 9;  continue }
+            if match_posix_name(spec, i, b"digit")     { posix_mask = posix_mask | SKIP_POSIX_DIGIT;     apply_posix_class_skip(mut ascii, SKIP_POSIX_DIGIT);     i += 9;  continue }
+            if match_posix_name(spec, i, b"space")     { posix_mask = posix_mask | SKIP_POSIX_SPACE;     apply_posix_class_skip(mut ascii, SKIP_POSIX_SPACE);     i += 9;  continue }
+            if match_posix_name(spec, i, b"alnum")     { posix_mask = posix_mask | SKIP_POSIX_ALNUM;     apply_posix_class_skip(mut ascii, SKIP_POSIX_ALNUM);     i += 9;  continue }
+            if match_posix_name(spec, i, b"word")      { posix_mask = posix_mask | SKIP_POSIX_WORD;      apply_posix_class_skip(mut ascii, SKIP_POSIX_WORD);      i += 8;  continue }
+            if match_posix_name(spec, i, b"upper")     { posix_mask = posix_mask | SKIP_POSIX_UPPER;     apply_posix_class_skip(mut ascii, SKIP_POSIX_UPPER);     i += 9;  continue }
+            if match_posix_name(spec, i, b"lower")     { posix_mask = posix_mask | SKIP_POSIX_LOWER;     apply_posix_class_skip(mut ascii, SKIP_POSIX_LOWER);     i += 9;  continue }
+            if match_posix_name(spec, i, b"xdigit")    { posix_mask = posix_mask | SKIP_POSIX_XDIGIT;    apply_posix_class_skip(mut ascii, SKIP_POSIX_XDIGIT);    i += 10; continue }
+            if match_posix_name(spec, i, b"blank")     { posix_mask = posix_mask | SKIP_POSIX_BLANK;     apply_posix_class_skip(mut ascii, SKIP_POSIX_BLANK);     i += 9;  continue }
+            if match_posix_name(spec, i, b"punct")     { posix_mask = posix_mask | SKIP_POSIX_PUNCT;     apply_posix_class_skip(mut ascii, SKIP_POSIX_PUNCT);     i += 9;  continue }
+            if match_posix_name(spec, i, b"cntrl")     { posix_mask = posix_mask | SKIP_POSIX_CNTRL;     apply_posix_class_skip(mut ascii, SKIP_POSIX_CNTRL);     i += 9;  continue }
+            if match_posix_name(spec, i, b"graph")     { posix_mask = posix_mask | SKIP_POSIX_GRAPH;     apply_posix_class_skip(mut ascii, SKIP_POSIX_GRAPH);     i += 9;  continue }
+            if match_posix_name(spec, i, b"print")     { posix_mask = posix_mask | SKIP_POSIX_PRINT;     apply_posix_class_skip(mut ascii, SKIP_POSIX_PRINT);     i += 9;  continue }
+            if match_posix_name(spec, i, b"ascii")     { posix_mask = posix_mask | SKIP_POSIX_ASCII;     apply_posix_class_skip(mut ascii, SKIP_POSIX_ASCII);     i += 9;  continue }
+            if match_posix_name(spec, i, b"nonascii")  { posix_mask = posix_mask | SKIP_POSIX_NONASCII;  i += 12; continue }
+            if match_posix_name(spec, i, b"unibyte")   { posix_mask = posix_mask | SKIP_POSIX_UNIBYTE;   i += 11; continue }
+            if match_posix_name(spec, i, b"multibyte") { posix_mask = posix_mask | SKIP_POSIX_MULTIBYTE; i += 13; continue }
         }
         let c1: u32 = 0
         if spec[i] == '\\' {
@@ -736,12 +754,12 @@ priv fn parse_skip_spec(spec: [u8]) -> SkipSet {
     SkipSet { ascii: ascii, ranges: ranges, posix_mask: posix_mask, negate: negate }
 }
 
-priv fn skip_set_contains(set: SkipSet, cp: u32) -> bool {
+priv fn skip_set_contains(set: SkipSet, cp: u32, tbl: editor.syntax.SyntaxTable, multibyte: bool) -> bool {
     let hit = if cp < 128 {
-        set.ascii[cp.to_u64()] != 0
+        set.ascii[cp.to_u64()] != 0 || skip_posix_matches_char(set.posix_mask, cp, tbl, multibyte)
     } else if cp < 256 {
-        set.ascii[cp.to_u64()] != 0 || skip_posix_matches_unicode(set.posix_mask, cp)
-    } else if skip_posix_matches_unicode(set.posix_mask, cp) {
+        set.ascii[cp.to_u64()] != 0 || skip_posix_matches_char(set.posix_mask, cp, tbl, multibyte)
+    } else if skip_posix_matches_char(set.posix_mask, cp, tbl, multibyte) {
         true
     } else {
         for i in 0..set.ranges.len() {
@@ -756,57 +774,95 @@ priv fn skip_set_contains(set: SkipSet, cp: u32) -> bool {
     if set.negate { !hit } else { hit }
 }
 
-/// Skips forward from `start` up to `bound` while characters match `spec` (supports leading `^`,
-/// `\\` escapes, `a-z` ranges, and POSIX classes `[:alpha:]` etc. 1:1 with Emacs 32).
-/// Returns the resulting byte position (`start <= pos <= bound`).
-pub fn skip_chars_forward(buf: [u8], start: u64, bound: u64, spec: [u8]) -> u64 {
+/// Syntax- and multibyte-aware `skip-chars-forward` (1:1 with Emacs 32 `syntax.c`).
+pub fn skip_chars_forward_with_syntax(
+    buf: [u8],
+    start: u64,
+    bound: u64,
+    spec: [u8],
+    tbl: editor.syntax.SyntaxTable,
+    multibyte: bool,
+) -> u64 {
     let blen = buf.len()
     let pos = if start > blen { blen } else { start }
     let hi = if bound > blen { blen } else { bound }
     if pos >= hi { return pos }
     let set = parse_skip_spec(spec)
+    let dyn_ascii = (set.posix_mask & (SKIP_POSIX_WORD | SKIP_POSIX_SPACE | SKIP_POSIX_UNIBYTE)) != 0
     while pos < hi {
         let b = buf[pos]
         if b < 128 {
             let hit = set.ascii[b.to_u64()] != 0
+                || (dyn_ascii && skip_posix_matches_char(set.posix_mask, b.to_u32(), tbl, multibyte))
             let ok = if set.negate { !hit } else { hit }
             if !ok { break }
+            pos += 1
+        } else if !multibyte {
+            let cp = 4194048u32 + b.to_u32()
+            if !skip_set_contains(set, cp, tbl, false) { break }
             pos += 1
         } else {
             let dec = editor.casefiddle.decode_utf8(buf, pos)
             let step = if dec.1 > 0 { dec.1 } else { 1 }
             if pos + step > hi { break }
-            if !skip_set_contains(set, dec.0) { break }
+            if !skip_set_contains(set, dec.0, tbl, true) { break }
             pos += step
         }
     }
     pos
 }
 
-/// Skips backward from `start` down to `bound` while characters match `spec` (supports leading `^`,
-/// `\\` escapes, `a-z` ranges, and POSIX classes 1:1 with Emacs 32).
-/// Returns the resulting byte position (`bound <= pos <= start`).
-pub fn skip_chars_backward(buf: [u8], start: u64, bound: u64, spec: [u8]) -> u64 {
+/// Syntax- and multibyte-aware `skip-chars-backward` (1:1 with Emacs 32 `syntax.c`).
+pub fn skip_chars_backward_with_syntax(
+    buf: [u8],
+    start: u64,
+    bound: u64,
+    spec: [u8],
+    tbl: editor.syntax.SyntaxTable,
+    multibyte: bool,
+) -> u64 {
     let blen = buf.len()
     let pos = if start > blen { blen } else { start }
     let lo = if bound > blen { blen } else { bound }
     if pos <= lo { return pos }
     let set = parse_skip_spec(spec)
+    let dyn_ascii = (set.posix_mask & (SKIP_POSIX_WORD | SKIP_POSIX_SPACE | SKIP_POSIX_UNIBYTE)) != 0
     while pos > lo {
         let prev = pos - 1
         let b = buf[prev]
         if b < 128 {
             let hit = set.ascii[b.to_u64()] != 0
+                || (dyn_ascii && skip_posix_matches_char(set.posix_mask, b.to_u32(), tbl, multibyte))
             let ok = if set.negate { !hit } else { hit }
             if !ok { break }
+            pos = prev
+        } else if !multibyte {
+            let cp = 4194048u32 + b.to_u32()
+            if !skip_set_contains(set, cp, tbl, false) { break }
             pos = prev
         } else {
             let cp_start = editor.casefiddle.prev_utf8_pos(buf, pos)
             if cp_start < lo { break }
             let dec = editor.casefiddle.decode_utf8(buf, cp_start)
-            if !skip_set_contains(set, dec.0) { break }
+            if !skip_set_contains(set, dec.0, tbl, true) { break }
             pos = cp_start
         }
     }
     pos
+}
+
+/// Skips forward from `start` up to `bound` while characters match `spec` (supports leading `^`,
+/// `\\` escapes, `a-z` ranges, and POSIX classes `[:alpha:]` etc. 1:1 with Emacs 32).
+/// Returns the resulting byte position (`start <= pos <= bound`).
+pub fn skip_chars_forward(buf: [u8], start: u64, bound: u64, spec: [u8]) -> u64 {
+    let tbl = editor.syntax.standard_syntax_table()
+    skip_chars_forward_with_syntax(buf, start, bound, spec, tbl, true)
+}
+
+/// Skips backward from `start` down to `bound` while characters match `spec` (supports leading `^`,
+/// `\\` escapes, `a-z` ranges, and POSIX classes 1:1 with Emacs 32).
+/// Returns the resulting byte position (`bound <= pos <= start`).
+pub fn skip_chars_backward(buf: [u8], start: u64, bound: u64, spec: [u8]) -> u64 {
+    let tbl = editor.syntax.standard_syntax_table()
+    skip_chars_backward_with_syntax(buf, start, bound, spec, tbl, true)
 }

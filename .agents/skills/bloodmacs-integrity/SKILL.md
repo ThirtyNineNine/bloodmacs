@@ -18,8 +18,8 @@ This skill exists because an earlier run produced ~45,000 lines of unwired libra
    - **Rule:** A subsystem does NOT exist until its Emacs Lisp primitives are live in `bloodmacs` CLI and pass the frozen `emacs/test/` suite for that subsystem.
 
 2. **Fake `compat/` Shims & Embedded Elisp Clones:**
-   - Embedding thousands of lines of custom Elisp clones (`compat/core_ext`, `compat/packages`, `compat/doom`) or reimplementing `doom sync`/`doom doctor`/`package.el`/`straight.el` in Blood instead of loading the real frozen `emacs/lisp/` and running real external tools.
-   - **Rule:** Blood implements Emacs C-primitives (`emacs/src/*.c`) and, ONLY AFTER real Doom runs end-to-end, profiled hot-path replacements under the exact Elisp names. Never create fake `compat/` reimplementations of Emacs Lisp or Doom.
+   - Embedding custom Elisp clones (`compat/core_ext`, `compat/packages`, `compat/doom`, or `ERT_BOOTSTRAP`-style shadows of `emacs/lisp/emacs-lisp/ert.el`) or reimplementing `doom sync`/`doom doctor`/`package.el`/`straight.el` in Blood instead of loading the real frozen `emacs/lisp/` and running real external tools.
+   - **Rule:** Blood implements Emacs C-primitives (`emacs/src/*.c`) and, ONLY AFTER real unmodified `emacs/lisp/` runs end-to-end, profiled hot-path replacements under the exact Elisp names. Never create fake `compat/` or embedded `.el` shadows of Emacs Lisp or Doom.
 
 3. **Toy Fixtures Masquerading as Real Integration:**
    - Creating a 10-file mock tree and claiming "unmodified Doom Emacs works" or dumping 3 tiny files and claiming "`loadup.el` bootstrap works".
@@ -41,9 +41,10 @@ This skill exists because an earlier run produced ~45,000 lines of unwired libra
 
 ## 2. Mandatory Gate Evidence Checklist (Before Closing ANY Task)
 
-Every task closure and adversarial review MUST verify all 5 items:
-1. **Live CLI Proof:** Exact command `./artifacts/tools/bloodmacs ...` proving the new primitives/behavior work from Elisp (not just Blood unit tests).
-2. **Real Oracle Proof:** Exact pass/fail count from `scripts/parity_report.sh` on real `emacs/test/` files (showing real delta before -> after).
-3. **End-to-End Honest Benchmark:** Same Elisp / `.elc` / CLI workload executed on both `./artifacts/tools/bloodmacs` and `artifacts/oracle/install/bin/emacs` (see `bloodmacs-bench` skill).
-4. **Zero Dead/Untracked Artifacts:** `git status` has zero untracked `??` files and zero dead packages outside the live binary dependency graph.
-5. **Adversarial Review Must Try to Break the Claim:** Reviewers MUST run `./artifacts/tools/bloodmacs` directly against real `emacs/test/` or real Doom — never rubber-stamp passing unit tests!
+Every task closure and adversarial review MUST verify all 6 items:
+1. **Live CLI Proof:** Exact command `./artifacts/tools/bloodmacs ...` proving the new primitives/behavior work from Elisp after regenerating `bloodmacs.bdmp` (not just Blood unit tests).
+2. **Frozen Judge & Real Oracle Proof:** `python3 scripts/judge.py verify-freeze` PASS AND `python3 scripts/judge.py run --task NN --strict` EXIT `0` (`100%` DEFUNs for the task, `0 unexpected` on unmodified `emacs/test/src/*-tests.el`; plus `scripts/parity_report.sh` delta on `RETRO`/`WAVE-EXIT`).
+3. **End-to-End Honest Benchmark:** Rebuilt `./artifacts/tools/bench_gate` EXIT `0` (`< 1.0x` vs byte-compiled Emacs 32.0.50, `RSS <= C`) AND `./artifacts/tools/bench_gate --planted-slow` EXIT `2` (see `bloodmacs-bench` skill).
+4. **Tracker & Zero Dead/Untracked Artifacts:** `todo.py validate` EXIT `0`, `todo.py audit-links` EXIT `0`, `blood lint` clean, and `git status` has zero untracked `??` files and zero dead packages outside the live binary dependency graph.
+5. **Whole-Class Fix Sweep:** Whenever any bug or doc error is found, sweep and fix the entire class of that bug across the repository, not only the single failing test.
+6. **Adversarial Independent Review:** Fresh reviewer runs `./artifacts/tools/bloodmacs` directly against real `emacs/test/` (and real Doom on TUI `WAVE-EXIT`), verifying all 6 points before `todo.py review NN "accept: ..."` and `todo.py done NN`!

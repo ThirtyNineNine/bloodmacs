@@ -30,7 +30,7 @@ Every benchmark in `scripts/bench_gate/main.blood` MUST measure **apples-to-appl
    - 1 warmup + 5 timed runs (`median5`), forced GC before reading RSS (`VmRSS`).
    - `@inline(never)` + `.black_box()`; `--planted-slow` executes genuine un-foldable work and MUST exit `2`.
 
-6. **Single-Threaded Lowest-Priority Execution:**
+6. **Single-Threaded Lowest-Priority Execution (Rebuild After Every `core/` Change):**
    ```sh
    ulimit -s 8192 && BLOOD_JOBS=1 BLOOD_THREADS=1 BLOOD_CPU=native nice -n 19 blood build bench_gate.main --opt 3 --lto thin -o artifacts/tools/bench_gate
    BLOOD_THREADS=1 nice -n 19 ./artifacts/tools/bench_gate
