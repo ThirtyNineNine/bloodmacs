@@ -1290,7 +1290,7 @@ priv fn str_props_at_fast(vm: runtime.gc.Vm, si: u32, pos: u64) -> u64 {
 // Group 2: Buffer Subrs (607..=622)
 // =========================================================================
 
-priv fn subr_get_buffer_create(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+priv fn subr_get_buffer_create(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
     if arg_len < 1 || arg_len > 2 { return core.host.wrong_arity() }
     core.host.ensure_host(mut vm)
     let arg = vm.arg_stack[arg_base]
@@ -1301,11 +1301,65 @@ priv fn subr_get_buffer_create(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u6
     if name.len() == 0 {
         return signal_err_msg(mut vm, "error", "Empty string for buffer name is not allowed")
     }
-    let bid = vm.host[0].buffers.get_buffer_create(name)
+    create_buffer_hooked(mut vm, name, arg_len == 2 && vm.arg_stack[arg_base + 1] != runtime.value.V_NIL)
+}
+
+/// Returns a live buffer named `name`, creating it when missing (GNU Emacs `Fget_buffer_create`):
+/// a new buffer takes `inhibit_hooks`, and `buffer-list-update-hook` runs for it unless inhibited.
+pub fn create_buffer_hooked(mut vm: runtime.gc.Vm, name: str, inhibit_hooks: bool) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+    core.host.ensure_host(mut vm)
+    let res = vm.host[0].buffers.get_buffer_create_inhibit(name, inhibit_hooks)
+    let bid = res.0
+    let created = res.1
+    if created && !inhibit_hooks {
+        match run_buffer_list_update_hook(mut vm) {
+            .Ok(_) => (),
+            other => return other,
+        }
+    }
     match core.host.get_or_alloc_buf_handle(mut vm, bid) {
         .Ok(h) => .Ok(h),
         .Err(he) => runtime.control.sig_of_heap_err(he),
     }
+}
+
+/// `run_buffer_list_update_hook` (`buffer.c`): skipped for buffers with inhibited hooks.
+pub fn run_buffer_list_update_hook(mut vm: runtime.gc.Vm) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+    core.host_editor_buf.run_hook_if_bound(mut vm, "buffer-list-update-hook")
+}
+
+/// Clamps `[s, e]` to the innermost labeled restriction of `cur` (`Fnarrow_to_region`, editfns.c).
+pub fn labeled_clamp(vm: runtime.gc.Vm, cur: u32, s: u64, e: u64) -> (u64, u64) {
+    match vm.host[0].buffers.labeled_top(cur) {
+        .Some(i) => {
+            let entry = vm.host[0].buffers.labeled[i]
+            let lb = vm.host[0].buffers.markers.charpos(entry.beg_marker)
+            let le = vm.host[0].buffers.markers.charpos(entry.end_marker)
+            let cs = if s < lb { lb } else if s > le { le } else { s }
+            let ce = if e < lb { lb } else if e > le { le } else { e }
+            (cs, ce)
+        },
+        .None => (s, e),
+    }
+}
+
+/// `Fwiden` (editfns.c): lifts unlabeled narrowing; under a labeled restriction of `with-restriction'
+/// widens only to the bounds of the innermost one, and lifts it when it is the outermost bound.
+pub fn widen_current(mut vm: runtime.gc.Vm) -> runtime.control.Control {
+    let cur = ensure_live_current_buf(mut vm)
+    match vm.host[0].buffers.labeled_top(cur) {
+        .Some(i) => {
+            let entry = vm.host[0].buffers.labeled[i]
+            let lb = vm.host[0].buffers.markers.charpos(entry.beg_marker)
+            let le = vm.host[0].buffers.markers.charpos(entry.end_marker)
+            let _ = vm.host[0].buffers.narrow_to_region(lb, le)
+            if entry.outer {
+                vm.host[0].buffers.labeled_pop(cur)
+            }
+        },
+        .None => vm.host[0].buffers.widen(),
+    }
+    .Ok(runtime.value.V_NIL)
 }
 
 priv fn subr_get_buffer(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
@@ -1325,7 +1379,7 @@ priv fn subr_get_buffer(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> r
     }
 }
 
-priv fn generate_unique_buf_name(vm: runtime.gc.Vm, base: str, ignore: Option<str>) -> str {
+pub fn generate_unique_buf_name(vm: runtime.gc.Vm, base: str, ignore: Option<str>) -> str {
     let base_ignored = if ignore is .Some(ig) { ig == base } else { false }
     if base_ignored || vm.host[0].buffers.get_buffer(base) is .None {
         return base.clone()
@@ -1488,7 +1542,7 @@ priv fn subr_buffer_list(mut vm: runtime.gc.Vm, arg_len: u64) -> runtime.control
     .Ok(acc)
 }
 
-priv fn subr_kill_buffer(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+priv fn subr_kill_buffer(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
     if arg_len > 1 { return core.host.wrong_arity() }
     core.host.ensure_host(mut vm)
     let bid_opt: Option<u32> = if arg_len == 0 || vm.arg_stack[arg_base] == runtime.value.V_NIL {
@@ -1510,6 +1564,18 @@ priv fn subr_kill_buffer(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> 
     if !vm.host[0].buffers.is_alive(bid) {
         return .Ok(runtime.value.V_NIL)
     }
+    let bi = bid.to_u64()
+    let inhibit = vm.host[0].buffers.bufs[bi].inhibit_buffer_hooks
+    if !inhibit {
+        match run_kill_buffer_hooks(mut vm, bid) {
+            .Ok(v) => {
+                if v == runtime.value.V_NIL { return .Ok(runtime.value.V_NIL) }
+            },
+            other => return other,
+        }
+        // The hooks may have killed the buffer themselves.
+        if !vm.host[0].buffers.is_alive(bid) { return .Ok(runtime.value.V_T) }
+    }
     let was_cur = vm.host[0].buffers.current_buf == bid
     if was_cur {
         switch_buffer_locals(mut vm, bid, editor.buffer.BUF_NONE)
@@ -1525,11 +1591,59 @@ priv fn subr_kill_buffer(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> 
         if was_cur {
             switch_buffer_locals(mut vm, editor.buffer.BUF_NONE, next_cur)
         }
+        if !inhibit {
+            match run_buffer_list_update_hook(mut vm) {
+                .Ok(_) => (),
+                other => return other,
+            }
+        }
     }
     .Ok(core.host.bool_val(killed))
 }
 
-priv fn subr_rename_buffer(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+/// `Fkill_buffer` questions and hooks, run with BUFFER current (`buffer.c:1952-1977`): the first
+/// `kill-buffer-query-functions` entry answering `nil` vetoes the kill (result `nil`), then
+/// `kill-buffer-hook` runs. Returns `t` when the kill may proceed.
+priv fn run_kill_buffer_hooks(mut vm: runtime.gc.Vm, bid: u32) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+    let saved_cur = vm.host[0].buffers.current_buf
+    if saved_cur != bid {
+        switch_buffer_locals(mut vm, saved_cur, bid)
+        let _ = vm.host[0].buffers.set_buffer(bid)
+    }
+    let res = run_kill_buffer_hooks_in(mut vm)
+    let cur_after = vm.host[0].buffers.current_buf
+    if saved_cur != bid && saved_cur != editor.buffer.BUF_NONE && vm.host[0].buffers.is_alive(saved_cur) {
+        switch_buffer_locals(mut vm, cur_after, saved_cur)
+        let _ = vm.host[0].buffers.set_buffer(saved_cur)
+    }
+    res
+}
+
+priv fn run_kill_buffer_hooks_in(mut vm: runtime.gc.Vm) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+    let run_sym = runtime.obarray.intern_soft_str(vm, "run-hook-with-args-until-failure")
+    if run_sym is .Some(rs) {
+        if runtime.obarray.symbol_function(vm, rs) is .Ok(_) {
+            match runtime.obarray.intern_str(mut vm, "kill-buffer-query-functions") {
+                .Ok(hook_sym) => {
+                    let args: [u64; 1] = [hook_sym]
+                    match runtime.eval.funcall(mut vm, rs, args) {
+                        .Ok(v) => {
+                            if v == runtime.value.V_NIL { return .Ok(v) }
+                        },
+                        other => return other,
+                    }
+                },
+                .Err(he) => return runtime.control.sig_of_heap_err(he),
+            }
+        }
+    }
+    match core.host_editor_buf.run_hook_if_bound(mut vm, "kill-buffer-hook") {
+        .Ok(_) => .Ok(runtime.value.V_T),
+        other => other,
+    }
+}
+
+priv fn subr_rename_buffer(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
     if arg_len < 1 || arg_len > 2 { return core.host.wrong_arity() }
     let cur = ensure_live_current_buf(mut vm)
     let ci = cur.to_u64()
@@ -1556,6 +1670,12 @@ priv fn subr_rename_buffer(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -
     let key = final_name.clone()
     vm.host[0].buffers.bufs[ci].name = final_name.clone()
     vm.host[0].buffers.name_to_id.insert(move key, cur)
+    if !vm.host[0].buffers.bufs[ci].inhibit_buffer_hooks {
+        match run_buffer_list_update_hook(mut vm) {
+            .Ok(_) => (),
+            other => return other,
+        }
+    }
     core.host.alloc_str_ctrl(mut vm, final_name)
 }
 
@@ -2060,7 +2180,9 @@ priv fn subr_narrow_to_region(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64
     if s_i < 1 || e_i < 1 {
         return .Signal { sym: runtime.symbol.SYM_ARGS_OUT_OF_RANGE, data: runtime.value.V_NIL }
     }
-    match vm.host[0].buffers.narrow_to_region(s_i.to_u64(), e_i.to_u64()) {
+    let cur = ensure_live_current_buf(mut vm)
+    let clamp = labeled_clamp(vm, cur, s_i.to_u64(), e_i.to_u64())
+    match vm.host[0].buffers.narrow_to_region(clamp.0, clamp.1) {
         .Ok(()) => .Ok(runtime.value.V_NIL),
         .Err(e) => core.host.buf_err_ctrl(e),
     }
@@ -5373,9 +5495,7 @@ pub fn dispatch(
         658 => subr_narrow_to_region(mut vm, arg_base, arg_len),
         659 => {
             if arg_len != 0 { return core.host.wrong_arity() }
-            let _ = ensure_live_current_buf(mut vm)
-            vm.host[0].buffers.widen()
-            .Ok(runtime.value.V_NIL)
+            widen_current(mut vm)
         },
 
         660 => {

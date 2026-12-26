@@ -37,6 +37,24 @@ pub struct SaveRestrictionState {
     pub was_widened: bool
     pub beg_marker: u32
     pub end_marker: u32
+    /// `labeled_stamp` when saved: restrictions of this buffer pushed or popped after it are undone.
+    pub labeled_stamp: u64
+}
+
+/// One `with-restriction` entry of GNU Emacs `editfns.c` `labeled_restrictions` (1:1):
+/// `(LABEL BEG-MARKER END-MARKER)`. Popped entries stay as `active == false` tombstones until the
+/// last enclosing `save-restriction` has been restored, so it can reinstate them. `label` is a
+/// Lisp value kept alive by the Lisp list `internal--bloodmacs-labeled-restrictions`.
+@derive(Copy, Eq, Show)
+pub struct LabeledRestriction {
+    pub buf_id: u32
+    pub label: u64
+    pub beg_marker: u32
+    pub end_marker: u32
+    pub outer: bool
+    pub active: bool
+    pub push_stamp: u64
+    pub pop_stamp: u64
 }
 
 /// Single buffer-local variable binding (`sym_id` -> Lisp `Value`).
@@ -81,6 +99,9 @@ pub struct BufferTable {
     pub markers: editor.marker.MarkerPool
     pub default_locals: Vec<LocalBinding>
     pub auto_local_syms: Vec<u32>
+    /// Labeled restrictions of `with-restriction`, in push order (innermost active entry is the top).
+    pub labeled: Vec<LabeledRestriction>
+    pub labeled_stamp: u64
 }
 
 /// Creates a `BufferTable` initialized with the default `"*scratch*"` buffer (matching GNU Emacs).
@@ -93,6 +114,8 @@ pub fn BufferTable.new() -> BufferTable {
         markers: editor.marker.MarkerPool.new(),
         default_locals: Vec.new(),
         auto_local_syms: Vec.new(),
+        labeled: Vec.new(),
+        labeled_stamp: 0,
     }
     let id = t.get_buffer_create("*scratch*")
     t.current_buf = id
@@ -109,6 +132,8 @@ pub fn BufferTable.empty() -> BufferTable {
         markers: editor.marker.MarkerPool.new(),
         default_locals: Vec.new(),
         auto_local_syms: Vec.new(),
+        labeled: Vec.new(),
+        labeled_stamp: 0,
     }
 }
 
@@ -246,6 +271,124 @@ pub fn BufferTable.get_buffer_create(mut table: BufferTable, name: str) -> u32 {
     table.get_buffer_create_with_multibyte(name, true)
 }
 
+/// `get-buffer-create` with INHIBIT-BUFFER-HOOKS (GNU Emacs `buffer.c:Fget_buffer_create`): a newly
+/// created buffer is flagged `inhibit_buffer_hooks`. Returns the buffer id and whether it was
+/// freshly created.
+pub fn BufferTable.get_buffer_create_inhibit(mut table: BufferTable, name: str, inhibit_hooks: bool) -> (u32, bool) {
+    let created = table.get_buffer(name) is .None
+    let id = table.get_buffer_create(name)
+    if created && inhibit_hooks {
+        table.bufs[id.to_u64()].inhibit_buffer_hooks = true
+    }
+    (id, created)
+}
+
+// =========================================================================
+// Labeled restrictions (`with-restriction' / `without-restriction', editfns.c:2700-3062)
+// =========================================================================
+
+/// Index into `labeled` of the innermost active restriction of `buf` (the top of its stack).
+pub fn BufferTable.labeled_top(table: BufferTable, buf: u32) -> Option<u64> {
+    let n = table.labeled.len()
+    let i = n
+    while i > 0 {
+        i -= 1
+        let e = table.labeled[i]
+        if e.buf_id == buf && e.active { return .Some(i) }
+    }
+    .None
+}
+
+/// Pushes `(label, [beg, end])` for `buf`; markers track the bounds across later edits.
+pub fn BufferTable.labeled_push(
+    mut table: BufferTable,
+    buf: u32,
+    label: u64,
+    beg_c: u64,
+    beg_b: u64,
+    end_c: u64,
+    end_b: u64,
+    outer: bool,
+) {
+    table.labeled_stamp += 1
+    let bm = table.markers.alloc(buf, beg_c, beg_b, false)
+    let em = table.markers.alloc(buf, end_c, end_b, true)
+    table.labeled.push(LabeledRestriction {
+        buf_id: buf,
+        label: label,
+        beg_marker: bm,
+        end_marker: em,
+        outer: outer,
+        active: true,
+        push_stamp: table.labeled_stamp,
+        pop_stamp: 0,
+    })
+}
+
+/// `labeled_restrictions_pop`: pops the top of `buf`; when that top is the `outermost` bound,
+/// every restriction of `buf` is lifted.
+pub fn BufferTable.labeled_pop(mut table: BufferTable, buf: u32) {
+    match table.labeled_top(buf) {
+        .Some(i) => {
+            table.labeled_stamp += 1
+            let outer = table.labeled[i].outer
+            let stamp = table.labeled_stamp
+            let n = table.labeled.len()
+            let k = n
+            while k > 0 {
+                k -= 1
+                if table.labeled[k].buf_id == buf && table.labeled[k].active && (outer || k == i) {
+                    table.labeled[k].active = false
+                    table.labeled[k].pop_stamp = stamp
+                }
+            }
+        },
+        .None => (),
+    }
+}
+
+/// `labeled_restrictions_restore`: undoes pushes and pops of `buf` made after `stamp`.
+pub fn BufferTable.labeled_restore(mut table: BufferTable, buf: u32, stamp: u64) {
+    if table.labeled.is_empty() { return }
+    let n = table.labeled.len()
+    let kept: Vec<LabeledRestriction> = Vec.with_capacity(n)
+    for i in 0..n {
+        let e = table.labeled[i]
+        if e.buf_id != buf {
+            kept.push(e)
+        } else if e.active && e.push_stamp > stamp {
+            // Born inside this `save-restriction`: it never existed for the caller.
+            table.markers.free(e.beg_marker)
+            table.markers.free(e.end_marker)
+        } else {
+            if !e.active && e.pop_stamp > stamp {
+                // Lifted inside this `save-restriction`: it is back in force for the caller.
+                table.labeled[i].active = true
+                table.labeled[i].pop_stamp = 0
+            }
+            kept.push(table.labeled[i])
+        }
+    }
+    table.labeled = kept
+}
+
+/// Drops every restriction of `buf` (buffer killed).
+pub fn BufferTable.labeled_remove_all(mut table: BufferTable, buf: u32) {
+    if table.labeled.is_empty() { return }
+    let kept: Vec<LabeledRestriction> = Vec.with_capacity(table.labeled.len())
+    let n = table.labeled.len()
+    for i in 0..n {
+        let e = table.labeled[i]
+        if e.buf_id == buf {
+            table.markers.free(e.beg_marker)
+            table.markers.free(e.end_marker)
+        } else {
+            kept.push(e)
+        }
+    }
+    table.labeled = kept
+}
+
 /// Same as `get_buffer_create`, with explicit `multibyte` mode for newly created buffers.
 pub fn BufferTable.get_buffer_create_with_multibyte(mut table: BufferTable, name: str, multibyte: bool) -> u32 {
     if table.name_to_id.lookup(name) is .Some(existing) {
@@ -377,6 +520,7 @@ pub fn BufferTable.kill_buffer(mut table: BufferTable, id: u32) -> bool {
     let bname = table.bufs[idx].name.clone()
     let _ = table.name_to_id.remove(bname)
     table.markers.on_kill_buffer(id)
+    table.labeled_remove_all(id)
     let mid = table.bufs[idx].mark_id
     if mid != editor.marker.MARKER_NONE {
         table.markers.free(mid)
@@ -887,29 +1031,54 @@ pub fn BufferTable.widen(mut table: BufferTable) {
     table.bufs[ci].zv_byte = table.bufs[ti].gap.len_bytes()
 }
 
-/// Switches multibyte/unibyte mode on the current buffer without losing raw bytes,
-/// aligning BOTH `bytepos` and `charpos` for `begv`, `pt`, `zv`, and all attached markers
-/// (matching GNU Emacs `buffer.c` `advance_to_char_boundary`).
+/// Switches multibyte/unibyte mode on the current buffer 1:1 with GNU Emacs `Fset_buffer_multibyte`:
+/// raw bytes take (or lose) their 2-byte Emacs form, and `begv`, `pt`, `zv` plus every marker of
+/// each buffer sharing the text keep their positions (`advance_to_char_boundary`).
 pub fn BufferTable.set_buffer_multibyte(mut table: BufferTable, multibyte: bool) {
     if !has_live_current(table) { return }
     let cur = table.current_buf
-    let ci = cur.to_u64()
-    let ti = table.text_buf_id(cur).to_u64()
+    let text_id = table.text_buf_id(cur)
+    let ti = text_id.to_u64()
     if table.bufs[ti].gap.multibyte == multibyte { return }
-    table.bufs[ti].gap.set_multibyte(multibyte)
-    let beg_b = table.bufs[ci].begv_byte
-    let pt_b = table.bufs[ci].pt_byte
-    let zv_b = table.bufs[ci].zv_byte
-    let beg_al = table.bufs[ti].gap.advance_to_char_boundary(beg_b)
-    let pt_al = table.bufs[ti].gap.advance_to_char_boundary(pt_b)
-    let zv_al = table.bufs[ti].gap.advance_to_char_boundary(zv_b)
-    table.bufs[ci].begv_char = beg_al.0
-    table.bufs[ci].begv_byte = beg_al.1
-    table.bufs[ci].pt_char = pt_al.0
-    table.bufs[ci].pt_byte = pt_al.1
-    table.bufs[ci].zv_char = zv_al.0
-    table.bufs[ci].zv_byte = zv_al.1
-    resync_buffer_markers(mut table, cur)
+    // Layout of `poss`: per sharing buffer `[begv_byte, pt_byte, zv_byte]`, then every marker bytepos.
+    let poss: Vec<u64> = Vec.with_capacity(8)
+    let bufs: Vec<u32> = Vec.with_capacity(4)
+    let marker_ids: Vec<u32> = Vec.with_capacity(8)
+    let n = table.bufs.len()
+    for i in 0..n {
+        if !table.bufs[i].alive { continue }
+        let bid = i.to_u32()
+        if bid != text_id && table.bufs[i].base_buf != text_id { continue }
+        bufs.push(bid)
+        poss.push(table.bufs[i].begv_byte)
+        poss.push(table.bufs[i].pt_byte)
+        poss.push(table.bufs[i].zv_byte)
+        let m = table.markers.first_for_buffer(bid)
+        while m != editor.marker.MARKER_NONE {
+            marker_ids.push(m)
+            poss.push(table.markers.bytepos(m))
+            m = table.markers.next_marker(m)
+        }
+    }
+    table.bufs[ti].gap.set_multibyte(multibyte, mut poss)
+    for k in 0..bufs.len() {
+        let bi = bufs[k].to_u64()
+        let base = k * 3
+        let beg_al = table.bufs[ti].gap.advance_to_char_boundary(poss[base])
+        let pt_al = table.bufs[ti].gap.advance_to_char_boundary(poss[base + 1])
+        let zv_al = table.bufs[ti].gap.advance_to_char_boundary(poss[base + 2])
+        table.bufs[bi].begv_char = beg_al.0
+        table.bufs[bi].begv_byte = beg_al.1
+        table.bufs[bi].pt_char = pt_al.0
+        table.bufs[bi].pt_byte = pt_al.1
+        table.bufs[bi].zv_char = zv_al.0
+        table.bufs[bi].zv_byte = zv_al.1
+    }
+    for k in 0..marker_ids.len() {
+        let mid = marker_ids[k]
+        let al = table.bufs[ti].gap.advance_to_char_boundary(poss[bufs.len() * 3 + k])
+        table.markers.set_char_and_byte(mid, al.0, al.1)
+    }
 }
 
 pub fn BufferTable.set_read_only(mut table: BufferTable, read_only: bool) {
@@ -1100,6 +1269,7 @@ pub fn BufferTable.save_restriction_save(mut table: BufferTable) -> SaveRestrict
             was_widened: true,
             beg_marker: editor.marker.MARKER_NONE,
             end_marker: editor.marker.MARKER_NONE,
+            labeled_stamp: 0,
         }
     }
     let cur = table.current_buf
@@ -1114,6 +1284,7 @@ pub fn BufferTable.save_restriction_save(mut table: BufferTable) -> SaveRestrict
             was_widened: true,
             beg_marker: editor.marker.MARKER_NONE,
             end_marker: editor.marker.MARKER_NONE,
+            labeled_stamp: table.labeled_stamp,
         }
     }
     let beg_b = table.bufs[ci].begv_byte
@@ -1125,6 +1296,7 @@ pub fn BufferTable.save_restriction_save(mut table: BufferTable) -> SaveRestrict
         was_widened: false,
         beg_marker: bm,
         end_marker: em,
+        labeled_stamp: table.labeled_stamp,
     }
 }
 
@@ -1143,6 +1315,8 @@ pub fn BufferTable.save_restriction_restore(mut table: BufferTable, st: SaveRest
         let ti = table.text_buf_id(st.buf_id).to_u64()
         let max_c = table.bufs[ti].gap.len_chars() + 1
         let max_b = table.bufs[ti].gap.len_bytes()
+        // `labeled_restrictions_restore`: restrictions lifted inside this `save-restriction` return.
+        table.labeled_restore(st.buf_id, st.labeled_stamp)
         if st.was_widened {
             table.bufs[bi].begv_char = 1
             table.bufs[bi].begv_byte = 0

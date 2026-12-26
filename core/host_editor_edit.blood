@@ -1181,56 +1181,28 @@ priv fn subr_insert_byte(
 }
 
 // 1361/1362: (internal--labeled-narrow-to-region START END LABEL) / (internal--labeled-widen LABEL)
-// Uses a GC-rooted private special variable `internal--bloodmacs-labeled-restrictions` holding
-// an alist `((BUF-HANDLE . ((LABEL BEG-M END-M) ...)) ...)` matching `editfns.c:2738-3062`.
+// 1:1 `editfns.c:2884-3062`. The restriction stack lives in `BufferTable.labeled`; the labels are
+// Lisp values kept alive by the GC-rooted private variable `internal--bloodmacs-labeled-restrictions`,
+// a list of every label ever pushed.
 
-priv fn get_labeled_alist(vm: runtime.gc.Vm) -> u64 {
-    read_special_val(vm, "internal--bloodmacs-labeled-restrictions")
-}
-
-priv fn set_labeled_alist(mut vm: runtime.gc.Vm, val: u64) {
+/// Keeps `label` reachable for GC for as long as `BufferTable.labeled` references it.
+priv fn root_labeled_label(mut vm: runtime.gc.Vm, label: u64) {
     if runtime.obarray.intern_str(mut vm, "internal--bloodmacs-labeled-restrictions") is .Ok(sv) {
         if runtime.symbol.sym_id_of(sv) is .Some(sid) {
             let si = sid.to_u64()
             if si < vm.syms.len() {
-                vm.syms[si].val = val
-                vm.syms[si].flags = vm.syms[si].flags | runtime.symbol.SYM_SPECIAL | runtime.symbol.SYM_BOUND
+                let old = if (vm.syms[si].flags & runtime.symbol.SYM_BOUND) != 0 {
+                    vm.syms[si].val
+                } else {
+                    runtime.value.V_NIL
+                }
+                if vm.alloc_cons(label, old) is .Ok(c) {
+                    vm.syms[si].val = c
+                    vm.syms[si].flags = vm.syms[si].flags | runtime.symbol.SYM_BOUND
+                }
             }
         }
     }
-}
-
-priv fn make_triplet_marker_bounds(
-    mut vm: runtime.gc.Vm,
-    cur: u32,
-    label: u64,
-) -> Result<u64, runtime.pool.HeapError> {
-    let ci = cur.to_u64()
-    let beg_c = vm.host[0].buffers.bufs[ci].begv_char
-    let beg_b = vm.host[0].buffers.bufs[ci].begv_byte
-    let zv_c = vm.host[0].buffers.bufs[ci].zv_char
-    let zv_b = vm.host[0].buffers.bufs[ci].zv_byte
-    let bm = vm.host[0].buffers.markers.alloc(cur, beg_c, beg_b, false)
-    let em = vm.host[0].buffers.markers.alloc(cur, zv_c, zv_b, true)
-    let bmv = vm.alloc_veclike(move runtime.pool.VecLikeData.Marker(bm))?
-    let emv = vm.alloc_veclike(move runtime.pool.VecLikeData.Marker(em))?
-    let c3 = vm.alloc_cons(emv, runtime.value.V_NIL)?
-    let c2 = vm.alloc_cons(bmv, c3)?
-    vm.alloc_cons(label, c2)
-}
-
-priv fn find_buf_restriction_cell(vm: runtime.gc.Vm, buf_h: u64) -> u64 {
-    let cur = get_labeled_alist(vm)
-    let steps: u64 = 0
-    while runtime.value.is_cons(cur) && steps < 4096 {
-        let entry = vm.car_fast(cur)
-        if runtime.value.is_cons(entry) && vm.car_fast(entry) == buf_h {
-            return entry
-        }
-        cur = vm.cdr_fast(cur)
-        steps += 1
-    }
-    runtime.value.V_NIL
 }
 
 // 1361: (internal--labeled-narrow-to-region START END LABEL)
@@ -1245,82 +1217,33 @@ priv fn subr_internal_labeled_narrow(
     let label = vm.arg_stack[arg_base + 2]
     let cur = ensure_live_current_buf(mut vm)
     let ci = cur.to_u64()
-    let max_c = vm.host[0].buffers.gap_len_chars_at(ci).to_i64() + 1
+    let ti = vm.host[0].buffers.text_buf_id(cur).to_u64()
+    // `Fnarrow_to_region` validates `BEG <= s <= e <= Z` before any labeled clamping.
     let lo = if s_i <= e_i { s_i } else { e_i }
     let hi = if s_i <= e_i { e_i } else { s_i }
-    if lo < 1 || hi > max_c {
+    if lo < 1 || hi > vm.host[0].buffers.bufs[ti].gap.len_chars().to_i64() + 1 {
         return .Signal { sym: runtime.symbol.SYM_ARGS_OUT_OF_RANGE, data: runtime.value.V_NIL }
     }
-    let buf_h = match core.host.get_or_alloc_buf_handle(mut vm, cur) {
-        .Ok(h) => h,
-        .Err(he) => return runtime.control.sig_of_heap_err(he),
-    }
-    let outer_sym = intern_or_nil(mut vm, "internal--outermost-restriction")
-    let outer_trip = match make_triplet_marker_bounds(mut vm, cur, outer_sym) {
-        .Ok(t) => t,
-        .Err(he) => return runtime.control.sig_of_heap_err(he),
-    }
-    // Clamp to existing innermost labeled restriction if any (1:1 `editfns.c:3000-3013`)
-    let cell = find_buf_restriction_cell(vm, buf_h)
-    let eff_lo = lo.to_u64()
-    let eff_hi = hi.to_u64()
-    if cell != runtime.value.V_NIL {
-        let stack = vm.cdr_fast(cell)
-        if runtime.value.is_cons(stack) {
-            let top = vm.car_fast(stack)
-            if runtime.value.is_cons(top) && runtime.value.is_cons(vm.cdr_fast(top)) {
-                let c2 = vm.cdr_fast(top)
-                let bm_v = vm.car_fast(c2)
-                let c3 = vm.cdr_fast(c2)
-                if runtime.value.is_cons(c3) {
-                    let em_v = vm.car_fast(c3)
-                    if extract_marker_id(vm, bm_v) is .Some(bmid) && extract_marker_id(vm, em_v) is .Some(emid) {
-                        let lb = vm.host[0].buffers.markers.charpos(bmid)
-                        let le = vm.host[0].buffers.markers.charpos(emid)
-                        if eff_lo < lb { eff_lo = lb }
-                        if eff_lo > le { eff_lo = le }
-                        if eff_hi < lb { eff_hi = lb }
-                        if eff_hi > le { eff_hi = le }
-                    }
-                }
-            }
-        }
-    }
-    match vm.host[0].buffers.narrow_to_region(eff_lo, eff_hi) {
+    let had_top = vm.host[0].buffers.labeled_top(cur) is .Some(_)
+    let ob_c = vm.host[0].buffers.bufs[ci].begv_char
+    let ob_b = vm.host[0].buffers.bufs[ci].begv_byte
+    let oz_c = vm.host[0].buffers.bufs[ci].zv_char
+    let oz_b = vm.host[0].buffers.bufs[ci].zv_byte
+    let clamp = core.host_editor.labeled_clamp(vm, cur, lo.to_u64(), hi.to_u64())
+    match vm.host[0].buffers.narrow_to_region(clamp.0, clamp.1) {
         .Ok(()) => (),
         .Err(e) => return core.host.buf_err_ctrl(e),
     }
-    let new_trip = match make_triplet_marker_bounds(mut vm, cur, label) {
-        .Ok(t) => t,
-        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    if !had_top {
+        // The bounds in force when the first labeled restriction was entered.
+        vm.host[0].buffers.labeled_push(cur, runtime.value.V_NIL, ob_c, ob_b, oz_c, oz_b, true)
     }
-    if cell == runtime.value.V_NIL {
-        let s1 = match vm.alloc_cons(outer_trip, runtime.value.V_NIL) {
-            .Ok(c) => c,
-            .Err(he) => return runtime.control.sig_of_heap_err(he),
-        }
-        let s2 = match vm.alloc_cons(new_trip, s1) {
-            .Ok(c) => c,
-            .Err(he) => return runtime.control.sig_of_heap_err(he),
-        }
-        let entry = match vm.alloc_cons(buf_h, s2) {
-            .Ok(c) => c,
-            .Err(he) => return runtime.control.sig_of_heap_err(he),
-        }
-        let alist = get_labeled_alist(vm)
-        let new_alist = match vm.alloc_cons(entry, alist) {
-            .Ok(c) => c,
-            .Err(he) => return runtime.control.sig_of_heap_err(he),
-        }
-        set_labeled_alist(mut vm, new_alist)
-    } else {
-        let old_stack = vm.cdr_fast(cell)
-        let new_stack = match vm.alloc_cons(new_trip, old_stack) {
-            .Ok(c) => c,
-            .Err(he) => return runtime.control.sig_of_heap_err(he),
-        }
-        vm.cons[runtime.value.as_cons_idx(cell)].cdr = new_stack
-    }
+    let beg_c = vm.host[0].buffers.bufs[ci].begv_char
+    let beg_b = vm.host[0].buffers.bufs[ci].begv_byte
+    let zv_c = vm.host[0].buffers.bufs[ci].zv_char
+    let zv_b = vm.host[0].buffers.bufs[ci].zv_byte
+    vm.host[0].buffers.labeled_push(cur, label, beg_c, beg_b, zv_c, zv_b, false)
+    root_labeled_label(mut vm, label)
     .Ok(runtime.value.V_NIL)
 }
 
@@ -1333,48 +1256,15 @@ priv fn subr_internal_labeled_widen(
     if arg_len != 1 { return core.host.wrong_arity() }
     let label = vm.arg_stack[arg_base]
     let cur = ensure_live_current_buf(mut vm)
-    let buf_h = match core.host.get_or_alloc_buf_handle(mut vm, cur) {
-        .Ok(h) => h,
-        .Err(he) => return runtime.control.sig_of_heap_err(he),
-    }
-    let cell = find_buf_restriction_cell(vm, buf_h)
-    if cell != runtime.value.V_NIL {
-        let stack = vm.cdr_fast(cell)
-        if runtime.value.is_cons(stack) {
-            let top = vm.car_fast(stack)
-            if runtime.value.is_cons(top) && vm.car_fast(top) == label {
-                let rest = vm.cdr_fast(stack)
-                vm.cons[runtime.value.as_cons_idx(cell)].cdr = rest
-                stack = rest
+    match vm.host[0].buffers.labeled_top(cur) {
+        .Some(i) => {
+            if vm.host[0].buffers.labeled[i].label == label {
+                vm.host[0].buffers.labeled_pop(cur)
             }
-        }
-        if runtime.value.is_cons(stack) {
-            let top = vm.car_fast(stack)
-            if runtime.value.is_cons(top) {
-                let top_label = vm.car_fast(top)
-                let c2 = vm.cdr_fast(top)
-                if runtime.value.is_cons(c2) {
-                    let bm_v = vm.car_fast(c2)
-                    let c3 = vm.cdr_fast(c2)
-                    if runtime.value.is_cons(c3) {
-                        let em_v = vm.car_fast(c3)
-                        if extract_marker_id(vm, bm_v) is .Some(bmid) && extract_marker_id(vm, em_v) is .Some(emid) {
-                            let lb = vm.host[0].buffers.markers.charpos(bmid)
-                            let le = vm.host[0].buffers.markers.charpos(emid)
-                            let _ = vm.host[0].buffers.narrow_to_region(lb, le)
-                            let outer_sym = intern_or_nil(mut vm, "internal--outermost-restriction")
-                            if top_label == outer_sym {
-                                vm.cons[runtime.value.as_cons_idx(cell)].cdr = vm.cdr_fast(stack)
-                            }
-                            return .Ok(runtime.value.V_NIL)
-                        }
-                    }
-                }
-            }
-        }
+        },
+        .None => (),
     }
-    vm.host[0].buffers.widen()
-    .Ok(runtime.value.V_NIL)
+    core.host_editor.widen_current(mut vm)
 }
 
 // 1363/1364: (region-beginning) / (region-end)
