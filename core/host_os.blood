@@ -860,6 +860,16 @@ priv fn subr_insert_file_contents(
     }
 
     let expanded = expand_path(vm, fname)
+    // 1:1 GNU Emacs `fileio.c`: with VISIT non-nil, `buffer-file-name` of the current
+    // buffer is set BEFORE the file is opened, so it is already set when `file-missing`
+    // is signaled (`files.el` `find-file-noselect-1` calls `file-truename` on it).
+    if visit {
+        core.host.ensure_host(mut vm)
+        let cur = vm.host[0].buffers.current_buffer()
+        if cur != editor.buffer.BUF_NONE {
+            vm.host[0].buf_file_names.insert(cur, expanded.clone())
+        }
+    }
     let raw = match os_layer.fileio.read_file_raw(expanded) {
         .Ok(bs) => bs,
         .Err(e) => return sig_io_err(mut vm, "Opening input file", expanded, e),
@@ -911,11 +921,7 @@ priv fn subr_insert_file_contents(
     }
 
     if visit {
-        let cur = vm.host[0].buffers.current_buffer()
-        if cur != editor.buffer.BUF_NONE {
-            vm.host[0].buf_file_names.insert(cur, expanded.clone())
-            vm.host[0].buffers.set_modified(false)
-        }
+        vm.host[0].buffers.set_modified(false)
     }
 
     let name_val = match alloc_str_res(mut vm, expanded) {
@@ -2074,6 +2080,30 @@ priv fn extract_int_i64(vm: runtime.gc.Vm, v: u64) -> Option<i64> {
     .None
 }
 
+/// Wall-clock time in whole nanoseconds since the epoch, via `std.sys.Fs` only (`std.sys.Clock` is
+/// not held by `runtime.eval`, so it cannot be used here): the `ctime` of a private scratch file
+/// rewritten on every call carries full kernel nanosecond resolution, unlike `/proc/uptime` (10 ms).
+/// Returns `.None` when the scratch file cannot be written or carries no timestamp.
+@inline(never)
+priv fn wall_time_ns_f64() -> Option<f64> needs { std.sys.Fs, std.sys.Process } {
+    let pid = std.sys.Process.pid().to_u64()
+    let path = "/tmp/.bloodmacs-float-time-$pid"
+    let ns = scratch_file_time_ns(path).unwrap_or(0)
+    if ns <= 0 { return .None }
+    .Some(ns.to_f64() * 1e-9)
+}
+
+/// Rewrites `path` (empty content) and returns its change time in nanoseconds; `.None` on any I/O error.
+priv fn scratch_file_time_ns(path: str) -> Option<i64> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write(path, [])?
+        let st = std.sys.Fs.lstat(path)?
+        .Some(st.changed.ns)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
 /// Wall-clock time via `/proc/stat` (`btime`) + `/proc/uptime` (strictly `std.sys.Fs` only!),
 /// falling back cleanly to `std.perf.now_ns()` on virtual filesystems.
 priv fn now_wall_time() -> EmacsTime needs { std.sys.Fs, std.sys.Process } {
@@ -2256,7 +2286,16 @@ priv fn subr_float_time(
     if arg_len > 1 { return core.host.wrong_arity() }
     let tv = if arg_len == 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
     let .Some(t) = parse_time_val(vm, tv) else { return core.host.wrong_type(tv) }
-    let f = t.sec.to_f64() + t.psec.to_f64() * 1e-12
+    let f = if tv == runtime.value.V_NIL {
+        // 1:1 `timefns.c` `Ffloat_time`: wall clock with sub-microsecond resolution
+        // (`/proc/uptime` alone is only 10 ms granular).
+        match wall_time_ns_f64() {
+            .Some(ns) => ns,
+            .None => t.sec.to_f64() + t.psec.to_f64() * 1e-12,
+        }
+    } else {
+        t.sec.to_f64() + t.psec.to_f64() * 1e-12
+    }
     match vm.alloc_float(f) {
         .Ok(fv) => .Ok(fv),
         .Err(he) => runtime.control.sig_of_heap_err(he),
