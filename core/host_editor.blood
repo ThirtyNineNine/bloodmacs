@@ -1015,10 +1015,30 @@ priv fn subr_set_buffer(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> r
     switch_buffer_locals(mut vm, old_buf, bid)
     match vm.host[0].buffers.set_buffer(bid) {
         .Ok(()) => match core.host.get_or_alloc_buf_handle(mut vm, bid) {
-            .Ok(h) => .Ok(h),
+            .Ok(h) => {
+                sync_enable_multibyte_var(mut vm)
+                .Ok(h)
+            },
             .Err(he) => runtime.control.sig_of_heap_err(he),
         },
         .Err(e) => core.host.buf_err_ctrl(e),
+    }
+}
+
+/// `enable-multibyte-characters` is a per-buffer field in Emacs (`BVAR`): mirrors the current
+/// buffer's multibyte flag into the Lisp variable (read by `toggle-enable-multibyte-characters`).
+pub fn sync_enable_multibyte_var(mut vm: runtime.gc.Vm) {
+    if vm.host.is_empty() { return }
+    let cur = vm.host[0].buffers.current_buf
+    if cur == editor.buffer.BUF_NONE || !vm.host[0].buffers.is_alive(cur) { return }
+    if runtime.obarray.intern_soft_str(vm, "enable-multibyte-characters") is .Some(sv) {
+        if runtime.symbol.sym_id_of(sv) is .Some(sid) {
+            let si = sid.to_u64()
+            if si < vm.syms.len() && (vm.syms[si].flags & runtime.symbol.SYM_BOUND) != 0 {
+                let ti = vm.host[0].buffers.text_buf_id(cur).to_u64()
+                vm.syms[si].val = core.host.bool_val(vm.host[0].buffers.bufs[ti].gap.multibyte)
+            }
+        }
     }
 }
 
@@ -4675,42 +4695,147 @@ priv fn subr_scan_sexps(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> r
     }
 }
 
+/// `casify_object` (`casefiddle.c`): kind `0 = upcase`, `1 = downcase`, `2 = capitalize`, `3 = upcase-initials`.
+/// A character keeps its modifier flags; a string is cased with the current buffer's case table
+/// and syntax table, preserving its unibyte/multibyte nature and raw bytes.
 priv fn subr_case_op(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64, kind: u8) -> runtime.control.Control {
-    // kind: 0 = upcase, 1 = downcase, 2 = capitalize, 3 = upcase-initials
     if arg_len != 1 { return core.host.wrong_arity() }
     let v = vm.arg_stack[arg_base]
+    if !runtime.value.is_fix(v) && !is_live_str(vm, v) { return core.host.wrong_type(v) }
+    core.host.ensure_host(mut vm)
+    let cur_ct = match current_case_table(mut vm) {
+        .Ok(ct) => ct,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let case_tbl = match prepare_case_table(mut vm, cur_ct, false) {
+        .Ok(ct) => ct,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let csw = read_special_bool(vm, "case-symbols-as-words", false)
     if runtime.value.is_fix(v) {
         let c = runtime.value.as_fix(v)
-        if c < 0 || c > runtime.tables.MAX_CHAR { return core.host.wrong_type(v) }
-        let cp = c.to_u32()
-        let out_cp = if kind == 0 {
-            editor.casefiddle.upcase_char(cp)
-        } else if kind == 1 {
-            editor.casefiddle.downcase_char(cp)
+        if c < 0 { return core.host.wrong_type(v) }
+        sync_active_syntax_table(mut vm)
+        let cur = vm.host[0].buffers.current_buf
+        let buf_mb = if cur == editor.buffer.BUF_NONE || !vm.host[0].buffers.is_alive(cur) {
+            true
         } else {
-            editor.casefiddle.titlecase_char(cp)
+            let ti = vm.host[0].buffers.text_buf_id(cur).to_u64()
+            vm.host[0].buffers.bufs[ti].gap.multibyte
         }
-        return .Ok(runtime.value.mk_fix(out_cp.to_i64()))
+        return .Ok(runtime.value.mk_fix(editor.casefiddle.case_char_with_flags(vm, c, kind, case_tbl, buf_mb)))
     }
-    if is_live_str(vm, v) {
-        let si = runtime.value.as_idx(v)
-        let mb = vm.strings[si].multibyte
-        let src = vm.strings[si].bytes.clone()
-        let out = if kind == 0 {
-            editor.casefiddle.upcase_bytes(src.view_of())
-        } else if kind == 1 {
-            editor.casefiddle.downcase_bytes(src.view_of())
-        } else if kind == 2 {
-            editor.casefiddle.capitalize_bytes(src.view_of())
-        } else {
-            editor.casefiddle.upcase_initials_bytes(src.view_of())
-        }
-        return match vm.alloc_vec_bytes(move out, mb) {
-            .Ok(sv) => .Ok(sv),
-            .Err(he) => runtime.control.sig_of_heap_err(he),
+    let si = runtime.value.as_idx(v)
+    let src = vm.strings[si].bytes.clone()
+    let str_mb = vm.strings[si].multibyte
+    let out = editor.casefiddle.casify_bytes_ctx(vm, src.view_of(), str_mb, kind, case_tbl, vm.host[0].syntax_table, csw, false)
+    match vm.alloc_vec_bytes(move out, str_mb) {
+        .Ok(sv) => .Ok(sv),
+        .Err(he) => runtime.control.sig_of_heap_err(he),
+    }
+}
+
+// =========================================================================
+// Case Table Bridge (standard / per-buffer case tables, `casetab.c`)
+// =========================================================================
+
+// Reserved sentinel `sym_id` (`>= vm.syms.len()`) stored in `default_locals` (the standard
+// case table) and `bufs[ci].locals` (a buffer's own table set by `set-case-table`): GC-rooted
+// and cons-remapped automatically, ignored by `switch_buffer_locals`.
+priv const CASE_TABLE_LOCAL_KEY: u32 = 4294967279u32
+
+priv fn lookup_buf_case_table(vm: runtime.gc.Vm, bid: u32) -> Option<u64> {
+    if bid == editor.buffer.BUF_NONE || !vm.host[0].buffers.is_alive(bid) { return .None }
+    let bi = bid.to_u64()
+    let nloc = vm.host[0].buffers.bufs[bi].locals.len()
+    for j in 0..nloc {
+        if vm.host[0].buffers.bufs[bi].locals[j].sym_id == CASE_TABLE_LOCAL_KEY {
+            return .Some(vm.host[0].buffers.bufs[bi].locals[j].val)
         }
     }
-    core.host.wrong_type(v)
+    .None
+}
+
+/// Returns the standard case table, building it on first use like `init_casetab_once` plus
+/// `international/characters.el`: ASCII pairs, Unicode pairs and the `up`/`canon`/`eqv` slots.
+pub fn ensure_standard_case_table(mut vm: runtime.gc.Vm) -> Result<u64, runtime.pool.HeapError> {
+    core.host.ensure_host(mut vm)
+    if vm.host[0].buffers.default_value(CASE_TABLE_LOCAL_KEY) is .Some(v) {
+        if editor.casefiddle.is_case_table_val(vm, v) { return .Ok(v) }
+    }
+    let purp = runtime.obarray.intern_str(mut vm, "case-table")?
+    let ct = runtime.tables.make_char_table(mut vm, purp, runtime.value.V_NIL, 3)?
+    let up_ct = runtime.tables.make_char_table(mut vm, purp, runtime.value.V_NIL, 0)?
+    if runtime.value.is_veclike(up_ct) {
+        let uidx = runtime.value.as_idx(up_ct)
+        if uidx < vm.veclikes.len() {
+            if vm.veclikes[uidx] is .CharTable(ucid) {
+                let uci = ucid.to_u64()
+                for c in 0..128u64 {
+                    let upc = if c >= 97 && c <= 122 { c - 32 } else { c }
+                    vm.char_tables[uci].ascii[c] = runtime.value.mk_fix(upc.to_i64())
+                }
+            }
+        }
+    }
+    if runtime.value.is_veclike(ct) {
+        let idx = runtime.value.as_idx(ct)
+        if idx < vm.veclikes.len() {
+            if vm.veclikes[idx] is .CharTable(cid) {
+                let ci = cid.to_u64()
+                for c in 0..128u64 {
+                    let mapped = if c >= 65 && c <= 90 { c + 32 } else { c }
+                    vm.char_tables[ci].ascii[c] = runtime.value.mk_fix(mapped.to_i64())
+                }
+                if !vm.char_tables[ci].extras.is_empty() {
+                    vm.char_tables[ci].extras[0] = up_ct
+                }
+            }
+        }
+    }
+    editor.casefiddle.populate_unicode_case_table(mut vm, ct, up_ct)
+    editor.casefiddle.ensure_case_table_extras(mut vm, ct, purp)?;
+    vm.host[0].buffers.setq_default(CASE_TABLE_LOCAL_KEY, ct)
+    vm.host[0].standard_case_table = ct
+    .Ok(ct)
+}
+
+/// `current-case-table`: the current buffer's own table, else the standard one.
+pub fn current_case_table(mut vm: runtime.gc.Vm) -> Result<u64, runtime.pool.HeapError> {
+    core.host.ensure_host(mut vm)
+    let cur = vm.host[0].buffers.current_buf
+    if lookup_buf_case_table(vm, cur) is .Some(ct) {
+        if editor.casefiddle.is_case_table_val(vm, ct) { return .Ok(ct) }
+    }
+    ensure_standard_case_table(mut vm)
+}
+
+priv fn set_buf_case_table(mut vm: runtime.gc.Vm, bid: u32, ct: u64) {
+    let bi = bid.to_u64()
+    let nloc = vm.host[0].buffers.bufs[bi].locals.len()
+    for j in 0..nloc {
+        if vm.host[0].buffers.bufs[bi].locals[j].sym_id == CASE_TABLE_LOCAL_KEY {
+            vm.host[0].buffers.bufs[bi].locals[j].val = ct
+            return
+        }
+    }
+    vm.host[0].buffers.bufs[bi].locals.push(editor.buffer.LocalBinding { sym_id: CASE_TABLE_LOCAL_KEY, val: ct })
+}
+
+/// `prepare_casing_context`: a table whose canonical slots were invalidated (set to nil by the
+/// `set-case-syntax-*` functions) is completed again and, in a buffer, re-selected as current.
+pub fn prepare_case_table(mut vm: runtime.gc.Vm, ct: u64, inbuffer: bool) -> Result<u64, runtime.pool.HeapError> {
+    let canon = match runtime.tables.char_table_extra_slot(vm, ct, 1) {
+        .Ok(c) => c,
+        .Err(_) => return .Ok(ct),
+    }
+    if canon != runtime.value.V_NIL { return .Ok(ct) }
+    let purp = runtime.obarray.intern_str(mut vm, "case-table")?
+    editor.casefiddle.ensure_case_table_extras(mut vm, ct, purp)?;
+    if inbuffer {
+        set_buf_case_table(mut vm, ensure_live_current_buf(mut vm), ct)
+    }
+    .Ok(ct)
 }
 
 priv fn subr_undo_boundary(mut vm: runtime.gc.Vm, arg_len: u64) -> runtime.control.Control {
@@ -4784,11 +4909,12 @@ pub fn dispatch(
         621 => subr_buffer_chars_modified_tick(mut vm, arg_base, arg_len),
         622 => subr_buffer_size(mut vm, arg_base, arg_len),
         623 => {
+            // (set-buffer-multibyte FLAG)
             if arg_len != 1 { return core.host.wrong_arity() }
-            let cur = ensure_live_current_buf(mut vm)
+            ensure_live_current_buf(mut vm)
             let flag = vm.arg_stack[arg_base] != runtime.value.V_NIL
-            let ci = cur.to_u64()
-            vm.host[0].buffers.bufs[ci].gap.set_multibyte(flag)
+            vm.host[0].buffers.set_buffer_multibyte(flag)
+            sync_enable_multibyte_var(mut vm)
             .Ok(runtime.value.V_NIL)
         },
 
@@ -5064,85 +5190,48 @@ pub fn dispatch(
             }
             .Ok(runtime.value.mk_fix(hit_c.to_i64()))
         },
-        739 | 740 => {
-            // (standard-case-table) / (current-case-table)
+        739 => {
+            // (standard-case-table)
             if arg_len != 0 { return core.host.wrong_arity() }
-            core.host.ensure_host(mut vm)
-            if vm.host[0].standard_case_table == runtime.value.V_NIL {
-                let purp = match runtime.obarray.intern_str(mut vm, "case-table") {
-                    .Ok(s) => s,
-                    .Err(he) => return runtime.control.sig_of_heap_err(he),
-                }
-                let ct = match runtime.tables.make_char_table(mut vm, purp, runtime.value.V_NIL, 3) {
-                    .Ok(v) => v,
-                    .Err(he) => return runtime.control.sig_of_heap_err(he),
-                }
-                // Populate ASCII downcase mapping (A..Z -> a..z) and extra-slot 0 upcase table (a..z -> A..Z)
-                let up_ct = match runtime.tables.make_char_table(mut vm, purp, runtime.value.V_NIL, 0) {
-                    .Ok(v) => v,
-                    .Err(he) => return runtime.control.sig_of_heap_err(he),
-                }
-                if runtime.value.is_veclike(up_ct) {
-                    let uidx = runtime.value.as_idx(up_ct)
-                    if uidx < vm.veclikes.len() {
-                        if vm.veclikes[uidx] is .CharTable(ucid) {
-                            let uci = ucid.to_u64()
-                            for c in 0..128u64 {
-                                let upc = if c >= 97 && c <= 122 { c - 32 } else { c }
-                                vm.char_tables[uci].ascii[c] = runtime.value.mk_fix(upc.to_i64())
-                            }
-                        }
-                    }
-                }
-                if runtime.value.is_veclike(ct) {
-                    let idx = runtime.value.as_idx(ct)
-                    if idx < vm.veclikes.len() {
-                        if vm.veclikes[idx] is .CharTable(cid) {
-                            let ci = cid.to_u64()
-                            for c in 0..128u64 {
-                                let mapped = if c >= 65 && c <= 90 { c + 32 } else { c }
-                                vm.char_tables[ci].ascii[c] = runtime.value.mk_fix(mapped.to_i64())
-                            }
-                            if vm.char_tables[ci].extras.len() >= 1 {
-                                vm.char_tables[ci].extras[0] = up_ct
-                            }
-                        }
-                    }
-                }
-                vm.host[0].standard_case_table = ct
+            match ensure_standard_case_table(mut vm) {
+                .Ok(ct) => .Ok(ct),
+                .Err(he) => runtime.control.sig_of_heap_err(he),
             }
-            .Ok(vm.host[0].standard_case_table)
+        },
+        740 => {
+            // (current-case-table)
+            if arg_len != 0 { return core.host.wrong_arity() }
+            match current_case_table(mut vm) {
+                .Ok(ct) => .Ok(ct),
+                .Err(he) => runtime.control.sig_of_heap_err(he),
+            }
         },
         741 | 742 => {
             // (set-case-table TABLE) / (set-standard-case-table TABLE)
             if arg_len != 1 { return core.host.wrong_arity() }
             let tv = vm.arg_stack[arg_base]
-            if !core.host.is_vl_kind(vm, tv, .CharTable) { return core.host.wrong_type(tv) }
+            if !editor.casefiddle.is_case_table_val(vm, tv) { return core.host.wrong_type(tv) }
             core.host.ensure_host(mut vm)
-            vm.host[0].standard_case_table = tv
+            let purp = match runtime.obarray.intern_str(mut vm, "case-table") {
+                .Ok(p) => p,
+                .Err(he) => return runtime.control.sig_of_heap_err(he),
+            }
+            match editor.casefiddle.ensure_case_table_extras(mut vm, tv, purp) {
+                .Ok(()) => (),
+                .Err(he) => return runtime.control.sig_of_heap_err(he),
+            }
+            if sid == 742 {
+                vm.host[0].buffers.setq_default(CASE_TABLE_LOCAL_KEY, tv)
+                vm.host[0].standard_case_table = tv
+            } else {
+                set_buf_case_table(mut vm, ensure_live_current_buf(mut vm), tv)
+            }
             .Ok(tv)
         },
         743 => {
             // (case-table-p OBJECT)
             if arg_len != 1 { return core.host.wrong_arity() }
-            let obj = vm.arg_stack[arg_base]
-            let ok = if runtime.value.is_veclike(obj) {
-                let idx = runtime.value.as_idx(obj)
-                if idx < vm.veclikes.len() {
-                    match vm.veclikes[idx] {
-                        .CharTable(cid) => {
-                            let ci = cid.to_u64()
-                            if ci < vm.char_tables.len() {
-                                if runtime.symbol.sym_id_of(vm.char_tables[ci].purpose) is .Some(ps) {
-                                    vm.syms[ps.to_u64()].name == "case-table"
-                                } else { false }
-                            } else { false }
-                        },
-                        _ => false,
-                    }
-                } else { false }
-            } else { false }
-            .Ok(core.host.bool_val(ok))
+            .Ok(core.host.bool_val(editor.casefiddle.is_case_table_val(vm, vm.arg_stack[arg_base])))
         },
         744 => {
             // (char-equal C1 C2) — 1:1 `fns.c:Fchar_equal`
