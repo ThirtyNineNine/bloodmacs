@@ -4,7 +4,7 @@ namespace core.host_os_ext
 // core.host_os_ext -- Task 17: 18 GNU Emacs 32.0.50 C DEFUNs, SubrId 1450..=1467.
 //   filelock.c 1450..=1454   dired.c 1455, 1458   sysdep.c 1456, 1457, 1465, 1467
 //   inotify.c  1459..=1463   atimer.c 1464       process.c 1466
-// Lock name encoding follows filelock.c: <dir>/.#<basename> -> USER@HOST.PID
+// Lock name encoding follows filelock.c: <dir>/.#<basename> -> USER@HOST.PID[:BOOT]
 // -----------------------------------------------------------------------------
 
 // ---- byte / string helpers (ASCII; lock files, /etc and dirents are bytes) ----
@@ -265,76 +265,253 @@ priv fn lock_owner_is_us(user: str, host: str, target: str) -> bool {
     str_eq(target[at_pos.to_u64() + 1..last_dot.to_u64()].clone(), host)
 }
 
-// Lock owner string: symlink target, else file contents (file systems without
-// symbolic links). Empty when there is no readable lock.
-priv fn read_lock_target(lock: str) -> str needs { std.sys.Fs } {
-    match try std.sys.Fs.read_link(lock) {
-        .Ok(t) => return t,
-        .Err(_) => {},
+// State of a lock file: absent, a symbolic link to its owner string, or a
+// regular file (file systems without symbolic links). A spoiled lock (a
+// directory, an unreadable or malformed entry) carries its errno text in ERR.
+priv struct LockInfo {
+    exists: bool
+    symlink: bool
+    target: str
+    err: str
+}
+
+priv fn no_lock() -> LockInfo {
+    LockInfo { exists: false, symlink: false, target: "", err: "" }
+}
+
+// read_lock_data: the owner string, or the errno text of a spoiled lock.
+priv fn read_lock_info(lock: str) -> LockInfo needs { std.sys.Fs } {
+    let lt: Result<str, std.sys.IoError> = try std.sys.Fs.read_link(lock)
+    if lt is .Ok(t) {
+        return LockInfo { exists: true, symlink: true, target: t, err: "" }
+    }
+    let sres: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(lock)
+    if sres is .Err(_) {
+        return no_lock()
+    }
+    if sres is .Ok(st) && st.kind is .Dir {
+        return LockInfo { exists: true, symlink: false, target: "", err: "Is a directory" }
     }
     match read_text_opt(lock) {
-        .Some(t) => t,
-        .None => "",
+        .Some(t) => LockInfo { exists: true, symlink: false, target: t, err: "" },
+        .None => LockInfo { exists: true, symlink: false, target: "", err: "Invalid argument" },
     }
 }
 
-// xsignal2 (Qfile_locked, build_string (owner), file); file-locked is a
-// file-error subtype, so the signal carries (OWNER FILE) as data.
-priv fn file_locked_signal(mut vm: runtime.gc.Vm, owner_target: str, file: str) -> runtime.control.Control {
-    let owner_v: u64 = match alloc_str_res(mut vm, owner_target) {
+// USER@HOST.PID with PID all digits (the optional ":BOOT" suffix starts at ':').
+// A regular lock file whose contents do not parse is spoiled (EINVAL).
+priv fn owner_valid(target: str) -> bool {
+    let at: i64 = find_byte(target, '@')
+    if at <= 0 {
+        return false
+    }
+    let dot: i64 = rfind_byte(target, '.')
+    if dot <= at + 1 {
+        return false
+    }
+    let bs: [u8] = target
+    let n: u64 = bs.len()
+    let zero: u8 = '0'
+    let nine: u8 = '9'
+    let colon: u8 = ':'
+    let start: u64 = dot.to_u64() + 1
+    let i: u64 = start
+    while i < n && bs[i] != colon {
+        if bs[i] < zero || bs[i] > nine {
+            return false
+        }
+        i += 1
+    }
+    i > start
+}
+
+// report_file_errno (WHAT, ERRNO-TEXT, PATH).
+priv fn file_err_errno(mut vm: runtime.gc.Vm, what: str, errno: str, path: str) -> runtime.control.Control {
+    let pv: u64 = match alloc_str_res(mut vm, path) {
         .Ok(v) => v,
         .Err(he) => return runtime.control.sig_of_heap_err(he),
     }
-    let file_v: u64 = match alloc_str_res(mut vm, file) {
+    let ev: u64 = match alloc_str_res(mut vm, errno) {
         .Ok(v) => v,
         .Err(he) => return runtime.control.sig_of_heap_err(he),
     }
-    let lst: u64 = match list_from_vals(mut vm, [owner_v, file_v]) {
+    let mv: u64 = match alloc_str_res(mut vm, what) {
+        .Ok(v) => v,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let tail: u64 = match list_from_vals(mut vm, [ev, pv]) {
         .Ok(c) => c,
         .Err(he) => return runtime.control.sig_of_heap_err(he),
     }
-    .Signal { sym: runtime.symbol.SYM_FILE_ERROR, data: lst }
+    let data: u64 = match vm.alloc_cons(mv, tail) {
+        .Ok(c) => c,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    .Signal { sym: runtime.symbol.SYM_FILE_ERROR, data: data }
 }
 
-// lock_file: honour create-lockfiles; lock_if_free via symlink(2); an existing
-// lock owned by us is success, a foreign lock signals file-locked semantics.
+// steal_lock: replace a regular lock file's contents, or the symlink, with TARGET.
+priv fn steal_lock(mut vm: runtime.gc.Vm, lock: str, symlink: bool, target: str, file: str) -> runtime.control.Control needs { std.sys.Fs } {
+    let tb: [u8] = target
+    let res: Result<(), std.sys.IoError> = if symlink {
+        match try std.sys.Fs.remove(lock) {
+            .Ok(_) => {},
+            .Err(e) => {
+                if !(e.kind is .NotFound) {
+                    return io_err_ctrl(mut vm, e, "Locking file", file)
+                }
+            },
+        }
+        try std.sys.Fs.symlink(target, lock)
+    } else {
+        try std.sys.Fs.write(lock, tb.to_vec())
+    }
+    match res {
+        .Ok(_) => .Ok(runtime.value.V_NIL),
+        .Err(e) => io_err_ctrl(mut vm, e, "Locking file", file),
+    }
+}
+
+// Id of `file-locked' (a file-error subtype defined by userlock.el).
+priv fn file_locked_sym(vm: runtime.gc.Vm) -> u32 {
+    match runtime.obarray.intern_soft_str(vm, "file-locked") {
+        .Some(s) => runtime.symbol.sym_id_of(s) ?? runtime.symbol.SYM_FILE_ERROR,
+        .None => runtime.symbol.SYM_FILE_ERROR,
+    }
+}
+
+// PID digits of a valid owner string, as a fixnum value (0 when absent).
+priv fn owner_pid_val(target: str) -> u64 {
+    let dot: i64 = rfind_byte(target, '.')
+    if dot < 0 {
+        return runtime.value.mk_fix(0)
+    }
+    runtime.value.mk_fix(parse_leading_u64(target[dot.to_u64() + 1..target.len()].clone()))
+}
+
+// Host part of a valid owner string (between '@' and the last '.').
+priv fn owner_host(target: str) -> str {
+    let at: i64 = find_byte(target, '@')
+    let dot: i64 = rfind_byte(target, '.')
+    if at < 0 || dot <= at {
+        return ""
+    }
+    target[at.to_u64() + 1..dot.to_u64()].clone()
+}
+
+// A foreign lock: ask-user-about-lock (FILE USER HOST PID) resolves the
+// conflict; a non-nil answer takes the lock over, otherwise nothing changes.
+// Unbound (batch C-level callers), it is (file-locked FILE "USER@HOST (pid PID)"
+// "Cannot resolve lock conflict in batch mode").
+priv fn resolve_lock_conflict(mut vm: runtime.gc.Vm, lock: str, symlink: bool, target: str, file: str) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+    let ask_opt: Option<u64> = runtime.obarray.intern_soft_str(vm, "ask-user-about-lock")
+    if ask_opt is .Some(ask) {
+        if runtime.obarray.symbol_function(vm, ask) is .Ok(_) {
+            let fv: u64 = match alloc_str_res(mut vm, file) {
+                .Ok(v) => v,
+                .Err(he) => return runtime.control.sig_of_heap_err(he),
+            }
+            let uv: u64 = match alloc_str_res(mut vm, lock_owner_user(target)) {
+                .Ok(v) => v,
+                .Err(he) => return runtime.control.sig_of_heap_err(he),
+            }
+            let hv: u64 = match alloc_str_res(mut vm, owner_host(target)) {
+                .Ok(v) => v,
+                .Err(he) => return runtime.control.sig_of_heap_err(he),
+            }
+            let args: [u64; 4] = [fv, uv, hv, owner_pid_val(target)]
+            match runtime.eval.funcall(mut vm, ask, args) {
+                .Ok(v) => {
+                    if v == runtime.value.V_NIL {
+                        return .Ok(runtime.value.V_NIL)
+                    }
+                    return steal_lock(mut vm, lock, symlink, target, file)
+                },
+                other => return other,
+            }
+        }
+    }
+    let fv: u64 = match alloc_str_res(mut vm, file) {
+        .Ok(v) => v,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let ov: u64 = match alloc_str_res(mut vm, "${lock_owner_user(target)}@${owner_host(target)} (pid ${parse_leading_u64(target[rfind_byte(target, '.').to_u64() + 1..target.len()].clone())})") {
+        .Ok(v) => v,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let mv: u64 = match alloc_str_res(mut vm, "Cannot resolve lock conflict in batch mode") {
+        .Ok(v) => v,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let tail: u64 = match list_from_vals(mut vm, [ov, mv]) {
+        .Ok(c) => c,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let data: u64 = match vm.alloc_cons(fv, tail) {
+        .Ok(c) => c,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    .Signal { sym: file_locked_sym(vm), data: data }
+}
+
+// lock_file: honour create-lockfiles; lock_if_free via symlink(2); a lock owned
+// by us is success; an empty or malformed regular lock is taken over; a
+// directory in place of the lock is ignored; a foreign lock is resolved.
 priv fn lock_file_impl(mut vm: runtime.gc.Vm, file: str) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
     if !bool_symbol(vm, "create-lockfiles", true) {
         return .Ok(runtime.value.V_NIL)
     }
     let lock: str = lock_file_name(file)
     let target: str = lock_target(vm)
-    match try std.sys.Fs.symlink(target, lock) {
-        .Ok(_) => return .Ok(runtime.value.V_NIL),
-        .Err(e) => {
-            if !(e.kind is .Exists) {
-                return io_err_ctrl(mut vm, e, "Locking file", file)
-            }
-        },
+    let info: LockInfo = read_lock_info(lock)
+    if !info.exists {
+        match try std.sys.Fs.symlink(target, lock) {
+            .Ok(_) => return .Ok(runtime.value.V_NIL),
+            .Err(e) => {
+                if !(e.kind is .Exists) {
+                    return io_err_ctrl(mut vm, e, "Locking file", file)
+                }
+            },
+        }
+        let raced: LockInfo = read_lock_info(lock)
+        if !raced.exists {
+            return error_str(mut vm, "Cannot get owner of lock file ${lock}")
+        }
+        return lock_existing(mut vm, lock, raced, target, file)
     }
-    let cur: str = read_lock_target(lock)
-    if cur.len() == 0 {
-        return error_str(mut vm, "Cannot get owner of lock file ${lock}")
-    }
-    let user: str = vm.host[0].user_name.clone()
-    let host: str = vm.host[0].host_name.clone()
-    if lock_owner_is_us(user, host, cur) {
-        return .Ok(runtime.value.V_NIL)
-    }
-    file_locked_signal(mut vm, cur, file)
+    lock_existing(mut vm, lock, info, target, file)
 }
 
-// unlock_file_1: only a lock owned by the local user/host is removed; foreign
-// locks and absent locks are left alone and yield nil.
-priv fn unlock_file_impl(mut vm: runtime.gc.Vm, file: str) -> runtime.control.Control needs { std.sys.Fs } {
-    let lock: str = lock_file_name(file)
-    let cur: str = read_lock_target(lock)
-    if cur.len() == 0 {
+// Lock state for an entry that already exists at LOCK.
+priv fn lock_existing(mut vm: runtime.gc.Vm, lock: str, info: LockInfo, target: str, file: str) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+    if !info.symlink && info.err == "Is a directory" {
         return .Ok(runtime.value.V_NIL)
+    }
+    if !info.symlink && !owner_valid(info.target) {
+        return steal_lock(mut vm, lock, false, target, file)
     }
     let user: str = vm.host[0].user_name.clone()
     let host: str = vm.host[0].host_name.clone()
-    if !lock_owner_is_us(user, host, cur) {
+    if lock_owner_is_us(user, host, info.target) {
+        return .Ok(runtime.value.V_NIL)
+    }
+    resolve_lock_conflict(mut vm, lock, info.symlink, info.target, file)
+}
+
+// unlock_file: only a lock owned by the local user/host is removed; foreign
+// and absent locks yield nil; a spoiled lock reports "Unlocking file".
+priv fn unlock_file_impl(mut vm: runtime.gc.Vm, file: str) -> runtime.control.Control needs { std.sys.Fs } {
+    let lock: str = lock_file_name(file)
+    let info: LockInfo = read_lock_info(lock)
+    if !info.exists {
+        return .Ok(runtime.value.V_NIL)
+    }
+    if info.err.len() > 0 {
+        return file_err_errno(mut vm, "Unlocking file", info.err, file)
+    }
+    let user: str = vm.host[0].user_name.clone()
+    let host: str = vm.host[0].host_name.clone()
+    if !lock_owner_is_us(user, host, info.target) {
         return .Ok(runtime.value.V_NIL)
     }
     match try std.sys.Fs.remove(lock) {
@@ -674,16 +851,22 @@ priv fn p_file_locked_p(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> r
         .Some(s) => s,
         .None => return core.host.wrong_type(a0),
     }
-    let target: str = read_lock_target(lock_file_name(expand_path(vm, file)))
-    if target.len() == 0 {
+    let info: LockInfo = read_lock_info(lock_file_name(expand_path(vm, file)))
+    if !info.exists {
+        return .Ok(runtime.value.V_NIL)
+    }
+    if info.err.len() > 0 {
+        return file_err_errno(mut vm, "Testing file lock", info.err, file)
+    }
+    if info.target.len() == 0 {
         return .Ok(runtime.value.V_NIL)
     }
     let user: str = vm.host[0].user_name.clone()
     let host: str = vm.host[0].host_name.clone()
-    if lock_owner_is_us(user, host, target) {
+    if lock_owner_is_us(user, host, info.target) {
         return .Ok(runtime.value.V_T)
     }
-    match alloc_str_res(mut vm, lock_owner_user(target)) {
+    match alloc_str_res(mut vm, lock_owner_user(info.target)) {
         .Ok(v) => .Ok(v),
         .Err(he) => runtime.control.sig_of_heap_err(he),
     }
@@ -742,7 +925,7 @@ priv fn p_lock_buffer(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> run
 }
 
 // ---- 1454: unlock-buffer () ----
-// File system errors are displayed and swallowed, as in filelock.c.
+// Errors of `unlock-file' propagate to `userlock--handle-unlock-error'.
 priv fn p_unlock_buffer(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
     if arg_len != 0 {
         return core.host.wrong_arity()
@@ -754,11 +937,7 @@ priv fn p_unlock_buffer(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> r
     if file.len() == 0 {
         return .Ok(runtime.value.V_NIL)
     }
-    let r: runtime.control.Control = unlock_file_impl(mut vm, file)
-    if r is .Signal { .. } {
-        return .Ok(runtime.value.V_NIL)
-    }
-    r
+    unlock_file_impl(mut vm, file)
 }
 
 // ---- 1455: file-attributes-lessp (F1 F2) ----
