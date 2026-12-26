@@ -1,0 +1,1989 @@
+namespace core.host_os_fileio_ext
+
+// -----------------------------------------------------------------------------
+// core.host_os_fileio_ext -- Task 17: 25 GNU Emacs 32.0.50 C DEFUNs, SubrId 1470..=1494.
+//   fileio.c  1470..=1487          timefns.c 1488, 1489, 1491 (zone rule)
+//   sysdep.c  1490, 1492           process.c  1493   keyboard.c 1482, 1494
+// Time comes from /proc (btime + uptime, /proc/self/stat), so only
+// `needs { std.sys.Fs, std.sys.Process }` is used, like core.host_os.
+// -----------------------------------------------------------------------------
+
+// ---- byte / string helpers ----
+
+priv fn cons_car(vm: runtime.gc.Vm, v: u64) -> u64 {
+    if !runtime.value.is_cons(v) {
+        return runtime.value.V_NIL
+    }
+    let ci: u64 = runtime.value.as_cons_idx(v)
+    vm.cons[ci].car
+}
+
+priv fn cons_cdr(vm: runtime.gc.Vm, v: u64) -> u64 {
+    if !runtime.value.is_cons(v) {
+        return runtime.value.V_NIL
+    }
+    let ci: u64 = runtime.value.as_cons_idx(v)
+    vm.cons[ci].cdr
+}
+
+priv fn last_byte(s: str) -> u8 {
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    if n == 0 {
+        return 0
+    }
+    bs[n - 1]
+}
+
+priv fn ends_with_slash(s: str) -> bool {
+    last_byte(s) == '/'
+}
+
+priv fn rfind_byte(s: str, c: u8) -> i64 {
+    let bs: [u8] = s
+    let i: u64 = bs.len()
+    while i > 0 {
+        i -= 1
+        if bs[i] == c {
+            return i.to_i64()
+        }
+    }
+    -1
+}
+
+priv fn is_alpha(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+priv fn is_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+// Whole-string decimal; -1 when malformed (callers never expect -1).
+priv fn parse_i64(s: str) -> i64 {
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    if n == 0 || n > 18 {
+        return -1
+    }
+    let acc: i64 = 0
+    let i: u64 = 0
+    while i < n {
+        if !is_digit(bs[i]) {
+            return -1
+        }
+        acc = acc * 10 + (bs[i] - '0').to_i64()
+        i += 1
+    }
+    acc
+}
+
+// One to twelve decimal digits of BS at I: (VALUE, NEXT) or (-1, I).
+priv fn parse_uint_at(bs: [u8], i: u64) -> (i64, u64) {
+    let n: u64 = bs.len()
+    if i >= n || !is_digit(bs[i]) {
+        return (-1, i)
+    }
+    let acc: i64 = 0
+    let j: u64 = i
+    while j < n && is_digit(bs[j]) && j - i < 12 {
+        acc = acc * 10 + (bs[j] - '0').to_i64()
+        j += 1
+    }
+    (acc, j)
+}
+
+// ---- Lisp helpers ----
+
+priv fn bool_symbol(vm: runtime.gc.Vm, name: str, fallback: bool) -> bool {
+    let r: bool = fallback
+    let opt: Option<u64> = runtime.obarray.intern_soft_str(vm, name)
+    if opt is .Some(sym) {
+        let vres: Result<u64, runtime.pool.HeapError> = runtime.obarray.symbol_value(vm, sym)
+        if vres is .Ok(v) {
+            r = v != runtime.value.V_NIL
+        }
+    }
+    r
+}
+
+// Value of a dynamic variable; V_UNBOUND when void.
+priv fn var_val(vm: runtime.gc.Vm, name: str) -> u64 {
+    let opt: Option<u64> = runtime.obarray.intern_soft_str(vm, name)
+    if opt is .Some(sym) {
+        let vres: Result<u64, runtime.pool.HeapError> = runtime.obarray.symbol_value(vm, sym)
+        if vres is .Ok(v) {
+            return v
+        }
+    }
+    runtime.value.V_UNBOUND
+}
+
+priv fn var_str(vm: runtime.gc.Vm, name: str) -> str {
+    match core.host.extract_str(vm, var_val(vm, name)) {
+        .Some(s) => s,
+        .None => "",
+    }
+}
+
+priv fn is_sym_named(vm: runtime.gc.Vm, v: u64, name: str) -> bool {
+    let opt: Option<u32> = runtime.symbol.sym_id_of(v)
+    if opt is .Some(sid) {
+        let i: u64 = sid.to_u64()
+        if i < vm.syms.len() {
+            return vm.syms[i].name == name
+        }
+    }
+    false
+}
+
+priv fn alloc_str_res(mut vm: runtime.gc.Vm, s: str) -> Result<u64, runtime.pool.HeapError> {
+    let bs: [u8] = s
+    vm.alloc_bytes(bs, true)
+}
+
+// Unibyte Lisp string (raw bytes kept as they are).
+priv fn alloc_unibyte_res(mut vm: runtime.gc.Vm, bs: [u8]) -> Result<u64, runtime.pool.HeapError> {
+    vm.alloc_bytes(bs, false)
+}
+
+priv fn make_u64_val(mut vm: runtime.gc.Vm, n: u64) -> Result<u64, runtime.pool.HeapError> {
+    if n <= runtime.value.MOST_POSITIVE_FIXNUM.to_u64() {
+        return .Ok(runtime.value.mk_fix(n.to_i64()))
+    }
+    vm.alloc_veclike(move runtime.pool.VecLikeData.Bignum(runtime.value.big_from_u64(n, false)))
+}
+
+priv fn list_from_vals(mut vm: runtime.gc.Vm, vals: [u64]) -> Result<u64, runtime.pool.HeapError> {
+    let acc: u64 = runtime.value.V_NIL
+    let i: u64 = vals.len()
+    while i > 0 {
+        i -= 1
+        acc = vm.alloc_cons(vals[i], acc)?
+    }
+    .Ok(acc)
+}
+
+// Proper Lisp list (ITEMS...) from owned strings, in order.
+priv fn list_from_strs(mut vm: runtime.gc.Vm, items: [str]) -> Result<u64, runtime.pool.HeapError> {
+    let acc: u64 = runtime.value.V_NIL
+    let i: u64 = items.len()
+    while i > 0 {
+        i -= 1
+        acc = vm.alloc_cons(alloc_str_res(mut vm, items[i].clone())?, acc)?
+    }
+    .Ok(acc)
+}
+
+// (error "MESSAGE").
+priv fn error_str(mut vm: runtime.gc.Vm, msg: str) -> runtime.control.Control {
+    let mv: u64 = match alloc_str_res(mut vm, msg) {
+        .Ok(v) => v,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let data: u64 = match vm.alloc_cons(mv, runtime.value.V_NIL) {
+        .Ok(c) => c,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    .Signal { sym: runtime.symbol.SYM_ERROR, data: data }
+}
+
+// (wrong-type-argument PREDICATE VALUE).
+priv fn wrong_type_pred(mut vm: runtime.gc.Vm, pred: str, v: u64) -> runtime.control.Control {
+    let pv: u64 = match runtime.obarray.intern_str(mut vm, pred) {
+        .Ok(s) => s,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let data: u64 = match list_from_vals(mut vm, [pv, v]) {
+        .Ok(l) => l,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: data }
+}
+
+// String argument, or the `wrong-type-argument stringp' control.
+priv fn str_arg(mut vm: runtime.gc.Vm, v: u64) -> Result<str, runtime.control.Control> {
+    match core.host.extract_str(vm, v) {
+        .Some(s) => .Ok(s),
+        .None => .Err(wrong_type_pred(mut vm, "stringp", v)),
+    }
+}
+
+// strerror text of an I/O error.
+priv fn errno_text(e: std.sys.IoError) -> str {
+    if e.kind is .NotFound {
+        return "No such file or directory"
+    }
+    if e.kind is .Exists {
+        return "File exists"
+    }
+    if e.kind is .Denied {
+        return "Permission denied"
+    }
+    if e.kind is .NotDir {
+        return "Not a directory"
+    }
+    if e.kind is .IsDir {
+        return "Is a directory"
+    }
+    "Invalid argument"
+}
+
+// report_file_error: `file-already-exists' carries (MESSAGE FILE...); every
+// other failure signals file-missing (ENOENT) or file-error with
+// (MESSAGE ERRNO-TEXT FILE...). COND names the intended condition.
+priv fn file_error(mut vm: runtime.gc.Vm, cond: str, msg: str, e: std.sys.IoError, paths: [str]) -> runtime.control.Control {
+    if cond == "file-already-exists" {
+        let sym: u32 = ensure_condition(mut vm, "file-already-exists")
+        let vals: Vec<u64> = Vec.with_capacity(paths.len() + 1)
+        match alloc_str_res(mut vm, msg) {
+            .Ok(v) => vals.push(v),
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+        let i: u64 = 0
+        while i < paths.len() {
+            match alloc_str_res(mut vm, paths[i].clone()) {
+                .Ok(v) => vals.push(v),
+                .Err(he) => return runtime.control.sig_of_heap_err(he),
+            }
+            i += 1
+        }
+        let data: u64 = match list_from_vals(mut vm, vals.view_of()) {
+            .Ok(l) => l,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+        return .Signal { sym: sym, data: data }
+    }
+    let sym: u32 = if e.kind is .NotFound { runtime.symbol.SYM_FILE_MISSING } else { runtime.symbol.SYM_FILE_ERROR }
+    let vals: Vec<u64> = Vec.with_capacity(paths.len() + 2)
+    match alloc_str_res(mut vm, msg) {
+        .Ok(v) => vals.push(v),
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    match alloc_str_res(mut vm, errno_text(e)) {
+        .Ok(v) => vals.push(v),
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let i: u64 = 0
+    while i < paths.len() {
+        match alloc_str_res(mut vm, paths[i].clone()) {
+            .Ok(v) => vals.push(v),
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+        i += 1
+    }
+    let data: u64 = match list_from_vals(mut vm, vals.view_of()) {
+        .Ok(l) => l,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    .Signal { sym: sym, data: data }
+}
+
+// Id of a condition symbol whose `error-conditions' plist is installed once.
+priv fn ensure_condition(mut vm: runtime.gc.Vm, name: str) -> u32 {
+    let cv: u64 = match runtime.obarray.intern_str(mut vm, name) {
+        .Ok(s) => s,
+        .Err(_) => return runtime.symbol.SYM_FILE_ERROR,
+    }
+    let cid: u32 = runtime.symbol.sym_id_of(cv) ?? runtime.symbol.SYM_FILE_ERROR
+    let ci: u64 = cid.to_u64()
+    if ci < vm.syms.len() && vm.syms[ci].plist == runtime.value.V_NIL {
+        let err_v: u64 = runtime.symbol.sym_val_of(runtime.symbol.SYM_ERROR)
+        let ferr_v: u64 = runtime.symbol.sym_val_of(runtime.symbol.SYM_FILE_ERROR)
+        let ec_key: u64 = runtime.symbol.sym_val_of(runtime.symbol.SYM_ERROR_CONDITIONS)
+        let built: Result<u64, runtime.pool.HeapError> = try {
+            let c3 = vm.alloc_cons(err_v, runtime.value.V_NIL)?
+            let c2 = vm.alloc_cons(ferr_v, c3)?
+            let conds = vm.alloc_cons(cv, c2)?
+            let p1 = vm.alloc_cons(conds, runtime.value.V_NIL)?
+            vm.alloc_cons(ec_key, p1)?
+        }
+        if built is .Ok(pl) {
+            let _ = runtime.obarray.setplist(mut vm, cv, pl)
+        }
+    }
+    cid
+}
+
+// Value of NAME in the `process-environment' list ("NAME=VALUE" strings).
+priv fn env_from_list(vm: runtime.gc.Vm, name: str) -> Option<str> {
+    let cur0: u64 = var_val(vm, "process-environment")
+    if cur0 == runtime.value.V_UNBOUND {
+        return .None
+    }
+    let cur: u64 = cur0
+    let steps: u64 = 0
+    while runtime.value.is_cons(cur) && steps < 65536 {
+        let entry: u64 = cons_car(vm, cur)
+        if core.host.extract_str(vm, entry) is .Some(e) {
+            if e.starts_with("${name}=") && e.len() > name.len() {
+                return .Some(e[name.len() + 1..e.len()].clone())
+            }
+        }
+        cur = cons_cdr(vm, cur)
+        steps += 1
+    }
+    .None
+}
+
+// Expand FILE against `default-directory' and $HOME (expand-file-name).
+priv fn expand_path(vm: runtime.gc.Vm, file: str) -> str {
+    let def_dir: str = var_str(vm, "default-directory")
+    let home: str = env_from_list(vm, "HOME") ?? ""
+    os_layer.fileio.expand_file_name(file, def_dir, home)
+}
+
+priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn read_bytes_opt(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+// ---- clock (/proc) ----
+
+// Boot time (Unix seconds) from /proc/stat btime, -1 when unknown.
+priv fn boot_sec() -> i64 needs { std.sys.Fs } {
+    let ropt: Option<str> = read_text_opt("/proc/stat")
+    if ropt is .None {
+        return -1
+    }
+    let lines: Vec<str> = (ropt ?? "").lines()
+    let i: u64 = 0
+    while i < lines.len() {
+        if lines[i].starts_with("btime ") {
+            return parse_i64(lines[i][6..lines[i].len()])
+        }
+        i += 1
+    }
+    -1
+}
+
+// Wall clock in Unix seconds: btime + /proc/uptime, else std.perf.
+priv fn now_wall_sec() -> i64 needs { std.sys.Fs } {
+    let boot: i64 = boot_sec()
+    if boot >= 0 {
+        if read_text_opt("/proc/uptime") is .Some(up) {
+            let bs: [u8] = up
+            let sec: i64 = 0
+            let i: u64 = 0
+            while i < bs.len() && is_digit(bs[i]) {
+                sec = sec * 10 + (bs[i] - '0').to_i64()
+                i += 1
+            }
+            if i > 0 {
+                return boot + sec
+            }
+        }
+    }
+    (std.perf.now_ns() / 1_000_000_000).to_i64()
+}
+
+// CPU ticks (CLK_TCK = 100 on Linux) of utime + stime from /proc/self/stat.
+priv fn self_cpu_ticks() -> i64 needs { std.sys.Fs } {
+    let f: Vec<i64> = proc_stat_fields("/proc/self/stat")
+    if f.len() < 13 {
+        return 0
+    }
+    f[11] + f[12]
+}
+
+// Fields after the command name of a /proc/PID/stat file, as integers
+// (state kept as its character code); empty when unreadable.
+priv fn proc_stat_fields(path: str) -> Vec<i64> needs { std.sys.Fs } {
+    let out: Vec<i64> = Vec.new()
+    let ropt: Option<str> = read_text_opt(path)
+    if ropt is .None {
+        return out
+    }
+    let txt: str = ropt ?? ""
+    let close: i64 = rfind_byte(txt, ')')
+    if close < 0 {
+        return out
+    }
+    let tail: str = txt[close.to_u64() + 1..txt.len()].clone()
+    let parts: Vec<str> = tail.split(" ")
+    let i: u64 = 0
+    while i < parts.len() {
+        let p: str = parts[i].clone()
+        if p.len() > 0 {
+            if out.len() == 0 {
+                let pb: [u8] = p
+                out.push(pb[0].to_i64())
+            } else {
+                out.push(parse_i64(p))
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+// Unix nanoseconds -> (HIGH LOW USEC PSEC).
+priv fn time_list4(mut vm: runtime.gc.Vm, ns: i64) -> Result<u64, runtime.pool.HeapError> {
+    let sec: i64 = ns / 1_000_000_000
+    let rem_ns: i64 = ns % 1_000_000_000
+    let low: i64 = sec & 65535
+    let high: i64 = (sec - low) / 65536
+    let arr: [u64; 4] = [
+        runtime.value.mk_fix(high),
+        runtime.value.mk_fix(low),
+        runtime.value.mk_fix(rem_ns / 1_000_000),
+        runtime.value.mk_fix((rem_ns % 1_000_000) * 1000),
+    ]
+    list_from_vals(mut vm, arr)
+}
+
+// Fixnum or bignum for a signed value.
+priv fn make_i64_val(mut vm: runtime.gc.Vm, n: i64) -> Result<u64, runtime.pool.HeapError> {
+    if n >= runtime.value.MOST_NEGATIVE_FIXNUM && n <= runtime.value.MOST_POSITIVE_FIXNUM {
+        return .Ok(runtime.value.mk_fix(n))
+    }
+    vm.alloc_veclike(move runtime.pool.VecLikeData.Bignum(runtime.value.big_from_u64(n.to_u64(), true)))
+}
+
+// ---- calendar ----
+
+// Year of the civil date of Unix day Z (proleptic Gregorian).
+priv fn year_of_day(z0: i64) -> i64 {
+    let z: i64 = z0 + 719468
+    let era: i64 = (if z >= 0 { z } else { z - 146096 }) / 146097
+    let doe: i64 = z - era * 146097
+    let yoe: i64 = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy: i64 = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp: i64 = (5 * doy + 2) / 153
+    let m: i64 = mp + (if mp < 10 { 3 } else { -9 })
+    yoe + era * 400 + (if m <= 2 { 1 } else { 0 })
+}
+
+// Civil date -> days since 1970-01-01.
+priv fn days_from_civil(y0: i64, m: i64, d: i64) -> i64 {
+    let y: i64 = y0 - (if m <= 2 { 1 } else { 0 })
+    let era: i64 = (if y >= 0 { y } else { y - 399 }) / 400
+    let yoe: i64 = y - era * 400
+    let mp: i64 = m + (if m > 2 { -3 } else { 9 })
+    let doy: i64 = (153 * mp + 2) / 5 + d - 1
+    let doe: i64 = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+priv fn is_leap(y: i64) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+}
+
+priv fn days_in_month(y: i64, m: i64) -> i64 {
+    match m {
+        2 => if is_leap(y) { 29 } else { 28 },
+        4 => 30,
+        6 => 30,
+        9 => 30,
+        11 => 30,
+        _ => 31,
+    }
+}
+
+// ---- POSIX TZ rule ----
+
+priv struct TzRule {
+    std_east: i64
+    std_name: str
+    has_dst: bool
+    dst_east: i64
+    dst_name: str
+    start_kind: u8
+    start_a: i64
+    start_b: i64
+    start_c: i64
+    start_time: i64
+    end_kind: u8
+    end_a: i64
+    end_b: i64
+    end_c: i64
+    end_time: i64
+}
+
+// "[+|-]H[H][:MM[:SS]]" at BS[I..]: seconds EAST of UTC and the next index.
+priv fn parse_tz_offset(bs: [u8], i0: u64) -> Option<(i64, u64)> {
+    let n: u64 = bs.len()
+    let i: u64 = i0
+    if i >= n || !is_digit(bs[i]) {
+        return .None
+    }
+    let r: (i64, u64) = parse_uint_at(bs, i)
+    if r.0 < 0 || r.0 > 167 {
+        return .None
+    }
+    let total: i64 = r.0 * 3600
+    let j: u64 = r.1
+    if j + 1 < n && bs[j] == ':' && is_digit(bs[j + 1]) {
+        let rm: (i64, u64) = parse_uint_at(bs, j + 1)
+        if rm.0 < 0 || rm.0 > 59 {
+            return .None
+        }
+        total += rm.0 * 60
+        let k: u64 = rm.1
+        if k + 1 < n && bs[k] == ':' && is_digit(bs[k + 1]) {
+            let rs: (i64, u64) = parse_uint_at(bs, k + 1)
+            if rs.0 < 0 || rs.0 > 59 {
+                return .None
+            }
+            total += rs.0
+            return .Some((total, rs.1))
+        }
+        return .Some((total, rm.1))
+    }
+    .Some((total, j))
+}
+
+// "[+|-]HH[:MM[:SS]]" of a transition time: seconds and the next index.
+priv fn parse_tz_time(bs: [u8], i0: u64) -> Option<(i64, u64)> {
+    let n: u64 = bs.len()
+    let i: u64 = i0
+    let neg: bool = false
+    if i < n && (bs[i] == '+' || bs[i] == '-') {
+        neg = bs[i] == '-'
+        i += 1
+    }
+    let off: Option<(i64, u64)> = parse_tz_offset(bs, i)
+    if off is .None {
+        return .None
+    }
+    let v: (i64, u64) = off ?? (0, i)
+    if neg {
+        return .Some((-v.0, v.1))
+    }
+    .Some(v)
+}
+
+// Day rule "Mm.w.d", "Jn" or "n": (KIND A B C, NEXT) or None.
+priv fn parse_tz_day(bs: [u8], i0: u64) -> Option<((u8, i64, i64, i64), u64)> {
+    let n: u64 = bs.len()
+    if i0 >= n {
+        return .None
+    }
+    if bs[i0] == 'M' {
+        let rm: (i64, u64) = parse_uint_at(bs, i0 + 1)
+        if rm.0 < 1 || rm.0 > 12 || rm.1 >= n || bs[rm.1] != '.' {
+            return .None
+        }
+        let rw: (i64, u64) = parse_uint_at(bs, rm.1 + 1)
+        if rw.0 < 1 || rw.0 > 5 || rw.1 >= n || bs[rw.1] != '.' {
+            return .None
+        }
+        let rd: (i64, u64) = parse_uint_at(bs, rw.1 + 1)
+        if rd.0 < 0 || rd.0 > 6 {
+            return .None
+        }
+        return .Some((('M', rm.0, rw.0, rd.0), rd.1))
+    }
+    if bs[i0] == 'J' {
+        let rj: (i64, u64) = parse_uint_at(bs, i0 + 1)
+        if rj.0 < 1 || rj.0 > 365 {
+            return .None
+        }
+        return .Some((('J', rj.0, 0, 0), rj.1))
+    }
+    let rn: (i64, u64) = parse_uint_at(bs, i0)
+    if rn.0 < 0 || rn.0 > 365 {
+        return .None
+    }
+    .Some((('n', rn.0, 0, 0), rn.1))
+}
+
+// Transition, "DAY[/TIME]": (RULE, TIME, NEXT) or None.
+priv fn parse_tz_transition(bs: [u8], i0: u64) -> Option<((u8, i64, i64, i64), i64, u64)> {
+    let day: ((u8, i64, i64, i64), u64) = parse_tz_day(bs, i0) ?? return .None
+    let n: u64 = bs.len()
+    let j: u64 = day.1
+    if j < n && bs[j] == '/' {
+        let rt: (i64, u64) = parse_tz_time(bs, j + 1) ?? return .None
+        return .Some((day.0, rt.0, rt.1))
+    }
+    .Some((day.0, 7200, j))
+}
+
+// Unix day of a day rule in year Y.
+priv fn rule_day(k: u8, a: i64, b: i64, c: i64, y: i64) -> i64 {
+    if k == 'M' {
+        let first: i64 = days_from_civil(y, a, 1)
+        // 1970-01-01 was a Thursday.
+        let wday_first: i64 = (first + 4) % 7
+        let wd: i64 = (c - wday_first + 7) % 7
+        let mut_d: i64 = 1 + wd + 7 * (b - 1)
+        if mut_d > days_in_month(y, a) {
+            mut_d -= 7
+        }
+        return first + mut_d - 1
+    }
+    let base: i64 = days_from_civil(y, 1, 1)
+    if k == 'J' {
+        if !is_leap(y) && a >= 60 {
+            return base + a
+        }
+        return base + a - 1
+    }
+    base + a
+}
+
+// Parse "STD OFFSET [DST [OFFSET] [,START[/TIME],END[/TIME]]]".
+priv fn parse_posix_tz(spec: str) -> Option<TzRule> {
+    let bs: [u8] = spec
+    let n: u64 = bs.len()
+    let i: u64 = 0
+    while i < n && is_alpha(bs[i]) {
+        i += 1
+    }
+    if i < 3 {
+        return .None
+    }
+    let r0: TzRule = TzRule {
+        std_east: 0,
+        std_name: spec[0..i].clone(),
+        has_dst: false,
+        dst_east: 0,
+        dst_name: "",
+        start_kind: 'M',
+        start_a: 3,
+        start_b: 2,
+        start_c: 0,
+        start_time: 7200,
+        end_kind: 'M',
+        end_a: 11,
+        end_b: 1,
+        end_c: 0,
+        end_time: 7200,
+    }
+    let r: TzRule = r0
+    if i == n {
+        return .Some(r)
+    }
+    // POSIX offsets are west-positive: "+" lowers, "-" raises the offset east.
+    let sign: i64 = -1
+    if bs[i] == '+' {
+        i += 1
+    } else if bs[i] == '-' {
+        sign = 1
+        i += 1
+    }
+    let ro: (i64, u64) = parse_tz_offset(bs, i) ?? return .None
+    r.std_east = clamp_offset(sign * ro.0)
+    i = ro.1
+    if i == n {
+        return .Some(r)
+    }
+    let dst_start: u64 = i
+    while i < n && is_alpha(bs[i]) {
+        i += 1
+    }
+    if i - dst_start < 3 {
+        return .None
+    }
+    r.has_dst = true
+    r.dst_name = spec[dst_start..i].clone()
+    r.dst_east = r.std_east + 3600
+    if i == n {
+        return .Some(r)
+    }
+    if bs[i] != ',' {
+        let ds: i64 = -1
+        if bs[i] == '+' {
+            i += 1
+        } else if bs[i] == '-' {
+            ds = 1
+            i += 1
+        }
+        let rd: (i64, u64) = parse_tz_offset(bs, i) ?? return .None
+        r.dst_east = clamp_offset(ds * rd.0)
+        i = rd.1
+    }
+    if i == n {
+        return .Some(r)
+    }
+    if bs[i] != ',' {
+        return .None
+    }
+    let rs: ((u8, i64, i64, i64), i64, u64) = parse_tz_transition(bs, i + 1) ?? return .None
+    let j: u64 = rs.2
+    if j >= n || bs[j] != ',' {
+        return .None
+    }
+    let re: ((u8, i64, i64, i64), i64, u64) = parse_tz_transition(bs, j + 1) ?? return .None
+    if re.2 != n {
+        return .None
+    }
+    r.start_kind = rs.0.0
+    r.start_a = rs.0.1
+    r.start_b = rs.0.2
+    r.start_c = rs.0.3
+    r.start_time = rs.1
+    r.end_kind = re.0.0
+    r.end_a = re.0.1
+    r.end_b = re.0.2
+    r.end_c = re.0.3
+    r.end_time = re.1
+    .Some(r)
+}
+
+priv fn clamp_offset(v: i64) -> i64 {
+    if v > 86400 {
+        return 86400
+    }
+    if v < -86400 {
+        return -86400
+    }
+    v
+}
+
+// (OFFSET-EAST, NAME) of a POSIX rule at Unix second T.
+priv fn posix_tz_at(r: TzRule, t: i64) -> (i64, str) {
+    if !r.has_dst {
+        return (r.std_east, r.std_name.clone())
+    }
+    let y: i64 = year_of_day(t / 86400)
+    let start_utc: i64 = rule_day(r.start_kind, r.start_a, r.start_b, r.start_c, y) * 86400 + r.start_time - r.std_east
+    let end_utc: i64 = rule_day(r.end_kind, r.end_a, r.end_b, r.end_c, y) * 86400 + r.end_time - r.dst_east
+    let in_dst: bool = if start_utc <= end_utc {
+        t >= start_utc && t < end_utc
+    } else {
+        t >= start_utc || t < end_utc
+    }
+    if in_dst {
+        return (r.dst_east, r.dst_name.clone())
+    }
+    (r.std_east, r.std_name.clone())
+}
+
+// ---- TZif files (/etc/localtime, /usr/share/zoneinfo/...) ----
+
+priv fn be_u32(b: [u8], at: u64) -> u64 {
+    (b[at].to_u64() << 24) | (b[at + 1].to_u64() << 16) | (b[at + 2].to_u64() << 8) | b[at + 3].to_u64()
+}
+
+// Signed 32-bit big-endian as i64.
+priv fn be_i32(b: [u8], at: u64) -> i64 {
+    let u: i64 = be_u32(b, at).to_i64()
+    if u >= 2147483648 {
+        return u - 4294967296
+    }
+    u
+}
+
+priv fn be_i64(b: [u8], at: u64) -> i64 {
+    (be_u32(b, at) << 32 | be_u32(b, at + 4)).to_i64()
+}
+
+// (OFFSET-EAST, NAME) at Unix second T from TZif bytes, or None.
+priv fn tzif_at(b: [u8], t: i64) -> Option<(i64, str)> {
+    let n: u64 = b.len()
+    if n < 44 || b[0] != 'T' || b[1] != 'Z' || b[2] != 'i' || b[3] != 'f' {
+        return .None
+    }
+    let hdr: u64 = if b[4] >= '2' { 1 } else { 0 }
+    let off0: u64 = 0
+    if hdr == 1 {
+        // Skip the 32-bit block: header, times, indices, types, abbrevs, leaps.
+        let skip: u64 = 44 + be_u32(b, 32) * 5 + be_u32(b, 36) * 6 + be_u32(b, 40) + be_u32(b, 28) * 8 + be_u32(b, 24) + be_u32(b, 20)
+        if skip + 44 > n || b[skip] != 'T' || b[skip + 1] != 'Z' || b[skip + 2] != 'i' || b[skip + 3] != 'f' {
+            return .None
+        }
+        off0 = skip + 20
+    } else {
+        off0 = 20
+    }
+    let off: u64 = off0
+    let leapcnt: u64 = be_u32(b, off + 8)
+    let timecnt: u64 = be_u32(b, off + 12)
+    let typecnt: u64 = be_u32(b, off + 16)
+    let charcnt: u64 = be_u32(b, off + 20)
+    off += 24
+    let tsize: u64 = if hdr == 1 { 8 } else { 4 }
+    if typecnt == 0 || charcnt == 0 {
+        return .None
+    }
+    let trans_at: u64 = off
+    let idx_at: u64 = trans_at + timecnt * tsize
+    let types_at: u64 = idx_at + timecnt
+    let chars_at: u64 = types_at + typecnt * 6
+    if chars_at + charcnt + leapcnt * (tsize + 4) > n {
+        return .None
+    }
+    let ti: i64 = -1
+    let k: u64 = 0
+    while k < timecnt {
+        let tt: i64 = if tsize == 8 { be_i64(b, trans_at + k * 8) } else { be_i32(b, trans_at + k * 4) }
+        if tt <= t {
+            ti = k.to_i64()
+        }
+        k += 1
+    }
+    let type_i: u64 = if ti < 0 { 0 } else { b[idx_at + ti.to_u64()].to_u64() }
+    if type_i >= typecnt {
+        return .None
+    }
+    let gmtoff: i64 = be_i32(b, types_at + type_i * 6)
+    // ttinfo: int32 gmtoff, uint8 isdst, uint8 abbrind.
+    let abbrind: u64 = b[types_at + type_i * 6 + 5].to_u64()
+    let a0: u64 = chars_at + abbrind
+    if a0 >= n {
+        return .None
+    }
+    let e: u64 = a0
+    while e < n && b[e] != 0 {
+        e += 1
+    }
+    .Some((gmtoff, std.text.from_utf8_lossy(b[a0..e].to_vec().view_of())))
+}
+
+// "+02", "+012345": hours, then minutes and seconds only when non-zero.
+priv fn numeric_zone_name(off: i64) -> str {
+    let a: i64 = if off < 0 { -off } else { off }
+    let out: Vec<u8> = Vec.with_capacity(8)
+    out.push(if off < 0 { '-' } else { '+' })
+    let hb: [u8] = "${a / 3600}"
+    if hb.len() < 2 {
+        out.push('0')
+    }
+    let i: u64 = 0
+    while i < hb.len() {
+        out.push(hb[i])
+        i += 1
+    }
+    let min_sec: i64 = a % 3600
+    if min_sec != 0 {
+        let min: i64 = min_sec / 60
+        let sec: i64 = min_sec % 60
+        out.push('0' + (min / 10).to_u8())
+        out.push('0' + (min % 10).to_u8())
+        if sec != 0 {
+            out.push('0' + (sec / 10).to_u8())
+            out.push('0' + (sec % 10).to_u8())
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// (OFFSET-EAST, NAME) of a TZ string: a POSIX rule, else a zoneinfo file
+// name (an optional leading ':' is dropped). (0, "") when it is neither.
+priv fn resolve_tz_spec(spec: str, t: i64) -> (i64, str) needs { std.sys.Fs } {
+    let name: str = if spec.starts_with(":") { spec[1..spec.len()].clone() } else { spec }
+    if name.len() == 0 {
+        return (0, "UTC")
+    }
+    match parse_posix_tz(name) {
+        .Some(r) => return posix_tz_at(r, t),
+        .None => {},
+    }
+    if !name.contains("..") {
+        if read_bytes_opt("/usr/share/zoneinfo/${name}") is .Some(zb) {
+            match tzif_at(zb.view_of(), t) {
+                .Some(z) => return z,
+                .None => {},
+            }
+        }
+    }
+    (0, "")
+}
+
+// Private variable holding the rule installed by `set-time-zone-rule':
+// nil = system wall clock, t = UTC, an integer offset, or a TZ string.
+priv const TZ_RULE_VAR: str = "host-os-fileio-ext--time-zone-rule"
+
+// (OFFSET-EAST, NAME) for ZONE at Unix second T; nil ZONE means the rule
+// installed by `set-time-zone-rule', else $TZ, else /etc/localtime.
+priv fn zone_at(vm: runtime.gc.Vm, t: i64, zone_v: u64) -> (i64, str) needs { std.sys.Fs } {
+    if zone_v == runtime.value.V_T || is_sym_named(vm, zone_v, "utc") {
+        return (0, "GMT")
+    }
+    if runtime.value.is_fix(zone_v) {
+        let off: i64 = runtime.value.as_fix(zone_v)
+        return (off, numeric_zone_name(off))
+    }
+    if runtime.value.is_cons(zone_v) {
+        // (OFFSET NAME): Emacs reports offset 0 with a numeric name.
+        return (0, "+00")
+    }
+    if core.host.extract_str(vm, zone_v) is .Some(spec) {
+        return resolve_tz_spec(spec, t)
+    }
+    // Wall clock: the installed rule, else $TZ, else /etc/localtime.
+    let rule_v: u64 = var_val(vm, TZ_RULE_VAR)
+    if rule_v == runtime.value.V_T {
+        return (0, "GMT")
+    }
+    if runtime.value.is_fix(rule_v) {
+        let roff: i64 = runtime.value.as_fix(rule_v)
+        return (roff, numeric_zone_name(roff))
+    }
+    if runtime.value.is_cons(rule_v) {
+        return (0, "+00")
+    }
+    if core.host.extract_str(vm, rule_v) is .Some(rs) {
+        return resolve_tz_spec(rs, t)
+    }
+    let env_opt: Option<str> = env_from_list(vm, "TZ")
+    if env_opt is .Some(ez) {
+        return resolve_tz_spec(ez, t)
+    }
+    if read_bytes_opt("/etc/localtime") is .Some(lb) {
+        match tzif_at(lb.view_of(), t) {
+            .Some(z) => return z,
+            .None => {},
+        }
+    }
+    (0, "UTC")
+}
+
+// Seconds of a Lisp time value accepted by lisp_seconds_argument.
+priv fn lisp_seconds(vm: runtime.gc.Vm, v: u64) -> Result<i64, runtime.control.Control> needs { std.sys.Fs } {
+    if v == runtime.value.V_NIL {
+        return .Ok(now_wall_sec())
+    }
+    if runtime.value.is_fix(v) {
+        return .Ok(runtime.value.as_fix(v))
+    }
+    if runtime.value.is_float(v) {
+        let fi: u64 = runtime.value.as_idx(v)
+        if fi < vm.floats.len() {
+            let f: f64 = vm.floats[fi]
+            if !std.f64.is_nan(f) && !std.f64.is_infinite(f) {
+                return .Ok(std.f64.floor(f).to_i64())
+            }
+        }
+        return .Err(core.host.wrong_type(v))
+    }
+    if runtime.value.is_cons(v) {
+        let hi: u64 = cons_car(vm, v)
+        let lo: u64 = cons_car(vm, cons_cdr(vm, v))
+        if runtime.value.is_fix(hi) && runtime.value.is_fix(lo) {
+            return .Ok(runtime.value.as_fix(hi) * 65536 + runtime.value.as_fix(lo))
+        }
+    }
+    .Err(core.host.wrong_type(v))
+}
+
+// ---- 1470: add-name-to-file (FILE NEWNAME &optional OK-IF-ALREADY-EXISTS) ----
+// link(2). An existing NEWNAME signals `file-already-exists' unless OK is
+// non-nil, in which case NEWNAME is replaced first.
+priv fn p_add_name_to_file(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
+    if arg_len < 2 || arg_len > 3 {
+        return core.host.wrong_arity()
+    }
+    let file_v: u64 = vm.arg_stack[arg_base]
+    let new_v: u64 = vm.arg_stack[arg_base + 1]
+    let ok_v: u64 = if arg_len == 3 { vm.arg_stack[arg_base + 2] } else { runtime.value.V_NIL }
+    let file: str = match str_arg(mut vm, file_v) {
+        .Ok(s) => s,
+        .Err(c) => return c,
+    }
+    let new_raw: str = match str_arg(mut vm, new_v) {
+        .Ok(s) => s,
+        .Err(c) => return c,
+    }
+    let src: str = expand_path(vm, file)
+    let dst_base: str = expand_path(vm, new_raw)
+    let stres: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(dst_base)
+    let dst: str = if stres is .Ok(st) && st.kind is .Dir {
+        "${os_layer.fileio.file_name_as_directory(dst_base)}${os_layer.fileio.file_name_nondirectory(src)}"
+    } else {
+        dst_base
+    }
+    let srcp: std.path.OsPath = std.path.OsPath.from_str(src)
+    let dstp: std.path.OsPath = std.path.OsPath.from_str(dst)
+    match try std.sys.Fs.link_os(srcp, dstp) {
+        .Ok(_) => .Ok(runtime.value.V_NIL),
+        .Err(e) => {
+            if !(e.kind is .Exists) {
+                return file_error(mut vm, "file-error", "Adding new name", e, [file.clone(), new_raw.clone()])
+            }
+            if ok_v == runtime.value.V_NIL || runtime.value.is_fix(ok_v) {
+                return file_error(mut vm, "file-already-exists", "File already exists", e, [dst.clone()])
+            }
+            match try std.sys.Fs.remove(dst) {
+                .Ok(_) => {},
+                .Err(e2) => return file_error(mut vm, "file-error", "Adding new name", e2, [file.clone(), new_raw.clone()]),
+            }
+            match try std.sys.Fs.link_os(srcp, dstp) {
+                .Ok(_) => .Ok(runtime.value.V_NIL),
+                .Err(e3) => file_error(mut vm, "file-error", "Adding new name", e3, [file.clone(), new_raw.clone()]),
+            }
+        },
+    }
+}
+
+// ---- 1471: clear-buffer-auto-save-failure () ----
+// The engine keeps no per-buffer auto-save failure time: nothing to clear.
+priv fn p_clear_buffer_auto_save_failure(arg_len: u64) -> runtime.control.Control {
+    if arg_len != 0 {
+        return core.host.wrong_arity()
+    }
+    .Ok(runtime.value.V_NIL)
+}
+
+// ---- 1472: delete-directory-internal (DIRECTORY) ----
+// rmdir(2); the name is expanded first and symlinks are not followed.
+priv fn p_delete_directory_internal(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
+    if arg_len != 1 {
+        return core.host.wrong_arity()
+    }
+    let v: u64 = vm.arg_stack[arg_base]
+    let dir: str = match str_arg(mut vm, v) {
+        .Ok(s) => s,
+        .Err(c) => return c,
+    }
+    let target: str = os_layer.fileio.directory_file_name(expand_path(vm, dir))
+    match try std.sys.Fs.remove(target) {
+        .Ok(_) => .Ok(runtime.value.V_NIL),
+        .Err(e) => file_error(mut vm, "file-error", "Removing directory", e, [target]),
+    }
+}
+
+// ---- 1473: directory-name-p (NAME) ----
+priv fn p_directory_name_p(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 1 {
+        return core.host.wrong_arity()
+    }
+    let v: u64 = vm.arg_stack[arg_base]
+    let name: str = match str_arg(mut vm, v) {
+        .Ok(s) => s,
+        .Err(c) => return c,
+    }
+    .Ok(core.host.bool_val(ends_with_slash(name)))
+}
+
+// ---- 1474: do-auto-save (&optional NO-ARG) ----
+// Every changed buffer visiting a file gets #FILE# beside it and is marked
+// auto-saved. With NO-ARG non-nil `auto-save-hook' is skipped and the
+// #FILE# of unmodified buffers is removed.
+priv fn p_do_auto_save(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+    if arg_len > 1 {
+        return core.host.wrong_arity()
+    }
+    let no_arg: u64 = if arg_len == 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
+    let enabled: bool = bool_symbol(vm, "auto-save-default", true)
+    let ids: Vec<u32> = Vec.with_capacity(8)
+    let n: u64 = vm.host[0].buffers.bufs.len()
+    let i: u64 = 0
+    while i < n {
+        let bi: u64 = i
+        if vm.host[0].buffers.bufs[bi].alive && vm.host[0].buffers.bufs[bi].base_buf == 0 {
+            ids.push(vm.host[0].buffers.bufs[bi].id)
+        }
+        i += 1
+    }
+    let saved_cur: u32 = vm.host[0].buffers.current_buf
+    let k: u64 = 0
+    while k < ids.len() {
+        let id: u32 = ids[k]
+        let file_opt: Option<str> = match vm.host[0].buf_file_names.get_view(id) {
+            .Some(f) => .Some(f.to_owned()),
+            .None => .None,
+        }
+        if file_opt is .Some(file) {
+            let auto_name: str = auto_save_file_name(file)
+            let ii: u64 = id.to_u64()
+            let changed: bool = ii < vm.host[0].buffers.bufs.len() && vm.host[0].buffers.bufs[ii].modified
+                && vm.host[0].buffers.bufs[ii].autosave_modiff != vm.host[0].buffers.bufs[ii].modiff
+            // A buffer is due once it holds at least `auto-save-interval' characters.
+            vm.host[0].buffers.current_buf = id
+            let pmin: u64 = vm.host[0].buffers.point_min()
+            let pmax: u64 = vm.host[0].buffers.point_max()
+            let interval: u64 = 2000
+            if runtime.value.is_fix(var_val(vm, "auto-save-interval")) {
+                let iv: i64 = runtime.value.as_fix(var_val(vm, "auto-save-interval"))
+                if iv > 0 {
+                    interval = iv.to_u64()
+                }
+            }
+            let due: bool = changed && enabled && pmax >= pmin && pmax - pmin >= interval
+            if due {
+                let text: Vec<u8> = match vm.host[0].buffers.buffer_substring_vec(pmin, pmax) {
+                    .Ok(bs) => bs,
+                    .Err(_) => Vec.new(),
+                }
+                if os_layer.fileio.write_file_direct(auto_name, text.view_of()) is .Ok(_) {
+                    vm.host[0].buffers.bufs[ii].autosave_modiff = vm.host[0].buffers.bufs[ii].modiff
+                }
+            } else if no_arg != runtime.value.V_NIL && !changed {
+                let _ = try std.sys.Fs.remove(auto_name)
+            }
+        }
+        k += 1
+    }
+    vm.host[0].buffers.current_buf = saved_cur
+    if no_arg == runtime.value.V_NIL {
+        return run_hook(mut vm, "auto-save-hook")
+    }
+    .Ok(runtime.value.V_NIL)
+}
+
+// #FILE# in the directory of FILE (make_auto_save_file_name).
+priv fn auto_save_file_name(file: str) -> str {
+    let slash: i64 = rfind_byte(file, '/')
+    if slash < 0 {
+        return "#${file}#"
+    }
+    let d: u64 = slash.to_u64() + 1
+    "${file[0..d]}#${file[d..file.len()]}#"
+}
+
+// (run-hooks HOOK) when `run-hooks' is bound.
+priv fn run_hook(mut vm: runtime.gc.Vm, hook_name: str) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+    let rh_opt: Option<u64> = runtime.obarray.intern_soft_str(vm, "run-hooks")
+    if rh_opt is .None {
+        return .Ok(runtime.value.V_NIL)
+    }
+    let rh_sym: u64 = rh_opt ?? runtime.value.V_NIL
+    if runtime.obarray.symbol_function(vm, rh_sym) is .Err(_) {
+        return .Ok(runtime.value.V_NIL)
+    }
+    let hook_sym: u64 = match runtime.obarray.intern_str(mut vm, hook_name) {
+        .Ok(s) => s,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let args: [u64; 1] = [hook_sym]
+    runtime.eval.funcall(mut vm, rh_sym, args)
+}
+
+// ---- 1475: file--close-stream (STREAM) ----
+// C closes stdin/stdout/stderr of the process. std.sys exposes no handle to
+// the inherited standard streams, so the argument is checked and nothing is closed.
+priv fn p_file_close_stream(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 1 {
+        return core.host.wrong_arity()
+    }
+    let v: u64 = vm.arg_stack[arg_base]
+    if !runtime.value.is_sym(v) {
+        return wrong_type_pred(mut vm, "symbolp", v)
+    }
+    .Ok(runtime.value.V_NIL)
+}
+
+// ---- 1476: file-acl (FILENAME) ----
+// Built without ACL support, as an Emacs with USE_ACL unset: nil for every file.
+priv fn p_file_acl(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 1 {
+        return core.host.wrong_arity()
+    }
+    let v: u64 = vm.arg_stack[arg_base]
+    match str_arg(mut vm, v) {
+        .Ok(_) => .Ok(runtime.value.V_NIL),
+        .Err(c) => c,
+    }
+}
+
+// ---- 1477: file-name-concat (DIRECTORY &rest COMPONENTS) ----
+// Bytes of the non-empty arguments joined with '/', each non-final argument
+// ending in exactly its own slash; multibyte when any argument is.
+priv fn p_file_name_concat(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len < 1 {
+        return core.host.wrong_arity()
+    }
+    let parts: Vec<str> = Vec.with_capacity(arg_len)
+    let multibyte: bool = false
+    let i: u64 = 0
+    while i < arg_len {
+        let v: u64 = vm.arg_stack[arg_base + i]
+        if v != runtime.value.V_NIL {
+            let s: str = match str_arg(mut vm, v) {
+                .Ok(s) => s,
+                .Err(c) => return c,
+            }
+            if s.len() > 0 {
+                if runtime.value.is_str(v) {
+                    let si: u64 = runtime.value.as_idx(v)
+                    if vm.strings[si].multibyte {
+                        multibyte = true
+                    }
+                }
+                parts.push(s)
+            }
+        }
+        i += 1
+    }
+    let out: Vec<u8> = Vec.with_capacity(32)
+    let k: u64 = 0
+    while k < parts.len() {
+        let pb: [u8] = parts[k].clone()
+        let j: u64 = 0
+        while j < pb.len() {
+            out.push(pb[j])
+            j += 1
+        }
+        let last: bool = k + 1 == parts.len()
+        if !last && !ends_with_slash(parts[k]) {
+            out.push('/')
+        }
+        k += 1
+    }
+    let res: u64 = if multibyte {
+        match alloc_str_res(mut vm, std.text.from_utf8_lossy(out.view_of())) {
+            .Ok(v) => v,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+    } else {
+        match alloc_unibyte_res(mut vm, out.view_of()) {
+            .Ok(v) => v,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+    }
+    .Ok(res)
+}
+
+// ---- 1478: file-selinux-context (FILENAME) ----
+// Built without SELinux: (nil nil nil nil) for every file.
+priv fn p_file_selinux_context(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 1 {
+        return core.host.wrong_arity()
+    }
+    let v: u64 = vm.arg_stack[arg_base]
+    match str_arg(mut vm, v) {
+        .Ok(_) => match list_from_vals(mut vm, [runtime.value.V_NIL, runtime.value.V_NIL, runtime.value.V_NIL, runtime.value.V_NIL]) {
+            .Ok(l) => .Ok(l),
+            .Err(he) => runtime.control.sig_of_heap_err(he),
+        },
+        .Err(c) => c,
+    }
+}
+
+// ---- 1479: file-system-info (FILENAME) ----
+// statfs(2) is not reachable through std.sys: nil, the value Emacs returns
+// on systems without the system call.
+priv fn p_file_system_info(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 1 {
+        return core.host.wrong_arity()
+    }
+    let v: u64 = vm.arg_stack[arg_base]
+    match str_arg(mut vm, v) {
+        .Ok(_) => .Ok(runtime.value.V_NIL),
+        .Err(c) => c,
+    }
+}
+
+// ---- 1480: make-directory-internal (DIRECTORY) ----
+// mkdir(2) of the expanded name.
+priv fn p_make_directory_internal(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
+    if arg_len != 1 {
+        return core.host.wrong_arity()
+    }
+    let v: u64 = vm.arg_stack[arg_base]
+    let dir: str = match str_arg(mut vm, v) {
+        .Ok(s) => s,
+        .Err(c) => return c,
+    }
+    let target: str = expand_path(vm, dir)
+    match try std.sys.Fs.create_dir(target) {
+        .Ok(_) => .Ok(runtime.value.V_NIL),
+        .Err(e) => {
+            if e.kind is .Exists {
+                return file_error(mut vm, "file-already-exists", "File exists", e, [target])
+            }
+            file_error(mut vm, "file-error", "Creating directory", e, [target])
+        },
+    }
+}
+
+// ---- 1481: make-temp-name (PREFIX) ----
+// make_temp_file_internal (PREFIX, 0): a name under PREFIX with no file behind it.
+priv fn p_make_temp_name(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
+    if arg_len != 1 {
+        return core.host.wrong_arity()
+    }
+    let v: u64 = vm.arg_stack[arg_base]
+    let prefix: str = match str_arg(mut vm, v) {
+        .Ok(s) => s,
+        .Err(c) => return c,
+    }
+    let alpha: [u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    let seed0: u64 = std.perf.now_ns() ^ (vm.live_total * 2654435761u64)
+    let seed: u64 = seed0 & 0x7FFFFFFFu64
+    let attempt: u64 = 0
+    while attempt < 256 {
+        // x stays below 2^31, so the products never exceed 64 bits.
+        let x0: u64 = (seed + attempt * 7919) & 0x7FFFFFFFu64
+        let x: u64 = x0
+        let buf: Vec<u8> = Vec.with_capacity(6)
+        let step: u64 = 0
+        while step < 6 {
+            x = (x * 1103515245 + 12345) & 0x7FFFFFFFu64
+            buf.push(alpha[x % 62])
+            step += 1
+        }
+        let cand: str = "${prefix}${std.text.from_utf8_lossy(buf.view_of())}"
+        match try std.sys.Fs.lstat(cand) {
+            .Ok(_) => {},
+            .Err(e) => {
+                if e.kind is .NotFound {
+                    return core.host.alloc_str_ctrl(mut vm, cand)
+                }
+                return file_error(mut vm, "file-error", "Creating file name with prefix", e, [prefix])
+            },
+        }
+        attempt += 1
+    }
+    error_str(mut vm, "Creating file name with prefix")
+}
+
+// ---- 1482: next-read-file-uses-dialog-p () ----
+// No window system can be running under this engine: never a dialog.
+priv fn p_next_read_file_uses_dialog_p(arg_len: u64) -> runtime.control.Control {
+    if arg_len != 0 {
+        return core.host.wrong_arity()
+    }
+    .Ok(runtime.value.V_NIL)
+}
+
+// ---- 1483: set-buffer-auto-saved () ----
+// BUF_AUTOSAVE_MODIFF = MODIFF of the current buffer.
+priv fn p_set_buffer_auto_saved(mut vm: runtime.gc.Vm, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 0 {
+        return core.host.wrong_arity()
+    }
+    let ci: u64 = vm.host[0].buffers.current_buf.to_u64()
+    if ci < vm.host[0].buffers.bufs.len() {
+        vm.host[0].buffers.bufs[ci].autosave_modiff = vm.host[0].buffers.bufs[ci].modiff
+    }
+    .Ok(runtime.value.V_NIL)
+}
+
+// ---- 1484: set-file-acl (FILENAME ACL) ----
+// Built without ACL support: nil, FILENAME must still be a string.
+priv fn p_set_file_acl(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 2 {
+        return core.host.wrong_arity()
+    }
+    let v: u64 = vm.arg_stack[arg_base]
+    match str_arg(mut vm, v) {
+        .Ok(_) => .Ok(runtime.value.V_NIL),
+        .Err(c) => c,
+    }
+}
+
+// ---- 1485: set-file-selinux-context (FILENAME CONTEXT) ----
+// Built without SELinux: nil, FILENAME must still be a string.
+priv fn p_set_file_selinux_context(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 2 {
+        return core.host.wrong_arity()
+    }
+    let v: u64 = vm.arg_stack[arg_base]
+    match str_arg(mut vm, v) {
+        .Ok(_) => .Ok(runtime.value.V_NIL),
+        .Err(c) => c,
+    }
+}
+
+// ---- 1486: set-visited-file-modtime (&optional TIME-FLAG) ----
+// Without an argument the visited file is stat'ed (a missing file signals
+// file-missing); a fixnum flag must be -1 or 0; any other value must be a
+// time value. The engine keeps no visited-file modtime per buffer, so the
+// result of the check is the only effect.
+priv fn p_set_visited_file_modtime(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
+    if arg_len > 1 {
+        return core.host.wrong_arity()
+    }
+    let v: u64 = if arg_len == 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
+    if v == runtime.value.V_NIL {
+        let cur: u32 = vm.host[0].buffers.current_buf
+        let file_opt: Option<str> = match vm.host[0].buf_file_names.get_view(cur) {
+            .Some(f) => .Some(f.to_owned()),
+            .None => .None,
+        }
+        let file: str = match file_opt {
+            .Some(f) => f,
+            .None => return wrong_type_pred(mut vm, "stringp", runtime.value.V_NIL),
+        }
+        let target: str = expand_path(vm, file)
+        match try std.sys.Fs.stat(target) {
+            .Ok(_) => .Ok(runtime.value.V_NIL),
+            .Err(e) => file_error(mut vm, "file-error", "Getting attributes", e, [target]),
+        }
+    } else if runtime.value.is_fix(v) {
+        let flag: i64 = runtime.value.as_fix(v)
+        if flag < -1 || flag > 0 {
+            let lo: u64 = runtime.value.mk_fix(-1)
+            let hi: u64 = runtime.value.mk_fix(0)
+            let data: u64 = match list_from_vals(mut vm, [v, lo, hi]) {
+                .Ok(l) => l,
+                .Err(he) => return runtime.control.sig_of_heap_err(he),
+            }
+            return .Signal { sym: runtime.symbol.SYM_ARGS_OUT_OF_RANGE, data: data }
+        }
+        .Ok(runtime.value.V_NIL)
+    } else {
+        match lisp_seconds(vm, v) {
+            .Ok(_) => .Ok(runtime.value.V_NIL),
+            .Err(c) => c,
+        }
+    }
+}
+
+// ---- 1487: unhandled-file-name-directory (FILENAME) ----
+// (file-name-as-directory FILENAME) on a platform without handlers.
+priv fn p_unhandled_file_name_directory(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 1 {
+        return core.host.wrong_arity()
+    }
+    let v: u64 = vm.arg_stack[arg_base]
+    let file: str = match str_arg(mut vm, v) {
+        .Ok(s) => s,
+        .Err(c) => return c,
+    }
+    core.host.alloc_str_ctrl(mut vm, os_layer.fileio.file_name_as_directory(file))
+}
+
+// ---- 1488: current-cpu-time () ----
+// (CLOCK-TICKS . TICKS-PER-SEC) of the process CPU clock: utime + stime
+// scaled to CLOCKS_PER_SEC = 1000000.
+priv fn p_current_cpu_time(mut vm: runtime.gc.Vm, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
+    if arg_len != 0 {
+        return core.host.wrong_arity()
+    }
+    let ticks: u64 = self_cpu_ticks().to_u64()
+    let cv: u64 = match make_u64_val(mut vm, ticks * 10_000) {
+        .Ok(v) => v,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let hz: u64 = runtime.value.mk_fix(1000000)
+    match vm.alloc_cons(cv, hz) {
+        .Ok(c) => .Ok(c),
+        .Err(he) => runtime.control.sig_of_heap_err(he),
+    }
+}
+
+// ---- 1489: current-time-zone (&optional SPECIFIED-TIME ZONE) ----
+// (OFFSET NAME): seconds east of UTC and the zone abbreviation.
+priv fn p_current_time_zone(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
+    if arg_len > 2 {
+        return core.host.wrong_arity()
+    }
+    let t: i64 = match lisp_seconds(vm, if arg_len >= 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }) {
+        .Ok(s) => s,
+        .Err(c) => return c,
+    }
+    let zone_v: u64 = if arg_len == 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
+    let z: (i64, str) = zone_at(vm, t, zone_v)
+    let name: str = if z.1.len() == 0 { numeric_zone_name(z.0) } else { z.1.clone() }
+    let ov: u64 = match make_i64_val(mut vm, z.0) {
+        .Ok(v) => v,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let nv: u64 = match alloc_str_res(mut vm, name) {
+        .Ok(v) => v,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    match list_from_vals(mut vm, [ov, nv]) {
+        .Ok(l) => .Ok(l),
+        .Err(he) => runtime.control.sig_of_heap_err(he),
+    }
+}
+
+// ---- 1490: get-internal-run-time () ----
+// (HIGH LOW USEC PSEC) of user + system CPU time.
+priv fn p_get_internal_run_time(mut vm: runtime.gc.Vm, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
+    if arg_len != 0 {
+        return core.host.wrong_arity()
+    }
+    let ns: i64 = self_cpu_ticks() * 10_000_000
+    match time_list4(mut vm, ns) {
+        .Ok(l) => .Ok(l),
+        .Err(he) => runtime.control.sig_of_heap_err(he),
+    }
+}
+
+// ---- 1491: set-time-zone-rule (TZ) ----
+// nil or `wall' = system wall clock, t = UTC, an integer = fixed offset,
+// a string = TZ rule. Stored for `current-time-zone' in a private variable.
+priv fn p_set_time_zone_rule(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 1 {
+        return core.host.wrong_arity()
+    }
+    let v: u64 = vm.arg_stack[arg_base]
+    let rule: u64 = v
+    if v == runtime.value.V_NIL || is_sym_named(vm, v, "wall") {
+        rule = runtime.value.V_NIL
+    } else if v == runtime.value.V_T {
+        rule = runtime.value.V_T
+    } else if runtime.value.is_fix(v) || runtime.value.is_str(v) || runtime.value.is_cons(v) {
+        rule = v
+    } else {
+        return invalid_zone(mut vm, v)
+    }
+    let sym: u64 = match runtime.obarray.intern_str(mut vm, TZ_RULE_VAR) {
+        .Ok(s) => s,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    match runtime.obarray.set_sym(mut vm, sym, rule) {
+        .Ok(_) => .Ok(runtime.value.V_NIL),
+        .Err(he) => runtime.control.sig_of_heap_err(he),
+    }
+}
+
+// (error "Invalid time zone specification" TZ).
+priv fn invalid_zone(mut vm: runtime.gc.Vm, v: u64) -> runtime.control.Control {
+    let mv: u64 = match alloc_str_res(mut vm, "Invalid time zone specification") {
+        .Ok(x) => x,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let data: u64 = match list_from_vals(mut vm, [mv, v]) {
+        .Ok(l) => l,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    .Signal { sym: runtime.symbol.SYM_ERROR, data: data }
+}
+
+// ---- 1492: process-attributes (PID) ----
+// /proc/PID/stat, status and cmdline, in the key order of sysdep.c
+// system_process_attributes; nil when PID has no /proc entry.
+priv fn p_process_attributes(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
+    if arg_len != 1 {
+        return core.host.wrong_arity()
+    }
+    let v: u64 = vm.arg_stack[arg_base]
+    let pid: i64 = match pid_argument(mut vm, v) {
+        .Ok(p) => p,
+        .Err(c) => return c,
+    }
+    if pid < 0 || pid > 4194304 {
+        return .Ok(runtime.value.V_NIL)
+    }
+    let fields: Vec<i64> = proc_stat_fields("/proc/${pid}/stat")
+    if fields.len() < 22 {
+        return .Ok(runtime.value.V_NIL)
+    }
+    let attrs: Vec<u64> = match proc_attrs(mut vm, pid, fields) {
+        .Ok(a) => a,
+        .Err(c) => return c,
+    }
+    match list_from_vals(mut vm, attrs.view_of()) {
+        .Ok(l) => .Ok(l),
+        .Err(he) => runtime.control.sig_of_heap_err(he),
+    }
+}
+
+// CONS_TO_INTEGER: fixnum, integral float or cons of two fixnums.
+priv fn pid_argument(mut vm: runtime.gc.Vm, v: u64) -> Result<i64, runtime.control.Control> {
+    if runtime.value.is_fix(v) {
+        return .Ok(runtime.value.as_fix(v))
+    }
+    if runtime.value.is_float(v) {
+        let fi: u64 = runtime.value.as_idx(v)
+        let f: f64 = if fi < vm.floats.len() { vm.floats[fi] } else { 0.0 / 0.0 }
+        if !std.f64.is_nan(f) && !std.f64.is_infinite(f) && std.f64.floor(f) == f {
+            return .Ok(f.to_i64())
+        }
+        return .Err(error_str(mut vm, "Not an in-range integer, integral float, or cons of integers"))
+    }
+    if runtime.value.is_cons(v) {
+        let hi: u64 = cons_car(vm, v)
+        let lo: u64 = cons_car(vm, cons_cdr(vm, v))
+        if runtime.value.is_fix(hi) && runtime.value.is_fix(lo) {
+            return .Ok(runtime.value.as_fix(hi) * 65536 + runtime.value.as_fix(lo))
+        }
+        return .Err(error_str(mut vm, "Not an in-range integer, integral float, or cons of integers"))
+    }
+    if runtime.value.is_veclike(v) {
+        return .Ok(4194305)
+    }
+    .Err(wrong_type_pred(mut vm, "numberp", v))
+}
+
+// fix_or_big / jiffies_val / alloc_str_res / time_list4 with the Control
+// error type of proc_attrs.
+priv fn fb(mut vm: runtime.gc.Vm, n: i64) -> Result<u64, runtime.control.Control> {
+    match fix_or_big(mut vm, n) {
+        .Ok(v) => .Ok(v),
+        .Err(he) => .Err(runtime.control.sig_of_heap_err(he)),
+    }
+}
+
+priv fn jb(mut vm: runtime.gc.Vm, ticks: i64) -> Result<u64, runtime.control.Control> {
+    match jiffies_val(mut vm, ticks) {
+        .Ok(v) => .Ok(v),
+        .Err(he) => .Err(runtime.control.sig_of_heap_err(he)),
+    }
+}
+
+priv fn sb(mut vm: runtime.gc.Vm, text: str) -> Result<u64, runtime.control.Control> {
+    match alloc_str_res(mut vm, text) {
+        .Ok(v) => .Ok(v),
+        .Err(he) => .Err(runtime.control.sig_of_heap_err(he)),
+    }
+}
+
+priv fn tb(mut vm: runtime.gc.Vm, ns: i64) -> Result<u64, runtime.control.Control> {
+    match time_list4(mut vm, ns) {
+        .Ok(v) => .Ok(v),
+        .Err(he) => .Err(runtime.control.sig_of_heap_err(he)),
+    }
+}
+
+// (KEY . VALUE) pairs, euid first, args last.
+priv fn proc_attrs(mut vm: runtime.gc.Vm, pid: i64, f: [i64]) -> Result<Vec<u64>, runtime.control.Control> needs { std.sys.Fs } {
+    let keys: Vec<str> = "euid user egid group comm state ppid pgrp sess ttname tpgid minflt majflt cminflt cmajflt utime stime time cutime cstime ctime start etime pcpu pri nice thcount vsize rss pmem args".split(" ")
+    let nkeys: u64 = keys.len()
+    // Values in key order; user and group are omitted when the id has no name.
+    let vals: Vec<u64> = Vec.with_capacity(nkeys)
+    let use: Vec<bool> = Vec.with_capacity(nkeys)
+    let i: u64 = 0
+    while i < nkeys {
+        use.push(true)
+        i += 1
+    }
+    let boot: i64 = boot_sec()
+    let now: i64 = now_wall_sec()
+    let etime_ticks: i64 = now * 100 - f[19]
+    let utime: i64 = f[11]
+    let stime: i64 = f[12]
+    let rssk: i64 = f[21] * 4
+    // Effective ids: second field of Uid:/Gid: in /proc/PID/status.
+    let ids: (i64, i64) = proc_ids("/proc/${pid}/status")
+    let uid: i64 = ids.0
+    let gid: i64 = ids.1
+    vals.push(fb(mut vm, uid)?)
+    match user_name_of(mut vm, uid, "/etc/passwd") {
+        .Some(u) => vals.push(u),
+        .None => {
+            use[1] = false
+            vals.push(runtime.value.V_NIL)
+        },
+    }
+    vals.push(fb(mut vm, gid)?)
+    match user_name_of(mut vm, gid, "/etc/group") {
+        .Some(g) => vals.push(g),
+        .None => {
+            use[3] = false
+            vals.push(runtime.value.V_NIL)
+        },
+    }
+    vals.push(sb(mut vm, proc_comm("/proc/${pid}/stat"))?)
+    vals.push(sb(mut vm, char_str(f[0]))?)
+    vals.push(runtime.value.mk_fix(f[1]))
+    vals.push(runtime.value.mk_fix(f[2]))
+    vals.push(runtime.value.mk_fix(f[3]))
+    vals.push(sb(mut vm, tty_name(f[4]))?)
+    vals.push(runtime.value.mk_fix(f[5]))
+    vals.push(fb(mut vm, f[7])?)
+    vals.push(fb(mut vm, f[9])?)
+    vals.push(fb(mut vm, f[8])?)
+    vals.push(fb(mut vm, f[10])?)
+    vals.push(jb(mut vm, utime)?)
+    vals.push(jb(mut vm, stime)?)
+    vals.push(jb(mut vm, utime + stime)?)
+    vals.push(jb(mut vm, f[13])?)
+    vals.push(jb(mut vm, f[14])?)
+    vals.push(jb(mut vm, f[13] + f[14])?)
+    vals.push(tb(mut vm, (boot * 100 + f[19]) * 10_000_000)?)
+    vals.push(jb(mut vm, etime_ticks)?)
+    let pcpu: f64 = if etime_ticks > 0 { 100.0 * (utime + stime).to_f64() / etime_ticks.to_f64() } else { 0.0 }
+    vals.push(float_val(mut vm, pcpu)?)
+    vals.push(runtime.value.mk_fix(f[15]))
+    vals.push(runtime.value.mk_fix(f[16]))
+    vals.push(runtime.value.mk_fix(f[17]))
+    vals.push(fb(mut vm, f[20] / 1024)?)
+    vals.push(fb(mut vm, rssk)?)
+    let total_kb: i64 = mem_total_kb()
+    let pmem: f64 = if total_kb > 0 { 100.0 * rssk.to_f64() / total_kb.to_f64() } else { 0.0 }
+    if pmem > 100.0 {
+        pmem = 100.0
+    }
+    vals.push(float_val(mut vm, pmem)?)
+    vals.push(sb(mut vm, proc_cmdline("/proc/${pid}/cmdline"))?)
+    // The alist starts with the last key added, as in system_process_attributes.
+    let pairs: Vec<u64> = Vec.with_capacity(nkeys)
+    let k: u64 = nkeys
+    while k > 0 {
+        k -= 1
+        if use[k] {
+            match runtime.obarray.intern_str(mut vm, keys[k].clone()) {
+                .Ok(kv) => match vm.alloc_cons(kv, vals[k]) {
+                    .Ok(c) => pairs.push(c),
+                    .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
+                },
+                .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
+            }
+        }
+    }
+    .Ok(pairs)
+}
+
+// Character code N as a one-character string.
+priv fn char_str(n: i64) -> str {
+    let b: Vec<u8> = Vec.with_capacity(1)
+    b.push(n.to_u8())
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn float_val(mut vm: runtime.gc.Vm, f: f64) -> Result<u64, runtime.control.Control> {
+    match vm.alloc_float(f) {
+        .Ok(x) => .Ok(x),
+        .Err(he) => .Err(runtime.control.sig_of_heap_err(he)),
+    }
+}
+
+// Non-negative value as fixnum or bignum.
+priv fn fix_or_big(mut vm: runtime.gc.Vm, n: i64) -> Result<u64, runtime.pool.HeapError> {
+    if n < 0 {
+        return .Ok(runtime.value.mk_fix(n))
+    }
+    make_u64_val(mut vm, n.to_u64())
+}
+
+// (TICKS . 100) in CLK_TCK units.
+priv fn jiffies_val(mut vm: runtime.gc.Vm, ticks: i64) -> Result<u64, runtime.pool.HeapError> {
+    let t: u64 = make_i64_val(mut vm, ticks)?
+    vm.alloc_cons(t, runtime.value.mk_fix(100))
+}
+
+// Login (or group) name of an id: third ':'-field match in /etc/passwd (or /etc/group).
+priv fn user_name_of(mut vm: runtime.gc.Vm, id: i64, path: str) -> Option<u64> needs { std.sys.Fs } {
+    let ropt: Option<str> = read_text_opt(path)
+    if ropt is .None {
+        return .None
+    }
+    let lines: Vec<str> = (ropt ?? "").lines()
+    let i: u64 = 0
+    while i < lines.len() {
+        let line: str = lines[i].clone()
+        let parts: Vec<str> = line.split(":")
+        if parts.len() >= 4 && parts[2] == "${id}" {
+            return match alloc_str_res(mut vm, parts[0].clone()) {
+                .Ok(v) => .Some(v),
+                .Err(_) => .None,
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+// Effective uid and gid from the Uid:/Gid: lines of a /proc/PID/status file.
+priv fn proc_ids(path: str) -> (i64, i64) needs { std.sys.Fs } {
+    let ropt: Option<str> = read_text_opt(path)
+    if ropt is .None {
+        return (0, 0)
+    }
+    let lines: Vec<str> = (ropt ?? "").lines()
+    let uid: i64 = 0
+    let gid: i64 = 0
+    let i: u64 = 0
+    while i < lines.len() {
+        if lines[i].starts_with("Uid:") {
+            uid = proc_status_field(lines[i].clone(), 4, 1)
+        }
+        if lines[i].starts_with("Gid:") {
+            gid = proc_status_field(lines[i].clone(), 4, 1)
+        }
+        i += 1
+    }
+    (uid, gid)
+}
+
+// Blank-separated (SPACE or TAB) field AT (0-based) of LINE after FROM.
+priv fn proc_status_field(line: str, from: u64, at: u64) -> i64 {
+    let bs: [u8] = line
+    let n: u64 = bs.len()
+    let taken: u64 = 0
+    let i: u64 = from
+    while i < n {
+        if bs[i] != ' ' && bs[i] != '\t' {
+            if taken == at {
+                let start: u64 = i
+                while i < n && bs[i] != ' ' && bs[i] != '\t' {
+                    i += 1
+                }
+                return parse_i64(line[start..i].clone())
+            }
+            taken += 1
+            while i < n && bs[i] != ' ' && bs[i] != '\t' {
+                i += 1
+            }
+        }
+        i += 1
+    }
+    0
+}
+
+// Device path of a tty_nr field of /proc/PID/stat; "" when there is none.
+priv fn tty_name(tty: i64) -> str {
+    if tty <= 0 {
+        return ""
+    }
+    let u: u64 = tty.to_u64()
+    let major: u64 = (u >> 8) & 0xfff
+    let minor: u64 = (u & 0xff) | ((u >> 12) & 0xfff00)
+    if major == 136 {
+        return "/dev/pts/${minor}"
+    }
+    if major == 4 {
+        return "/dev/tty${minor}"
+    }
+    if major == 5 {
+        return "/dev/tty"
+    }
+    if major == 1 {
+        return "/dev/console"
+    }
+    ""
+}
+
+// Command name of a /proc/PID/stat file (between the parentheses).
+priv fn proc_comm(path: str) -> str needs { std.sys.Fs } {
+    let ropt: Option<str> = read_text_opt(path)
+    if ropt is .None {
+        return ""
+    }
+    let txt: str = ropt ?? ""
+    let open: i64 = first_byte(txt, '(')
+    let close: i64 = rfind_byte(txt, ')')
+    if open < 0 || close <= open {
+        return ""
+    }
+    txt[open.to_u64() + 1..close.to_u64()].clone()
+}
+
+priv fn first_byte(s: str, c: u8) -> i64 {
+    let bs: [u8] = s
+    let i: u64 = 0
+    while i < bs.len() {
+        if bs[i] == c {
+            return i.to_i64()
+        }
+        i += 1
+    }
+    -1
+}
+
+// NUL-separated command line of /proc/PID/cmdline joined with spaces.
+priv fn proc_cmdline(path: str) -> str needs { std.sys.Fs } {
+    let ropt: Option<Vec<u8>> = read_bytes_opt(path)
+    if ropt is .None {
+        return ""
+    }
+    let raw: Vec<u8> = ropt ?? Vec.new()
+    let n: u64 = raw.len()
+    if n > 0 && raw[n - 1] == 0 {
+        n = n - 1
+    }
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        out.push(if raw[i] == 0 { ' ' } else { raw[i] })
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// MemTotal of /proc/meminfo in kB; 0 when unknown.
+priv fn mem_total_kb() -> i64 needs { std.sys.Fs } {
+    let ropt: Option<str> = read_text_opt("/proc/meminfo")
+    if ropt is .None {
+        return 0
+    }
+    let lines: Vec<str> = (ropt ?? "").lines()
+    let i: u64 = 0
+    while i < lines.len() {
+        if lines[i].starts_with("MemTotal:") {
+            return parse_i64(lines[i][9..lines[i].len()].trim())
+        }
+        i += 1
+    }
+    0
+}
+
+// ---- 1493: signal-names () ----
+// sig2str over every signal of Linux, highest first (as Fsignal_names conses).
+priv fn p_signal_names(mut vm: runtime.gc.Vm, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 0 {
+        return core.host.wrong_arity()
+    }
+    let names: Vec<str> = "RTMAX RTMAX-1 RTMAX-2 RTMAX-3 RTMAX-4 RTMAX-5 RTMAX-6 RTMAX-7 RTMAX-8 RTMAX-9 RTMAX-10 RTMAX-11 RTMAX-12 RTMAX-13 RTMAX-14 RTMIN+15 RTMIN+14 RTMIN+13 RTMIN+12 RTMIN+11 RTMIN+10 RTMIN+9 RTMIN+8 RTMIN+7 RTMIN+6 RTMIN+5 RTMIN+4 RTMIN+3 RTMIN+2 RTMIN+1 RTMIN SYS PWR POLL WINCH PROF VTALRM XFSZ XCPU URG TTOU TTIN TSTP STOP CONT CHLD STKFLT TERM ALRM PIPE USR2 SEGV USR1 KILL FPE BUS ABRT TRAP ILL QUIT INT HUP EXIT".split(" ")
+    match list_from_strs(mut vm, names) {
+        .Ok(l) => .Ok(l),
+        .Err(he) => runtime.control.sig_of_heap_err(he),
+    }
+}
+
+// ---- 1494: waiting-for-user-input-p () ----
+// True only while the command loop sits in sit-for/read-key-sequence; this
+// engine keeps no such state in batch, so always nil.
+priv fn p_waiting_for_user_input_p(arg_len: u64) -> runtime.control.Control {
+    if arg_len != 0 {
+        return core.host.wrong_arity()
+    }
+    .Ok(runtime.value.V_NIL)
+}
+
+// -----------------------------------------------------------------------------
+// Registration: zero heap allocations, register_subr calls only.
+// -----------------------------------------------------------------------------
+pub fn register(mut vm: runtime.gc.Vm) {
+    runtime.obarray.register_subr(mut vm, "add-name-to-file", 1470)
+    runtime.obarray.register_subr(mut vm, "clear-buffer-auto-save-failure", 1471)
+    runtime.obarray.register_subr(mut vm, "delete-directory-internal", 1472)
+    runtime.obarray.register_subr(mut vm, "directory-name-p", 1473)
+    runtime.obarray.register_subr(mut vm, "do-auto-save", 1474)
+    runtime.obarray.register_subr(mut vm, "file--close-stream", 1475)
+    runtime.obarray.register_subr(mut vm, "file-acl", 1476)
+    runtime.obarray.register_subr(mut vm, "file-name-concat", 1477)
+    runtime.obarray.register_subr(mut vm, "file-selinux-context", 1478)
+    runtime.obarray.register_subr(mut vm, "file-system-info", 1479)
+    runtime.obarray.register_subr(mut vm, "make-directory-internal", 1480)
+    runtime.obarray.register_subr(mut vm, "make-temp-name", 1481)
+    runtime.obarray.register_subr(mut vm, "next-read-file-uses-dialog-p", 1482)
+    runtime.obarray.register_subr(mut vm, "set-buffer-auto-saved", 1483)
+    runtime.obarray.register_subr(mut vm, "set-file-acl", 1484)
+    runtime.obarray.register_subr(mut vm, "set-file-selinux-context", 1485)
+    runtime.obarray.register_subr(mut vm, "set-visited-file-modtime", 1486)
+    runtime.obarray.register_subr(mut vm, "unhandled-file-name-directory", 1487)
+    runtime.obarray.register_subr(mut vm, "current-cpu-time", 1488)
+    runtime.obarray.register_subr(mut vm, "current-time-zone", 1489)
+    runtime.obarray.register_subr(mut vm, "get-internal-run-time", 1490)
+    runtime.obarray.register_subr(mut vm, "set-time-zone-rule", 1491)
+    runtime.obarray.register_subr(mut vm, "process-attributes", 1492)
+    runtime.obarray.register_subr(mut vm, "signal-names", 1493)
+    runtime.obarray.register_subr(mut vm, "waiting-for-user-input-p", 1494)
+}
+
+// -----------------------------------------------------------------------------
+// Dispatch: args live in vm.arg_stack[arg_base .. arg_base + arg_len].
+// -----------------------------------------------------------------------------
+pub fn dispatch(mut vm: runtime.gc.Vm, sid: u16, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+    core.host.ensure_host(mut vm)
+    match sid {
+        1470 => p_add_name_to_file(mut vm, arg_base, arg_len),
+        1471 => p_clear_buffer_auto_save_failure(arg_len),
+        1472 => p_delete_directory_internal(mut vm, arg_base, arg_len),
+        1473 => p_directory_name_p(mut vm, arg_base, arg_len),
+        1474 => p_do_auto_save(mut vm, arg_base, arg_len),
+        1475 => p_file_close_stream(mut vm, arg_base, arg_len),
+        1476 => p_file_acl(mut vm, arg_base, arg_len),
+        1477 => p_file_name_concat(mut vm, arg_base, arg_len),
+        1478 => p_file_selinux_context(mut vm, arg_base, arg_len),
+        1479 => p_file_system_info(mut vm, arg_base, arg_len),
+        1480 => p_make_directory_internal(mut vm, arg_base, arg_len),
+        1481 => p_make_temp_name(mut vm, arg_base, arg_len),
+        1482 => p_next_read_file_uses_dialog_p(arg_len),
+        1483 => p_set_buffer_auto_saved(mut vm, arg_len),
+        1484 => p_set_file_acl(mut vm, arg_base, arg_len),
+        1485 => p_set_file_selinux_context(mut vm, arg_base, arg_len),
+        1486 => p_set_visited_file_modtime(mut vm, arg_base, arg_len),
+        1487 => p_unhandled_file_name_directory(mut vm, arg_base, arg_len),
+        1488 => p_current_cpu_time(mut vm, arg_len),
+        1489 => p_current_time_zone(mut vm, arg_base, arg_len),
+        1490 => p_get_internal_run_time(mut vm, arg_len),
+        1491 => p_set_time_zone_rule(mut vm, arg_base, arg_len),
+        1492 => p_process_attributes(mut vm, arg_base, arg_len),
+        1493 => p_signal_names(mut vm, arg_len),
+        1494 => p_waiting_for_user_input_p(arg_len),
+        _ => .Signal { sym: runtime.symbol.SYM_ERROR, data: runtime.value.V_NIL },
+    }
+}
