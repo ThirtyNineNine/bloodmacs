@@ -200,6 +200,10 @@ pub fn register(mut vm: runtime.gc.Vm) {
     runtime.obarray.register_subr(mut vm, "remove-variable-watcher", 1193)
     runtime.obarray.register_subr(mut vm, "get-variable-watchers", 1194)
     runtime.obarray.register_subr(mut vm, "where-is-internal", 1195)
+    runtime.obarray.register_subr(mut vm, "backtrace-frame--internal", 1196)
+    runtime.obarray.register_subr(mut vm, "frame-or-buffer-changed-p", 1197)
+    runtime.obarray.register_subr(mut vm, "assoc-string", 1198)
+    runtime.obarray.register_subr(mut vm, "redraw-frame", 1199)
 }
 
 // =========================================================================
@@ -658,6 +662,31 @@ priv fn keymap_store_single(mut vm: runtime.gc.Vm, km: u64, key: u64, def: u64, 
 /// - Found command or sub-keymap (`u64`)
 /// - `mk_fix(prefix_len)` if a prefix of `events` hit a non-keymap command (too-long!)
 /// - `V_NIL` if unbound.
+/// 1:1 GNU Emacs `keymap.c:get_keyelt`: unwraps menu-item bindings
+/// `("Label" . DEF)`, `("Label" "Help" . DEF)`, and `(menu-item NAME DEF ...)`.
+priv fn unwrap_keyelt(vm: runtime.gc.Vm, v: u64) -> u64 {
+    if !runtime.value.is_cons(v) { return v }
+    let h = vm.car_fast(v)
+    if runtime.value.is_str(h) {
+        let d = vm.cdr_fast(v)
+        if runtime.value.is_cons(d) && runtime.value.is_str(vm.car_fast(d)) {
+            return vm.cdr_fast(d)
+        }
+        return d
+    }
+    if is_sym_named(vm, h, "menu-item") {
+        let r1 = vm.cdr_fast(v)
+        if runtime.value.is_cons(r1) {
+            let r2 = vm.cdr_fast(r1)
+            if runtime.value.is_cons(r2) {
+                return vm.car_fast(r2)
+            }
+        }
+        return runtime.value.V_NIL
+    }
+    v
+}
+
 priv fn lisp_lookup_key_at(
     vm: runtime.gc.Vm,
     km: u64,
@@ -679,7 +708,7 @@ priv fn lisp_lookup_key_at(
 
     while cur_km != runtime.value.V_NIL && steps < MAX_KEYMAP_STEPS {
         let own = keymap_lookup_own(vm, cur_km, k)
-        let b = own.0
+        let b = if own.0 != runtime.value.V_UNBOUND { unwrap_keyelt(vm, own.0) } else { own.0 }
         if accept_default && first_default is .None {
             if own.1 is .Some(df) {
                 first_default = .Some(df)
@@ -1033,7 +1062,26 @@ priv fn subr_define_key(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> r
         let own = keymap_lookup_own(vm, cur_km, k)
         let existing = own.0
         if existing != runtime.value.V_UNBOUND && existing != runtime.value.V_NIL {
-            if resolve_keymap(vm, existing) is .Some(sub_km) {
+            let cand = existing
+            // Unwrap GNU Emacs menu-item prefix bindings: `("Label" . KEYMAP)` and `(menu-item NAME KEYMAP ...)`
+            if runtime.value.is_cons(cand) {
+                let h = vm.car_fast(cand)
+                if runtime.value.is_str(h) {
+                    cand = vm.cdr_fast(cand)
+                    if runtime.value.is_cons(cand) && runtime.value.is_str(vm.car_fast(cand)) {
+                        cand = vm.cdr_fast(cand)
+                    }
+                } else if is_sym_named(vm, h, "menu-item") {
+                    let r1 = vm.cdr_fast(cand)
+                    if runtime.value.is_cons(r1) {
+                        let r2 = vm.cdr_fast(r1)
+                        if runtime.value.is_cons(r2) {
+                            cand = vm.car_fast(r2)
+                        }
+                    }
+                }
+            }
+            if resolve_keymap(vm, cand) is .Some(sub_km) {
                 cur_km = sub_km
                 continue
             }
@@ -4005,7 +4053,7 @@ pub fn dispatch(
                 count += 1
             }
             if count == n {
-                let ci = runtime.value.as_idx(cur)
+                let ci = runtime.value.as_cons_idx(cur)
                 vm.cons[ci].cdr = runtime.value.V_NIL
             }
             .Ok(lst)
@@ -4116,6 +4164,55 @@ pub fn dispatch(
             if arg_len < 1 || arg_len > 5 { return core.host.wrong_arity() }
             .Ok(runtime.value.V_NIL)
         },
+        1196 => .Ok(runtime.value.V_NIL), // backtrace-frame--internal
+        1197 => .Ok(runtime.value.V_NIL), // frame-or-buffer-changed-p
+        1198 => {
+            // (assoc-string KEY LIST &optional CASE-FOLD) — 1:1 `fns.c:Fassoc_string`
+            if arg_len < 2 || arg_len > 3 { return core.host.wrong_arity() }
+            let key_v = vm.arg_stack[arg_base]
+            let key_s: str = if core.host.extract_str(vm, key_v) is .Some(s) {
+                s
+            } else if runtime.symbol.sym_id_of(key_v) is .Some(ksid) {
+                vm.syms[ksid.to_u64()].name.clone()
+            } else {
+                return core.host.wrong_type(key_v)
+            }
+            let fold = arg_len == 3 && vm.arg_stack[arg_base + 2] != runtime.value.V_NIL
+            let kbs: [u8] = key_s
+            let cur = vm.arg_stack[arg_base + 1]
+            let steps: u32 = 0
+            while runtime.value.is_cons(cur) && steps < 65536 {
+                let entry = vm.car_fast(cur)
+                if runtime.value.is_cons(entry) {
+                    let ek = vm.car_fast(entry)
+                    let es_opt: Option<str> = if core.host.extract_str(vm, ek) is .Some(s) {
+                        .Some(s)
+                    } else if runtime.symbol.sym_id_of(ek) is .Some(esid) {
+                        .Some(vm.syms[esid.to_u64()].name.clone())
+                    } else { .None }
+                    if es_opt is .Some(es) {
+                        let ebs: [u8] = es
+                        if ebs.len() == kbs.len() {
+                            let matched = for i in 0..kbs.len() {
+                                let a = kbs[i]
+                                let b = ebs[i]
+                                let eq = if a == b { true } else if fold {
+                                    let la = if a >= 65 && a <= 90 { a + 32 } else { a }
+                                    let lb = if b >= 65 && b <= 90 { b + 32 } else { b }
+                                    la == lb
+                                } else { false }
+                                if !eq { break false }
+                            } else { true }
+                            if matched { return .Ok(entry) }
+                        }
+                    }
+                }
+                cur = vm.cdr_fast(cur)
+                steps += 1
+            }
+            .Ok(runtime.value.V_NIL)
+        },
+        1199 => .Ok(runtime.value.V_NIL), // redraw-frame
 
         _ => .Signal { sym: runtime.symbol.SYM_VOID_FUNCTION, data: runtime.symbol.sym_val_of(sid.to_u32()) },
     }

@@ -90,13 +90,30 @@ pub fn register(mut vm: runtime.gc.Vm) {
     bind_constant(mut vm, "most-negative-fixnum", runtime.value.mk_fix(runtime.value.MOST_NEGATIVE_FIXNUM))
 
     // Float constants only when VM capacity >= 64 (so tiny test VMs keep live_total == 0)
+    // Note: in GNU Emacs, `float-pi` and `float-e` are `defconst` in `float-sup.el` (NOT SYM_CONSTANT!)
     if vm.capacity() >= 64 {
         match vm.alloc_float(std.f64.PI) {
-            .Ok(v) => bind_constant(mut vm, "float-pi", v),
+            .Ok(v) => {
+                if runtime.obarray.intern_str(mut vm, "float-pi") is .Ok(sv) {
+                    if runtime.symbol.sym_id_of(sv) is .Some(sid) {
+                        let i = sid.to_u64()
+                        vm.syms[i].val = v
+                        vm.syms[i].flags = vm.syms[i].flags | runtime.symbol.SYM_SPECIAL | runtime.symbol.SYM_BOUND
+                    }
+                }
+            },
             .Err(_) => (),
         }
         match vm.alloc_float(std.f64.E) {
-            .Ok(v) => bind_constant(mut vm, "float-e", v),
+            .Ok(v) => {
+                if runtime.obarray.intern_str(mut vm, "float-e") is .Ok(sv) {
+                    if runtime.symbol.sym_id_of(sv) is .Some(sid) {
+                        let i = sid.to_u64()
+                        vm.syms[i].val = v
+                        vm.syms[i].flags = vm.syms[i].flags | runtime.symbol.SYM_SPECIAL | runtime.symbol.SYM_BOUND
+                    }
+                }
+            },
             .Err(_) => (),
         }
     }
@@ -626,6 +643,21 @@ priv fn f64_int_to_val(mut vm: runtime.gc.Vm, f: f64) -> runtime.control.Control
 // 200..=208: Numeric & Variadic Subrs
 // =========================================================================
 
+@inline(never)
+priv fn coerce_marker_arith(vm: runtime.gc.Vm, v: u64) -> u64 {
+    if runtime.value.is_veclike(v) && !vm.host.is_empty() {
+        let i = runtime.value.as_idx(v)
+        if i < vm.veclikes.len() {
+            if vm.veclikes[i] is .Marker(mid) {
+                if vm.host[0].buffers.markers.is_attached(mid) {
+                    return runtime.value.mk_fix(vm.host[0].buffers.markers.charpos(mid).to_i64())
+                }
+            }
+        }
+    }
+    v
+}
+
 priv fn subr_minmax(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64, is_max: bool) -> runtime.control.Control {
     if arg_len < 1 {
         return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
@@ -643,13 +675,13 @@ priv fn subr_minmax(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64, is_max: bool
             return .Ok(if y < x { b } else { a })
         }
     }
-    let acc = vm.arg_stack[arg_base]
+    let acc = coerce_marker_arith(vm, vm.arg_stack[arg_base])
     if !is_number(vm, acc) {
         return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: acc }
     }
     let acc_nan = is_nan_val(vm, acc)
     for i in 1..arg_len {
-        let cur = vm.arg_stack[arg_base + i]
+        let cur = coerce_marker_arith(vm, vm.arg_stack[arg_base + i])
         if !is_number(vm, cur) {
             return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: cur }
         }

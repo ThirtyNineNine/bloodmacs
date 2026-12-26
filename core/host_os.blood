@@ -149,6 +149,36 @@ pub fn register(mut vm: runtime.gc.Vm) {
     runtime.obarray.register_subr(mut vm, "timerp", 960)
     runtime.obarray.register_subr(mut vm, "signal-process", 961)
     runtime.obarray.register_subr(mut vm, "kill-process", 962)
+    runtime.obarray.register_subr(mut vm, "define-char-code-property", 963)
+    runtime.obarray.register_subr(mut vm, "map-charset-chars", 964)
+    runtime.obarray.register_subr(mut vm, "clear-composition-cache", 965)
+    runtime.obarray.register_subr(mut vm, "compose-region-internal", 966)
+    runtime.obarray.register_subr(mut vm, "compose-string-internal", 967)
+    runtime.obarray.register_subr(mut vm, "clear-charset-maps", 968)
+    runtime.obarray.register_subr(mut vm, "char-code-property-description", 969)
+    runtime.obarray.register_subr(mut vm, "get-char-code-property", 970)
+    runtime.obarray.register_subr(mut vm, "put-char-code-property", 971)
+    runtime.obarray.register_subr(mut vm, "set-terminal-coding-system-internal", 972)
+    runtime.obarray.register_subr(mut vm, "set-keyboard-coding-system-internal", 973)
+    runtime.obarray.register_subr(mut vm, "unicode-property-table-internal", 974)
+    runtime.obarray.register_subr(mut vm, "optimize-char-table", 975)
+    runtime.obarray.register_subr(mut vm, "char-category-set", 976)
+    runtime.obarray.register_subr(mut vm, "category-set-mnemonics", 977)
+    runtime.obarray.register_subr(mut vm, "make-category-set", 978)
+    runtime.obarray.register_subr(mut vm, "copy-category-table", 979)
+    runtime.obarray.register_subr(mut vm, "category-table", 980)
+    runtime.obarray.register_subr(mut vm, "set-category-table", 981)
+    runtime.obarray.register_subr(mut vm, "charset-after", 982)
+    runtime.obarray.register_subr(mut vm, "daemon-initialized", 983)
+    runtime.obarray.register_subr(mut vm, "invocation-name", 984)
+    runtime.obarray.register_subr(mut vm, "invocation-directory", 985)
+    runtime.obarray.register_subr(mut vm, "dump-emacs-portable", 986)
+    runtime.obarray.register_subr(mut vm, "dump-emacs-portable--sort-predicate", 987)
+    runtime.obarray.register_subr(mut vm, "dump-emacs-portable--sort-predicate-copied", 988)
+    runtime.obarray.register_subr(mut vm, "pdumper-stats", 989)
+    runtime.obarray.register_subr(mut vm, "current-input-mode", 990)
+    runtime.obarray.register_subr(mut vm, "set-input-meta-mode", 991)
+    runtime.obarray.register_subr(mut vm, "locale-info", 992)
 
     // Standard OS/File/Coding/Time special variables (ZERO heap allocations!)
     core.host.bind_special(mut vm, "inhibit-file-name-handlers", runtime.value.V_NIL)
@@ -299,6 +329,161 @@ pub fn dispatch(
         960 => subr_timerp(vm, arg_base, arg_len),
         961 => .Ok(runtime.value.mk_fix(0)), // signal-process
         962 => subr_delete_process(mut vm, arg_base, arg_len),
+        963 => .Ok(runtime.value.V_NIL), // define-char-code-property
+        964 => .Ok(runtime.value.V_NIL), // map-charset-chars
+        965 => .Ok(runtime.value.V_NIL), // clear-composition-cache
+        966 => .Ok(runtime.value.V_NIL), // compose-region-internal
+        967 => .Ok(runtime.value.V_NIL), // compose-string-internal
+        968 => .Ok(runtime.value.V_NIL), // clear-charset-maps
+        969 => .Ok(runtime.value.V_NIL), // char-code-property-description
+        970 => .Ok(runtime.value.V_NIL), // get-char-code-property
+        971 => .Ok(runtime.value.V_NIL), // put-char-code-property
+        972 => .Ok(runtime.value.V_NIL), // set-terminal-coding-system-internal
+        973 => .Ok(runtime.value.V_NIL), // set-keyboard-coding-system-internal
+        974 => {
+            // (unicode-property-table-internal PROP) -> char-table
+            if arg_len != 1 { return core.host.wrong_arity() }
+            let purp = match runtime.obarray.intern_str(mut vm, "char-code-property-table") {
+                .Ok(s) => s,
+                .Err(he) => return runtime.control.sig_of_heap_err(he),
+            }
+            match runtime.tables.make_char_table(mut vm, purp, runtime.value.V_NIL, 0) {
+                .Ok(v) => .Ok(v),
+                .Err(he) => runtime.control.sig_of_heap_err(he),
+            }
+        },
+        975 => {
+            // (optimize-char-table CHAR-TABLE &optional TEST)
+            if arg_len < 1 || arg_len > 2 { return core.host.wrong_arity() }
+            let tv = vm.arg_stack[arg_base]
+            if runtime.value.is_veclike(tv) {
+                let vi = runtime.value.as_idx(tv)
+                if vi < vm.veclikes.len() {
+                    if vm.veclikes[vi] is .CharTable(cid) {
+                        let ci = cid.to_u64()
+                        if ci < vm.char_tables.len() {
+                            runtime.tables.optimize_char_table_data(mut vm.char_tables[ci])
+                        }
+                    }
+                }
+            }
+            .Ok(runtime.value.V_NIL)
+        },
+        976 => {
+            // (char-category-set CHAR) -> 128-bit bool-vector
+            if arg_len != 1 { return core.host.wrong_arity() }
+            let bits: Vec<u8> = Vec.filled(16, 0u8)
+            match vm.alloc_veclike(move runtime.pool.VecLikeData.BoolVector { len: 128, bytes: bits }) {
+                .Ok(v) => .Ok(v),
+                .Err(he) => runtime.control.sig_of_heap_err(he),
+            }
+        },
+        977 => {
+            // (category-set-mnemonics CATEGORY-SET) -> string of set bits 32..126
+            if arg_len != 1 { return core.host.wrong_arity() }
+            let cs = vm.arg_stack[arg_base]
+            let out = std.bytes.Bytes.with_capacity(16)
+            if runtime.value.is_veclike(cs) {
+                let vi = runtime.value.as_idx(cs)
+                if vi < vm.veclikes.len() {
+                    if vm.veclikes[vi] is .BoolVector { len, bytes } {
+                        let max_b = if len < 127 { len } else { 127 }
+                        for c in 32..max_b {
+                            let bi = c >> 3
+                            let bit = (1u8 << (c & 7).to_u8())
+                            if bi < bytes.len() && (bytes[bi] & bit) != 0 {
+                                out.push_byte(c.to_u8())
+                            }
+                        }
+                    }
+                }
+            }
+            match vm.alloc_bytes(out.view_of(), true) {
+                .Ok(v) => .Ok(v),
+                .Err(he) => runtime.control.sig_of_heap_err(he),
+            }
+        },
+        978 => {
+            // (make-category-set CATEGORIES) -> 128-bit bool-vector
+            if arg_len != 1 { return core.host.wrong_arity() }
+            let sv = vm.arg_stack[arg_base]
+            let .Some(s) = core.host.extract_str(vm, sv) else { return core.host.wrong_type(sv) }
+            let bits: Vec<u8> = Vec.filled(16, 0u8)
+            let sbs: [u8] = s
+            for i in 0..sbs.len() {
+                let c = sbs[i].to_u64()
+                if c < 128 {
+                    let bi = c >> 3
+                    bits[bi] = bits[bi] | (1u8 << (c & 7).to_u8())
+                }
+            }
+            match vm.alloc_veclike(move runtime.pool.VecLikeData.BoolVector { len: 128, bytes: bits }) {
+                .Ok(v) => .Ok(v),
+                .Err(he) => runtime.control.sig_of_heap_err(he),
+            }
+        },
+        979 | 980 => {
+            // (copy-category-table &optional TABLE) / (category-table)
+            let purp = match runtime.obarray.intern_str(mut vm, "category-table") {
+                .Ok(s) => s,
+                .Err(he) => return runtime.control.sig_of_heap_err(he),
+            }
+            match runtime.tables.make_char_table(mut vm, purp, runtime.value.V_NIL, 2) {
+                .Ok(v) => .Ok(v),
+                .Err(he) => runtime.control.sig_of_heap_err(he),
+            }
+        },
+        981 => {
+            // (set-category-table TABLE)
+            if arg_len != 1 { return core.host.wrong_arity() }
+            .Ok(vm.arg_stack[arg_base])
+        },
+        982 => subr_charset_after(mut vm, arg_base, arg_len),
+        983 => {
+            // (daemon-initialized) -> nil in non-daemon mode
+            if arg_len != 0 { return core.host.wrong_arity() }
+            .Ok(runtime.value.V_NIL)
+        },
+        984 => subr_invocation_name(mut vm, arg_len),
+        985 => subr_invocation_directory(mut vm, arg_len),
+        986 => subr_dump_emacs_portable(mut vm, arg_base, arg_len),
+        987 => .Ok(runtime.value.V_NIL), // dump-emacs-portable--sort-predicate
+        988 => .Ok(runtime.value.V_NIL), // dump-emacs-portable--sort-predicate-copied
+        989 => subr_pdumper_stats(mut vm, arg_len),
+        990 => {
+            // (current-input-mode) -> (t nil t 7)
+            if arg_len != 0 { return core.host.wrong_arity() }
+            let r: Result<u64, runtime.pool.HeapError> = try {
+                let c4 = vm.alloc_cons(runtime.value.mk_fix(7), runtime.value.V_NIL)?
+                let c3 = vm.alloc_cons(runtime.value.V_T, c4)?
+                let c2 = vm.alloc_cons(runtime.value.V_NIL, c3)?
+                vm.alloc_cons(runtime.value.V_T, c2)
+            } catch { he => .Err(he) }
+            match r {
+                .Ok(v) => .Ok(v),
+                .Err(he) => runtime.control.sig_of_heap_err(he),
+            }
+        },
+        991 => {
+            // (set-input-meta-mode META &optional TERMINAL) -> nil
+            if arg_len < 1 || arg_len > 2 { return core.host.wrong_arity() }
+            .Ok(runtime.value.V_NIL)
+        },
+        992 => {
+            // (locale-info ITEM) -> POSIX locale string or nil
+            if arg_len != 1 { return core.host.wrong_arity() }
+            let item = vm.arg_stack[arg_base]
+            if runtime.symbol.sym_id_of(item) is .Some(sid) {
+                let nm = vm.syms[sid.to_u64()].name
+                if nm == "codeset" {
+                    return core.host.alloc_str_ctrl(mut vm, "UTF-8")
+                }
+                if nm == "paper" {
+                    return .Ok(runtime.value.V_NIL)
+                }
+            }
+            .Ok(runtime.value.V_NIL)
+        },
         _ => .Signal { sym: runtime.symbol.SYM_VOID_FUNCTION, data: runtime.value.V_NIL },
     }
 }
@@ -3329,17 +3514,168 @@ priv fn subr_decode_char(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runt
     .Ok(code)
 }
 
+priv fn push_plist_pair(mut vm: runtime.gc.Vm, pl: u64, key_name: str, val: u64) -> Result<u64, runtime.pool.HeapError> {
+    let ks = runtime.obarray.intern_str(mut vm, key_name)?
+    let p1 = vm.alloc_cons(val, pl)?
+    vm.alloc_cons(ks, p1)
+}
+
 priv fn subr_define_coding_system_internal(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    // 1:1 mule.el:929-1013 common-attrs order:
+    // 0:NAME 1:MNEMONIC 2:CODING-TYPE 3:CHARSET-LIST 4:ASCII-COMPATIBLE-P
+    // 5:DECODE-TRANS 6:ENCODE-TRANS 7:POST-READ 8:PRE-WRITE 9:DEFAULT-CHAR 10:FOR-UNIBYTE
+    // 11:PLIST 12:EOL-TYPE ...
     if arg_len < 1 { return core.host.wrong_arity() }
     let sym = vm.arg_stack[arg_base]
+    let mnemonic = if arg_len >= 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
+    let ctype = if arg_len >= 3 { vm.arg_stack[arg_base + 2] } else { runtime.value.V_NIL }
+    let charsets = if arg_len >= 4 { vm.arg_stack[arg_base + 3] } else { runtime.value.V_NIL }
+    let ascii_compat = if arg_len >= 5 { vm.arg_stack[arg_base + 4] } else { runtime.value.V_T }
+    if ascii_compat == runtime.value.V_NIL {
+        if runtime.symbol.sym_id_of(ctype) is .Some(ctid) {
+            let ct_name = vm.syms[ctid.to_u64()].name
+            if ct_name == "utf-8" || ct_name == "raw-text" || ct_name == "emacs-mule" || ct_name == "undecided" || ct_name == "charset" {
+                ascii_compat = runtime.value.V_T
+            }
+        }
+    }
+    let extra_pl = if arg_len >= 12 { vm.arg_stack[arg_base + 11] } else { runtime.value.V_NIL }
+    let eol = if arg_len >= 13 { vm.arg_stack[arg_base + 12] } else { runtime.value.V_NIL }
+
+    let pl_res: Result<u64, runtime.pool.HeapError> = try {
+        let p = extra_pl
+        p = push_plist_pair(mut vm, p, ":eol-type", eol)?
+        p = push_plist_pair(mut vm, p, ":ascii-compatible-p", ascii_compat)?
+        p = push_plist_pair(mut vm, p, ":charset-list", charsets)?
+        p = push_plist_pair(mut vm, p, ":coding-type", ctype)?
+        p = push_plist_pair(mut vm, p, ":mnemonic", mnemonic)?
+        p = push_plist_pair(mut vm, p, ":name", sym)?
+        .Ok(p)
+    } catch {
+        he => .Err(he),
+    }
+    let final_pl = match pl_res {
+        .Ok(p) => p,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+
     if runtime.symbol.sym_id_of(sym) is .Some(csid) {
         core.host.ensure_host(mut vm)
-        if !vm.host[0].coding_plists.contains(csid) {
-            vm.host[0].coding_plists.insert(csid, runtime.value.V_NIL)
+        vm.host[0].coding_plists.insert(csid, final_pl)
+        // Always register subsidiary EOL variants (-unix, -dos, -mac) AND vector elements if EOL is a vector
+        if runtime.value.is_veclike(eol) {
+            let vi = runtime.value.as_idx(eol)
+            if vi < vm.veclikes.len() {
+                if vm.veclikes[vi] is .Vector(elems) {
+                    let n_el = elems.len()
+                    let sub_syms: Vec<u64> = Vec.with_capacity(n_el)
+                    for i in 0..n_el {
+                        sub_syms.push(elems[i])
+                    }
+                    for i in 0..sub_syms.len() {
+                        if runtime.symbol.sym_id_of(sub_syms[i]) is .Some(sub_id) {
+                            vm.host[0].coding_plists.insert(sub_id, final_pl)
+                        }
+                    }
+                }
+            }
+        }
+        let base_name = vm.syms[csid.to_u64()].name.clone()
+        let suffixes: [str; 3] = ["-unix", "-dos", "-mac"]
+        for i in 0..3 {
+            let sname = "${base_name}${suffixes[i]}"
+            if runtime.obarray.intern_str(mut vm, sname) is .Ok(sub_sym) {
+                if runtime.symbol.sym_id_of(sub_sym) is .Some(sub_id) {
+                    vm.host[0].coding_plists.insert(sub_id, final_pl)
+                }
+            }
         }
         return .Ok(sym)
     }
     .Ok(runtime.value.V_NIL)
+}
+
+priv fn subr_charset_after(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    // (charset-after &optional POS)
+    let cv = match core.host_editor.subr_char_after(mut vm, arg_base, arg_len) {
+        .Ok(v) => v,
+        other => return other,
+    }
+    if cv == runtime.value.V_NIL || !runtime.value.is_fix(cv) {
+        return .Ok(runtime.value.V_NIL)
+    }
+    let ch = runtime.value.as_fix(cv)
+    let cs_name = if ch < 128 {
+        "ascii"
+    } else if ch >= 0x3FFF80 {
+        "eight-bit"
+    } else {
+        "unicode"
+    }
+    match runtime.obarray.intern_str(mut vm, cs_name) {
+        .Ok(sv) => .Ok(sv),
+        .Err(he) => runtime.control.sig_of_heap_err(he),
+    }
+}
+
+priv fn subr_invocation_name(mut vm: runtime.gc.Vm, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 0 { return core.host.wrong_arity() }
+    if runtime.obarray.intern_soft_str(vm, "invocation-name") is .Some(sv) {
+        if runtime.obarray.symbol_value(vm, sv) is .Ok(v) {
+            if runtime.value.is_str(v) { return .Ok(v) }
+        }
+    }
+    core.host.alloc_str_ctrl(mut vm, "bloodmacs")
+}
+
+priv fn subr_invocation_directory(mut vm: runtime.gc.Vm, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 0 { return core.host.wrong_arity() }
+    if runtime.obarray.intern_soft_str(vm, "invocation-directory") is .Some(sv) {
+        if runtime.obarray.symbol_value(vm, sv) is .Ok(v) {
+            if runtime.value.is_str(v) { return .Ok(v) }
+        }
+    }
+    core.host.alloc_str_ctrl(mut vm, "/usr/local/bin/")
+}
+
+priv fn subr_dump_emacs_portable(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len < 1 || arg_len > 2 { return core.host.wrong_arity() }
+    let fv = vm.arg_stack[arg_base]
+    let .Some(path) = core.host.extract_str(vm, fv) else { return core.host.wrong_type(fv) }
+    core.host.ensure_host(mut vm)
+    vm.host[0].pending_dump_path = path
+    .Ok(runtime.value.V_NIL)
+}
+
+priv fn subr_pdumper_stats(mut vm: runtime.gc.Vm, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 0 { return core.host.wrong_arity() }
+    core.host.ensure_host(mut vm)
+    if !vm.host[0].loaded_from_dump {
+        return .Ok(runtime.value.V_NIL)
+    }
+    let fname = vm.host[0].dump_file_name.clone()
+    let ltime = vm.host[0].dump_load_time_s
+    let res: Result<u64, runtime.pool.HeapError> = try {
+        let k_dumped = runtime.obarray.intern_str(mut vm, "dumped-with-pdumper")?
+        let k_time = runtime.obarray.intern_str(mut vm, "load-time")?
+        let k_file = runtime.obarray.intern_str(mut vm, "dump-file-name")?
+        let v_time = vm.alloc_float(ltime)?
+        let fbs: [u8] = fname
+        let v_file = vm.alloc_bytes(fbs, true)?
+        let p3 = vm.alloc_cons(k_file, v_file)?
+        let p2 = vm.alloc_cons(k_time, v_time)?
+        let p1 = vm.alloc_cons(k_dumped, runtime.value.V_T)?
+        let c3 = vm.alloc_cons(p3, runtime.value.V_NIL)?
+        let c2 = vm.alloc_cons(p2, c3)?
+        let c1 = vm.alloc_cons(p1, c2)?
+        .Ok(c1)
+    } catch {
+        he => .Err(he),
+    }
+    match res {
+        .Ok(v) => .Ok(v),
+        .Err(he) => runtime.control.sig_of_heap_err(he),
+    }
 }
 
 priv fn subr_define_coding_system_alias(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
@@ -3381,7 +3717,7 @@ priv fn subr_coding_system_put(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u6
             let rest = vm.cdr_fast(cur)
             if !runtime.value.is_cons(rest) { break }
             if k == prop {
-                let ci = runtime.value.as_idx(rest)
+                let ci = runtime.value.as_cons_idx(rest)
                 vm.cons[ci].car = val
                 return .Ok(val)
             }

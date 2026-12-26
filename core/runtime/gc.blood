@@ -742,6 +742,9 @@ pub fn Vm.alloc_char_table_slab(mut vm: Vm, move ct: runtime.tables.CharTableDat
             vm.char_tables[ci].blocks.clear()
             vm.char_tables[ci].leaves.clear()
             vm.char_tables[ci].extras.clear()
+            for s in 0..vm.char_tables[ci].super_sub.len() {
+                vm.char_tables[ci].super_sub[s] = runtime.tables.SUB_NONE
+            }
             vm.free_char_tables.push(cid)
             .Err(e)
         },
@@ -1738,6 +1741,9 @@ pub fn Vm.gc_collect(mut vm: Vm) -> GcStats {
                         vm.char_tables[ci].blocks.clear()
                         vm.char_tables[ci].leaves.clear()
                         vm.char_tables[ci].extras.clear()
+                        vm.char_tables[ci].ascii.clear()
+                        vm.char_tables[ci].super_vals.clear()
+                        vm.char_tables[ci].super_sub.clear()
                         vm.free_char_tables.push(cid)
                     },
                     _ => (),
@@ -1762,4 +1768,236 @@ pub fn Vm.gc_collect(mut vm: Vm) -> GcStats {
     }
     recompute_cons_bump(mut vm)
     vm.stats
+}
+
+@inline(always)
+priv fn remap_cons_val(v: u64, remap: [u32]) -> u64 {
+    if runtime.value.is_cons(v) {
+        let old = runtime.value.as_cons_idx(v)
+        if old < remap.len() {
+            let nw = remap[old]
+            if nw != 0xFFFFFFFFu32 {
+                return runtime.value.mk_cons(nw)
+            }
+        }
+    }
+    v
+}
+
+/// Runs a full GC cycle, optimizes all CharTables, and compacts all live Cons cells into a dense
+/// prefix `[0..live_cons]`, rewriting every live Cons pointer across all VM slabs, stacks,
+/// hash/char tables, roots, and HostState, then rehashing any Cons-keyed hash tables against the
+/// newly installed compacted slab.
+@overflow(wrap)
+pub fn Vm.compact_cons(mut vm: Vm) {
+    let _ = vm.gc_collect()
+    // Always optimize live char tables even when no cons slots are free
+    for i in 0..vm.char_tables.len() {
+        runtime.tables.optimize_char_table_data(mut vm.char_tables[i])
+    }
+    let old_len = vm.cons.len()
+    if old_len == 0 || vm.cons_free_count == 0 {
+        return
+    }
+    let live_n = vm.stats.live_cons
+    let remap: Vec<u32> = Vec.filled(old_len, 0xFFFFFFFFu32)
+    let new_cons: Vec<runtime.pool.Cons> = Vec.with_capacity(live_n)
+    let remap_mut = remap.view_of_mut()
+    for i in 0..old_len {
+        if !is_cons_free(vm, i) {
+            remap_mut[i] = new_cons.len().to_u32()
+            new_cons.push(vm.cons[i])
+        }
+    }
+    let remap_ro = remap.view_of()
+
+    // 1. Rewrite car/cdr inside compacted cons slab
+    for i in 0..new_cons.len() {
+        let c = new_cons[i]
+        new_cons[i] = runtime.pool.Cons {
+            car: remap_cons_val(c.car, remap_ro),
+            cdr: remap_cons_val(c.cdr, remap_ro),
+        }
+    }
+
+    // 2. Rewrite symbols
+    for i in 0..vm.syms.len() {
+        vm.syms[i].val = remap_cons_val(vm.syms[i].val, remap_ro)
+        vm.syms[i].func = remap_cons_val(vm.syms[i].func, remap_ro)
+        vm.syms[i].plist = remap_cons_val(vm.syms[i].plist, remap_ro)
+    }
+
+    // 3. Rewrite veclikes (move out, rewrite in place, move back — zero clone)
+    for i in 0..vm.veclikes.len() {
+        let vl = std.mem.replace(mut vm.veclikes[i], runtime.pool.VecLikeData.Free)
+        let updated = match move vl {
+            .Vector(elems) => {
+                let v = elems
+                for j in 0..v.len() { v[j] = remap_cons_val(v[j], remap_ro) }
+                runtime.pool.VecLikeData.Vector(move v)
+            },
+            .Record(elems) => {
+                let v = elems
+                for j in 0..v.len() { v[j] = remap_cons_val(v[j], remap_ro) }
+                runtime.pool.VecLikeData.Record(move v)
+            },
+            .Closure(elems) => {
+                let v = elems
+                for j in 0..v.len() { v[j] = remap_cons_val(v[j], remap_ro) }
+                runtime.pool.VecLikeData.Closure(move v)
+            },
+            .Finalizer { payload, fired } => {
+                runtime.pool.VecLikeData.Finalizer {
+                    payload: remap_cons_val(payload, remap_ro),
+                    fired: fired,
+                }
+            },
+            .WeakTable { weakness, entries } => {
+                let v = entries
+                for j in 0..v.len() {
+                    let e = v[j]
+                    v[j] = runtime.pool.WeakEntry {
+                        key: remap_cons_val(e.key, remap_ro),
+                        val: remap_cons_val(e.val, remap_ro),
+                    }
+                }
+                runtime.pool.VecLikeData.WeakTable { weakness: weakness, entries: move v }
+            },
+            other => other,
+        }
+        vm.veclikes[i] = move updated
+    }
+
+    // 4. Rewrite hash table keys/vals for ALL occupied slots (ctrl[j] >= 2: 2..=129!)
+    //    Record table indices with Cons keys; rehash happens AFTER installing compacted `vm.cons`!
+    let rehash_ids: Vec<u64> = Vec.new()
+    for i in 0..vm.hash_tables.len() {
+        let cap = vm.hash_tables[i].ctrl.len()
+        let has_cons_key = false
+        for j in 0..cap {
+            if vm.hash_tables[i].ctrl[j] >= 2u8 {
+                let ok = vm.hash_tables[i].keys[j]
+                if runtime.value.is_cons(ok) { has_cons_key = true }
+                vm.hash_tables[i].keys[j] = remap_cons_val(ok, remap_ro)
+                vm.hash_tables[i].vals[j] = remap_cons_val(vm.hash_tables[i].vals[j], remap_ro)
+            }
+        }
+        if has_cons_key && cap > 0 {
+            rehash_ids.push(i)
+        }
+    }
+
+    // 5. Rewrite char tables
+    for i in 0..vm.char_tables.len() {
+        vm.char_tables[i].purpose = remap_cons_val(vm.char_tables[i].purpose, remap_ro)
+        vm.char_tables[i].defalt = remap_cons_val(vm.char_tables[i].defalt, remap_ro)
+        vm.char_tables[i].parent = remap_cons_val(vm.char_tables[i].parent, remap_ro)
+        for j in 0..vm.char_tables[i].extras.len() {
+            vm.char_tables[i].extras[j] = remap_cons_val(vm.char_tables[i].extras[j], remap_ro)
+        }
+        for j in 0..vm.char_tables[i].ascii.len() {
+            vm.char_tables[i].ascii[j] = remap_cons_val(vm.char_tables[i].ascii[j], remap_ro)
+        }
+        for j in 0..vm.char_tables[i].super_vals.len() {
+            vm.char_tables[i].super_vals[j] = remap_cons_val(vm.char_tables[i].super_vals[j], remap_ro)
+        }
+        for b in 0..vm.char_tables[i].blocks.len() {
+            for j in 0..vm.char_tables[i].blocks[b].vals.len() {
+                vm.char_tables[i].blocks[b].vals[j] = remap_cons_val(vm.char_tables[i].blocks[b].vals[j], remap_ro)
+            }
+        }
+        for l in 0..vm.char_tables[i].leaves.len() {
+            for j in 0..vm.char_tables[i].leaves[l].vals.len() {
+                vm.char_tables[i].leaves[l].vals[j] = remap_cons_val(vm.char_tables[i].leaves[l].vals[j], remap_ro)
+            }
+        }
+    }
+
+    // 6. Rewrite ALL VM roots, execution stacks, finalizer log, pure_str_table, str_props, and HostState
+    for i in 0..vm.roots_globals.len() { vm.roots_globals[i] = remap_cons_val(vm.roots_globals[i], remap_ro) }
+    for i in 0..vm.roots_stack.len() { vm.roots_stack[i] = remap_cons_val(vm.roots_stack[i], remap_ro) }
+    for i in 0..vm.specpdl.len() { vm.specpdl[i].old_val = remap_cons_val(vm.specpdl[i].old_val, remap_ro) }
+    for i in 0..vm.lex_stack.len() { vm.lex_stack[i].val = remap_cons_val(vm.lex_stack[i].val, remap_ro) }
+    for i in 0..vm.arg_stack.len() { vm.arg_stack[i] = remap_cons_val(vm.arg_stack[i], remap_ro) }
+    for i in 0..vm.bc_stack.len() { vm.bc_stack[i] = remap_cons_val(vm.bc_stack[i], remap_ro) }
+    for i in 0..vm.handlers.len() { vm.handlers[i].tag_or_clauses = remap_cons_val(vm.handlers[i].tag_or_clauses, remap_ro) }
+    for i in 0..vm.finalizer_log.len() { vm.finalizer_log[i] = remap_cons_val(vm.finalizer_log[i], remap_ro) }
+    vm.pure_str_table = remap_cons_val(vm.pure_str_table, remap_ro)
+    if !vm.str_props.is_empty() {
+        let spk = vm.str_props.keys_view()
+        let spk_copy: Vec<u32> = Vec.with_capacity(spk.len())
+        for i in 0..spk.len() { spk_copy.push(spk[i]) }
+        for i in 0..spk_copy.len() {
+            let k = spk_copy[i]
+            if vm.str_props.get_view(k) is .Some(runs) {
+                let nr: Vec<runtime.pool.StrPropRun> = Vec.with_capacity(runs.len())
+                for j in 0..runs.len() {
+                    let r = runs[j]
+                    nr.push(runtime.pool.StrPropRun {
+                        beg: r.beg,
+                        end: r.end,
+                        plist: remap_cons_val(r.plist, remap_ro),
+                    })
+                }
+                vm.str_props.insert(k, move nr)
+            }
+        }
+    }
+    core.host.remap_host_cons(mut vm, remap_ro)
+
+    // 7. Install compacted cons slab and clear freelist BEFORE rehashing Cons-keyed hash tables!
+    let new_len = new_cons.len()
+    let new_nwords = if new_len == 0 { 0 } else { (new_len + 63) >> 6 }
+    vm.cons = new_cons
+    vm.cons_free_bits = Vec.filled(new_nwords, 0u64)
+    vm.cons_free_count = 0
+    vm.cons_free_scan = new_nwords
+    vm.cons_free_base = new_nwords << 6
+    vm.cons_free_word = 0
+    vm.cons_free_rem = 0
+    vm.cons_free_rem_start = 0
+    vm.cons_bump_start = new_len
+    vm.gc_epoch += 1
+    vm.stats.live_cons = new_len
+    recompute_cons_bump(mut vm)
+
+    // 8. Rehash any hash table that held Cons keys (now against the live compacted `vm.cons`!)
+    for r in 0..rehash_ids.len() {
+        let hi = rehash_ids[r]
+        let cap = vm.hash_tables[hi].ctrl.len()
+        let pairs_k: Vec<u64> = Vec.with_capacity(vm.hash_tables[hi].count)
+        let pairs_v: Vec<u64> = Vec.with_capacity(vm.hash_tables[hi].count)
+        for j in 0..cap {
+            if vm.hash_tables[hi].ctrl[j] >= 2u8 {
+                pairs_k.push(vm.hash_tables[hi].keys[j])
+                pairs_v.push(vm.hash_tables[hi].vals[j])
+            }
+        }
+        for j in 0..cap {
+            vm.hash_tables[hi].ctrl[j] = runtime.tables.HT_EMPTY
+            vm.hash_tables[hi].keys[j] = runtime.value.V_NIL
+            vm.hash_tables[hi].vals[j] = runtime.value.V_NIL
+        }
+        for j in 0..vm.hash_tables[hi].hashes.len() {
+            vm.hash_tables[hi].hashes[j] = 0
+        }
+        vm.hash_tables[hi].count = 0
+        vm.hash_tables[hi].tombstones = 0
+        let ht_val = runtime.value.V_NIL
+        let found_vl = false
+        for vi in 0..vm.veclikes.len() {
+            if vm.veclikes[vi] is .HashTable(hid) {
+                if hid.to_u64() == hi {
+                    ht_val = runtime.value.mk_veclike(vi.to_u32())
+                    found_vl = true
+                    break
+                }
+            }
+        }
+        if found_vl {
+            for p in 0..pairs_k.len() {
+                let _ = runtime.tables.puthash(mut vm, ht_val, pairs_k[p], pairs_v[p])
+            }
+        }
+    }
 }

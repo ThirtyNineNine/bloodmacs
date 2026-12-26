@@ -761,6 +761,21 @@ priv fn div_two(mut vm: runtime.gc.Vm, a: u64, b: u64) -> runtime.control.Contro
 // Core Builtin Dispatcher (reads directly from `vm.arg_stack[base..base+len]`)
 // =========================================================================
 
+@inline(never)
+priv fn coerce_marker_val(vm: runtime.gc.Vm, v: u64) -> u64 {
+    if runtime.value.is_veclike(v) && !vm.host.is_empty() {
+        let i = runtime.value.as_idx(v)
+        if i < vm.veclikes.len() {
+            if vm.veclikes[i] is .Marker(mid) {
+                if vm.host[0].buffers.markers.is_attached(mid) {
+                    return runtime.value.mk_fix(vm.host[0].buffers.markers.charpos(mid).to_i64())
+                }
+            }
+        }
+    }
+    v
+}
+
 pub fn eval_builtin(
     mut vm: runtime.gc.Vm,
     sid: u32,
@@ -800,14 +815,16 @@ pub fn eval_builtin(
             if runtime.value.is_fix(a) && runtime.value.is_fix(b) {
                 if runtime.value.fix_add_checked(a, b) is .Some(v) { return .Ok(v) }
             }
-            return match vm.add(a, b) { .Ok(v) => .Ok(v), .Err(he) => runtime.control.sig_of_heap_err(he) }
+            let ma = if runtime.value.is_veclike(a) { coerce_marker_val(vm, a) } else { a }
+            let mb = if runtime.value.is_veclike(b) { coerce_marker_val(vm, b) } else { b }
+            return match vm.add(ma, mb) { .Ok(v) => .Ok(v), .Err(he) => runtime.control.sig_of_heap_err(he) }
         }
-        let acc = vm.arg_stack[arg_base]
+        let acc = coerce_marker_val(vm, vm.arg_stack[arg_base])
         if !is_number(vm, acc) {
             return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: acc }
         }
         for i in 1..arg_len {
-            let rhs = vm.arg_stack[arg_base + i]
+            let rhs = coerce_marker_val(vm, vm.arg_stack[arg_base + i])
             acc = match vm.add(acc, rhs) {
                 .Ok(v) => v,
                 .Err(he) => return runtime.control.sig_of_heap_err(he),
@@ -823,7 +840,8 @@ pub fn eval_builtin(
             if runtime.value.is_fix(a) {
                 if runtime.value.fix_neg_checked(a) is .Some(v) { return .Ok(v) }
             }
-            return match vm.neg(a) { .Ok(v) => .Ok(v), .Err(he) => runtime.control.sig_of_heap_err(he) }
+            let ma = if runtime.value.is_veclike(a) { coerce_marker_val(vm, a) } else { a }
+            return match vm.neg(ma) { .Ok(v) => .Ok(v), .Err(he) => runtime.control.sig_of_heap_err(he) }
         }
         if arg_len == 2 {
             let a = vm.arg_stack[arg_base]
@@ -831,11 +849,13 @@ pub fn eval_builtin(
             if runtime.value.is_fix(a) && runtime.value.is_fix(b) {
                 if runtime.value.fix_sub_checked(a, b) is .Some(v) { return .Ok(v) }
             }
-            return match vm.sub(a, b) { .Ok(v) => .Ok(v), .Err(he) => runtime.control.sig_of_heap_err(he) }
+            let ma = if runtime.value.is_veclike(a) { coerce_marker_val(vm, a) } else { a }
+            let mb = if runtime.value.is_veclike(b) { coerce_marker_val(vm, b) } else { b }
+            return match vm.sub(ma, mb) { .Ok(v) => .Ok(v), .Err(he) => runtime.control.sig_of_heap_err(he) }
         }
-        let acc = vm.arg_stack[arg_base]
+        let acc = coerce_marker_val(vm, vm.arg_stack[arg_base])
         for i in 1..arg_len {
-            let rhs = vm.arg_stack[arg_base + i]
+            let rhs = coerce_marker_val(vm, vm.arg_stack[arg_base + i])
             acc = match vm.sub(acc, rhs) {
                 .Ok(v) => v,
                 .Err(he) => return runtime.control.sig_of_heap_err(he),
@@ -898,12 +918,12 @@ pub fn eval_builtin(
                 return .Ok(if a == b { runtime.value.V_T } else { runtime.value.V_NIL })
             }
         }
-        let prev = vm.arg_stack[arg_base]
+        let prev = coerce_marker_val(vm, vm.arg_stack[arg_base])
         if !is_number(vm, prev) {
             return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: prev }
         }
         for i in 1..arg_len {
-            let cur = vm.arg_stack[arg_base + i]
+            let cur = coerce_marker_val(vm, vm.arg_stack[arg_base + i])
             let eq_ok = match vm.num_eq(prev, cur) {
                 .Ok(b) => b,
                 .Err(he) => return runtime.control.sig_of_heap_err(he),
@@ -931,12 +951,12 @@ pub fn eval_builtin(
                 return .Ok(if ok { runtime.value.V_T } else { runtime.value.V_NIL })
             }
         }
-        let prev = vm.arg_stack[arg_base]
+        let prev = coerce_marker_val(vm, vm.arg_stack[arg_base])
         if !is_number(vm, prev) {
             return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: prev }
         }
         for i in 1..arg_len {
-            let cur = vm.arg_stack[arg_base + i]
+            let cur = coerce_marker_val(vm, vm.arg_stack[arg_base + i])
             let c_opt = match num_cmp(vm, prev, cur) {
                 .Ok(o) => o,
                 .Err(sig) => return sig,
@@ -960,7 +980,8 @@ pub fn eval_builtin(
         if runtime.value.is_fix(a) {
             if runtime.value.fix_add_checked(a, runtime.value.mk_fix(1)) is .Some(v) { return .Ok(v) }
         }
-        return match vm.add(a, runtime.value.mk_fix(1)) {
+        let ma = if runtime.value.is_veclike(a) { coerce_marker_val(vm, a) } else { a }
+        return match vm.add(ma, runtime.value.mk_fix(1)) {
             .Ok(v) => .Ok(v),
             .Err(he) => runtime.control.sig_of_heap_err(he),
         }
@@ -974,7 +995,8 @@ pub fn eval_builtin(
         if runtime.value.is_fix(a) {
             if runtime.value.fix_sub_checked(a, runtime.value.mk_fix(1)) is .Some(v) { return .Ok(v) }
         }
-        return match vm.sub(a, runtime.value.mk_fix(1)) {
+        let ma = if runtime.value.is_veclike(a) { coerce_marker_val(vm, a) } else { a }
+        return match vm.sub(ma, runtime.value.mk_fix(1)) {
             .Ok(v) => .Ok(v),
             .Err(he) => runtime.control.sig_of_heap_err(he),
         }

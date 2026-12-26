@@ -465,6 +465,16 @@ priv fn do_aref(vm: runtime.gc.Vm, array: u64, idx_v: u64) -> runtime.control.Co
                 if idx_i < 0 || idx_i.to_u64() >= elems.len() { return sig_oob(idx_v) }
                 return .Ok(elems[idx_i.to_u64()])
             },
+            .BoolVector { len, bytes } => {
+                if is_bignum(vm, idx_v) { return sig_oob(idx_v) }
+                if !runtime.value.is_fix(idx_v) { return sig_wta(idx_v) }
+                let idx_i = runtime.value.as_fix(idx_v)
+                if idx_i < 0 || idx_i.to_u64() >= len { return sig_oob(idx_v) }
+                let u = idx_i.to_u64()
+                let bi = u >> 3
+                let set = bi < bytes.len() && (bytes[bi] & (1u8 << (u & 7).to_u8())) != 0
+                return .Ok(if set { runtime.value.V_T } else { runtime.value.V_NIL })
+            },
             .CharTable(_) => {
                 if is_bignum(vm, idx_v) { return sig_oob(idx_v) }
                 if !runtime.value.is_fix(idx_v) { return sig_wta(idx_v) }
@@ -584,6 +594,23 @@ priv fn subr_aset(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime
                     }
                     elems[u] = newelt
                     let _ = std.Vec.replace(mut vm.veclikes, vi, move runtime.pool.VecLikeData.Closure(elems)) ?? runtime.pool.VecLikeData.Free
+                    return .Ok(newelt)
+                },
+                .BoolVector { len, bytes } => {
+                    if u >= len {
+                        let _ = std.Vec.replace(mut vm.veclikes, vi, move runtime.pool.VecLikeData.BoolVector { len: len, bytes: bytes }) ?? runtime.pool.VecLikeData.Free
+                        return sig_oob(idx_v)
+                    }
+                    let bi = u >> 3
+                    let mask: u8 = 1u8 << (u & 7).to_u8()
+                    if bi < bytes.len() {
+                        if newelt != runtime.value.V_NIL {
+                            bytes[bi] = bytes[bi] | mask
+                        } else {
+                            bytes[bi] = bytes[bi] & (mask ^ 0xFFu8)
+                        }
+                    }
+                    let _ = std.Vec.replace(mut vm.veclikes, vi, move runtime.pool.VecLikeData.BoolVector { len: len, bytes: bytes }) ?? runtime.pool.VecLikeData.Free
                     return .Ok(newelt)
                 },
                 other => {
@@ -1024,7 +1051,33 @@ priv fn subr_make_char_table(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64)
     if arg_len < 1 || arg_len > 2 { return sig_wna() }
     let purpose = vm.arg_stack[arg_base]
     let init = if arg_len == 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
-    match runtime.tables.make_char_table(mut vm, purpose, init, 0) {
+    // 1:1 GNU Emacs `chartab.c:Fmake_char_table`: read `(get purpose 'char-table-extra-slots)`
+    let extra_slots: u64 = 0
+    if runtime.symbol.sym_id_of(purpose) is .Some(psid) {
+        let psi = psid.to_u64()
+        if psi < vm.syms.len() {
+            if runtime.obarray.intern_soft_str(vm, "char-table-extra-slots") is .Some(ekey) {
+                let pl = vm.syms[psi].plist
+                let steps: u32 = 0
+                while runtime.value.is_cons(pl) && steps < 256 {
+                    let k = vm.car_fast(pl)
+                    let rest = vm.cdr_fast(pl)
+                    if !runtime.value.is_cons(rest) { break }
+                    if k == ekey {
+                        let ev = vm.car_fast(rest)
+                        if runtime.value.is_fix(ev) {
+                            let n = runtime.value.as_fix(ev)
+                            if n > 0 && n <= 64 { extra_slots = n.to_u64() }
+                        }
+                        break
+                    }
+                    pl = vm.cdr_fast(rest)
+                    steps += 1
+                }
+            }
+        }
+    }
+    match runtime.tables.make_char_table(mut vm, purpose, init, extra_slots) {
         .Ok(v) => .Ok(v),
         .Err(he) => runtime.control.sig_of_heap_err(he),
     }

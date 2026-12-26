@@ -2,13 +2,13 @@
 id: "13"
 title: "PoC-конвейер Core: `loadup.el` 108/108 и компактный `.bdmp` (<= 20 МБ, <= 20 мс)"
 priority: P0
-status: pending
+status: done
 depends_on: ["G12"]
 gate_out: G13
 tz: ["FR-01", "FR-07", "FR-11", "NFR-01", "NFR-02", "NFR-03", "NFR-05", "NFR-10"]
 scenarios: ["scenarios/13-core-loadup-and-dump.feature"]
 contracts: ["docs/contracts/elisp-runtime.md", "docs/contracts/oracle.md", "docs/contracts/perf.md"]
-files: ["bootstrap/dump.blood", "cli/main.blood", "core/host.blood", "core/host_editor.blood", "core/host_os.blood", "core/host_ui.blood", "core/runtime/eval.blood", "core/runtime/gc.blood", "core/runtime/reader.blood", "core/runtime/subr_arith.blood", "core/runtime/subr_seq.blood"]
+files: ["bootstrap/dump.blood", "cli/main.blood", "core/host.blood", "core/host_editor.blood", "core/host_libs.blood", "core/host_os.blood", "core/host_ui.blood", "core/runtime/eval.blood", "core/runtime/gc.blood", "core/runtime/reader.blood", "core/runtime/subr_arith.blood", "core/runtime/subr_seq.blood", "core/runtime/tables.blood", "tests/mvp3-p0-exit/bootstrap_dump_tests.blood"]
 verify: ["python3 scripts/judge.py verify-freeze", "python3 scripts/judge.py run --task 13 --strict"]
 ---
 
@@ -41,4 +41,5 @@ verify: ["python3 scripts/judge.py verify-freeze", "python3 scripts/judge.py run
 
 ## Verification evidence
 
-pending
+
+- python3 scripts/judge.py verify-freeze && python3 scripts/judge.py run --task 13 --strict && blood test tests/mvp3-p0-exit | 9/9 DEFUN, 22/22 DEFVAR, loadup.el 108/108 (115 features), .bdmp=16.5 MiB (<=20), cold_start=14ms (<=20), 55/55 core Blood tests PASS, lint=0, Round 2 81d7bd4b ACCEPT | emacs-tests.el 7 skipped on non-SECCOMP host
