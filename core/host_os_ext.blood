@@ -1,0 +1,1217 @@
+namespace core.host_os_ext
+
+// -----------------------------------------------------------------------------
+// core.host_os_ext -- Task 17: 18 GNU Emacs 32.0.50 C DEFUNs, SubrId 1450..=1467.
+//   filelock.c 1450..=1454   dired.c 1455, 1458   sysdep.c 1456, 1457, 1465, 1467
+//   inotify.c  1459..=1463   atimer.c 1464       process.c 1466
+// Lock name encoding follows filelock.c: <dir>/.#<basename> -> USER@HOST.PID
+// -----------------------------------------------------------------------------
+
+// ---- byte / string helpers (ASCII; lock files, /etc and dirents are bytes) ----
+
+priv fn lower_byte(c: u8) -> u8 {
+    let upper_a: u8 = 'A'
+    let upper_z: u8 = 'Z'
+    if c >= upper_a && c <= upper_z {
+        return c + 32
+    }
+    c
+}
+
+// Lexicographic byte comparison; case folded when IGNORE-CASE is set.
+priv fn str_cmp(a: str, b: str, ignore_case: bool) -> i64 {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let la: u64 = ab.len()
+    let lb: u64 = bb.len()
+    let n: u64 = if la < lb { la } else { lb }
+    let i: u64 = 0
+    while i < n {
+        let ca: u8 = if ignore_case { lower_byte(ab[i]) } else { ab[i] }
+        let cb: u8 = if ignore_case { lower_byte(bb[i]) } else { bb[i] }
+        if ca != cb {
+            return if ca < cb { -1 } else { 1 }
+        }
+        i += 1
+    }
+    if la < lb {
+        return -1
+    }
+    if la > lb {
+        return 1
+    }
+    0
+}
+
+priv fn str_eq(a: str, b: str) -> bool {
+    str_cmp(a, b, false) == 0
+}
+
+priv fn find_byte(s: str, c: u8) -> i64 {
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    let i: u64 = 0
+    while i < n {
+        if bs[i] == c {
+            return i.to_i64()
+        }
+        i += 1
+    }
+    -1
+}
+
+priv fn rfind_byte(s: str, c: u8) -> i64 {
+    let bs: [u8] = s
+    let i: u64 = bs.len()
+    while i > 0 {
+        i -= 1
+        if bs[i] == c {
+            return i.to_i64()
+        }
+    }
+    -1
+}
+
+// Decimal digits of S (whole string); -1 when absent or malformed.
+priv fn parse_u64_str(s: str) -> i64 {
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    if n == 0 {
+        return -1
+    }
+    let acc: u64 = 0
+    let zero: u8 = '0'
+    let nine: u8 = '9'
+    let i: u64 = 0
+    while i < n {
+        if bs[i] < zero || bs[i] > nine {
+            return -1
+        }
+        let d: u64 = (bs[i] - zero).to_u64()
+        if acc > (std.u64.MAX - d) / 10 {
+            return -1
+        }
+        acc = acc * 10 + d
+        i += 1
+    }
+    acc.to_i64()
+}
+
+// Leading decimal digits of S after optional blanks; -1 when there are none.
+priv fn parse_leading_u64(s: str) -> i64 {
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    let i: u64 = 0
+    while i < n && (bs[i] == ' ' || bs[i] == '\t') { i += 1 }
+    let start: u64 = i
+    if i >= n || bs[i] < '0' || bs[i] > '9' {
+        return -1
+    }
+    while i < n && bs[i] >= '0' && bs[i] <= '9' { i += 1 }
+    parse_u64_str(s[start..i])
+}
+
+// ---- Lisp value helpers ----
+
+// Cons tag is 011 (v & 3 == 3); non-cons cells read as nil.
+priv fn cons_car(vm: runtime.gc.Vm, v: u64) -> u64 {
+    if !runtime.value.is_cons(v) {
+        return runtime.value.V_NIL
+    }
+    let ci: u64 = runtime.value.as_cons_idx(v)
+    vm.cons[ci].car
+}
+
+priv fn cons_cdr(vm: runtime.gc.Vm, v: u64) -> u64 {
+    if !runtime.value.is_cons(v) {
+        return runtime.value.V_NIL
+    }
+    let ci: u64 = runtime.value.as_cons_idx(v)
+    vm.cons[ci].cdr
+}
+
+// Value of a dynamic variable; non-nil means true, void keeps FALLBACK.
+priv fn bool_symbol(vm: runtime.gc.Vm, name: str, fallback: bool) -> bool {
+    let r: bool = fallback
+    let opt: Option<u64> = runtime.obarray.intern_soft_str(vm, name)
+    if opt is .Some(sym) {
+        let vres: Result<u64, runtime.pool.HeapError> = runtime.obarray.symbol_value(vm, sym)
+        if vres is .Ok(v) {
+            r = v != runtime.value.V_NIL
+        }
+    }
+    r
+}
+
+// report_file_error ("WHAT", PATH); ENOENT becomes the file-missing subtype.
+priv fn io_err_ctrl(mut vm: runtime.gc.Vm, e: std.sys.IoError, what: str, path: str) -> runtime.control.Control {
+    let sym: u32 = if e.kind is .NotFound { runtime.symbol.SYM_FILE_MISSING } else { runtime.symbol.SYM_FILE_ERROR }
+    let pv: u64 = match alloc_str_res(mut vm, path) {
+        .Ok(v) => v,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let mv: u64 = match alloc_str_res(mut vm, what) {
+        .Ok(v) => v,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let tail: u64 = match vm.alloc_cons(pv, runtime.value.V_NIL) {
+        .Ok(c) => c,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let data: u64 = match vm.alloc_cons(mv, tail) {
+        .Ok(c) => c,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    .Signal { sym: sym, data: data }
+}
+
+// (error "MESSAGE").
+priv fn error_str(mut vm: runtime.gc.Vm, msg: str) -> runtime.control.Control {
+    let mv: u64 = match alloc_str_res(mut vm, msg) {
+        .Ok(v) => v,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let data: u64 = match vm.alloc_cons(mv, runtime.value.V_NIL) {
+        .Ok(c) => c,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    .Signal { sym: runtime.symbol.SYM_ERROR, data: data }
+}
+
+// Proper Lisp list (ITEMS[0] ITEMS[1] ...) from owned strings, in order.
+priv fn list_from_strs(mut vm: runtime.gc.Vm, items: Vec<str>) -> runtime.control.Control {
+    let acc: u64 = runtime.value.V_NIL
+    let i: u64 = items.len()
+    while i > 0 {
+        i -= 1
+        let sv: u64 = match alloc_str_res(mut vm, items[i].clone()) {
+            .Ok(v) => v,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+        acc = match vm.alloc_cons(sv, acc) {
+            .Ok(c) => c,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+    }
+    .Ok(acc)
+}
+
+priv fn list_from_vals(mut vm: runtime.gc.Vm, vals: [u64]) -> Result<u64, runtime.pool.HeapError> {
+    let acc: u64 = runtime.value.V_NIL
+    let i: u64 = vals.len()
+    while i > 0 {
+        i -= 1
+        acc = vm.alloc_cons(vals[i], acc)?
+    }
+    .Ok(acc)
+}
+
+// Multibyte Lisp string from an owned str.
+priv fn alloc_str_res(mut vm: runtime.gc.Vm, s: str) -> Result<u64, runtime.pool.HeapError> {
+    let bs: [u8] = s
+    vm.alloc_bytes(bs, true)
+}
+
+// Unsigned value as fixnum or bignum.
+priv fn make_u64_val(mut vm: runtime.gc.Vm, n: u64) -> Result<u64, runtime.pool.HeapError> {
+    if n <= runtime.value.MOST_POSITIVE_FIXNUM.to_u64() {
+        return .Ok(runtime.value.mk_fix(n.to_i64()))
+    }
+    vm.alloc_veclike(move runtime.pool.VecLikeData.Bignum(runtime.value.big_from_u64(n, false)))
+}
+
+// ---- filelock.c helpers ----
+
+// make_lock_file_name: <dir>/.#<basename>
+priv fn lock_file_name(file: str) -> str {
+    let last: i64 = rfind_byte(file, '/')
+    if last < 0 {
+        return ".#${file}"
+    }
+    let d: u64 = last.to_u64() + 1
+    "${file[0..d]}.#${file[d..file.len()]}"
+}
+
+// current_lock_owner data: USER@HOST.PID (host parsed up to the LAST '.').
+priv fn lock_target(vm: runtime.gc.Vm) -> str needs { std.sys.Process } {
+    let user: str = vm.host[0].user_name.clone()
+    let host: str = vm.host[0].host_name.clone()
+    let pid: u64 = std.sys.Process.pid().to_u64()
+    "${user}@${host}.${pid}"
+}
+
+// Everything before the '@'; the whole string when there is none.
+priv fn lock_owner_user(target: str) -> str {
+    let at: i64 = find_byte(target, '@')
+    if at < 0 {
+        return target.clone()
+    }
+    target[0..at.to_u64()].clone()
+}
+
+// A lock is ours only when both user and host match the local owner identity.
+priv fn lock_owner_is_us(user: str, host: str, target: str) -> bool {
+    let at_pos: i64 = find_byte(target, '@')
+    if at_pos < 0 {
+        return false
+    }
+    if !str_eq(lock_owner_user(target), user) {
+        return false
+    }
+    let last_dot: i64 = rfind_byte(target, '.')
+    if last_dot <= at_pos {
+        return false
+    }
+    str_eq(target[at_pos.to_u64() + 1..last_dot.to_u64()].clone(), host)
+}
+
+// Lock owner string: symlink target, else file contents (file systems without
+// symbolic links). Empty when there is no readable lock.
+priv fn read_lock_target(lock: str) -> str needs { std.sys.Fs } {
+    match try std.sys.Fs.read_link(lock) {
+        .Ok(t) => return t,
+        .Err(_) => {},
+    }
+    match read_text_opt(lock) {
+        .Some(t) => t,
+        .None => "",
+    }
+}
+
+// xsignal2 (Qfile_locked, build_string (owner), file); file-locked is a
+// file-error subtype, so the signal carries (OWNER FILE) as data.
+priv fn file_locked_signal(mut vm: runtime.gc.Vm, owner_target: str, file: str) -> runtime.control.Control {
+    let owner_v: u64 = match alloc_str_res(mut vm, owner_target) {
+        .Ok(v) => v,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let file_v: u64 = match alloc_str_res(mut vm, file) {
+        .Ok(v) => v,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let lst: u64 = match list_from_vals(mut vm, [owner_v, file_v]) {
+        .Ok(c) => c,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    .Signal { sym: runtime.symbol.SYM_FILE_ERROR, data: lst }
+}
+
+// lock_file: honour create-lockfiles; lock_if_free via symlink(2); an existing
+// lock owned by us is success, a foreign lock signals file-locked semantics.
+priv fn lock_file_impl(mut vm: runtime.gc.Vm, file: str) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+    if !bool_symbol(vm, "create-lockfiles", true) {
+        return .Ok(runtime.value.V_NIL)
+    }
+    let lock: str = lock_file_name(file)
+    let target: str = lock_target(vm)
+    match try std.sys.Fs.symlink(target, lock) {
+        .Ok(_) => return .Ok(runtime.value.V_NIL),
+        .Err(e) => {
+            if !(e.kind is .Exists) {
+                return io_err_ctrl(mut vm, e, "Locking file", file)
+            }
+        },
+    }
+    let cur: str = read_lock_target(lock)
+    if cur.len() == 0 {
+        return error_str(mut vm, "Cannot get owner of lock file ${lock}")
+    }
+    let user: str = vm.host[0].user_name.clone()
+    let host: str = vm.host[0].host_name.clone()
+    if lock_owner_is_us(user, host, cur) {
+        return .Ok(runtime.value.V_NIL)
+    }
+    file_locked_signal(mut vm, cur, file)
+}
+
+// unlock_file_1: only a lock owned by the local user/host is removed; foreign
+// locks and absent locks are left alone and yield nil.
+priv fn unlock_file_impl(mut vm: runtime.gc.Vm, file: str) -> runtime.control.Control needs { std.sys.Fs } {
+    let lock: str = lock_file_name(file)
+    let cur: str = read_lock_target(lock)
+    if cur.len() == 0 {
+        return .Ok(runtime.value.V_NIL)
+    }
+    let user: str = vm.host[0].user_name.clone()
+    let host: str = vm.host[0].host_name.clone()
+    if !lock_owner_is_us(user, host, cur) {
+        return .Ok(runtime.value.V_NIL)
+    }
+    match try std.sys.Fs.remove(lock) {
+        .Ok(_) => .Ok(runtime.value.V_NIL),
+        .Err(e) => io_err_ctrl(mut vm, e, "Unlocking file", file),
+    }
+}
+
+// BVAR (current_buffer, filename); empty when the buffer is not visiting a file.
+priv fn current_buffer_file(vm: runtime.gc.Vm) -> str {
+    let cur: u32 = vm.host[0].buffers.current_buf
+    match vm.host[0].buf_file_names.get_view(cur) {
+        .Some(f) => f.to_owned(),
+        .None => "",
+    }
+}
+
+// SAVE_MODIFF < MODIFF analogue: buffer changed since last visit or save.
+priv fn current_buffer_modified(vm: runtime.gc.Vm) -> bool {
+    let ci: u64 = vm.host[0].buffers.current_buf.to_u64()
+    vm.host[0].buffers.bufs[ci].modified
+}
+
+// ---- dired.c / sysdep.c helpers ----
+
+// First ':'-separated field of every non-empty, non-comment line (/etc/passwd,
+// /etc/group format), in file order (getpwent/getgrent order).
+priv fn parse_first_field(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let bs: [u8] = text
+    let n: u64 = bs.len()
+    out.reserve(n / 24 + 1)
+    let colon: u8 = ':'
+    let newline: u8 = '\n'
+    let hash: u8 = '#'
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= n {
+        let at_eol: bool = i == n || bs[i] == newline
+        if at_eol {
+            if i > start {
+                let field_end: u64 = i
+                let j: u64 = start
+                while j < i {
+                    if bs[j] == colon {
+                        field_end = j
+                        break
+                    }
+                    j += 1
+                }
+                if field_end > start && bs[start] != hash {
+                    out.push(text[start..field_end].clone())
+                }
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    out
+}
+
+// /etc/passwd or /etc/group as a list of strings. system_users and
+// system_groups cons each entry onto the head: the list is in reverse order.
+priv fn field_list_from_file(mut vm: runtime.gc.Vm, path: str) -> runtime.control.Control needs { std.sys.Fs } {
+    // Unknown platform data: a list with `user-real-login-name' alone.
+    let ropt: Option<str> = read_text_opt(path)
+    if ropt is .None {
+        return list_from_strs(mut vm, [vm.host[0].user_name.clone()])
+    }
+    let text: str = ropt ?? ""
+    let acc: u64 = runtime.value.V_NIL
+    let names: Vec<str> = parse_first_field(text)
+    let i: u64 = 0
+    while i < names.len() {
+        let sv: u64 = match alloc_str_res(mut vm, names[i].clone()) {
+            .Ok(v) => v,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+        acc = match vm.alloc_cons(sv, acc) {
+            .Ok(c) => c,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+        i += 1
+    }
+    .Ok(acc)
+}
+
+// Time as (HIGH LOW USEC PSEC) from Unix nanoseconds (make_lisp_time).
+priv fn make_time_list4(mut vm: runtime.gc.Vm, ns: i64) -> Result<u64, runtime.pool.HeapError> {
+    let sec: i64 = ns / 1_000_000_000
+    let rem_ns: i64 = ns % 1_000_000_000
+    let low: i64 = sec & 65535
+    let high: i64 = (sec - low) / 65536
+    let arr: [u64; 4] = [
+        runtime.value.mk_fix(high),
+        runtime.value.mk_fix(low),
+        runtime.value.mk_fix(rem_ns / 1_000_000),
+        runtime.value.mk_fix((rem_ns % 1_000_000) * 1000),
+    ]
+    list_from_vals(mut vm, arr)
+}
+
+// File text as UTF-8; None when unreadable or malformed.
+priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+// "Uid:" and "Gid:" real IDs of this process from /proc/self/status, (0, 0) when absent.
+priv fn proc_ids() -> (u64, u64) needs { std.sys.Fs } {
+    let ropt: Option<str> = read_text_opt("/proc/self/status")
+    if ropt is .None {
+        return (0, 0)
+    }
+    let lines: Vec<str> = (ropt ?? "").lines()
+    let uid: u64 = 0
+    let gid: u64 = 0
+    let i: u64 = 0
+    while i < lines.len() {
+        if lines[i].starts_with("Uid:") {
+            uid = parse_leading_u64(lines[i][4..lines[i].len()]).to_u64()
+        }
+        if lines[i].starts_with("Gid:") {
+            gid = parse_leading_u64(lines[i][4..lines[i].len()]).to_u64()
+        }
+        i += 1
+    }
+    (uid, gid)
+}
+
+// Value of NAME in the `process-environment' list ("NAME=VALUE" strings).
+priv fn env_from_list(vm: runtime.gc.Vm, name: str) -> Option<str> {
+    let opt: Option<u64> = runtime.obarray.intern_soft_str(vm, "process-environment")
+    let cur: u64 = runtime.value.V_NIL
+    if opt is .Some(sym) {
+        match runtime.obarray.symbol_value(vm, sym) {
+            .Ok(v) => cur = v,
+            .Err(_) => return .None,
+        }
+    }
+    let steps: u64 = 0
+    while runtime.value.is_cons(cur) && steps < 65536 {
+        let entry: u64 = cons_car(vm, cur)
+        if core.host.extract_str(vm, entry) is .Some(e) {
+            if prefix_eq(e, "${name}=") {
+                return .Some(e[name.len() + 1..e.len()].clone())
+            }
+        }
+        cur = cons_cdr(vm, cur)
+        steps += 1
+    }
+    .None
+}
+
+// True when S starts with PREFIX (bytes).
+priv fn prefix_eq(s: str, prefix: str) -> bool {
+    let sb: [u8] = s
+    let pb: [u8] = prefix
+    let pn: u64 = pb.len()
+    if sb.len() < pn {
+        return false
+    }
+    let i: u64 = 0
+    while i < pn {
+        if sb[i] != pb[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+// Expand FILE against `default-directory` and $HOME (expand-file-name).
+priv fn expand_path(vm: runtime.gc.Vm, file: str) -> str {
+    let def_dir: str = var_str(vm, "default-directory")
+    let home: str = env_from_list(vm, "HOME") ?? ""
+    os_layer.fileio.expand_file_name(file, def_dir, home)
+}
+
+// String value of a dynamic variable; empty when void or not a string.
+priv fn var_str(vm: runtime.gc.Vm, name: str) -> str {
+    let opt: Option<u64> = runtime.obarray.intern_soft_str(vm, name)
+    if opt is .Some(sym) {
+        let vres: Result<u64, runtime.pool.HeapError> = runtime.obarray.symbol_value(vm, sym)
+        if vres is .Ok(v) {
+            let sres: Option<str> = core.host.extract_str(vm, v)
+            if sres is .Some(s) {
+                return s
+            }
+        }
+    }
+    ""
+}
+
+// True when V is the interned symbol NAME.
+priv fn is_sym_named(vm: runtime.gc.Vm, v: u64, name: str) -> bool {
+    let opt: Option<u32> = runtime.symbol.sym_id_of(v)
+    if opt is .Some(sid) {
+        let i: u64 = sid.to_u64()
+        if i < vm.syms.len() {
+            return vm.syms[i].name == name
+        }
+    }
+    false
+}
+
+// `file-attributes` list for PATH (dired.c file_attributes); nil when PATH
+// cannot be stat'ed. 1:1 with the list order of `file-attributes`.
+priv fn file_attributes_list(mut vm: runtime.gc.Vm, path: str, id_as_str: bool) -> Result<u64, runtime.pool.HeapError> needs { std.sys.Fs } {
+    let sres: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(path)
+    if sres is .Err(_) {
+        return .Ok(runtime.value.V_NIL)
+    }
+    let st: std.sys.Stat = match sres {
+        .Ok(s) => s,
+        .Err(_) => return .Ok(runtime.value.V_NIL),
+    }
+    let ftype_v: u64 = if st.kind is .Dir {
+        runtime.value.V_T
+    } else if st.kind is .Symlink {
+        let tgt: str = ""
+        let lt: Result<str, std.sys.IoError> = try std.sys.Fs.read_link(path)
+        if lt is .Ok(t) {
+            tgt = t
+        }
+        let tbs: [u8] = tgt
+        vm.alloc_bytes(tbs, true)?
+    } else {
+        runtime.value.V_NIL
+    }
+    let ft_char: Option<u8> = if st.kind is .Dir {
+        .Some('d')
+    } else if st.kind is .Symlink {
+        .Some('l')
+    } else if st.kind is .File {
+        .Some('-')
+    } else {
+        .None
+    }
+    let ids: (u64, u64) = proc_ids()
+    let uid_v: u64 = if id_as_str {
+        alloc_str_res(mut vm, vm.host[0].user_name.clone())?
+    } else {
+        make_u64_val(mut vm, ids.0)?
+    }
+    let gid_v: u64 = if id_as_str {
+        alloc_str_res(mut vm, "${ids.1}")?
+    } else {
+        make_u64_val(mut vm, ids.1)?
+    }
+    let mtime_ns: i64 = st.modified.ns
+    let ctime_ns: i64 = if st.changed.ns != 0 { st.changed.ns } else { mtime_ns }
+    let mode_str: str = os_layer.file_handlers.file_modes_number_to_symbolic(st.mode.to_u32(), ft_char)
+    let items: [u64; 12] = [
+        ftype_v,
+        make_u64_val(mut vm, if st.nlink > 0 { st.nlink } else { 1 })?,
+        uid_v,
+        gid_v,
+        make_time_list4(mut vm, mtime_ns)?,
+        make_time_list4(mut vm, mtime_ns)?,
+        make_time_list4(mut vm, ctime_ns)?,
+        make_u64_val(mut vm, st.len)?,
+        alloc_str_res(mut vm, mode_str)?,
+        runtime.value.V_T,
+        make_u64_val(mut vm, st.inode)?,
+        make_u64_val(mut vm, st.dev)?,
+    ]
+    list_from_vals(mut vm, items)
+}
+
+// ---- inotify.c helpers ----
+
+// Position of a live watch descriptor in active_watches, -1 when absent.
+// Slot 0 marks a removed watch (table shared with file-notify-rm-watch).
+priv fn watches_find(vm: runtime.gc.Vm, w: u32) -> i64 {
+    let n: u64 = vm.host[0].active_watches.len()
+    let i: u64 = 0
+    while i < n {
+        if w != 0 && vm.host[0].active_watches[i] == w {
+            return i.to_i64()
+        }
+        i += 1
+    }
+    -1
+}
+
+// Live descriptors as a list of fixnums, or as a list of (DESC . t).
+priv fn watches_list(mut vm: runtime.gc.Vm, as_entries: bool) -> runtime.control.Control {
+    let ws: Vec<u32> = vm.host[0].active_watches.clone()
+    let acc: u64 = runtime.value.V_NIL
+    let i: u64 = ws.len()
+    while i > 0 {
+        i -= 1
+        if ws[i] == 0 {
+            continue
+        }
+        let item: u64 = runtime.value.mk_fix(ws[i].to_i64())
+        if as_entries {
+            item = match vm.alloc_cons(item, runtime.value.V_T) {
+                .Ok(c) => c,
+                .Err(he) => return runtime.control.sig_of_heap_err(he),
+            }
+        }
+        acc = match vm.alloc_cons(item, acc) {
+            .Ok(c) => c,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+    }
+    .Ok(acc)
+}
+
+// Watches share one inotify descriptor: allocated once any watch is live.
+priv fn any_live_watch(vm: runtime.gc.Vm) -> bool {
+    let n: u64 = vm.host[0].active_watches.len()
+    let i: u64 = 0
+    while i < n {
+        if vm.host[0].active_watches[i] != 0 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+// ---- 1450: file-locked-p (FILENAME) ----
+// t when we hold the lock, the owner user name otherwise, nil when unlocked.
+priv fn p_file_locked_p(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
+    if arg_len != 1 {
+        return core.host.wrong_arity()
+    }
+    let a0: u64 = vm.arg_stack[arg_base]
+    let file: str = match core.host.extract_str(vm, a0) {
+        .Some(s) => s,
+        .None => return core.host.wrong_type(a0),
+    }
+    let target: str = read_lock_target(lock_file_name(expand_path(vm, file)))
+    if target.len() == 0 {
+        return .Ok(runtime.value.V_NIL)
+    }
+    let user: str = vm.host[0].user_name.clone()
+    let host: str = vm.host[0].host_name.clone()
+    if lock_owner_is_us(user, host, target) {
+        return .Ok(runtime.value.V_T)
+    }
+    match alloc_str_res(mut vm, lock_owner_user(target)) {
+        .Ok(v) => .Ok(v),
+        .Err(he) => runtime.control.sig_of_heap_err(he),
+    }
+}
+
+// ---- 1451: lock-file (FILE) ----
+priv fn p_lock_file(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+    if arg_len != 1 {
+        return core.host.wrong_arity()
+    }
+    let a0: u64 = vm.arg_stack[arg_base]
+    let file: str = match core.host.extract_str(vm, a0) {
+        .Some(s) => s,
+        .None => return core.host.wrong_type(a0),
+    }
+    lock_file_impl(mut vm, expand_path(vm, file))
+}
+
+// ---- 1452: unlock-file (FILE) ----
+priv fn p_unlock_file(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
+    if arg_len != 1 {
+        return core.host.wrong_arity()
+    }
+    let a0: u64 = vm.arg_stack[arg_base]
+    let file: str = match core.host.extract_str(vm, a0) {
+        .Some(s) => s,
+        .None => return core.host.wrong_type(a0),
+    }
+    unlock_file_impl(mut vm, expand_path(vm, file))
+}
+
+// ---- 1453: lock-buffer (&optional FILE) ----
+// Lock FILE when the current buffer is modified; FILE defaults to the visited file.
+priv fn p_lock_buffer(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+    if arg_len > 1 {
+        return core.host.wrong_arity()
+    }
+    let a0: u64 = if arg_len == 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
+    let file: str = ""
+    if a0 != runtime.value.V_NIL {
+        match core.host.extract_str(vm, a0) {
+            .Some(s) => { file = s },
+            .None => return core.host.wrong_type(a0),
+        }
+    }
+    if !current_buffer_modified(vm) {
+        return .Ok(runtime.value.V_NIL)
+    }
+    if file.len() == 0 {
+        file = current_buffer_file(vm)
+    }
+    if file.len() == 0 {
+        return .Ok(runtime.value.V_NIL)
+    }
+    lock_file_impl(mut vm, file)
+}
+
+// ---- 1454: unlock-buffer () ----
+// File system errors are displayed and swallowed, as in filelock.c.
+priv fn p_unlock_buffer(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
+    if arg_len != 0 {
+        return core.host.wrong_arity()
+    }
+    if !current_buffer_modified(vm) {
+        return .Ok(runtime.value.V_NIL)
+    }
+    let file: str = current_buffer_file(vm)
+    if file.len() == 0 {
+        return .Ok(runtime.value.V_NIL)
+    }
+    let r: runtime.control.Control = unlock_file_impl(mut vm, file)
+    if r is .Signal { .. } {
+        return .Ok(runtime.value.V_NIL)
+    }
+    r
+}
+
+// ---- 1455: file-attributes-lessp (F1 F2) ----
+// Fstring_lessp (Fcar (f1), Fcar (f2)): lexicographic, case significant.
+priv fn p_file_attributes_lessp(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 2 {
+        return core.host.wrong_arity()
+    }
+    let f1: u64 = vm.arg_stack[arg_base]
+    let f2: u64 = vm.arg_stack[arg_base + 1]
+    let n1: u64 = cons_car(vm, f1)
+    let n2: u64 = cons_car(vm, f2)
+    let s1: str = match core.host.extract_str(vm, n1) {
+        .Some(s) => s,
+        .None => return core.host.wrong_type(n1),
+    }
+    let s2: str = match core.host.extract_str(vm, n2) {
+        .Some(s) => s,
+        .None => return core.host.wrong_type(n2),
+    }
+    .Ok(core.host.bool_val(str_cmp(s1, s2, false) < 0))
+}
+
+// ---- 1456: system-users () ----
+priv fn p_system_users(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
+    if arg_len != 0 {
+        return core.host.wrong_arity()
+    }
+    field_list_from_file(mut vm, "/etc/passwd")
+}
+
+// ---- 1457: system-groups () ----
+priv fn p_system_groups(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
+    if arg_len != 0 {
+        return core.host.wrong_arity()
+    }
+    field_list_from_file(mut vm, "/etc/group")
+}
+
+// ---- 1458: directory-files-and-attributes (DIRECTORY &optional FULL MATCH NOSORT ID-FORMAT COUNT) ----
+// List of (NAME . ATTRIBUTES), sorted by NAME unless NOSORT.
+priv fn p_directory_files_and_attributes(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
+    if arg_len < 1 || arg_len > 6 {
+        return core.host.wrong_arity()
+    }
+    let dir_v: u64 = vm.arg_stack[arg_base]
+    let dir_raw: str = match core.host.extract_str(vm, dir_v) {
+        .Some(s) => s,
+        .None => return core.host.wrong_type(dir_v),
+    }
+    let full: bool = arg_len >= 2 && vm.arg_stack[arg_base + 1] != runtime.value.V_NIL
+    let match_v: u64 = if arg_len >= 3 { vm.arg_stack[arg_base + 2] } else { runtime.value.V_NIL }
+    let nosort: bool = arg_len >= 4 && vm.arg_stack[arg_base + 3] != runtime.value.V_NIL
+    let id_as_str: bool = arg_len >= 5 && is_sym_named(vm, vm.arg_stack[arg_base + 4], "string")
+    let has_count: bool = false
+    let max_count: u64 = 0
+    if arg_len >= 6 {
+        let count_v: u64 = vm.arg_stack[arg_base + 5]
+        if count_v != runtime.value.V_NIL {
+            if !runtime.value.is_fix(count_v) {
+                return core.host.wrong_type(count_v)
+            }
+            let c: i64 = runtime.value.as_fix(count_v)
+            if c < 0 {
+                return core.host.wrong_type(count_v)
+            }
+            has_count = true
+            max_count = c.to_u64()
+        }
+    }
+    let has_match: bool = match_v != runtime.value.V_NIL
+    let no_pat: [u8] = ""
+    let pres: Result<editor.regex.RegexProg, str> = if has_match {
+        if !runtime.value.is_str(match_v) {
+            return core.host.wrong_type(match_v)
+        }
+        let mi: u64 = runtime.value.as_idx(match_v)
+        let pat_bytes: Vec<u8> = vm.strings[mi].bytes.clone()
+        editor.regex.compile_regex(pat_bytes.view_of(), false)
+    } else {
+        editor.regex.compile_regex(no_pat, false)
+    }
+    let re: editor.regex.RegexProg = match pres {
+        .Ok(p) => p,
+        .Err(err) => return error_str(mut vm, err),
+    }
+
+    let expanded: str = expand_path(vm, dir_raw)
+    let lres: Result<Vec<str>, std.sys.IoError> = os_layer.fileio.directory_files(expanded, os_layer.fileio.DirListOpts { full: false, nosort: true })
+    if lres is .Err(e) {
+        return io_err_ctrl(mut vm, e, "Opening directory", expanded)
+    }
+    let raw: Vec<str> = match lres {
+        .Ok(v) => v,
+        .Err(_) => return .Ok(runtime.value.V_NIL),
+    }
+    let names: Vec<str> = Vec.with_capacity(raw.len() + 2)
+    names.push(".")
+    names.push("..")
+    let k: u64 = 0
+    while k < raw.len() {
+        names.push(raw[k].clone())
+        k += 1
+    }
+    if !nosort {
+        names.sort_unstable()
+    }
+    let prefix: str = if full { os_layer.fileio.file_name_as_directory(expanded) } else { "" }
+    let acc: u64 = runtime.value.V_NIL
+    let taken: u64 = 0
+    let i: u64 = names.len()
+    while i > 0 {
+        i -= 1
+        if has_count && taken >= max_count {
+            break
+        }
+        let name: str = names[i].clone()
+        if has_match {
+            let nbs: [u8] = name
+            let tbl: editor.syntax.SyntaxTable = editor.syntax.standard_syntax_table()
+            let mres: Result<Option<editor.regex.MatchData>, str> = editor.regex.re_search_forward(re, nbs, 0, nbs.len(), tbl)
+            if mres is .Err(err) {
+                return error_str(mut vm, err)
+            }
+            if mres is .Ok(.None) {
+                continue
+            }
+        }
+        let path: str = if full { "${prefix}${name}" } else { "${expanded}/${name}" }
+        let shown: str = if full { path } else { name }
+        let attrs: u64 = match file_attributes_list(mut vm, path, id_as_str) {
+            .Ok(v) => v,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+        let pair: u64 = match vm.alloc_cons(runtime.value.V_NIL, attrs) {
+            .Ok(c) => c,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+        let nv: u64 = match alloc_str_res(mut vm, shown) {
+            .Ok(v) => v,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+        let ci: u64 = runtime.value.as_cons_idx(pair)
+        vm.cons[ci].car = nv
+        acc = match vm.alloc_cons(pair, acc) {
+            .Ok(c) => c,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+        taken += 1
+    }
+    .Ok(acc)
+}
+
+// ---- 1459: inotify-add-watch (FILE ASPECT CALLBACK) ----
+// ASPECT and CALLBACK are consumed by inotify.el; the descriptor is shared
+// with file-notify. A missing path fails inotify_add_watch(2) with ENOENT.
+priv fn p_inotify_add_watch(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
+    if arg_len != 3 {
+        return core.host.wrong_arity()
+    }
+    let a0: u64 = vm.arg_stack[arg_base]
+    let file: str = match core.host.extract_str(vm, a0) {
+        .Some(s) => s,
+        .None => return core.host.wrong_type(a0),
+    }
+    let expanded: str = expand_path(vm, file)
+    let stres: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(expanded)
+    if stres is .Err(e) {
+        return io_err_ctrl(mut vm, e, "Adding watch", file)
+    }
+    let id: u32 = vm.host[0].next_watch_id
+    vm.host[0].next_watch_id = id + 1
+    vm.host[0].active_watches.push(id)
+    .Ok(runtime.value.mk_fix(id.to_i64()))
+}
+
+// ---- 1460: inotify-rm-watch (WATCH-DESCRIPTOR) ----
+priv fn p_inotify_rm_watch(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 1 {
+        return core.host.wrong_arity()
+    }
+    let a0: u64 = vm.arg_stack[arg_base]
+    if !runtime.value.is_fix(a0) {
+        return core.host.wrong_type(a0)
+    }
+    let w: i64 = runtime.value.as_fix(a0)
+    let pos: i64 = -1
+    if w >= 0 && w <= 4294967295 {
+        pos = watches_find(vm, w.to_u32())
+    }
+    if pos < 0 {
+        return error_str(mut vm, "Could not remove watch: Invalid argument")
+    }
+    let pi: u64 = pos.to_u64()
+    vm.host[0].active_watches[pi] = 0
+    .Ok(runtime.value.V_NIL)
+}
+
+// ---- 1461: inotify-valid-p (WATCH-DESCRIPTOR) ----
+priv fn p_inotify_valid_p(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 1 {
+        return core.host.wrong_arity()
+    }
+    let a0: u64 = vm.arg_stack[arg_base]
+    if !runtime.value.is_fix(a0) {
+        return core.host.wrong_type(a0)
+    }
+    let w: i64 = runtime.value.as_fix(a0)
+    let r: bool = false
+    if w >= 0 && w <= 4294967295 {
+        r = watches_find(vm, w.to_u32()) >= 0
+    }
+    .Ok(core.host.bool_val(r))
+}
+
+// ---- 1462: inotify-allocated-p () ----
+priv fn p_inotify_allocated_p(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 0 {
+        return core.host.wrong_arity()
+    }
+    .Ok(core.host.bool_val(any_live_watch(vm)))
+}
+
+// ---- 1463: inotify-watch-list () ----
+priv fn p_inotify_watch_list(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 0 {
+        return core.host.wrong_arity()
+    }
+    watches_list(mut vm, true)
+}
+
+// ---- 1464: debug-timer-check () ----
+// atimer.c: arm a series of relative timers and verify every one fires, in
+// deadline order, against the host timer queue.
+priv fn p_debug_timer_check(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 0 {
+        return core.host.wrong_arity()
+    }
+    let n: u64 = 16
+    let step: u64 = 10_000_000
+    let now: u64 = os_layer.timers.now_ns()
+    let q: os_layer.timers.TimerQueue = os_layer.timers.TimerQueue.new()
+    let i: u64 = 0
+    while i < n {
+        q.run_at_time_at(now, (i + 1) * step, 0, 0, "debug-timer-check")
+        i += 1
+    }
+    let ok: bool = q.active_count() == n
+    let fired: Vec<os_layer.timers.FiredTimer> = q.pop_due_timers(now + (n + 1) * step)
+    ok = ok && fired.len() == n
+    i = 0
+    while i < n {
+        ok = ok && fired[i].id == i + 1
+        i += 1
+    }
+    .Ok(core.host.bool_val(ok))
+}
+
+// ---- 1465: num-processors (&optional QUERY) ----
+// OMP_NUM_THREADS when set (unless QUERY is `current'); otherwise the
+// processors available to this process, or all of them for QUERY `all'.
+priv fn p_num_processors(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
+    if arg_len > 1 {
+        return core.host.wrong_arity()
+    }
+    let query: u64 = if arg_len == 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
+    let current: bool = is_sym_named(vm, query, "current")
+    let all: bool = is_sym_named(vm, query, "all")
+    if !current {
+        let oopt: Option<str> = env_from_list(vm, "OMP_NUM_THREADS")
+        if oopt is .Some(otxt) {
+            let o: i64 = parse_u64_str(otxt)
+            if o > 0 {
+                return .Ok(runtime.value.mk_fix(o))
+            }
+        }
+    }
+    let txt: str = ""
+    if all {
+        if read_text_opt("/sys/devices/system/cpu/online") is .Some(t) {
+            txt = t
+        }
+    } else {
+        if read_text_opt("/proc/self/status") is .Some(t) {
+            txt = t
+        }
+    }
+    .Ok(runtime.value.mk_fix(count_cpu_list(txt, all)))
+}
+
+// ---- 1466: unix-sync () ----
+// sync(2): finish all pending disk updates. Flushes the root file system
+// descriptor, the stable-data barrier available through std.sys.
+priv fn p_unix_sync(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
+    if arg_len != 0 {
+        return core.host.wrong_arity()
+    }
+    match try std.sys.Fs.open("/", std.sys.OpenHow.ReadNonBlock) {
+        .Err(e) => return io_err_ctrl(mut vm, e, "Syncing file systems", "/"),
+        .Ok(fd) => {
+            let sres: Result<(), std.sys.IoError> = try std.sys.Fs.sync(fd, std.os.SyncMode.Stable)
+            let _ = try std.sys.Fs.close(move fd)
+            if sres is .Err(e) {
+                return io_err_ctrl(mut vm, e, "Syncing file systems", "/")
+            }
+        },
+    }
+    .Ok(runtime.value.V_NIL)
+}
+
+// ---- 1467: list-system-processes () ----
+// Every numeric directory under /proc, as fixnums in directory (string) order.
+priv fn p_list_system_processes(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
+    if arg_len != 0 {
+        return core.host.wrong_arity()
+    }
+    let lres: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list("/proc")
+    if lres is .Err(e) {
+        return io_err_ctrl(mut vm, e, "Opening directory", "/proc")
+    }
+    let entries: Vec<std.sys.DirEntry> = match lres {
+        .Ok(v) => v,
+        .Err(_) => return .Ok(runtime.value.V_NIL),
+    }
+    let names: Vec<str> = Vec.with_capacity(entries.len())
+    let i: u64 = 0
+    while i < entries.len() {
+        if parse_u64_str(entries[i].name) >= 0 {
+            names.push(entries[i].name.clone())
+        }
+        i += 1
+    }
+    names.sort_unstable()
+    let acc: u64 = runtime.value.V_NIL
+    i = names.len()
+    while i > 0 {
+        i -= 1
+        let pid: u64 = parse_u64_str(names[i]).to_u64()
+        acc = match vm.alloc_cons(runtime.value.mk_fix(pid.to_i64()), acc) {
+            .Ok(c) => c,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+    }
+    .Ok(acc)
+}
+
+// Count of processors in a cpu list text: "Cpus_allowed_list: 0-7,16" ranges
+// (own line located by prefix), or the ranges of a cpuset "online" file.
+priv fn count_cpu_list(txt: str, bare: bool) -> i64 needs { std.sys.Fs } {
+    let lines: Vec<str> = txt.lines()
+    let i: u64 = 0
+    while i < lines.len() {
+        let line: str = lines[i]
+        if bare || line.starts_with("Cpus_allowed_list:") {
+            let body: str = if bare { line } else { line[19..line.len()] }
+            let total: u64 = count_ranges(body)
+            if total > 0 {
+                return total.to_i64()
+            }
+        }
+        i += 1
+    }
+    1
+}
+
+// "0-7,16" -> 9; a trailing newline is tolerated; malformed text counts 0.
+priv fn count_ranges(body: str) -> u64 {
+    let bs: [u8] = body
+    let n: u64 = bs.len()
+    let total: u64 = 0
+    let lo: u64 = 0
+    let cur: u64 = 0
+    let digits: u64 = 0
+    let in_range: bool = false
+    let i: u64 = 0
+    while i <= n {
+        let c: u8 = if i < n { bs[i] } else { ',' }
+        if c >= '0' && c <= '9' {
+            if digits < 19 {
+                cur = cur * 10 + (c - '0').to_u64()
+                digits += 1
+            }
+        } else if c == '-' && digits > 0 && !in_range {
+            lo = cur
+            in_range = true
+            cur = 0
+            digits = 0
+        } else {
+            if digits > 0 {
+                if in_range {
+                    let hi: u64 = if cur >= lo { cur } else { lo }
+                    total += hi - lo + 1
+                } else {
+                    total += 1
+                }
+            }
+            in_range = false
+            cur = 0
+            digits = 0
+        }
+        i += 1
+    }
+    total
+}
+
+// -----------------------------------------------------------------------------
+// Registration: zero heap allocations, register_subr calls only.
+// -----------------------------------------------------------------------------
+pub fn register(mut vm: runtime.gc.Vm) {
+    runtime.obarray.register_subr(mut vm, "file-locked-p", 1450)
+    runtime.obarray.register_subr(mut vm, "lock-file", 1451)
+    runtime.obarray.register_subr(mut vm, "unlock-file", 1452)
+    runtime.obarray.register_subr(mut vm, "lock-buffer", 1453)
+    runtime.obarray.register_subr(mut vm, "unlock-buffer", 1454)
+    runtime.obarray.register_subr(mut vm, "file-attributes-lessp", 1455)
+    runtime.obarray.register_subr(mut vm, "system-users", 1456)
+    runtime.obarray.register_subr(mut vm, "system-groups", 1457)
+    runtime.obarray.register_subr(mut vm, "directory-files-and-attributes", 1458)
+    runtime.obarray.register_subr(mut vm, "inotify-add-watch", 1459)
+    runtime.obarray.register_subr(mut vm, "inotify-rm-watch", 1460)
+    runtime.obarray.register_subr(mut vm, "inotify-valid-p", 1461)
+    runtime.obarray.register_subr(mut vm, "inotify-allocated-p", 1462)
+    runtime.obarray.register_subr(mut vm, "inotify-watch-list", 1463)
+    runtime.obarray.register_subr(mut vm, "debug-timer-check", 1464)
+    runtime.obarray.register_subr(mut vm, "num-processors", 1465)
+    runtime.obarray.register_subr(mut vm, "unix-sync", 1466)
+    runtime.obarray.register_subr(mut vm, "list-system-processes", 1467)
+}
+
+// -----------------------------------------------------------------------------
+// Dispatch: args live in vm.arg_stack[arg_base .. arg_base + arg_len].
+// -----------------------------------------------------------------------------
+pub fn dispatch(mut vm: runtime.gc.Vm, sid: u16, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+    core.host.ensure_host(mut vm)
+    match sid {
+        1450 => p_file_locked_p(mut vm, arg_base, arg_len),
+        1451 => p_lock_file(mut vm, arg_base, arg_len),
+        1452 => p_unlock_file(mut vm, arg_base, arg_len),
+        1453 => p_lock_buffer(mut vm, arg_base, arg_len),
+        1454 => p_unlock_buffer(mut vm, arg_base, arg_len),
+        1455 => p_file_attributes_lessp(mut vm, arg_base, arg_len),
+        1456 => p_system_users(mut vm, arg_base, arg_len),
+        1457 => p_system_groups(mut vm, arg_base, arg_len),
+        1458 => p_directory_files_and_attributes(mut vm, arg_base, arg_len),
+        1459 => p_inotify_add_watch(mut vm, arg_base, arg_len),
+        1460 => p_inotify_rm_watch(mut vm, arg_base, arg_len),
+        1461 => p_inotify_valid_p(mut vm, arg_base, arg_len),
+        1462 => p_inotify_allocated_p(mut vm, arg_base, arg_len),
+        1463 => p_inotify_watch_list(mut vm, arg_base, arg_len),
+        1464 => p_debug_timer_check(mut vm, arg_base, arg_len),
+        1465 => p_num_processors(mut vm, arg_base, arg_len),
+        1466 => p_unix_sync(mut vm, arg_base, arg_len),
+        1467 => p_list_system_processes(mut vm, arg_base, arg_len),
+        _ => .Signal { sym: runtime.symbol.SYM_ERROR, data: runtime.value.V_NIL },
+    }
+}
