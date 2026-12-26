@@ -3,11 +3,17 @@ namespace runtime.specpdl
 // Zero-alloc @derive(Copy) dynamic binding stack (`specpdl`) and lexical binding stack (`lex_stack`)
 // Shared between Task 05 hybrid eval and Task 09 Bytecode VM!
 
+pub const SPECPDL_KIND_PLAIN: u8 = 0
+pub const SPECPDL_KIND_LOCAL: u8 = 1
+pub const SPECPDL_KIND_DEFAULT: u8 = 2
+
 @derive(Copy)
 pub struct SpecEntry {
     pub sym_id: u32
     pub old_val: u64
     pub old_flags: u32
+    pub bound_buf: u32
+    pub kind: u8
 }
 
 /// Flat lexical binding slot:
@@ -31,9 +37,75 @@ pub fn specpdl_bind(mut vm: runtime.gc.Vm, sym_id: u32, new_val: u64) {
         sym_id: sym_id,
         old_val: old_val,
         old_flags: old_flags,
+        bound_buf: editor.buffer.BUF_NONE,
+        kind: SPECPDL_KIND_PLAIN,
     })
     vm.syms[i].val = new_val
     vm.syms[i].flags = old_flags | runtime.symbol.SYM_BOUND
+}
+
+/// Restores a single popped `SpecEntry` in 1:1 GNU Emacs 32 `eval.c:do_one_unbind` order:
+/// - `SPECPDL_KIND_LOCAL`: restores in `e.bound_buf` ONLY if that buffer is alive and still has
+///   a local binding for `e.sym_id` (only touching `vm.syms` if `current_buf == e.bound_buf`).
+/// - `SPECPDL_KIND_DEFAULT`: restores the default value (leaving `vm.syms` untouched if `e.sym_id`
+///   is now buffer-local in `current_buf`).
+/// - `SPECPDL_KIND_PLAIN`: restores `vm.syms`, or falls through to default-restore if
+///   `make-local-variable`/`make-variable-buffer-local` was called inside the `let`.
+pub fn specpdl_unwind_one(mut vm: runtime.gc.Vm, e: SpecEntry) {
+    let i = e.sym_id.to_u64()
+    if i >= vm.syms.len() { return }
+    let clean_flags = e.old_flags & 0x7FFFFFFFu32
+    let restored_val = if (clean_flags & runtime.symbol.SYM_BOUND) != 0 {
+        e.old_val
+    } else {
+        runtime.value.V_UNBOUND
+    }
+    if e.kind == SPECPDL_KIND_LOCAL {
+        if !vm.host.is_empty()
+            && e.bound_buf != editor.buffer.BUF_NONE
+            && vm.host[0].buffers.is_alive(e.bound_buf)
+            && vm.host[0].buffers.local_variable_p(e.sym_id, e.bound_buf)
+        {
+            let bi = e.bound_buf.to_u64()
+            let nloc = vm.host[0].buffers.bufs[bi].locals.len()
+            for j in 0..nloc {
+                if vm.host[0].buffers.bufs[bi].locals[j].sym_id == e.sym_id {
+                    vm.host[0].buffers.bufs[bi].locals[j].val = restored_val
+                    break
+                }
+            }
+            if vm.host[0].buffers.current_buf == e.bound_buf {
+                vm.syms[i].val = restored_val
+                vm.syms[i].flags = (vm.syms[i].flags & (runtime.symbol.SYM_BOUND ^ 0xFFFFFFFFu32)) | (clean_flags & runtime.symbol.SYM_BOUND)
+            }
+        }
+        return
+    }
+    if e.kind == SPECPDL_KIND_DEFAULT || (e.old_flags & 0x80000000u32) != 0 {
+        if !vm.host.is_empty() {
+            vm.host[0].buffers.setq_default(e.sym_id, restored_val)
+            let cur = vm.host[0].buffers.current_buf
+            if cur != editor.buffer.BUF_NONE && vm.host[0].buffers.local_variable_p(e.sym_id, cur) {
+                return
+            }
+        }
+        vm.syms[i].val = restored_val
+        vm.syms[i].flags = (vm.syms[i].flags & (runtime.symbol.SYM_BOUND ^ 0xFFFFFFFFu32)) | (clean_flags & runtime.symbol.SYM_BOUND)
+        return
+    }
+    if !vm.host.is_empty() {
+        let cur = vm.host[0].buffers.current_buf
+        let has_def = vm.host[0].buffers.default_value(e.sym_id) is .Some(_)
+        let is_loc = cur != editor.buffer.BUF_NONE && vm.host[0].buffers.local_variable_p(e.sym_id, cur)
+        if has_def || is_loc {
+            vm.host[0].buffers.setq_default(e.sym_id, restored_val)
+            if is_loc {
+                return
+            }
+        }
+    }
+    vm.syms[i].val = restored_val
+    vm.syms[i].flags = (vm.syms[i].flags & (runtime.symbol.SYM_BOUND ^ 0xFFFFFFFFu32)) | (clean_flags & runtime.symbol.SYM_BOUND)
 }
 
 /// Unwinds `vm.specpdl` back to `mark`, restoring all dynamic symbol bindings in exact reverse order!
@@ -42,9 +114,7 @@ pub fn specpdl_unwind_to(mut vm: runtime.gc.Vm, mark: u32) {
     let m = mark.to_u64()
     while vm.specpdl.len() > m {
         let e = vm.specpdl.pop() ?? break
-        let i = e.sym_id.to_u64()
-        vm.syms[i].val = e.old_val
-        vm.syms[i].flags = e.old_flags
+        specpdl_unwind_one(mut vm, e)
     }
 }
 

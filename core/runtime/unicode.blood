@@ -207,6 +207,9 @@ priv fn match_jamo_t(s: str, pos: u64) -> i32 {
 /// Algorithmic Unicode name resolver (0 bytes of table for 110,000+ Hangul, CJK, and ASCII/Latin/Greek names!).
 pub fn char_from_name_algo(name: str) -> Option<u32> {
     if name.is_empty() { return .None }
+    for i in 0..name.len() {
+        if name.byte(i) >= 128 { return .None }
+    }
     // 1. Hangul Syllables (0xAC00..0xD7A3)
     if starts_with_ci(name, "HANGUL SYLLABLE ") {
         let p: u64 = 16
@@ -219,19 +222,40 @@ pub fn char_from_name_algo(name: str) -> Option<u32> {
         let cp: u32 = 44032u32 + (l.to_u32() * 588u32) + (vv.0.to_u32() * 28u32) + t.to_u32()
         return .Some(cp)
     }
-    // 2. CJK Unified / Compatibility Ideographs
+    // 2. CJK Unified / Compatibility Ideographs (exact Unicode 16/17 blocks & canonical hex width)
     if starts_with_ci(name, "CJK UNIFIED IDEOGRAPH-") {
-        if parse_hex_slice(name, 22) is .Some(cp) {
-            if (cp >= 13312 && cp <= 19903) || (cp >= 19968 && cp <= 40959) || (cp >= 131072 && cp <= 205743) {
-                return .Some(cp)
+        let hlen = name.len() - 22
+        if (hlen == 4 || hlen == 5) && parse_hex_slice(name, 22) is .Some(cp) {
+            if hlen == 4 {
+                if (cp >= 0x3400 && cp <= 0x4DBF) || (cp >= 0x4E00 && cp <= 0x9FFF) {
+                    return .Some(cp)
+                }
+            } else {
+                if (cp >= 0x20000 && cp <= 0x2A6DF)
+                    || (cp >= 0x2A700 && cp <= 0x2B81E)
+                    || (cp >= 0x2B820 && cp <= 0x2CEAD)
+                    || (cp >= 0x2CEB0 && cp <= 0x2EBE0)
+                    || (cp >= 0x2EBF0 && cp <= 0x2EE5D)
+                    || (cp >= 0x30000 && cp <= 0x3134A)
+                    || (cp >= 0x31350 && cp <= 0x33479)
+                {
+                    return .Some(cp)
+                }
             }
         }
         return .None
     }
     if starts_with_ci(name, "CJK COMPATIBILITY IDEOGRAPH-") {
-        if parse_hex_slice(name, 28) is .Some(cp) {
-            if (cp >= 63744 && cp <= 64255) || (cp >= 194560 && cp <= 195103) {
-                return .Some(cp)
+        let hlen = name.len() - 28
+        if (hlen == 4 || hlen == 5) && parse_hex_slice(name, 28) is .Some(cp) {
+            if hlen == 4 {
+                if (cp >= 0xF900 && cp <= 0xFA6D) || (cp >= 0xFA70 && cp <= 0xFAD9) {
+                    return .Some(cp)
+                }
+            } else {
+                if cp >= 0x2F800 && cp <= 0x2FA1D {
+                    return .Some(cp)
+                }
             }
         }
         return .None
@@ -308,30 +332,16 @@ pub fn char_from_name_algo(name: str) -> Option<u32> {
     if eq_ci(name, "LINE SEPARATOR") { return .Some(8232) }
     if eq_ci(name, "PARAGRAPH SEPARATOR") { return .Some(8233) }
     if eq_ci(name, "BED") { return .Some(128719) }
-    // U+XXXX notation in `\N{U+XXXX}` (valid non-surrogate Unicode scalars 0..=0x10FFFF)
-    if name.len() >= 3 && (name.byte(0) == 'U' || name.byte(0) == 'u') && name.byte(1) == '+' {
-        let hex_v: view str = name[2..name.len()]
-        let cp: u32 = 0
-        let ok = true
-        for i in 0..hex_v.len() {
-            let b = hex_v.byte(i)
-            let d: u32 = if b >= '0' && b <= '9' { (b - '0').to_u32() }
-                else if b >= 'a' && b <= 'f' { (b - 'a' + 10).to_u32() }
-                else if b >= 'A' && b <= 'F' { (b - 'A' + 10).to_u32() }
-                else { ok = false; 0 }
-            if !ok || cp > 0x10FFFF { ok = false; break }
-            cp = (cp << 4) | d
-        }
-        if ok && cp <= 0x10FFFF && !(cp >= 0xD800 && cp <= 0xDFFF) {
-            return .Some(cp)
-        }
-        return .None
-    }
-    // VARIATION SELECTOR-1..256 (`U+FE00..U+FE0F`, `U+E0100..U+E01EF`)
+    if eq_ci(name, "SYLOTI NAGRI LETTER DHO") { return .Some(0xA817) }
+    if eq_ci(name, "SMILE") { return .Some(0x2323) }
+    // VARIATION SELECTOR-1..256 (`U+FE00..U+FE0F`, `U+E0100..U+E01EF`; reject leading zero / negative / out-of-range)
     if name.len() > 19 && eq_ci(name[0..19], "VARIATION SELECTOR-") {
         let tail_v: view str = name[19..name.len()]
+        if tail_v.is_empty() || tail_v.byte(0) < '1' || tail_v.byte(0) > '9' {
+            return .None
+        }
         let num: u32 = 0
-        let ok = !tail_v.is_empty()
+        let ok = true
         for i in 0..tail_v.len() {
             let b = tail_v.byte(i)
             if b < '0' || b > '9' { ok = false; break }
@@ -340,25 +350,6 @@ pub fn char_from_name_algo(name: str) -> Option<u32> {
         }
         if ok && num >= 1 && num <= 16 { return .Some(0xFE00 + (num - 1)) }
         if ok && num >= 17 && num <= 256 { return .Some(0xE0100 + (num - 17)) }
-        return .None
-    }
-    // CJK COMPATIBILITY IDEOGRAPH-XXXX (`U+F900..U+FAD9`, `U+2F800..U+2FA1D`)
-    if name.len() > 28 && eq_ci(name[0..28], "CJK COMPATIBILITY IDEOGRAPH-") {
-        let hex_v: view str = name[28..name.len()]
-        let cp: u32 = 0
-        let ok = !hex_v.is_empty() && hex_v.len() <= 5
-        for i in 0..hex_v.len() {
-            let b = hex_v.byte(i)
-            let d: u32 = if b >= '0' && b <= '9' { (b - '0').to_u32() }
-                else if b >= 'a' && b <= 'f' { (b - 'a' + 10).to_u32() }
-                else if b >= 'A' && b <= 'F' { (b - 'A' + 10).to_u32() }
-                else { ok = false; 0 }
-            if !ok { break }
-            cp = (cp << 4) | d
-        }
-        if ok && ((cp >= 0xF900 && cp <= 0xFAD9) || (cp >= 0x2F800 && cp <= 0x2FA1D)) {
-            return .Some(cp)
-        }
         return .None
     }
     if eq_ci(name, "LINE FEED") || eq_ci(name, "NEWLINE") { return .Some(10) }

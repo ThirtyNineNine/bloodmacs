@@ -112,7 +112,7 @@ pub fn dispatch(mut vm: runtime.gc.Vm, id: u16, arg_base: u64, arg_len: u64) -> 
         334 => subr_lax_plist_get(vm, arg_base, arg_len),
         335 => subr_lax_plist_put(mut vm, arg_base, arg_len),
         341 => subr_make_hash_table(mut vm, arg_base, arg_len),
-        342 => subr_gethash(vm, arg_base, arg_len),
+        342 => subr_gethash(mut vm, arg_base, arg_len),
         343 => subr_puthash(mut vm, arg_base, arg_len),
         344 => subr_remhash(mut vm, arg_base, arg_len),
         345 => subr_clrhash(mut vm, arg_base, arg_len),
@@ -956,8 +956,10 @@ priv fn memq_brent_fast(cons_ro: [runtime.pool.Cons], elt: u64, start: u64) -> u
 @inline(never)
 @overflow(wrap)
 pub fn memq(vm: runtime.gc.Vm, elt: u64, list: u64) -> runtime.control.Control {
-    let r = memq_fast(vm, elt, list)
-    if r != runtime.value.V_UNBOUND { return .Ok(r) }
+    if !vm.has_sympos {
+        let r = memq_fast(vm, elt, list)
+        if r != runtime.value.V_UNBOUND { return .Ok(r) }
+    }
     let cons_ro = vm.cons.view_of()
     let cur = list
     let tort = list
@@ -965,7 +967,7 @@ pub fn memq(vm: runtime.gc.Vm, elt: u64, list: u64) -> runtime.control.Control {
     let limit: u64 = 2
     while runtime.value.is_cons(cur) {
         let c = cons_ro[runtime.value.as_cons_idx(cur)]
-        if c.car == elt { return .Ok(cur) }
+        if vm.eq_val(c.car, elt) { return .Ok(cur) }
         cur = c.cdr
         if cur == tort { return sig_circular(list) }
         steps += 1
@@ -984,8 +986,10 @@ priv fn subr_memq(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.con
     if arg_len != 2 { return sig_arity() }
     let elt = vm.arg_stack[arg_base]
     let list = vm.arg_stack[arg_base + 1]
-    let r = memq_fast(vm, elt, list)
-    if r != runtime.value.V_UNBOUND { return .Ok(r) }
+    if !vm.has_sympos {
+        let r = memq_fast(vm, elt, list)
+        if r != runtime.value.V_UNBOUND { return .Ok(r) }
+    }
     memq(vm, elt, list)
 }
 
@@ -1147,8 +1151,10 @@ priv fn assq_brent_fast(cons_ro: [runtime.pool.Cons], key: u64, start: u64) -> u
 @inline(never)
 @overflow(wrap)
 pub fn assq(vm: runtime.gc.Vm, key: u64, alist: u64) -> runtime.control.Control {
-    let r = assq_fast(vm, key, alist)
-    if r != runtime.value.V_UNBOUND { return .Ok(r) }
+    if !vm.has_sympos {
+        let r = assq_fast(vm, key, alist)
+        if r != runtime.value.V_UNBOUND { return .Ok(r) }
+    }
     let cons_ro = vm.cons.view_of()
     let cur = alist
     let tort = alist
@@ -1158,7 +1164,7 @@ pub fn assq(vm: runtime.gc.Vm, key: u64, alist: u64) -> runtime.control.Control 
         let c = cons_ro[runtime.value.as_cons_idx(cur)]
         let entry = c.car
         if runtime.value.is_cons(entry) {
-            if cons_ro[runtime.value.as_cons_idx(entry)].car == key {
+            if vm.eq_val(cons_ro[runtime.value.as_cons_idx(entry)].car, key) {
                 return .Ok(entry)
             }
         }
@@ -1180,8 +1186,10 @@ priv fn subr_assq(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.con
     if arg_len != 2 { return sig_arity() }
     let key = vm.arg_stack[arg_base]
     let alist = vm.arg_stack[arg_base + 1]
-    let r = assq_fast(vm, key, alist)
-    if r != runtime.value.V_UNBOUND { return .Ok(r) }
+    if !vm.has_sympos {
+        let r = assq_fast(vm, key, alist)
+        if r != runtime.value.V_UNBOUND { return .Ok(r) }
+    }
     assq(vm, key, alist)
 }
 
@@ -1205,7 +1213,7 @@ priv fn subr_assoc(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtim
         if runtime.value.is_cons(entry) {
             let ecar = vm.car_fast(entry)
             if use_eq {
-                if ecar == key { return .Ok(entry) }
+                if vm.eq_val(ecar, key) { return .Ok(entry) }
             } else if use_equal {
                 if ecar == key || vm.equal(ecar, key) { return .Ok(entry) }
             } else {
@@ -1242,7 +1250,7 @@ priv fn subr_rassq(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.co
         let c = cons_ro[runtime.value.as_cons_idx(cur)]
         let entry = c.car
         if runtime.value.is_cons(entry) {
-            if cons_ro[runtime.value.as_cons_idx(entry)].cdr == key {
+            if vm.eq_val(cons_ro[runtime.value.as_cons_idx(entry)].cdr, key) {
                 return .Ok(entry)
             }
         }
@@ -1353,6 +1361,36 @@ priv fn subr_append(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runti
             let vi = runtime.value.as_idx(seq)
             for j in 0..vlen {
                 let elem = vec_elem_at(vm, vi, j)
+                let cell = match vm.alloc_cons(elem, runtime.value.V_NIL) {
+                    .Ok(nc) => nc,
+                    .Err(he) => return runtime.control.sig_of_heap_err(he),
+                }
+                if head == runtime.value.V_NIL {
+                    head = cell
+                    tail = cell
+                } else {
+                    vm.cons[runtime.value.as_cons_idx(tail)].cdr = cell
+                    tail = cell
+                }
+            }
+        } else if runtime.value.is_veclike(seq) {
+            let vi = runtime.value.as_idx(seq)
+            if vi >= vm.veclikes.len() { return sig_type(seq) }
+            let bv_len: u64 = 0
+            let bv_bytes: Vec<u8> = match vm.veclikes[vi] {
+                .BoolVector { len, bytes } => {
+                    bv_len = len
+                    bytes.clone()
+                },
+                _ => return sig_type(seq),
+            }
+            for j in 0..bv_len {
+                let bi = j >> 3
+                let elem = if bi < bv_bytes.len() && (bv_bytes[bi] & (1u8 << (j & 7).to_u8())) != 0 {
+                    runtime.value.V_T
+                } else {
+                    runtime.value.V_NIL
+                }
                 let cell = match vm.alloc_cons(elem, runtime.value.V_NIL) {
                     .Ok(nc) => nc,
                     .Err(he) => return runtime.control.sig_of_heap_err(he),
@@ -1489,15 +1527,39 @@ priv fn subr_reverse(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runt
         if cur != runtime.value.V_NIL { return sig_type(cur) }
         return .Ok(acc)
     }
-    if vec_len_opt(vm, seq) is .Some(vlen) {
+    if runtime.value.is_veclike(seq) {
         let vi = runtime.value.as_idx(seq)
-        let out: Vec<u64> = Vec.with_capacity(vlen)
-        for k in 0..vlen {
-            out.push(vec_elem_at(vm, vi, vlen - 1 - k))
-        }
-        return match vm.alloc_vector(move out) {
-            .Ok(v) => .Ok(v),
-            .Err(he) => runtime.control.sig_of_heap_err(he),
+        if vi < vm.veclikes.len() {
+            match vm.veclikes[vi] {
+                .Vector(elems) => {
+                    let vlen = elems.len()
+                    let out: Vec<u64> = Vec.with_capacity(vlen)
+                    for k in 0..vlen {
+                        out.push(elems[vlen - 1 - k])
+                    }
+                    return match vm.alloc_vector(move out) {
+                        .Ok(v) => .Ok(v),
+                        .Err(he) => runtime.control.sig_of_heap_err(he),
+                    }
+                },
+                .BoolVector { len, bytes } => {
+                    let nbytes = (len + 7) >> 3
+                    let out_bytes: Vec<u8> = Vec.filled(nbytes, 0u8)
+                    for k in 0..len {
+                        let src_u = len - 1 - k
+                        let sbi = src_u >> 3
+                        if sbi < bytes.len() && (bytes[sbi] & (1u8 << (src_u & 7).to_u8())) != 0 {
+                            let dbi = k >> 3
+                            out_bytes[dbi] = out_bytes[dbi] | (1u8 << (k & 7).to_u8())
+                        }
+                    }
+                    return match vm.alloc_veclike(move runtime.pool.VecLikeData.BoolVector { len: len, bytes: out_bytes }) {
+                        .Ok(v) => .Ok(v),
+                        .Err(he) => runtime.control.sig_of_heap_err(he),
+                    }
+                },
+                _ => return sig_type(seq),
+            }
         }
     }
     if runtime.value.is_str(seq) {
@@ -1568,6 +1630,33 @@ priv fn subr_nreverse(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> run
                     vm.note_veclike_mut(vi)
                     return .Ok(seq)
                 },
+                .BoolVector { len, bytes } => {
+                    if len > 1 {
+                        let lo: u64 = 0
+                        let hi = len - 1
+                        while lo < hi {
+                            let lbi = lo >> 3
+                            let hbi = hi >> 3
+                            let lmask: u8 = 1u8 << (lo & 7).to_u8()
+                            let hmask: u8 = 1u8 << (hi & 7).to_u8()
+                            let lbit = lbi < bytes.len() && (bytes[lbi] & lmask) != 0
+                            let hbit = hbi < bytes.len() && (bytes[hbi] & hmask) != 0
+                            if lbit != hbit {
+                                if lbi < bytes.len() {
+                                    bytes[lbi] = if hbit { bytes[lbi] | lmask } else { bytes[lbi] & (lmask ^ 0xFFu8) }
+                                }
+                                if hbi < bytes.len() {
+                                    bytes[hbi] = if lbit { bytes[hbi] | hmask } else { bytes[hbi] & (hmask ^ 0xFFu8) }
+                                }
+                            }
+                            lo += 1
+                            hi -= 1
+                        }
+                    }
+                    let _ = std.Vec.replace(mut vm.veclikes, vi, move runtime.pool.VecLikeData.BoolVector { len: len, bytes: bytes }) ?? runtime.pool.VecLikeData.Free
+                    vm.note_veclike_mut(vi)
+                    return .Ok(seq)
+                },
                 other => {
                     let _ = std.Vec.replace(mut vm.veclikes, vi, move other) ?? runtime.pool.VecLikeData.Free
                     return sig_type(seq)
@@ -1617,7 +1706,7 @@ priv fn subr_delq(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime
         let idx = runtime.value.as_cons_idx(cur)
         let car = vm.cons[idx].car
         let next = vm.cons[idx].cdr
-        if car == elt {
+        if vm.eq_val(car, elt) {
             if prev == runtime.value.V_NIL {
                 head = next
             } else {
@@ -2024,101 +2113,202 @@ priv fn sort_fixnums_fast(move elems: Vec<u64>, desc: bool) -> Vec<u64> {
     if from_buf { buf } else { scratch }
 }
 
-/// Stable merge pass for arbitrary Lisp comparator `pred`:
-/// takes from RIGHT iff `(funcall pred right left)` is non-nil (guarantees strict stability!).
 @overflow(wrap)
-priv fn merge_pass_pred(
-    mut vm: runtime.gc.Vm,
-    pred: u64,
-    src_v: Vec<u64>,
-    mut dst_v: Vec<u64>,
-    width: u64
-) -> Option<runtime.control.Control> needs { std.sys.Fs, std.sys.Process } {
-    let n = src_v.len()
-    let left: u64 = 0
-    while left < n {
-        let mid = if left + width < n { left + width } else { n }
-        let right = if mid + width < n { mid + width } else { n }
-        if mid >= right {
-            for k in left..right { dst_v[k] = src_v[k] }
+priv fn vlt_big_cmp_f64(b: runtime.value.BigInt, f: f64) -> Option<i32> {
+    let bits = std.f64.to_bits(f)
+    let exp_raw = (bits >> 52) & 0x7FFu64
+    let mant = bits & 0xFFFFFFFFFFFFFu64
+    let f_neg = (bits >> 63) != 0
+    if exp_raw == 2047 {
+        if mant != 0 { return .None }
+        return .Some(if f_neg { 1 } else { -1 })
+    }
+    if exp_raw == 0 && mant == 0 {
+        if b.limbs.is_empty() { return .Some(0) }
+        return .Some(if b.neg { -1 } else { 1 })
+    }
+    if b.limbs.is_empty() {
+        return .Some(if f_neg { 1 } else { -1 })
+    }
+    if b.neg != f_neg {
+        return .Some(if b.neg { -1 } else { 1 })
+    }
+    let abs_b = runtime.value.BigInt { neg: false, limbs: b.limbs.clone() }
+    let mag_cmp: i32 = if exp_raw < 1023 {
+        1
+    } else {
+        let exp_unbiased = exp_raw - 1023
+        let sig: u64 = 0x10000000000000u64 | mant
+        if exp_unbiased < 52 {
+            let frac_bits = 52 - exp_unbiased
+            let int_part = sig >> frac_bits
+            let has_frac = (sig & ((1u64 << frac_bits) - 1)) != 0
+            let c = runtime.value.big_cmp(abs_b, runtime.value.big_from_u64(int_part, false))
+            if c != 0 { c } else if has_frac { -1 } else { 0 }
         } else {
-            let boundary_less = match call2(mut vm, pred, src_v[mid], src_v[mid - 1]) {
-                .Ok(r) => r != runtime.value.V_NIL,
-                other => return .Some(other),
-            }
-            if !boundary_less {
-                for k in left..right { dst_v[k] = src_v[k] }
-            } else if width == 1 && right == mid + 1 {
-                dst_v[left] = src_v[mid]
-                dst_v[left + 1] = src_v[left]
-            } else {
-                let i = left
-                let j = mid
-                let k = left
-                while i < mid && j < right {
-                    let a = src_v[i]
-                    let b = src_v[j]
-                    let take_right = match call2(mut vm, pred, b, a) {
-                        .Ok(r) => r != runtime.value.V_NIL,
-                        other => return .Some(other),
-                    }
-                    if take_right {
-                        dst_v[k] = b
-                        j += 1
-                    } else {
-                        dst_v[k] = a
-                        i += 1
-                    }
-                    k += 1
-                }
-                while i < mid { dst_v[k] = src_v[i]; i += 1; k += 1 }
-                while j < right { dst_v[k] = src_v[j]; j += 1; k += 1 }
+            let f_big = runtime.value.big_shl(runtime.value.big_from_u64(sig, false), exp_unbiased - 52)
+            runtime.value.big_cmp(abs_b, f_big)
+        }
+    }
+    .Some(if b.neg { -mag_cmp } else { mag_cmp })
+}
+
+priv fn vlt_is_num(vm: runtime.gc.Vm, v: u64) -> bool {
+    if runtime.value.is_fix(v) || runtime.value.is_float(v) { return true }
+    if runtime.value.is_veclike(v) {
+        let i = runtime.value.as_idx(v)
+        return i < vm.veclikes.len() && runtime.pool.veclike_kind(vm.veclikes[i]) == .Bignum
+    }
+    false
+}
+
+priv fn vlt_val_to_big(vm: runtime.gc.Vm, v: u64) -> runtime.value.BigInt {
+    if runtime.value.is_fix(v) {
+        return runtime.value.big_from_i64(runtime.value.as_fix(v))
+    }
+    if runtime.value.is_veclike(v) {
+        let i = runtime.value.as_idx(v)
+        if i < vm.veclikes.len() {
+            match vm.veclikes[i] {
+                .Bignum(b) => return b.clone(),
+                _ => (),
             }
         }
-        left = right
     }
-    .None
+    runtime.value.big_zero()
+}
+
+priv fn vlt_cmp_nums(vm: runtime.gc.Vm, a: u64, b: u64) -> i32 {
+    if runtime.value.is_fix(a) && runtime.value.is_fix(b) {
+        let x = runtime.value.as_fix(a)
+        let y = runtime.value.as_fix(b)
+        return if x < y { -1 } else if x > y { 1 } else { 0 }
+    }
+    let af = runtime.value.is_float(a)
+    let bf = runtime.value.is_float(b)
+    if af && bf {
+        let fa = match vm.float_val(a) { .Ok(v) => v, .Err(_) => 0.0 }
+        let fb = match vm.float_val(b) { .Ok(v) => v, .Err(_) => 0.0 }
+        if std.f64.is_nan(fa) || std.f64.is_nan(fb) { return 0 }
+        return if fa < fb { -1 } else if fa > fb { 1 } else { 0 }
+    }
+    if af {
+        let fa = match vm.float_val(a) { .Ok(v) => v, .Err(_) => 0.0 }
+        let bb = vlt_val_to_big(vm, b)
+        return match vlt_big_cmp_f64(bb, fa) { .Some(c) => -c, .None => 0 }
+    }
+    if bf {
+        let ba = vlt_val_to_big(vm, a)
+        let fb = match vm.float_val(b) { .Ok(v) => v, .Err(_) => 0.0 }
+        return match vlt_big_cmp_f64(ba, fb) { .Some(c) => c, .None => 0 }
+    }
+    runtime.value.big_cmp(vlt_val_to_big(vm, a), vlt_val_to_big(vm, b))
 }
 
 @overflow(wrap)
-pub fn value_lt_raw(vm: runtime.gc.Vm, a: u64, b: u64) -> bool {
-    if a == b { return false }
-    if runtime.value.is_fix(a) && runtime.value.is_fix(b) {
-        return runtime.value.as_fix(a) < runtime.value.as_fix(b)
+priv fn vlt_cmp_raw(vm: runtime.gc.Vm, a: u64, b: u64, depth: u32) -> i32 {
+    if a == b || depth > 256 { return 0 }
+    if vlt_is_num(vm, a) && vlt_is_num(vm, b) {
+        return vlt_cmp_nums(vm, a, b)
     }
     if runtime.value.is_str(a) && runtime.value.is_str(b) {
         let sa = runtime.value.as_idx(a)
         let sb = runtime.value.as_idx(b)
         if sa < vm.strings.len() && sb < vm.strings.len() {
-            let ba = vm.strings[sa].bytes.view_of()
-            let bb = vm.strings[sb].bytes.view_of()
-            let m = if ba.len() < bb.len() { ba.len() } else { bb.len() }
-            for i in 0..m {
-                if ba[i] != bb[i] { return ba[i] < bb[i] }
+            let mba = vm.strings[sa].multibyte
+            let mbb = vm.strings[sb].multibyte
+            let la = vm.strings[sa].bytes.len()
+            let lb = vm.strings[sb].bytes.len()
+            let pa: u64 = 0
+            let pb: u64 = 0
+            while pa < la && pb < lb {
+                let da = str_decode_next(vm, sa, pa, mba)
+                let db = str_decode_next(vm, sb, pb, mbb)
+                if da.0 != db.0 {
+                    return if da.0 < db.0 { -1 } else { 1 }
+                }
+                pa = da.1
+                pb = db.1
             }
-            return ba.len() < bb.len()
+            if pa < la { return 1 }
+            if pb < lb { return -1 }
+            return 0
         }
     }
+    if a == runtime.value.V_NIL && runtime.value.is_cons(b) { return -1 }
+    if runtime.value.is_cons(a) && b == runtime.value.V_NIL { return 1 }
     if runtime.symbol.sym_id_of(a) is .Some(sia) {
         if runtime.symbol.sym_id_of(b) is .Some(sib) {
             let ba: [u8] = vm.syms[sia.to_u64()].name
             let bb: [u8] = vm.syms[sib.to_u64()].name
             let m = if ba.len() < bb.len() { ba.len() } else { bb.len() }
             for i in 0..m {
-                if ba[i] != bb[i] { return ba[i] < bb[i] }
+                if ba[i] != bb[i] { return if ba[i] < bb[i] { -1 } else { 1 } }
             }
-            return ba.len() < bb.len()
+            if ba.len() < bb.len() { return -1 }
+            if ba.len() > bb.len() { return 1 }
+            return 0
         }
     }
     if runtime.value.is_cons(a) && runtime.value.is_cons(b) {
-        let ca = vm.car_fast(a)
-        let cb = vm.car_fast(b)
-        if !vm.equal(ca, cb) { return value_lt_raw(vm, ca, cb) }
-        return value_lt_raw(vm, vm.cdr_fast(a), vm.cdr_fast(b))
+        let ca = a
+        let cb = b
+        let steps: u32 = 0
+        while runtime.value.is_cons(ca) && runtime.value.is_cons(cb) && steps < 4096 {
+            let c = vlt_cmp_raw(vm, vm.car_fast(ca), vm.car_fast(cb), depth + 1)
+            if c != 0 { return c }
+            ca = vm.cdr_fast(ca)
+            cb = vm.cdr_fast(cb)
+            steps += 1
+        }
+        return vlt_cmp_raw(vm, ca, cb, depth + 1)
     }
-    if a == runtime.value.V_NIL { return true }
-    if b == runtime.value.V_NIL { return false }
-    a < b
+    if runtime.value.is_veclike(a) && runtime.value.is_veclike(b) {
+        let ia = runtime.value.as_idx(a)
+        let ib = runtime.value.as_idx(b)
+        if ia < vm.veclikes.len() && ib < vm.veclikes.len() {
+            let ka = runtime.pool.veclike_kind(vm.veclikes[ia])
+            let kb = runtime.pool.veclike_kind(vm.veclikes[ib])
+            if ka == .BoolVector && kb == .BoolVector {
+                let la: u64 = 0
+                let lb: u64 = 0
+                let ba: Vec<u8> = match vm.veclikes[ia] { .BoolVector { len, bytes } => { la = len; bytes.clone() }, _ => Vec.new() }
+                let bb: Vec<u8> = match vm.veclikes[ib] { .BoolVector { len, bytes } => { lb = len; bytes.clone() }, _ => Vec.new() }
+                let m = if la < lb { la } else { lb }
+                for k in 0..m {
+                    let bi = k >> 3
+                    let mask: u8 = 1u8 << (k & 7).to_u8()
+                    let x = bi < ba.len() && (ba[bi] & mask) != 0
+                    let y = bi < bb.len() && (bb[bi] & mask) != 0
+                    if x != y { return if y { -1 } else { 1 } }
+                }
+                if la < lb { return -1 }
+                if la > lb { return 1 }
+                return 0
+            }
+            if (ka == .Vector && kb == .Vector) || (ka == .Record && kb == .Record) {
+                let la = match vm.veclikes[ia] { .Vector(e) => e.len(), .Record(e) => e.len(), _ => 0 }
+                let lb = match vm.veclikes[ib] { .Vector(e) => e.len(), .Record(e) => e.len(), _ => 0 }
+                let m = if la < lb { la } else { lb }
+                for k in 0..m {
+                    let ea = match vm.veclikes[ia] { .Vector(e) => e[k], .Record(e) => e[k], _ => 0 }
+                    let eb = match vm.veclikes[ib] { .Vector(e) => e[k], .Record(e) => e[k], _ => 0 }
+                    let c = vlt_cmp_raw(vm, ea, eb, depth + 1)
+                    if c != 0 { return c }
+                }
+                if la < lb { return -1 }
+                if la > lb { return 1 }
+                return 0
+            }
+            return 0
+        }
+    }
+    0
+}
+
+@overflow(wrap)
+pub fn value_lt_raw(vm: runtime.gc.Vm, a: u64, b: u64) -> bool {
+    vlt_cmp_raw(vm, a, b, 0) < 0
 }
 
 priv fn kw_sym_eq(vm: runtime.gc.Vm, v: u64, name: str) -> bool {
@@ -2127,6 +2317,22 @@ priv fn kw_sym_eq(vm: runtime.gc.Vm, v: u64, name: str) -> bool {
         return i < vm.syms.len() && vm.syms[i].name == name
     }
     false
+}
+
+priv fn sig_wrong_type_pred(mut vm: runtime.gc.Vm, pred_name: str, val: u64) -> runtime.control.Control {
+    let psym = match runtime.obarray.intern_str(mut vm, pred_name) {
+        .Ok(s) => s,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let tail = match vm.alloc_cons(val, runtime.value.V_NIL) {
+        .Ok(c) => c,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let data = match vm.alloc_cons(psym, tail) {
+        .Ok(c) => c,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: data }
 }
 
 priv fn subr_sort_keyword(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
@@ -2148,38 +2354,65 @@ priv fn subr_sort_keyword(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) ->
     }
     if seq == runtime.value.V_NIL { return .Ok(runtime.value.V_NIL) }
     let is_list = runtime.value.is_cons(seq)
-    let elems: Vec<u64> = if is_list {
-        let len = match proper_list_len_checked(vm, seq) {
+    let n: u64 = if is_list {
+        match proper_list_len_checked(vm, seq) {
             .Ok(l) => l,
             .Err(sig) => return sig,
         }
-        let buf: Vec<u64> = Vec.with_capacity(len)
+    } else if vec_len_opt(vm, seq) is .Some(vlen) {
+        vlen
+    } else {
+        return sig_wrong_type_pred(mut vm, "list-or-vector-p", seq)
+    }
+
+    // Root `seq`, `key_fn`, `lessp_fn`, all elements, and all computed `:key` values directly on
+    // `vm.roots_stack` so `(garbage-collect)` inside `:key` or `:lessp` NEVER frees or leaves
+    // stale cons pointers (fixes `fns-tests-sort-gc`!).
+    let root_mark = vm.roots_stack.len()
+    vm.roots_stack.reserve(3 + n * 2)
+    let seq_slot = vm.roots_stack.len()
+    vm.roots_stack.push(seq)
+    let key_fn_slot = vm.roots_stack.len()
+    vm.roots_stack.push(key_fn)
+    let lessp_fn_slot = vm.roots_stack.len()
+    vm.roots_stack.push(lessp_fn)
+    let elems_base = vm.roots_stack.len()
+    if is_list {
         let cur = seq
-        for _ in 0..len {
-            buf.push(vm.car_fast(cur))
+        for _ in 0..n {
+            vm.roots_stack.push(vm.car_fast(cur))
             cur = vm.cdr_fast(cur)
         }
-        buf
-    } else if vec_len_opt(vm, seq) is .Some(_) {
+    } else {
         let vi = runtime.value.as_idx(seq)
         match vm.veclikes[vi] {
-            .Vector(v) => v.clone(),
-            _ => return sig_type(seq),
+            .Vector(v) => {
+                for i in 0..n { vm.roots_stack.push(v[i]) }
+            },
+            _ => {
+                vm.roots_stack.truncate(root_mark)
+                return sig_wrong_type_pred(mut vm, "list-or-vector-p", seq)
+            },
+        }
+    }
+    let keys_base = vm.roots_stack.len()
+    if key_fn == runtime.value.V_NIL {
+        for i in 0..n {
+            let ev = vm.roots_stack[elems_base + i]
+            vm.roots_stack.push(ev)
         }
     } else {
-        return sig_type(seq)
-    }
-    let n = elems.len()
-    let keys: Vec<u64> = Vec.with_capacity(n)
-    if key_fn == runtime.value.V_NIL {
-        for i in 0..n { keys.push(elems[i]) }
-    } else {
         for i in 0..n {
-            let kv = match call1(mut vm, key_fn, elems[i]) {
+            let cur_kfn = vm.roots_stack[key_fn_slot]
+            let cur_el = vm.roots_stack[elems_base + i]
+            let kv = match call1(mut vm, cur_kfn, cur_el) {
                 .Ok(v) => v,
-                other => return other,
+                other => {
+                    vm.roots_stack.truncate(root_mark)
+                    return other
+                },
             }
-            keys.push(kv)
+            vm.roots_stack.push(kv)
         }
     }
     // Stable bottom-up merge sort on indices 0..n
@@ -2199,14 +2432,18 @@ priv fn subr_sort_keyword(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) ->
             while l < mid && r < hi {
                 let il = if from_idxs { idxs[l] } else { tmp[l] }
                 let ir = if from_idxs { idxs[r] } else { tmp[r] }
-                let ka = if reverse { keys[il] } else { keys[ir] }
-                let kb = if reverse { keys[ir] } else { keys[il] }
-                let r_before_l = if lessp_fn == runtime.value.V_NIL {
+                let ka = if reverse { vm.roots_stack[keys_base + il] } else { vm.roots_stack[keys_base + ir] }
+                let kb = if reverse { vm.roots_stack[keys_base + ir] } else { vm.roots_stack[keys_base + il] }
+                let cur_lfn = vm.roots_stack[lessp_fn_slot]
+                let r_before_l = if cur_lfn == runtime.value.V_NIL {
                     value_lt_raw(vm, ka, kb)
                 } else {
-                    match call2(mut vm, lessp_fn, ka, kb) {
+                    match call2(mut vm, cur_lfn, ka, kb) {
                         .Ok(v) => v != runtime.value.V_NIL,
-                        other => return other,
+                        other => {
+                            vm.roots_stack.truncate(root_mark)
+                            return other
+                        },
                     }
                 }
                 if r_before_l {
@@ -2234,18 +2471,20 @@ priv fn subr_sort_keyword(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) ->
         width = width << 1
     }
     let final_idxs = if from_idxs { idxs } else { tmp }
+    let live_seq = vm.roots_stack[seq_slot]
     let sorted: Vec<u64> = Vec.with_capacity(n)
-    for i in 0..n { sorted.push(elems[final_idxs[i]]) }
+    for i in 0..n { sorted.push(vm.roots_stack[elems_base + final_idxs[i]]) }
     if is_list {
         if in_place {
-            let cur = seq
+            let cur = live_seq
             for i in 0..n {
                 if !runtime.value.is_cons(cur) { break }
                 let idx = runtime.value.as_cons_idx(cur)
                 vm.cons[idx].car = sorted[i]
                 cur = vm.cons[idx].cdr
             }
-            return .Ok(seq)
+            vm.roots_stack.truncate(root_mark)
+            return .Ok(live_seq)
         }
         let acc = runtime.value.V_NIL
         let i = n
@@ -2253,16 +2492,21 @@ priv fn subr_sort_keyword(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) ->
             i -= 1
             acc = match vm.alloc_cons(sorted[i], acc) {
                 .Ok(c) => c,
-                .Err(he) => return runtime.control.sig_of_heap_err(he),
+                .Err(he) => {
+                    vm.roots_stack.truncate(root_mark)
+                    return runtime.control.sig_of_heap_err(he)
+                },
             }
         }
+        vm.roots_stack.truncate(root_mark)
         return .Ok(acc)
     }
+    vm.roots_stack.truncate(root_mark)
     if in_place {
-        let vi = runtime.value.as_idx(seq)
+        let vi = runtime.value.as_idx(live_seq)
         let _ = std.Vec.replace(mut vm.veclikes, vi, move runtime.pool.VecLikeData.Vector(sorted)) ?? runtime.pool.VecLikeData.Free
         vm.note_veclike_mut(vi)
-        return .Ok(seq)
+        return .Ok(live_seq)
     }
     match vm.alloc_vector(move sorted) {
         .Ok(v) => .Ok(v),
@@ -2300,10 +2544,10 @@ priv fn subr_sort(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime
         let vi = runtime.value.as_idx(seq)
         match vm.veclikes[vi] {
             .Vector(v) => v.clone(),
-            _ => return sig_type(seq),
+            _ => return sig_wrong_type_pred(mut vm, "list-or-vector-p", seq),
         }
     } else {
-        return sig_type(seq)
+        return sig_wrong_type_pred(mut vm, "list-or-vector-p", seq)
     }
 
     let n = elems.len()
@@ -2319,40 +2563,136 @@ priv fn subr_sort(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime
         }
     }
 
-    let sorted: Vec<u64> = if use_fast {
-        sort_fixnums_fast(move elems, fast_gt)
-    } else {
-        let scratch: Vec<u64> = Vec.filled(n, 0u64)
-        let from_elems = true
-        let width: u64 = 1
-        while width < n {
-            let err_opt = if from_elems {
-                merge_pass_pred(mut vm, pred, elems, mut scratch, width)
-            } else {
-                merge_pass_pred(mut vm, pred, scratch, mut elems, width)
+    if use_fast {
+        let sorted = sort_fixnums_fast(move elems, fast_gt)
+        if is_list {
+            let cur = seq
+            for i in 0..n {
+                if !runtime.value.is_cons(cur) { break }
+                let idx = runtime.value.as_cons_idx(cur)
+                vm.cons[idx].car = sorted[i]
+                cur = vm.cons[idx].cdr
             }
-            if err_opt is .Some(err) { return err }
-            from_elems = !from_elems
-            width = width << 1
+            return .Ok(seq)
         }
-        if from_elems { elems } else { scratch }
+        let vi = runtime.value.as_idx(seq)
+        let _ = std.Vec.replace(mut vm.veclikes, vi, move runtime.pool.VecLikeData.Vector(sorted)) ?? runtime.pool.VecLikeData.Free
+        vm.note_veclike_mut(vi)
+        return .Ok(seq)
     }
 
+    // Root `seq`, `pred`, and all elements in `vm.roots_stack` across every comparator call so
+    // `(garbage-collect)` inside `pred` NEVER frees or leaves stale cons pointers!
+    let root_mark = vm.roots_stack.len()
+    vm.roots_stack.reserve(2 + n)
+    let seq_slot = vm.roots_stack.len()
+    vm.roots_stack.push(seq)
+    let pred_slot = vm.roots_stack.len()
+    vm.roots_stack.push(pred)
+    let elems_base = vm.roots_stack.len()
+    for i in 0..n { vm.roots_stack.push(elems[i]) }
+
+    let idxs: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { idxs.push(i) }
+    let tmp: Vec<u64> = Vec.filled(n, 0u64)
+    let from_idxs = true
+    let width: u64 = 1
+    while width < n {
+        let lo: u64 = 0
+        while lo < n {
+            let mid = if lo + width < n { lo + width } else { n }
+            let hi = if lo + (width << 1) < n { lo + (width << 1) } else { n }
+            if mid >= hi {
+                for k in lo..hi {
+                    if from_idxs { tmp[k] = idxs[k] } else { idxs[k] = tmp[k] }
+                }
+            } else {
+                let il_end = if from_idxs { idxs[mid - 1] } else { tmp[mid - 1] }
+                let ir_beg = if from_idxs { idxs[mid] } else { tmp[mid] }
+                let cur_pred0 = vm.roots_stack[pred_slot]
+                let boundary_less = match call2(mut vm, cur_pred0, vm.roots_stack[elems_base + ir_beg], vm.roots_stack[elems_base + il_end]) {
+                    .Ok(rv) => rv != runtime.value.V_NIL,
+                    other => {
+                        vm.roots_stack.truncate(root_mark)
+                        return other
+                    },
+                }
+                if !boundary_less {
+                    for k in lo..hi {
+                        if from_idxs { tmp[k] = idxs[k] } else { idxs[k] = tmp[k] }
+                    }
+                } else if width == 1 && hi == mid + 1 {
+                    if from_idxs {
+                        tmp[lo] = ir_beg
+                        tmp[lo + 1] = il_end
+                    } else {
+                        idxs[lo] = ir_beg
+                        idxs[lo + 1] = il_end
+                    }
+                } else {
+                    let l = lo
+                    let r = mid
+                    let k = lo
+                    while l < mid && r < hi {
+                        let il = if from_idxs { idxs[l] } else { tmp[l] }
+                        let ir = if from_idxs { idxs[r] } else { tmp[r] }
+                        let a = vm.roots_stack[elems_base + il]
+                        let b = vm.roots_stack[elems_base + ir]
+                        let cur_pred = vm.roots_stack[pred_slot]
+                        let take_right = match call2(mut vm, cur_pred, b, a) {
+                            .Ok(rv) => rv != runtime.value.V_NIL,
+                            other => {
+                                vm.roots_stack.truncate(root_mark)
+                                return other
+                            },
+                        }
+                        if take_right {
+                            if from_idxs { tmp[k] = ir } else { idxs[k] = ir }
+                            r += 1
+                        } else {
+                            if from_idxs { tmp[k] = il } else { idxs[k] = il }
+                            l += 1
+                        }
+                        k += 1
+                    }
+                    while l < mid {
+                        let il = if from_idxs { idxs[l] } else { tmp[l] }
+                        if from_idxs { tmp[k] = il } else { idxs[k] = il }
+                        l += 1; k += 1
+                    }
+                    while r < hi {
+                        let ir = if from_idxs { idxs[r] } else { tmp[r] }
+                        if from_idxs { tmp[k] = ir } else { idxs[k] = ir }
+                        r += 1; k += 1
+                    }
+                }
+            }
+            lo = hi
+        }
+        from_idxs = !from_idxs
+        width = width << 1
+    }
+    let final_idxs = if from_idxs { idxs } else { tmp }
+    let live_seq = vm.roots_stack[seq_slot]
+    let sorted: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { sorted.push(vm.roots_stack[elems_base + final_idxs[i]]) }
+    vm.roots_stack.truncate(root_mark)
+
     if is_list {
-        let cur = seq
+        let cur = live_seq
         for i in 0..n {
             if !runtime.value.is_cons(cur) { break }
             let idx = runtime.value.as_cons_idx(cur)
             vm.cons[idx].car = sorted[i]
             cur = vm.cons[idx].cdr
         }
-        return .Ok(seq)
+        return .Ok(live_seq)
     }
 
-    let vi = runtime.value.as_idx(seq)
+    let vi = runtime.value.as_idx(live_seq)
     let _ = std.Vec.replace(mut vm.veclikes, vi, move runtime.pool.VecLikeData.Vector(sorted)) ?? runtime.pool.VecLikeData.Free
     vm.note_veclike_mut(vi)
-    .Ok(seq)
+    .Ok(live_seq)
 }
 
 @overflow(wrap)
@@ -2857,7 +3197,7 @@ priv fn subr_mapcan(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runti
 
 @overflow(wrap)
 priv fn plist_match(mut vm: runtime.gc.Vm, pred: u64, use_eq: bool, use_equal: bool, k: u64, prop: u64) -> Result<bool, runtime.control.Control> needs { std.sys.Fs, std.sys.Process } {
-    if use_eq { return .Ok(k == prop) }
+    if use_eq { return .Ok(vm.eq_val(k, prop)) }
     if use_equal { return .Ok(k == prop || vm.equal(k, prop)) }
     match call2(mut vm, pred, k, prop) {
         .Ok(r) => .Ok(r != runtime.value.V_NIL),
@@ -2889,7 +3229,7 @@ priv fn subr_plist_get(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> ru
         }
         if matched { return .Ok(vm.car_fast(rest)) }
         cur = vm.cdr_fast(rest)
-        if cur == tort { return sig_circular(plist) }
+        if cur == tort { return .Ok(runtime.value.V_NIL) }
         steps += 1
         if steps == limit {
             tort = cur
@@ -2919,7 +3259,7 @@ priv fn plist_put_impl(
         let c = vm.cons_cell_fast(cur)
         let rest = c.cdr
         if !runtime.value.is_cons(rest) {
-            return sig_type(plist)
+            return sig_wrong_type_pred(mut vm, "plistp", plist)
         }
         let matched = match plist_match(mut vm, pred, use_eq, use_equal, c.car, prop) {
             .Ok(b) => b,
@@ -2940,7 +3280,7 @@ priv fn plist_put_impl(
         }
     }
     if cur != runtime.value.V_NIL {
-        return sig_type(cur)
+        return sig_wrong_type_pred(mut vm, "plistp", plist)
     }
     let val_cell = match vm.alloc_cons(val, runtime.value.V_NIL) {
         .Ok(c) => c,
@@ -2990,7 +3330,9 @@ priv fn subr_plist_member(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) ->
         }
         if matched { return .Ok(cur) }
         let rest = c.cdr
-        if !runtime.value.is_cons(rest) { break }
+        if !runtime.value.is_cons(rest) {
+            return sig_wrong_type_pred(mut vm, "plistp", plist)
+        }
         cur = vm.cdr_fast(rest)
         if cur == tort { return sig_circular(plist) }
         steps += 1
@@ -2999,6 +3341,9 @@ priv fn subr_plist_member(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) ->
             limit = limit << 1
             steps = 0
         }
+    }
+    if cur != runtime.value.V_NIL {
+        return sig_wrong_type_pred(mut vm, "plistp", plist)
     }
     .Ok(runtime.value.V_NIL)
 }
@@ -3020,7 +3365,7 @@ priv fn subr_lax_plist_get(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> ru
             return .Ok(vm.car_fast(rest))
         }
         cur = vm.cdr_fast(rest)
-        if cur == tort { return sig_circular(plist) }
+        if cur == tort { return .Ok(runtime.value.V_NIL) }
         steps += 1
         if steps == limit {
             tort = cur
@@ -3043,10 +3388,191 @@ priv fn subr_lax_plist_put(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -
 // Hash Tables (341..=351, wrapping `runtime/tables.blood`)
 // =========================================================================
 
+priv fn lookup_custom_test_spec(vm: runtime.gc.Vm, sym: u64) -> Option<(u64, u64)> {
+    let .Some(sid) = runtime.symbol.sym_id_of(sym) else { return .None }
+    let si = sid.to_u64()
+    if si >= vm.syms.len() { return .None }
+    let .Some(prop_key) = runtime.obarray.intern_soft_str(vm, "hash-table-test") else { return .None }
+    let cur = vm.syms[si].plist
+    let steps: u32 = 0
+    while runtime.value.is_cons(cur) && steps < 256 {
+        let k = vm.car_fast(cur)
+        let rest = vm.cdr_fast(cur)
+        if !runtime.value.is_cons(rest) { break }
+        if k == prop_key {
+            let spec = vm.car_fast(rest)
+            if runtime.value.is_cons(spec) {
+                let tfn = vm.car_fast(spec)
+                let tail = vm.cdr_fast(spec)
+                if runtime.value.is_cons(tail) {
+                    return .Some((tfn, vm.car_fast(tail)))
+                }
+            }
+            return .None
+        }
+        cur = vm.cdr_fast(rest)
+        steps += 1
+    }
+    .None
+}
+
+priv fn custom_ht_meta(vm: runtime.gc.Vm, table: u64) -> Option<u64> {
+    let .Some(reg_sym) = runtime.obarray.intern_soft_str(vm, "internal--ht-custom-registry") else { return .None }
+    let .Some(rsid) = runtime.symbol.sym_id_of(reg_sym) else { return .None }
+    let rsi = rsid.to_u64()
+    if rsi >= vm.syms.len() || (vm.syms[rsi].flags & runtime.symbol.SYM_BOUND) == 0 { return .None }
+    let cur = vm.syms[rsi].val
+    let steps: u32 = 0
+    while runtime.value.is_cons(cur) && steps < 4096 {
+        let pair = vm.car_fast(cur)
+        if runtime.value.is_cons(pair) && vm.car_fast(pair) == table {
+            return .Some(vm.cdr_fast(pair))
+        }
+        cur = vm.cdr_fast(cur)
+        steps += 1
+    }
+    .None
+}
+
+priv fn register_custom_ht(mut vm: runtime.gc.Vm, table: u64, name: u64, test_fn: u64, hash_fn: u64) -> Result<(), runtime.pool.HeapError> {
+    let reg_sym = runtime.obarray.intern_str(mut vm, "internal--ht-custom-registry")?
+    let elems: Vec<u64> = Vec.with_capacity(4)
+    elems.push(name)
+    elems.push(test_fn)
+    elems.push(hash_fn)
+    elems.push(runtime.value.V_NIL) // slot 3: re-entrancy lock flag
+    let meta = vm.alloc_vector(move elems)?
+    let pair = vm.alloc_cons(table, meta)?
+    if runtime.symbol.sym_id_of(reg_sym) is .Some(rsid) {
+        let rsi = rsid.to_u64()
+        let prev = if (vm.syms[rsi].flags & runtime.symbol.SYM_BOUND) != 0 {
+            vm.syms[rsi].val
+        } else {
+            runtime.value.V_NIL
+        }
+        let head = vm.alloc_cons(pair, prev)?
+        vm.syms[rsi].val = head
+        vm.syms[rsi].flags = vm.syms[rsi].flags | runtime.symbol.SYM_BOUND
+    }
+    .Ok(())
+}
+
+priv fn custom_ht_meta_get(vm: runtime.gc.Vm, meta: u64, idx: u64) -> u64 {
+    if !runtime.value.is_veclike(meta) { return runtime.value.V_NIL }
+    let vi = runtime.value.as_idx(meta)
+    if vi >= vm.veclikes.len() { return runtime.value.V_NIL }
+    match vm.veclikes[vi] {
+        .Vector(elems) => if idx < elems.len() { elems[idx] } else { runtime.value.V_NIL },
+        _ => runtime.value.V_NIL,
+    }
+}
+
+priv fn custom_ht_set_lock(mut vm: runtime.gc.Vm, meta: u64, locked: bool) {
+    if !runtime.value.is_veclike(meta) { return }
+    let vi = runtime.value.as_idx(meta)
+    if vi >= vm.veclikes.len() { return }
+    let old = std.Vec.replace(mut vm.veclikes, vi, move runtime.pool.VecLikeData.Free) ?? runtime.pool.VecLikeData.Free
+    match move old {
+        .Vector(elems) => {
+            if elems.len() >= 4 {
+                elems[3] = if locked { runtime.value.V_T } else { runtime.value.V_NIL }
+            }
+            let _ = std.Vec.replace(mut vm.veclikes, vi, move runtime.pool.VecLikeData.Vector(elems)) ?? runtime.pool.VecLikeData.Free
+        },
+        other => {
+            let _ = std.Vec.replace(mut vm.veclikes, vi, move other) ?? runtime.pool.VecLikeData.Free
+        },
+    }
+}
+
+priv fn sig_ht_mutated(mut vm: runtime.gc.Vm, table: u64) -> runtime.control.Control {
+    let msg = match vm.alloc_bytes(b"Hash table mutated during hash or comparison", false) {
+        .Ok(s) => s,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let d2 = match vm.alloc_cons(table, runtime.value.V_NIL) {
+        .Ok(c) => c,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let d1 = match vm.alloc_cons(msg, d2) {
+        .Ok(c) => c,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    .Signal { sym: runtime.symbol.SYM_ERROR, data: d1 }
+}
+
+@overflow(wrap)
+priv fn custom_ht_eval_hash(mut vm: runtime.gc.Vm, meta: u64, hash_fn: u64, key: u64) -> Result<u64, runtime.control.Control> needs { std.sys.Fs, std.sys.Process } {
+    custom_ht_set_lock(mut vm, meta, true)
+    let hr = call1(mut vm, hash_fn, key)
+    custom_ht_set_lock(mut vm, meta, false)
+    match hr {
+        .Ok(hv) => {
+            if runtime.value.is_fix(hv) {
+                return .Ok(runtime.value.as_fix(hv).to_u64())
+            }
+            if runtime.value.is_veclike(hv) {
+                let vi = runtime.value.as_idx(hv)
+                if vi < vm.veclikes.len() {
+                    match vm.veclikes[vi] {
+                        .Bignum(b) => {
+                            let lo: u64 = if !b.limbs.is_empty() { b.limbs[0].to_u64() } else { 0u64 }
+                            let hi_l: u64 = if b.limbs.len() >= 2 { b.limbs[1].to_u64() << 32 } else { 0u64 }
+                            return .Ok(lo | hi_l)
+                        },
+                        _ => (),
+                    }
+                }
+            }
+            .Err(sig_type(hv))
+        },
+        other => .Err(other),
+    }
+}
+
+@overflow(wrap)
+priv fn custom_ht_rehash(mut vm: runtime.gc.Vm, hi: u64, new_cap: u64) {
+    let old_cap = vm.hash_tables[hi].ctrl.len()
+    let old_ctrl = std.mem.take(mut vm.hash_tables[hi].ctrl)
+    let old_keys = std.mem.take(mut vm.hash_tables[hi].keys)
+    let old_vals = std.mem.take(mut vm.hash_tables[hi].vals)
+    let old_hashes = std.mem.take(mut vm.hash_tables[hi].hashes)
+    let nmask = new_cap - 1
+    let nctrl: Vec<u8> = Vec.filled(new_cap, runtime.tables.HT_EMPTY)
+    let nkeys: Vec<u64> = Vec.filled(new_cap, runtime.value.V_NIL)
+    let nvals: Vec<u64> = Vec.filled(new_cap, runtime.value.V_NIL)
+    let nhashes: Vec<u64> = Vec.filled(new_cap, 0u64)
+    let cnt: u64 = 0
+    for j in 0..old_cap {
+        if old_ctrl[j] >= 2u8 {
+            let h = old_hashes[j]
+            let idx = h & nmask
+            while nctrl[idx] >= 2u8 {
+                idx = (idx + 1) & nmask
+            }
+            nctrl[idx] = (((h >> 57) & 127).to_u8()) + 2u8
+            nkeys[idx] = old_keys[j]
+            nvals[idx] = old_vals[j]
+            nhashes[idx] = h
+            cnt += 1
+        }
+    }
+    vm.hash_tables[hi].ctrl = nctrl
+    vm.hash_tables[hi].keys = nkeys
+    vm.hash_tables[hi].vals = nvals
+    vm.hash_tables[hi].hashes = nhashes
+    vm.hash_tables[hi].count = cnt
+    vm.hash_tables[hi].tombstones = 0
+    vm.hash_tables[hi].mask = nmask
+}
+
 priv fn subr_make_hash_table(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
     if (arg_len & 1) != 0 { return sig_error(runtime.value.V_NIL) }
 
     let test_kind = runtime.tables.HashTest.Eql
+    let custom_test_sym = runtime.value.V_NIL
+    let custom_test_fn = runtime.value.V_NIL
+    let custom_hash_fn = runtime.value.V_NIL
     let weakness = runtime.tables.TableWeakness.None
     let init_cap: u64 = 65
 
@@ -3065,10 +3591,18 @@ priv fn subr_make_hash_table(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64)
         if vm.syms[kw_idx].name == ":test" {
             if val == runtime.symbol.sym_val_of(runtime.symbol.SYM_EQ) {
                 test_kind = .Eq
+                custom_test_sym = runtime.value.V_NIL
             } else if val == runtime.symbol.sym_val_of(runtime.symbol.SYM_EQL) {
                 test_kind = .Eql
+                custom_test_sym = runtime.value.V_NIL
             } else if val == runtime.symbol.sym_val_of(runtime.symbol.SYM_EQUAL) {
                 test_kind = .Equal
+                custom_test_sym = runtime.value.V_NIL
+            } else if lookup_custom_test_spec(vm, val) is .Some(spec) {
+                test_kind = .Eq
+                custom_test_sym = val
+                custom_test_fn = spec.0
+                custom_hash_fn = spec.1
             } else {
                 return sig_error(val)
             }
@@ -3101,67 +3635,189 @@ priv fn subr_make_hash_table(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64)
                     return sig_error(val)
                 }
             }
-        } else if vm.syms[kw_idx].name == ":rehash-size" {
-            if runtime.value.is_fix(val) {
-                if runtime.value.as_fix(val) <= 0 { return sig_error(val) }
-            } else if runtime.value.is_float(val) {
-                let f = match vm.float_val(val) {
-                    .Ok(fv) => fv,
-                    .Err(he) => return runtime.control.sig_of_heap_err(he),
-                }
-                if !(f > 1.0) { return sig_error(val) }
-            } else {
-                return sig_error(val)
-            }
-        } else if vm.syms[kw_idx].name == ":rehash-threshold" {
-            if runtime.value.is_float(val) {
-                let f = match vm.float_val(val) {
-                    .Ok(fv) => fv,
-                    .Err(he) => return runtime.control.sig_of_heap_err(he),
-                }
-                if !(f > 0.0 && f <= 1.0) { return sig_error(val) }
-            } else {
-                return sig_error(val)
-            }
-        } else if vm.syms[kw_idx].name == ":purecopy" {
-            // Accepted for Emacs 32 compatibility
+        } else if vm.syms[kw_idx].name == ":rehash-size"
+            || vm.syms[kw_idx].name == ":rehash-threshold"
+            || vm.syms[kw_idx].name == ":purecopy" {
+            // Obsolete keywords in GNU Emacs 30/32: accepted and ignored
         } else {
             return sig_error(kw)
         }
     }
 
-    match runtime.tables.make_hash_table(mut vm, test_kind, weakness, init_cap) {
-        .Ok(ht) => .Ok(ht),
-        .Err(he) => runtime.control.sig_of_heap_err(he),
+    let ht = match runtime.tables.make_hash_table(mut vm, test_kind, weakness, init_cap) {
+        .Ok(h) => h,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
     }
+    if custom_test_sym != runtime.value.V_NIL {
+        if ht_slab_idx(vm, ht) is .Ok(hi) {
+            let cap = vm.hash_tables[hi].ctrl.len()
+            if vm.hash_tables[hi].hashes.len() < cap {
+                vm.hash_tables[hi].hashes = Vec.filled(cap, 0u64)
+            }
+        }
+        if register_custom_ht(mut vm, ht, custom_test_sym, custom_test_fn, custom_hash_fn) is .Err(he) {
+            return runtime.control.sig_of_heap_err(he)
+        }
+    }
+    .Ok(ht)
 }
 
-priv fn subr_gethash(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+@overflow(wrap)
+priv fn subr_gethash(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
     if arg_len < 2 || arg_len > 3 { return sig_arity() }
     let key = vm.arg_stack[arg_base]
     let table = vm.arg_stack[arg_base + 1]
     let dflt = if arg_len == 3 { vm.arg_stack[arg_base + 2] } else { runtime.value.V_NIL }
+    if custom_ht_meta(vm, table) is .Some(meta) {
+        let hi = match ht_slab_idx(vm, table) { .Ok(id) => id, .Err(sig) => return sig }
+        let test_fn = custom_ht_meta_get(vm, meta, 1)
+        let hash_fn = custom_ht_meta_get(vm, meta, 2)
+        let hcode = match custom_ht_eval_hash(mut vm, meta, hash_fn, key) {
+            .Ok(h) => h,
+            .Err(sig) => return sig,
+        }
+        let cap = vm.hash_tables[hi].ctrl.len()
+        let mask = vm.hash_tables[hi].mask
+        let idx = hcode & mask
+        for _ in 0..cap {
+            let c = vm.hash_tables[hi].ctrl[idx]
+            if c == runtime.tables.HT_EMPTY { break }
+            if c >= 2u8 && vm.hash_tables[hi].hashes[idx] == hcode {
+                let sk = vm.hash_tables[hi].keys[idx]
+                custom_ht_set_lock(mut vm, meta, true)
+                let eq_r = call2(mut vm, test_fn, sk, key)
+                custom_ht_set_lock(mut vm, meta, false)
+                match eq_r {
+                    .Ok(rv) => {
+                        if rv != runtime.value.V_NIL {
+                            return .Ok(vm.hash_tables[hi].vals[idx])
+                        }
+                    },
+                    other => return other,
+                }
+            }
+            idx = (idx + 1) & mask
+        }
+        return .Ok(dflt)
+    }
     match runtime.tables.gethash(vm, table, key, dflt) {
         .Ok(v) => .Ok(v),
         .Err(he) => runtime.control.sig_of_heap_err(he),
     }
 }
 
-priv fn subr_puthash(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+@overflow(wrap)
+priv fn subr_puthash(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
     if arg_len != 3 { return sig_arity() }
     let key = vm.arg_stack[arg_base]
     let val = vm.arg_stack[arg_base + 1]
     let table = vm.arg_stack[arg_base + 2]
+    if custom_ht_meta(vm, table) is .Some(meta) {
+        if custom_ht_meta_get(vm, meta, 3) != runtime.value.V_NIL {
+            return sig_ht_mutated(mut vm, table)
+        }
+        let hi = match ht_slab_idx(vm, table) { .Ok(id) => id, .Err(sig) => return sig }
+        let test_fn = custom_ht_meta_get(vm, meta, 1)
+        let hash_fn = custom_ht_meta_get(vm, meta, 2)
+        let hcode = match custom_ht_eval_hash(mut vm, meta, hash_fn, key) {
+            .Ok(h) => h,
+            .Err(sig) => return sig,
+        }
+        let cap = vm.hash_tables[hi].ctrl.len()
+        if (vm.hash_tables[hi].count + vm.hash_tables[hi].tombstones + 1) * 5 >= cap * 4 {
+            let new_cap = if (vm.hash_tables[hi].count + 1) * 5 >= cap * 4 { cap << 1 } else { cap }
+            custom_ht_rehash(mut vm, hi, new_cap)
+            cap = new_cap
+        }
+        let mask = vm.hash_tables[hi].mask
+        let idx = hcode & mask
+        let first_del = std.u64.MAX
+        for _ in 0..cap {
+            let c = vm.hash_tables[hi].ctrl[idx]
+            if c == runtime.tables.HT_EMPTY { break }
+            if c == runtime.tables.HT_DELETED {
+                if first_del == std.u64.MAX { first_del = idx }
+            } else if vm.hash_tables[hi].hashes[idx] == hcode {
+                let sk = vm.hash_tables[hi].keys[idx]
+                custom_ht_set_lock(mut vm, meta, true)
+                let eq_r = call2(mut vm, test_fn, sk, key)
+                custom_ht_set_lock(mut vm, meta, false)
+                match eq_r {
+                    .Ok(rv) => {
+                        if rv != runtime.value.V_NIL {
+                            vm.hash_tables[hi].vals[idx] = val
+                            return .Ok(val)
+                        }
+                    },
+                    other => return other,
+                }
+            }
+            idx = (idx + 1) & mask
+        }
+        let ins = if first_del != std.u64.MAX {
+            vm.hash_tables[hi].tombstones -= 1
+            first_del
+        } else {
+            idx
+        }
+        vm.hash_tables[hi].ctrl[ins] = (((hcode >> 57) & 127).to_u8()) + 2u8
+        vm.hash_tables[hi].keys[ins] = key
+        vm.hash_tables[hi].vals[ins] = val
+        vm.hash_tables[hi].hashes[ins] = hcode
+        vm.hash_tables[hi].count += 1
+        return .Ok(val)
+    }
     match runtime.tables.puthash(mut vm, table, key, val) {
         .Ok(v) => .Ok(v),
         .Err(he) => runtime.control.sig_of_heap_err(he),
     }
 }
 
-priv fn subr_remhash(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+@overflow(wrap)
+priv fn subr_remhash(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
     if arg_len != 2 { return sig_arity() }
     let key = vm.arg_stack[arg_base]
     let table = vm.arg_stack[arg_base + 1]
+    if custom_ht_meta(vm, table) is .Some(meta) {
+        if custom_ht_meta_get(vm, meta, 3) != runtime.value.V_NIL {
+            return sig_ht_mutated(mut vm, table)
+        }
+        let hi = match ht_slab_idx(vm, table) { .Ok(id) => id, .Err(sig) => return sig }
+        let test_fn = custom_ht_meta_get(vm, meta, 1)
+        let hash_fn = custom_ht_meta_get(vm, meta, 2)
+        let hcode = match custom_ht_eval_hash(mut vm, meta, hash_fn, key) {
+            .Ok(h) => h,
+            .Err(sig) => return sig,
+        }
+        let cap = vm.hash_tables[hi].ctrl.len()
+        let mask = vm.hash_tables[hi].mask
+        let idx = hcode & mask
+        for _ in 0..cap {
+            let c = vm.hash_tables[hi].ctrl[idx]
+            if c == runtime.tables.HT_EMPTY { break }
+            if c >= 2u8 && vm.hash_tables[hi].hashes[idx] == hcode {
+                let sk = vm.hash_tables[hi].keys[idx]
+                custom_ht_set_lock(mut vm, meta, true)
+                let eq_r = call2(mut vm, test_fn, sk, key)
+                custom_ht_set_lock(mut vm, meta, false)
+                match eq_r {
+                    .Ok(rv) => {
+                        if rv != runtime.value.V_NIL {
+                            vm.hash_tables[hi].ctrl[idx] = runtime.tables.HT_DELETED
+                            vm.hash_tables[hi].keys[idx] = runtime.value.V_NIL
+                            vm.hash_tables[hi].vals[idx] = runtime.value.V_NIL
+                            vm.hash_tables[hi].count -= 1
+                            vm.hash_tables[hi].tombstones += 1
+                            return .Ok(runtime.value.V_NIL)
+                        }
+                    },
+                    other => return other,
+                }
+            }
+            idx = (idx + 1) & mask
+        }
+        return .Ok(runtime.value.V_NIL)
+    }
     match runtime.tables.remhash(mut vm, table, key) {
         .Ok(_) => .Ok(runtime.value.V_NIL),
         .Err(he) => runtime.control.sig_of_heap_err(he),
@@ -3171,6 +3827,11 @@ priv fn subr_remhash(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runt
 priv fn subr_clrhash(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
     if arg_len != 1 { return sig_arity() }
     let table = vm.arg_stack[arg_base]
+    if custom_ht_meta(vm, table) is .Some(meta) {
+        if custom_ht_meta_get(vm, meta, 3) != runtime.value.V_NIL {
+            return sig_ht_mutated(mut vm, table)
+        }
+    }
     match runtime.tables.clrhash(mut vm, table) {
         .Ok(_) => .Ok(table),
         .Err(he) => runtime.control.sig_of_heap_err(he),
@@ -3202,6 +3863,9 @@ priv fn subr_hash_table_test(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> 
     let hi = match ht_slab_idx(vm, table) {
         .Ok(id) => id,
         .Err(sig) => return sig,
+    }
+    if custom_ht_meta(vm, table) is .Some(meta) {
+        return .Ok(custom_ht_meta_get(vm, meta, 0))
     }
     match vm.hash_tables[hi].test_kind {
         .Eq => .Ok(runtime.symbol.sym_val_of(runtime.symbol.SYM_EQ)),
@@ -3362,6 +4026,7 @@ priv fn subr_length_cmp(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64, mode: i3
             .Vector(elems) => elems.len(),
             .Record(elems) => elems.len(),
             .Closure(elems) => elems.len(),
+            .BoolVector { len, .. } => len,
             .CharTable(_) => (runtime.tables.MAX_CHAR + 1).to_u64(),
             _ => return sig_type(seq),
         }

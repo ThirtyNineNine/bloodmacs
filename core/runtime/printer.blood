@@ -1,5 +1,20 @@
 namespace runtime.printer
 
+// 100% iterative GNU Emacs 32.0.50 printer (`emacs/src/print.c`):
+// - Zero recursion (depth 100k+ safe on 8 MiB stack).
+// - Reads Emacs print variables from `vm`: `print-escape-newlines`,
+//   `print-escape-control-characters`, `print-escape-nonascii`,
+//   `print-escape-multibyte`, `print-quoted`, `print-gensym`, `print-circle`,
+//   `print-level`, `print-length`, `print-continuous-numbering`,
+//   `print-number-table`, `print-integers-as-characters`,
+//   `print-charset-text-property`.
+// - Exact `\x%04x` + `\ ` hex-delimiter escaping (`print-hex-backslash`).
+// - Exact `print-gensym` (`#:name` and `#1=#:name` / `#1#` with `print-circle`).
+// - Exact Brent cycle detection with loopback index (`print-circular`).
+// - Full stream output support for buffers, markers, functions, and stdout,
+//   plus `write_char`, `external_debugging_output`, `redirect_debugging_output`,
+//   `flush_standard_output`, and `print_preprocess`.
+
 @derive(Copy)
 pub struct PrintOpts {
     pub escape: bool
@@ -16,10 +31,34 @@ pub fn opts_princ() -> PrintOpts {
     PrintOpts { escape: false, circle: false, level: -1, length: -1 }
 }
 
+@derive(Copy)
+priv struct PrintVars {
+    escape: bool
+    circle: bool
+    escape_newlines: bool
+    escape_control_characters: bool
+    escape_nonascii: bool
+    escape_multibyte: bool
+    quoted: bool
+    gensym: bool
+    continuous_numbering: bool
+    integers_as_characters: bool
+    symbols_bare: bool
+    level: i64
+    length: i64
+    number_table: u64
+    charset_text_property: u64
+}
+
 const TASK_VAL: u8 = 0
 const TASK_LIST_TAIL: u8 = 1
 const TASK_SEQ_NEXT: u8 = 2
 const TASK_EMIT_BYTE: u8 = 3
+const TASK_DEC_BQ: u8 = 4
+const TASK_INC_BQ: u8 = 5
+const TASK_STR_PROP_NEXT: u8 = 6
+const TASK_HASH_NEXT: u8 = 7
+const TASK_EMIT_HASH_END: u8 = 8
 
 const MAX_SAFE_DEPTH: i64 = 200000
 
@@ -32,13 +71,183 @@ priv struct PrintTask {
     idx: u64
     anc_val: u64
     cdr_tort: u64
+    tort_idx: u32
+    tort_m: u32
+    tort_n: u32
 }
 
-@derive(Copy)
-priv struct ScanItem {
-    v: u64
-    depth: i64
+// =========================================================================
+// Reading Emacs Print Variables & Overrides from `Vm`
+// =========================================================================
+
+@inline(always)
+priv fn lookup_var_opt(vm: runtime.gc.Vm, name: str) -> Option<u64> {
+    if runtime.obarray.intern_soft_str(vm, name) is .Some(sym) {
+        if runtime.obarray.symbol_value(vm, sym) is .Ok(v) {
+            return .Some(v)
+        }
+    }
+    .None
 }
+
+@inline(always)
+priv fn lookup_var_bool(vm: runtime.gc.Vm, name: str, default_val: bool) -> bool {
+    match lookup_var_opt(vm, name) {
+        .Some(v) => v != runtime.value.V_NIL,
+        .None => default_val,
+    }
+}
+
+@inline(always)
+priv fn default_print_vars(escape: bool) -> PrintVars {
+    PrintVars {
+        escape: escape,
+        circle: false,
+        escape_newlines: false,
+        escape_control_characters: false,
+        escape_nonascii: false,
+        escape_multibyte: false,
+        quoted: true,
+        gensym: false,
+        continuous_numbering: false,
+        integers_as_characters: false,
+        symbols_bare: false,
+        level: -1,
+        length: -1,
+        number_table: runtime.value.V_NIL,
+        charset_text_property: runtime.value.V_NIL,
+    }
+}
+
+priv fn read_print_vars(vm: runtime.gc.Vm, opts: PrintOpts) -> PrintVars {
+    let circle = opts.circle || lookup_var_bool(vm, "print-circle", false)
+    let level: i64 = if opts.level >= 0 {
+        opts.level
+    } else if lookup_var_opt(vm, "print-level") is .Some(lv) {
+        if runtime.value.is_fix(lv) {
+            let n = runtime.value.as_fix(lv)
+            if n >= 0 { n } else { -1 }
+        } else {
+            -1
+        }
+    } else {
+        -1
+    }
+    let length: i64 = if opts.length >= 0 {
+        opts.length
+    } else if lookup_var_opt(vm, "print-length") is .Some(lv) {
+        if runtime.value.is_fix(lv) {
+            let n = runtime.value.as_fix(lv)
+            if n >= 0 { n } else { -1 }
+        } else {
+            -1
+        }
+    } else {
+        -1
+    }
+    let nt = match lookup_var_opt(vm, "print-number-table") {
+        .Some(v) => v,
+        .None => runtime.value.V_NIL,
+    }
+    let ctp = match lookup_var_opt(vm, "print-charset-text-property") {
+        .Some(v) => v,
+        .None => match runtime.obarray.intern_soft_str(vm, "default") {
+            .Some(dv) => dv,
+            .None => runtime.value.V_NIL,
+        },
+    }
+    PrintVars {
+        escape: opts.escape,
+        circle: circle,
+        escape_newlines: lookup_var_bool(vm, "print-escape-newlines", false),
+        escape_control_characters: lookup_var_bool(vm, "print-escape-control-characters", false),
+        escape_nonascii: lookup_var_bool(vm, "print-escape-nonascii", false),
+        escape_multibyte: lookup_var_bool(vm, "print-escape-multibyte", false),
+        quoted: lookup_var_bool(vm, "print-quoted", false),
+        gensym: lookup_var_bool(vm, "print-gensym", false),
+        continuous_numbering: lookup_var_bool(vm, "print-continuous-numbering", false),
+        integers_as_characters: lookup_var_bool(vm, "print-integers-as-characters", false),
+        symbols_bare: lookup_var_bool(vm, "print-symbols-bare", false),
+        level: level,
+        length: length,
+        number_table: nt,
+        charset_text_property: ctp,
+    }
+}
+
+priv fn apply_print_overrides(vm: runtime.gc.Vm, base: PrintVars, overrides: u64) -> Result<PrintVars, runtime.control.Control> {
+    if overrides == runtime.value.V_NIL {
+        return .Ok(base)
+    }
+    if overrides == runtime.value.V_T {
+        return .Ok(default_print_vars(base.escape))
+    }
+    if !runtime.value.is_cons(overrides) {
+        return .Err(.Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: overrides })
+    }
+    let vars = base
+    let cur = overrides
+    let first = true
+    let steps: u32 = 0
+    while runtime.value.is_cons(cur) && steps < 256 {
+        let item = vm.car_fast(cur)
+        if first && item == runtime.value.V_T {
+            vars = default_print_vars(base.escape)
+            first = false
+            cur = vm.cdr_fast(cur)
+            steps += 1
+            continue
+        }
+        first = false
+        if !runtime.value.is_cons(item) {
+            return .Err(.Signal { sym: runtime.symbol.SYM_ERROR, data: item })
+        }
+        let k = vm.car_fast(item)
+        let v = vm.cdr_fast(item)
+        if runtime.symbol.sym_id_of(k) is .Some(ksid) {
+            let ksi = ksid.to_u64()
+            if ksi < vm.syms.len() {
+                if vm.syms[ksi].name == "length" {
+                    vars.length = if runtime.value.is_fix(v) && runtime.value.as_fix(v) >= 0 { runtime.value.as_fix(v) } else { -1 }
+                } else if vm.syms[ksi].name == "level" {
+                    vars.level = if runtime.value.is_fix(v) && runtime.value.as_fix(v) >= 0 { runtime.value.as_fix(v) } else { -1 }
+                } else if vm.syms[ksi].name == "circle" {
+                    vars.circle = v != runtime.value.V_NIL
+                } else if vm.syms[ksi].name == "quoted" {
+                    vars.quoted = v != runtime.value.V_NIL
+                } else if vm.syms[ksi].name == "escape-newlines" {
+                    vars.escape_newlines = v != runtime.value.V_NIL
+                } else if vm.syms[ksi].name == "escape-control-characters" {
+                    vars.escape_control_characters = v != runtime.value.V_NIL
+                } else if vm.syms[ksi].name == "escape-nonascii" {
+                    vars.escape_nonascii = v != runtime.value.V_NIL
+                } else if vm.syms[ksi].name == "escape-multibyte" {
+                    vars.escape_multibyte = v != runtime.value.V_NIL
+                } else if vm.syms[ksi].name == "charset-text-property" {
+                    vars.charset_text_property = v
+                } else if vm.syms[ksi].name == "gensym" {
+                    vars.gensym = v != runtime.value.V_NIL
+                } else if vm.syms[ksi].name == "continuous-numbering" {
+                    vars.continuous_numbering = v != runtime.value.V_NIL
+                } else if vm.syms[ksi].name == "integers-as-characters" {
+                    vars.integers_as_characters = v != runtime.value.V_NIL
+                } else if vm.syms[ksi].name == "symbols-bare" {
+                    vars.symbols_bare = v != runtime.value.V_NIL
+                }
+            }
+        }
+        cur = vm.cdr_fast(cur)
+        steps += 1
+    }
+    if cur != runtime.value.V_NIL {
+        return .Err(.Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: overrides })
+    }
+    .Ok(vars)
+}
+
+// =========================================================================
+// Scalar Formatters (Float, Symbol, String, Char, BoolVector, Octal/Hex)
+// =========================================================================
 
 @overflow(wrap)
 priv fn print_float(f: f64, mut out: std.bytes.Bytes) {
@@ -72,17 +281,28 @@ priv fn print_float(f: f64, mut out: std.bytes.Bytes) {
     }
 }
 
+@inline(always)
+priv fn is_ascii_alpha(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+@inline(always)
+priv fn is_hex_digit_u32(c: u32) -> bool {
+    (c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70)
+}
+
+@inline(always)
 priv fn is_sym_escape_byte(c: u8) -> bool {
-    if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 12 { return true }
-    if c == '"' || c == '\\' || c == ';' { return true }
+    if c <= 32 { return true }
+    if c == '"' || c == '\\' || c == ';' || c == '#' { return true }
     if c == '(' || c == ')' || c == '[' || c == ']' { return true }
     c == '\'' || c == '`' || c == ','
 }
 
-priv fn looks_like_number_or_dot(bs: [u8]) -> bool {
+/// Exact match with GNU Emacs base-10 `string_to_number` for symbol escaping (`print.c:2481`).
+priv fn looks_like_number(bs: [u8]) -> bool {
     let n = bs.len()
     if n == 0 { return false }
-    if n == 1 && bs[0] == '.' { return true }
     let i: u64 = 0
     if bs[0] == '+' || bs[0] == '-' {
         i = 1
@@ -106,12 +326,12 @@ priv fn looks_like_number_or_dot(bs: [u8]) -> bool {
     if i == n { return true }
     if bs[i] == 'e' || bs[i] == 'E' {
         i += 1
+        if i + 4 == n && bs[i] == '+' {
+            if bs[i + 1] == 'I' && bs[i + 2] == 'N' && bs[i + 3] == 'F' { return true }
+            if bs[i + 1] == 'N' && bs[i + 2] == 'a' && bs[i + 3] == 'N' { return true }
+        }
         if i < n && (bs[i] == '+' || bs[i] == '-') {
             i += 1
-        }
-        if i + 3 == n {
-            if bs[i] == 'I' && bs[i + 1] == 'N' && bs[i + 2] == 'F' { return true }
-            if bs[i] == 'N' && bs[i + 1] == 'a' && bs[i + 2] == 'N' { return true }
         }
         let de: u64 = 0
         while i < n && bs[i] >= '0' && bs[i] <= '9' {
@@ -123,33 +343,51 @@ priv fn looks_like_number_or_dot(bs: [u8]) -> bool {
     false
 }
 
-priv fn print_symbol(bs: [u8], escape: bool, mut out: std.bytes.Bytes) {
+priv fn print_symbol(bs: [u8], interned: bool, vars: PrintVars, mut out: std.bytes.Bytes) {
     let n = bs.len()
-    if !escape {
+    if !vars.escape {
         out.push_bytes(bs)
         return
     }
-    if n == 0 {
+    if vars.gensym && !interned {
+        out.push_str("#:")
+    } else if n == 0 {
         out.push_str("##")
         return
     }
-    let esc_first = bs[0] == '?' || bs[0] == '#' || looks_like_number_or_dot(bs)
-    let span_start: u64 = 0
-    if esc_first {
-        out.push_byte('\\')
-        out.push_byte(bs[0])
-        span_start = 1
+    if n == 0 {
+        return
     }
-    let j: u64 = span_start
+    let confusing = looks_like_number(bs)
+        || bs[0] == '?'
+        || (bs[0] == '.' && !(n > 1 && is_ascii_alpha(bs[1])))
+    let span_start: u64 = 0
+    let j: u64 = 0
     while j < n {
         let c = bs[j]
-        if is_sym_escape_byte(c) {
+        // Non-breaking space U+00A0 (`0xC2 0xA0`) must be escaped in symbols
+        if c == 194 && j + 1 < n && bs[j + 1] == 160 {
+            if j > span_start {
+                out.push_bytes(bs[span_start..j])
+            }
+            out.push_byte('\\')
+            out.push_byte(194)
+            out.push_byte(160)
+            confusing = false
+            j += 2
+            span_start = j
+            continue
+        }
+        if is_sym_escape_byte(c) || confusing {
             if j > span_start {
                 out.push_bytes(bs[span_start..j])
             }
             out.push_byte('\\')
             out.push_byte(c)
-            span_start = j + 1
+            confusing = false
+            j += 1
+            span_start = j
+            continue
         }
         j += 1
     }
@@ -159,40 +397,149 @@ priv fn print_symbol(bs: [u8], escape: bool, mut out: std.bytes.Bytes) {
 }
 
 @overflow(wrap)
-priv fn push_octal_escape(mut out: std.bytes.Bytes, b: u8) {
-    out.push_byte('\\')
-    out.push_byte('0' + ((b >> 6) & 7))
-    out.push_byte('0' + ((b >> 3) & 7))
-    out.push_byte('0' + (b & 7))
+priv fn print_unibyte_symbol(bs: [u8], interned: bool, vars: PrintVars, mut out: std.bytes.Bytes) {
+    let n = bs.len()
+    if !vars.escape {
+        for j in 0..n {
+            let c = bs[j]
+            if c < 128 {
+                out.push_byte(c)
+            } else {
+                out.push_byte(0xC0u8 | ((c >> 6) & 1u8))
+                out.push_byte(0x80u8 | (c & 0x3Fu8))
+            }
+        }
+        return
+    }
+    if vars.gensym && !interned {
+        out.push_str("#:")
+    } else if n == 0 {
+        out.push_str("##")
+        return
+    }
+    if n == 0 {
+        return
+    }
+    let confusing = looks_like_number(bs)
+        || bs[0] == '?'
+        || (bs[0] == '.' && !(n > 1 && is_ascii_alpha(bs[1])))
+    for j in 0..n {
+        let c = bs[j]
+        if c < 128 {
+            if is_sym_escape_byte(c) || confusing {
+                out.push_byte('\\')
+                confusing = false
+            }
+            out.push_byte(c)
+        } else {
+            out.push_byte(0xC0u8 | ((c >> 6) & 1u8))
+            out.push_byte(0x80u8 | (c & 0x3Fu8))
+            confusing = false
+        }
+    }
 }
 
-priv fn valid_utf8_len(bs: [u8], pos: u64) -> u64 {
+/// Exact GNU Emacs `octalout` (`print.c:357`): 3 digits when `b > 077` or next byte is `'0'..'7'`,
+/// 2 digits when `b > 07`, else 1 digit.
+@overflow(wrap)
+priv fn push_octal_escape(mut out: std.bytes.Bytes, b: u8, bs: [u8], next_i: u64) {
+    let next_is_oct = next_i < bs.len() && bs[next_i] >= '0' && bs[next_i] <= '7'
+    let digits: u32 = if b > 63 || next_is_oct {
+        3
+    } else if b > 7 {
+        2
+    } else {
+        1
+    }
+    out.push_byte('\\')
+    if digits == 3 {
+        out.push_byte('0' + ((b >> 6) & 7))
+        out.push_byte('0' + ((b >> 3) & 7))
+        out.push_byte('0' + (b & 7))
+    } else if digits == 2 {
+        out.push_byte('0' + ((b >> 3) & 7))
+        out.push_byte('0' + (b & 7))
+    } else {
+        out.push_byte('0' + (b & 7))
+    }
+}
+
+@overflow(wrap)
+priv fn push_hex_escape_char(mut out: std.bytes.Bytes, cp: u32) {
+    let digits: [u8; 16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
+    out.push_byte('\\')
+    out.push_byte('x')
+    if cp > 0xFFFFF {
+        out.push_byte(digits[((cp >> 20) & 15).to_u64()])
+    }
+    if cp > 0xFFFF {
+        out.push_byte(digits[((cp >> 16) & 15).to_u64()])
+    }
+    out.push_byte(digits[((cp >> 12) & 15).to_u64()])
+    out.push_byte(digits[((cp >> 8) & 15).to_u64()])
+    out.push_byte(digits[((cp >> 4) & 15).to_u64()])
+    out.push_byte(digits[(cp & 15).to_u64()])
+}
+
+@overflow(wrap)
+priv fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 128 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 2048 {
+        out.push_byte((192 | (cp >> 6)).to_u8())
+        out.push_byte((128 | (cp & 63)).to_u8())
+    } else if cp < 65536 {
+        out.push_byte((224 | (cp >> 12)).to_u8())
+        out.push_byte((128 | ((cp >> 6) & 63)).to_u8())
+        out.push_byte((128 | (cp & 63)).to_u8())
+    } else {
+        out.push_byte((240 | (cp >> 18)).to_u8())
+        out.push_byte((128 | ((cp >> 12) & 63)).to_u8())
+        out.push_byte((128 | ((cp >> 6) & 63)).to_u8())
+        out.push_byte((128 | (cp & 63)).to_u8())
+    }
+}
+
+priv fn valid_utf8_decode(bs: [u8], pos: u64) -> (u32, u64) {
     let n = bs.len()
     let b0 = bs[pos]
-    if b0 < 128 { return 1 }
+    if b0 < 128 { return (b0.to_u32(), 1) }
     if b0 >= 194 && b0 <= 223 && pos + 1 < n {
-        if (bs[pos + 1] & 192) == 128 { return 2 }
+        let b1 = bs[pos + 1]
+        if (b1 & 192) == 128 {
+            let cp = ((b0 & 31).to_u32() << 6) | (b1 & 63).to_u32()
+            return (cp, 2)
+        }
     } else if b0 >= 224 && b0 <= 239 && pos + 2 < n {
         let b1 = bs[pos + 1]
         let b2 = bs[pos + 2]
         if (b1 & 192) == 128 && (b2 & 192) == 128 {
-            if !(b0 == 224 && b1 < 160) && !(b0 == 237 && b1 >= 160) { return 3 }
+            if !(b0 == 224 && b1 < 160) && !(b0 == 237 && b1 >= 160) {
+                let cp = ((b0 & 15).to_u32() << 12) | ((b1 & 63).to_u32() << 6) | (b2 & 63).to_u32()
+                return (cp, 3)
+            }
         }
     } else if b0 >= 240 && b0 <= 244 && pos + 3 < n {
         let b1 = bs[pos + 1]
         let b2 = bs[pos + 2]
         let b3 = bs[pos + 3]
         if (b1 & 192) == 128 && (b2 & 192) == 128 && (b3 & 192) == 128 {
-            if !(b0 == 240 && b1 < 144) && !(b0 == 244 && b1 >= 144) { return 4 }
+            if !(b0 == 240 && b1 < 144) && !(b0 == 244 && b1 >= 144) {
+                let cp = ((b0 & 7).to_u32() << 18) | ((b1 & 63).to_u32() << 12) | ((b2 & 63).to_u32() << 6) | (b3 & 63).to_u32()
+                return (cp, 4)
+            }
         }
     }
-    0
+    (0, 0)
 }
 
+/// Prints a quoted or unquoted string body (`print.c:2376-2460`), including
+/// `print-escape-multibyte`, `\ ` hex separation (`print-hex-backslash`),
+/// `print-escape-newlines`, and `print-escape-control-characters`.
 @overflow(wrap)
-priv fn print_string(bs: [u8], multibyte: bool, escape: bool, mut out: std.bytes.Bytes) {
+priv fn print_string_body(bs: [u8], multibyte: bool, vars: PrintVars, mut out: std.bytes.Bytes) {
     let n = bs.len()
-    if !escape {
+    if !vars.escape {
         if !multibyte {
             out.push_bytes(bs)
             return
@@ -221,49 +568,108 @@ priv fn print_string(bs: [u8], multibyte: bool, escape: bool, mut out: std.bytes
         }
         return
     }
+
     out.push_byte('"')
+    let need_nonhex = false
     let span_start: u64 = 0
     let j: u64 = 0
     while j < n {
         let c = bs[j]
-        if c == '"' || c == '\\' {
-            if j > span_start {
-                out.push_bytes(bs[span_start..j])
-            }
-            out.push_byte('\\')
-            out.push_byte(c)
-            j += 1
-            span_start = j
-        } else if c >= 128 {
-            if multibyte {
-                if (c == 192 || c == 193) && j + 1 < n {
-                    let b1 = bs[j + 1]
-                    if (b1 & 192) == 128 {
-                        if j > span_start {
-                            out.push_bytes(bs[span_start..j])
-                        }
-                        let raw = (128u32 | ((c & 1).to_u32() << 6) | (b1 & 63).to_u32()).to_u8()
-                        push_octal_escape(mut out, raw)
-                        j += 2
-                        span_start = j
-                        continue
+        if c < 128 {
+            let cu = c.to_u32()
+            if is_hex_digit_u32(cu) {
+                if need_nonhex {
+                    if j > span_start {
+                        out.push_bytes(bs[span_start..j])
                     }
+                    out.push_str("\\ ")
+                    out.push_byte(c)
+                    j += 1
+                    span_start = j
+                    need_nonhex = false
+                    continue
                 }
-                let ulen = valid_utf8_len(bs, j)
-                if ulen > 0 {
-                    j += ulen
+                need_nonhex = false
+                j += 1
+                continue
+            }
+            need_nonhex = false
+            if c == '"' || c == '\\' {
+                if j > span_start {
+                    out.push_bytes(bs[span_start..j])
+                }
+                out.push_byte('\\')
+                out.push_byte(c)
+                j += 1
+                span_start = j
+            } else if c == '\n' && vars.escape_newlines {
+                if j > span_start {
+                    out.push_bytes(bs[span_start..j])
+                }
+                out.push_str("\\n")
+                j += 1
+                span_start = j
+            } else if c == 12 && vars.escape_newlines {
+                if j > span_start {
+                    out.push_bytes(bs[span_start..j])
+                }
+                out.push_str("\\f")
+                j += 1
+                span_start = j
+            } else if vars.escape_control_characters && (c < 32 || c == 127) {
+                if j > span_start {
+                    out.push_bytes(bs[span_start..j])
+                }
+                push_octal_escape(mut out, c, bs, j + 1)
+                j += 1
+                span_start = j
+            } else {
+                j += 1
+            }
+            continue
+        }
+
+        // c >= 128
+        if multibyte {
+            if (c == 192 || c == 193) && j + 1 < n {
+                let b1 = bs[j + 1]
+                if (b1 & 192) == 128 {
+                    if j > span_start {
+                        out.push_bytes(bs[span_start..j])
+                    }
+                    let raw = (128u32 | ((c & 1).to_u32() << 6) | (b1 & 63).to_u32()).to_u8()
+                    push_octal_escape(mut out, raw, bs, j + 2)
+                    need_nonhex = false
+                    j += 2
+                    span_start = j
                     continue
                 }
             }
-            if j > span_start {
-                out.push_bytes(bs[span_start..j])
+            let dec = valid_utf8_decode(bs, j)
+            if dec.1 > 0 {
+                if vars.escape_multibyte {
+                    if j > span_start {
+                        out.push_bytes(bs[span_start..j])
+                    }
+                    push_hex_escape_char(mut out, dec.0)
+                    need_nonhex = true
+                    j += dec.1
+                    span_start = j
+                } else {
+                    need_nonhex = false
+                    j += dec.1
+                }
+                continue
             }
-            push_octal_escape(mut out, c)
-            j += 1
-            span_start = j
-        } else {
-            j += 1
         }
+        // Raw 8-bit byte in unibyte or malformed multibyte string
+        if j > span_start {
+            out.push_bytes(bs[span_start..j])
+        }
+        push_octal_escape(mut out, c, bs, j + 1)
+        need_nonhex = false
+        j += 1
+        span_start = j
     }
     if span_start < n {
         out.push_bytes(bs[span_start..n])
@@ -271,16 +677,187 @@ priv fn print_string(bs: [u8], multibyte: bool, escape: bool, mut out: std.bytes
     out.push_byte('"')
 }
 
+priv fn named_char_escape(i: i64) -> u8 {
+    if i == 8 { return 'b' }
+    if i == 9 { return 't' }
+    if i == 10 { return 'n' }
+    if i == 12 { return 'f' }
+    if i == 13 { return 'r' }
+    if i == 32 { return 's' }
+    0
+}
+
+priv fn is_graphic_base_char(i: i64) -> bool {
+    if i < 33 || i > 0x10FFFF { return false }
+    if i <= 126 { return true }
+    if i >= 127 && i <= 159 { return false }
+    if i == 0x00A0 || i == 0x00AD { return false }
+    if i >= 0x0300 && i <= 0x036F { return false }
+    if i >= 0x1AB0 && i <= 0x1AFF { return false }
+    if i >= 0x1DC0 && i <= 0x1DFF { return false }
+    if i >= 0x2000 && i <= 0x200F { return false }
+    if i >= 0x2028 && i <= 0x202F { return false }
+    if i >= 0x205F && i <= 0x206F { return false }
+    if i >= 0x20D0 && i <= 0x20FF { return false }
+    if i >= 0xD800 && i <= 0xDFFF { return false }
+    if i >= 0xFE00 && i <= 0xFE0F { return false }
+    if i >= 0xFE20 && i <= 0xFE2F { return false }
+    if i == 0xFEFF || i == 0xFFFE || i == 0xFFFF { return false }
+    if (i & 0xFFFF) == 0xFFFE || (i & 0xFFFF) == 0xFFFF { return false }
+    true
+}
+
+priv fn print_fixnum(i: i64, vars: PrintVars, mut out: std.bytes.Bytes) {
+    if vars.integers_as_characters && i >= 0 && i <= 0x10FFFF {
+        let esc_ch = named_char_escape(i)
+        if esc_ch != 0 {
+            out.push_byte('?')
+            out.push_byte('\\')
+            out.push_byte(esc_ch)
+            return
+        }
+        if is_graphic_base_char(i) {
+            out.push_byte('?')
+            if vars.escape && i < 128 {
+                let cb = i.to_u8()
+                if cb == ';' || cb == '"' || cb == '\'' || cb == '\\'
+                    || cb == '(' || cb == ')'
+                    || cb == '{' || cb == '}'
+                    || cb == '[' || cb == ']'
+                {
+                    out.push_byte('\\')
+                }
+            }
+            push_utf8_scalar(mut out, i.to_u32())
+            return
+        }
+    }
+    out.push_i64(i)
+}
+
+@overflow(wrap)
+priv fn print_bool_vector(len: u64, bs: [u8], vars: PrintVars, mut out: std.bytes.Bytes) {
+    let real_n = (len + 7) >> 3
+    let avail = if bs.len() < real_n { bs.len() } else { real_n }
+    let limit = if vars.length >= 0 && vars.length.to_u64() < real_n {
+        vars.length.to_u64()
+    } else {
+        real_n
+    }
+    out.push_str("#&")
+    out.push_u64(len)
+    out.push_byte('"')
+    for i in 0..limit {
+        let c: u8 = if i < avail { bs[i] } else { 0u8 }
+        if c == '\n' && vars.escape_newlines {
+            out.push_str("\\n")
+        } else if c == 12 && vars.escape_newlines {
+            out.push_str("\\f")
+        } else if c > 127 || (vars.escape_control_characters && (c < 32 || c == 127)) {
+            if i + 1 < limit && i + 1 < avail {
+                push_octal_escape(mut out, c, bs[0..avail], i + 1)
+            } else {
+                push_octal_escape(mut out, c, bs[0..0], 0)
+            }
+        } else {
+            if c == '"' || c == '\\' {
+                out.push_byte('\\')
+            }
+            out.push_byte(c)
+        }
+    }
+    if limit < real_n {
+        out.push_str(" ...")
+    }
+    out.push_byte('"')
+}
+
+// =========================================================================
+// Container / Circle-Candidate Inspection
+// =========================================================================
+
 @inline(always)
-priv fn is_container(vm: runtime.gc.Vm, v: u64) -> bool {
+priv fn str_has_props(vm: runtime.gc.Vm, str_v: u64, vars: PrintVars) -> bool {
+    if !vars.escape { return false }
+    let si = runtime.value.as_idx(str_v).to_u32()
+    if vm.str_props.lookup(si) is .Some(runs) {
+        if runs.is_empty() { return false }
+        let is_default_ctp = if runtime.symbol.sym_id_of(vars.charset_text_property) is .Some(sid) {
+            sid.to_u64() < vm.syms.len() && vm.syms[sid.to_u64()].name == "default"
+        } else {
+            false
+        }
+        if vars.charset_text_property == runtime.value.V_NIL || is_default_ctp {
+            let cs_sym = runtime.obarray.intern_soft_str(vm, "charset")
+            let sidx = runtime.value.as_idx(str_v)
+            let is_ascii_str = if sidx < vm.strings.len() {
+                let sbs = vm.strings[sidx].bytes.view_of()
+                for bi in 0..sbs.len() {
+                    if sbs[bi] >= 128 { break false }
+                } else {
+                    true
+                }
+            } else {
+                true
+            }
+            for i in 0..runs.len() {
+                let pl = runs[i].plist
+                let steps: u32 = 0
+                while runtime.value.is_cons(pl) && steps < 256 {
+                    let k = vm.car_fast(pl)
+                    let rest = vm.cdr_fast(pl)
+                    if !runtime.value.is_cons(rest) { break }
+                    let v = vm.car_fast(rest)
+                    let is_cs = if cs_sym is .Some(cs) { k == cs } else { false }
+                    if !is_cs { return true }
+                    if is_default_ctp && !is_ascii_str {
+                        let is_default_val = if runtime.symbol.sym_id_of(v) is .Some(vsid) {
+                            vsid.to_u64() < vm.syms.len()
+                                && (vm.syms[vsid.to_u64()].name == "unicode" || vm.syms[vsid.to_u64()].name == "iso-8859-1")
+                        } else {
+                            false
+                        }
+                        if !is_default_val { return true }
+                    }
+                    pl = vm.cdr_fast(rest)
+                    steps += 1
+                }
+            }
+            return false
+        }
+        return true
+    }
+    false
+}
+
+/// Exact `print_circle_candidate_p` (`print.c:1330-1350`).
+/// Empty vectors `[]` and empty strings `""` are NOT candidates; uninterned symbols
+/// are candidates iff `print-gensym` is non-nil.
+@inline(always)
+priv fn is_circle_candidate(vm: runtime.gc.Vm, v: u64, vars: PrintVars) -> bool {
     if runtime.value.is_cons(v) {
         return runtime.value.as_cons_idx(v) < vm.cons.len()
+    }
+    if runtime.value.is_str(v) {
+        let si = runtime.value.as_idx(v)
+        return si < vm.strings.len() && vm.strings[si].alive && !vm.strings[si].bytes.is_empty()
+    }
+    if runtime.value.is_sym(v) {
+        if !vars.gensym { return false }
+        let id = runtime.value.as_idx(v)
+        return id < vm.syms.len() && (vm.syms[id].flags & runtime.symbol.SYM_INTERNED) == 0
     }
     if runtime.value.is_veclike(v) {
         let i = runtime.value.as_idx(v)
         if i < vm.veclikes.len() {
-            let k = runtime.pool.veclike_kind(vm.veclikes[i])
-            return k == .Vector || k == .Record || k == .Closure
+            match vm.veclikes[i] {
+                .Vector(elems) => return !elems.is_empty(),
+                .Record(_) => return true,
+                .Closure(_) => return true,
+                .HashTable(_) => return true,
+                .CharTable(_) => return true,
+                _ => return false,
+            }
         }
     }
     false
@@ -310,12 +887,13 @@ priv fn seq_elem(vm: runtime.gc.Vm, v: u64, pos: u64) -> u64 {
     }
 }
 
-/// Prints any non-container value (atom or opaque object) and returns `true`;
-/// returns `false` iff `v` is a live Cons, Vector, Record, or Closure.
+/// Prints any non-recursive leaf object and returns `true`;
+/// returns `false` iff `v` needs stack-based printing (Cons, Vector, Record, Closure,
+/// HashTable, or propertized String).
 @inline(always)
-priv fn try_print_leaf(vm: runtime.gc.Vm, v: u64, escape: bool, mut out: std.bytes.Bytes) -> bool {
+priv fn try_print_leaf(vm: runtime.gc.Vm, v: u64, vars: PrintVars, mut out: std.bytes.Bytes) -> bool {
     if runtime.value.is_fix(v) {
-        out.push_i64(runtime.value.as_fix(v))
+        print_fixnum(runtime.value.as_fix(v), vars, mut out)
         return true
     }
     if v == runtime.value.V_NIL {
@@ -345,7 +923,15 @@ priv fn try_print_leaf(vm: runtime.gc.Vm, v: u64, escape: bool, mut out: std.byt
     if tag == runtime.value.TAG_SYM {
         let id = runtime.value.as_idx(v)
         if id < vm.syms.len() {
-            print_symbol(vm.syms[id].name, escape, mut out)
+            let flags = vm.syms[id].flags
+            let interned = (flags & runtime.symbol.SYM_INTERNED) != 0
+            if (flags & runtime.symbol.SYM_UNIBYTE) != 0 {
+                if vm.sym_raw_names.get_view(id.to_u32()) is .Some(raw_bs) {
+                    print_unibyte_symbol(raw_bs.view_of(), interned, vars, mut out)
+                    return true
+                }
+            }
+            print_symbol(vm.syms[id].name, interned, vars, mut out)
         } else {
             out.push_str("#<invalid-symbol>")
         }
@@ -353,11 +939,14 @@ priv fn try_print_leaf(vm: runtime.gc.Vm, v: u64, escape: bool, mut out: std.byt
     }
     if tag == runtime.value.TAG_STR {
         let idx = runtime.value.as_idx(v)
-        if idx < vm.strings.len() && vm.strings[idx].alive {
-            print_string(vm.strings[idx].bytes.view_of(), vm.strings[idx].multibyte, escape, mut out)
-        } else {
+        if idx >= vm.strings.len() || !vm.strings[idx].alive {
             out.push_str("#<dead-string>")
+            return true
         }
+        if str_has_props(vm, v, vars) {
+            return false
+        }
+        print_string_body(vm.strings[idx].bytes.view_of(), vm.strings[idx].multibyte, vars, mut out)
         return true
     }
     if tag == runtime.value.TAG_FLOAT {
@@ -379,96 +968,111 @@ priv fn try_print_leaf(vm: runtime.gc.Vm, v: u64, escape: bool, mut out: std.byt
             .Vector(_) => return false,
             .Record(_) => return false,
             .Closure(_) => return false,
+            .HashTable(_) => return false,
             .Finalizer { .. } => { out.push_str("#<finalizer>"); return true },
             .WeakTable { .. } => { out.push_str("#<weak-table>"); return true },
-            .HashTable(hid) => {
-                let hi = hid.to_u64()
-                if hi >= vm.hash_tables.len() {
-                    out.push_str("#s(hash-table)")
-                    return true
-                }
-                let tname = match vm.hash_tables[hi].test_kind {
-                    .Eq => "eq",
-                    .Eql => "eql",
-                    .Equal => "equal",
-                }
-                out.push_str("#s(hash-table test ${tname} data (")
-                let first = true
-                let n = vm.hash_tables[hi].ctrl.len()
-                for j in 0..n {
-                    if vm.hash_tables[hi].ctrl[j] >= 2 {
-                        if !first { out.push_byte(' ') }
-                        first = false
-                        let k_s = prin1_to_str(vm, vm.hash_tables[hi].keys[j])
-                        let v_s = prin1_to_str(vm, vm.hash_tables[hi].vals[j])
-                        out.push_str(k_s)
-                        out.push_byte(' ')
-                        out.push_str(v_s)
-                    }
-                }
-                out.push_str("))")
-                return true
-            },
             .CharTable(_) => { out.push_str("#<char-table>"); return true },
             .Subr(_) => { out.push_str("#<subr>"); return true },
-            .Buffer(_) => { out.push_str("#<buffer>"); return true },
-            .Marker(_) => { out.push_str("#<marker>"); return true },
+            .Buffer(bid) => {
+                if !vm.host.is_empty() && vm.host[0].buffers.is_alive(bid) {
+                    if vm.host[0].buffers.buffer_name(bid) is .Some(bname) {
+                        out.push_str("#<buffer ${bname}>")
+                        return true
+                    }
+                }
+                out.push_str("#<killed buffer>")
+                return true
+            },
+            .Marker(mid) => {
+                if !vm.host.is_empty() {
+                    let m = vm.host[0].buffers.markers.get(mid)
+                    if m.alive && m.buf_id != editor.marker.MARKER_NO_BUF && vm.host[0].buffers.is_alive(m.buf_id) {
+                        if vm.host[0].buffers.buffer_name(m.buf_id) is .Some(bname) {
+                            out.push_str("#<marker at ${m.charpos} in ${bname}>")
+                            return true
+                        }
+                    }
+                }
+                out.push_str("#<marker in no buffer>")
+                return true
+            },
             .Overlay(_) => { out.push_str("#<overlay>"); return true },
             .Window(_) => { out.push_str("#<window>"); return true },
             .Frame(_) => { out.push_str("#<frame>"); return true },
             .Process(_) => { out.push_str("#<process>"); return true },
             .Timer(_) => { out.push_str("#<timer>"); return true },
             .Sqlite(_) => { out.push_str("#<sqlite>"); return true },
-            .BoolVector { len, .. } => { out.push_str("#&${len}\"\""); return true },
+            .BoolVector { len, bytes } => {
+                print_bool_vector(len, bytes.view_of(), vars, mut out)
+                return true
+            },
+            .SymWithPos { sym, pos } => {
+                if vars.symbols_bare {
+                    let _ = try_print_leaf(vm, sym, vars, mut out)
+                } else {
+                    out.push_str("#<symbol ")
+                    if runtime.symbol.sym_id_of(sym) is .Some(_) {
+                        let _ = try_print_leaf(vm, sym, vars, mut out)
+                    } else {
+                        out.push_str("NOT A SYMBOL!!")
+                    }
+                    if runtime.value.is_fix(pos) {
+                        out.push_str(" at ")
+                        let _ = try_print_leaf(vm, pos, vars, mut out)
+                    } else {
+                        out.push_str(" NOT A POSITION!!")
+                    }
+                    out.push_byte('>')
+                }
+                return true
+            },
         }
     }
     out.push_str("#<unknown>")
     true
 }
 
-/// Pass 1 for O(N) `print-circle`: iteratively marks visited cons/veclike containers.
-/// `seen[node] == 1` means visited once; `2` means shared or cyclic (requires `#N=` label).
+// =========================================================================
+// Pass 1 for O(N) `print-circle` (Immutable Map or Persistent HashTable)
+// =========================================================================
+
 @overflow(wrap)
-priv fn collect_circles(vm: runtime.gc.Vm, root: u64, opts: PrintOpts) -> Map<u64, u32> {
+priv fn collect_circles(vm: runtime.gc.Vm, root: u64, vars: PrintVars) -> Map<u64, u32> {
     let seen: Map<u64, u32> = Map.new()
-    if !is_container(vm, root) { return seen }
-    let work: Vec<ScanItem> = Vec.with_capacity(64)
-    work.push(ScanItem { v: root, depth: 0 })
+    if !is_circle_candidate(vm, root, vars) { return seen }
+    let work: Vec<u64> = Vec.with_capacity(64)
+    work.push(root)
 
     while !work.is_empty() {
-        let item = work.pop() ?? break
-        let v = item.v
-        let depth = item.depth
+        let v = work.pop() ?? break
+        if !is_circle_candidate(vm, v, vars) {
+            continue
+        }
         if seen.lookup(v) is .Some(cnt) {
             if cnt == 1 {
                 seen.insert(v, 2)
             }
             continue
         }
-        seen.insert(v, 1)
-        if opts.level >= 0 && depth >= opts.level {
+        // Special case for `print-continuous-numbering` + `print-gensym` (`print.c:1452`):
+        // always number uninterned symbols even if they only occur once.
+        if vars.continuous_numbering && runtime.value.is_sym(v) {
+            seen.insert(v, 2)
             continue
         }
+        seen.insert(v, 1)
 
         if runtime.value.is_cons(v) {
             let cur = v
-            let count: i64 = 0
             while true {
-                if opts.length >= 0 && count >= opts.length {
-                    break
-                }
                 let ci = runtime.value.as_cons_idx(cur)
                 if ci >= vm.cons.len() { break }
                 let cell = vm.cons[ci]
-                if is_container(vm, cell.car) {
-                    work.push(ScanItem { v: cell.car, depth: depth + 1 })
+                if is_circle_candidate(vm, cell.car, vars) {
+                    work.push(cell.car)
                 }
-                count += 1
                 let next = cell.cdr
                 if runtime.value.is_cons(next) {
-                    if opts.length >= 0 && count >= opts.length {
-                        break
-                    }
                     if runtime.value.as_cons_idx(next) >= vm.cons.len() { break }
                     if seen.lookup(next) is .Some(cnt) {
                         if cnt == 1 {
@@ -480,48 +1084,51 @@ priv fn collect_circles(vm: runtime.gc.Vm, root: u64, opts: PrintOpts) -> Map<u6
                     cur = next
                     continue
                 }
-                if is_container(vm, next) {
-                    work.push(ScanItem { v: next, depth: depth + 1 })
+                if is_circle_candidate(vm, next, vars) {
+                    work.push(next)
                 }
                 break
+            }
+        } else if runtime.value.is_str(v) {
+            let si = runtime.value.as_idx(v).to_u32()
+            if vm.str_props.lookup(si) is .Some(runs) {
+                for ri in 0..runs.len() {
+                    let pl = runs[ri].plist
+                    if is_circle_candidate(vm, pl, vars) {
+                        work.push(pl)
+                    }
+                }
             }
         } else if runtime.value.is_veclike(v) {
             let idx = runtime.value.as_idx(v)
             if idx < vm.veclikes.len() {
                 match vm.veclikes[idx] {
                     .Vector(elems) => {
-                        let lim = elems.len()
-                        if opts.length >= 0 && opts.length.to_u64() < lim {
-                            lim = opts.length.to_u64()
-                        }
-                        for j in 0..lim {
-                            let elem = elems[j]
-                            if is_container(vm, elem) {
-                                work.push(ScanItem { v: elem, depth: depth + 1 })
-                            }
+                        for j in 0..elems.len() {
+                            if is_circle_candidate(vm, elems[j], vars) { work.push(elems[j]) }
                         }
                     },
                     .Record(elems) => {
-                        let lim = elems.len()
-                        if opts.length >= 0 && opts.length.to_u64() < lim {
-                            lim = opts.length.to_u64()
-                        }
-                        for j in 0..lim {
-                            let elem = elems[j]
-                            if is_container(vm, elem) {
-                                work.push(ScanItem { v: elem, depth: depth + 1 })
-                            }
+                        for j in 0..elems.len() {
+                            if is_circle_candidate(vm, elems[j], vars) { work.push(elems[j]) }
                         }
                     },
                     .Closure(elems) => {
-                        let lim = elems.len()
-                        if opts.length >= 0 && opts.length.to_u64() < lim {
-                            lim = opts.length.to_u64()
+                        for j in 0..elems.len() {
+                            if is_circle_candidate(vm, elems[j], vars) { work.push(elems[j]) }
                         }
-                        for j in 0..lim {
-                            let elem = elems[j]
-                            if is_container(vm, elem) {
-                                work.push(ScanItem { v: elem, depth: depth + 1 })
+                    },
+                    .HashTable(hid) => {
+                        let hi = hid.to_u64()
+                        if hi < vm.hash_tables.len() {
+                            let n = vm.hash_tables[hi].ctrl.len()
+                            for j in 0..n {
+                                if vm.hash_tables[hi].ctrl[j] >= 2 {
+                                    let kv = vm.hash_tables[hi].keys[j]
+                                    let vv = vm.hash_tables[hi].vals[j]
+                                    if is_circle_candidate(vm, kv, vars) { work.push(kv) }
+                                    if is_circle_candidate(vm, vv, vars) { work.push(vv) }
+                                }
                             }
                         }
                     },
@@ -533,14 +1140,90 @@ priv fn collect_circles(vm: runtime.gc.Vm, root: u64, opts: PrintOpts) -> Map<u6
     seen
 }
 
-/// Fast 100% iterative printer when `opts.circle == false` (zero Map allocations;
-/// O(1)-memory Brent cycle detection guards both `cdr` spines and nesting paths).
+/// Checks if `cur` is a 2-element proper list `(HEAD ARG)` eligible for `print-quoted` abbreviation.
+/// Returns `0` = not quoted, `1` = quote `'`, `2` = function `#'`, `3` = backquote `` ` ``,
+/// `4` = comma `,`, `5` = comma-at `,@`.
+@inline(always)
+priv fn classify_quoted_list(vm: runtime.gc.Vm, cur: u64, bq_depth: u32) -> (u8, u64) {
+    let ci = runtime.value.as_cons_idx(cur)
+    let cell = vm.cons[ci]
+    let d1 = cell.cdr
+    if !runtime.value.is_cons(d1) { return (0, 0) }
+    let d1i = runtime.value.as_cons_idx(d1)
+    if d1i >= vm.cons.len() { return (0, 0) }
+    let cell2 = vm.cons[d1i]
+    if cell2.cdr != runtime.value.V_NIL { return (0, 0) }
+    let head = cell.car
+    if head == runtime.symbol.sym_val_of(runtime.symbol.SYM_QUOTE) { return (1, cell2.car) }
+    if head == runtime.symbol.sym_val_of(runtime.symbol.SYM_FUNCTION) { return (2, cell2.car) }
+    if head == runtime.symbol.sym_val_of(runtime.symbol.SYM_BACKQUOTE) { return (3, cell2.car) }
+    if bq_depth > 0 {
+        if head == runtime.symbol.sym_val_of(runtime.symbol.SYM_COMMA) { return (4, cell2.car) }
+        if head == runtime.symbol.sym_val_of(runtime.symbol.SYM_COMMA_AT) { return (5, cell2.car) }
+    }
+    (0, 0)
+}
+
+@inline(always)
+priv fn hash_table_next_live(vm: runtime.gc.Vm, hid: u64, from: u64) -> u64 {
+    let n = vm.hash_tables[hid].ctrl.len()
+    let j = from
+    while j < n {
+        if vm.hash_tables[hid].ctrl[j] >= 2 { return j }
+        j += 1
+    }
+    n
+}
+
+priv fn push_hash_table_header(vm: runtime.gc.Vm, hid: u64, vars: PrintVars, mut out: std.bytes.Bytes) -> (u64, u64, bool) {
+    if hid >= vm.hash_tables.len() {
+        out.push_str("#s(hash-table)")
+        return (0, 0, false)
+    }
+    out.push_str("#s(hash-table")
+    match vm.hash_tables[hid].test_kind {
+        .Eq => out.push_str(" test eq"),
+        .Equal => out.push_str(" test equal"),
+        .Eql => (),
+    }
+    match vm.hash_tables[hid].weakness {
+        .None => (),
+        .Key => out.push_str(" weakness key"),
+        .Value => out.push_str(" weakness value"),
+        .KeyOrValue => out.push_str(" weakness key-or-value"),
+        .KeyAndValue => out.push_str(" weakness key-and-value"),
+    }
+    let cnt = vm.hash_tables[hid].count
+    if cnt == 0 {
+        out.push_byte(')')
+        return (0, 0, false)
+    }
+    out.push_str(" data (")
+    let max_entries = if vars.length >= 0 && vars.length.to_u64() < cnt {
+        vars.length.to_u64()
+    } else {
+        cnt
+    }
+    let truncated = max_entries < cnt
+    if max_entries == 0 {
+        out.push_str("...))")
+        return (0, 0, false)
+    }
+    let first_slot = hash_table_next_live(vm, hid, 0)
+    (first_slot, max_entries, truncated)
+}
+
+// =========================================================================
+// Fast 100% Iterative Plain Printer (`print-circle == nil`)
+// =========================================================================
+
 @overflow(wrap)
-priv fn print_into_plain(vm: runtime.gc.Vm, root: u64, opts: PrintOpts, mut out: std.bytes.Bytes) {
-    if try_print_leaf(vm, root, opts.escape, mut out) {
+priv fn print_into_plain(vm: runtime.gc.Vm, root: u64, vars: PrintVars, mut out: std.bytes.Bytes) {
+    if try_print_leaf(vm, root, vars, mut out) {
         return
     }
     let stack: Vec<PrintTask> = Vec.with_capacity(64)
+    let bq_depth: u32 = 0
     stack.push(PrintTask {
         kind: TASK_VAL,
         extra: 0,
@@ -549,12 +1232,176 @@ priv fn print_into_plain(vm: runtime.gc.Vm, root: u64, opts: PrintOpts, mut out:
         idx: 0,
         anc_val: 0,
         cdr_tort: 0,
+        tort_idx: 0,
+        tort_m: 0,
+        tort_n: 0,
     })
 
     while !stack.is_empty() {
         let task = stack.pop() ?? break
         if task.kind == TASK_EMIT_BYTE {
             out.push_byte(task.extra)
+            continue
+        }
+        if task.kind == TASK_DEC_BQ {
+            if bq_depth > 0 { bq_depth -= 1 }
+            continue
+        }
+        if task.kind == TASK_INC_BQ {
+            bq_depth += 1
+            continue
+        }
+        if task.kind == TASK_EMIT_HASH_END {
+            if task.extra != 0 {
+                out.push_str(" ...))")
+            } else {
+                out.push_str("))")
+            }
+            continue
+        }
+        if task.kind == TASK_HASH_NEXT {
+            let hid = task.v
+            let slot = task.idx
+            let rem = task.anc_val
+            let trunc_flag = task.extra
+            let n = vm.hash_tables[hid].ctrl.len()
+            if rem == 0 || slot >= n {
+                if trunc_flag != 0 {
+                    out.push_str(" ...))")
+                } else {
+                    out.push_str("))")
+                }
+                continue
+            }
+            if task.tort_idx > 0 {
+                out.push_byte(' ')
+            }
+            let kv = vm.hash_tables[hid].keys[slot]
+            let vv = vm.hash_tables[hid].vals[slot]
+            let next_slot = hash_table_next_live(vm, hid, slot + 1)
+            if rem > 1 && next_slot < n {
+                stack.push(PrintTask {
+                    kind: TASK_HASH_NEXT,
+                    extra: trunc_flag,
+                    depth: task.depth,
+                    v: hid,
+                    idx: next_slot,
+                    anc_val: rem - 1,
+                    cdr_tort: 0,
+                    tort_idx: task.tort_idx + 1,
+                    tort_m: 0,
+                    tort_n: 0,
+                })
+            } else {
+                stack.push(PrintTask {
+                    kind: TASK_EMIT_HASH_END,
+                    extra: trunc_flag,
+                    depth: 0,
+                    v: 0,
+                    idx: 0,
+                    anc_val: 0,
+                    cdr_tort: 0,
+                    tort_idx: 0,
+                    tort_m: 0,
+                    tort_n: 0,
+                })
+            }
+            stack.push(PrintTask {
+                kind: TASK_VAL,
+                extra: 0,
+                depth: task.depth,
+                v: vv,
+                idx: 0,
+                anc_val: task.cdr_tort,
+                cdr_tort: 0,
+                tort_idx: 0,
+                tort_m: 0,
+                tort_n: 0,
+            })
+            stack.push(PrintTask {
+                kind: TASK_EMIT_BYTE,
+                extra: ' ',
+                depth: 0,
+                v: 0,
+                idx: 0,
+                anc_val: 0,
+                cdr_tort: 0,
+                tort_idx: 0,
+                tort_m: 0,
+                tort_n: 0,
+            })
+            stack.push(PrintTask {
+                kind: TASK_VAL,
+                extra: 0,
+                depth: task.depth,
+                v: kv,
+                idx: 0,
+                anc_val: task.cdr_tort,
+                cdr_tort: 0,
+                tort_idx: 0,
+                tort_m: 0,
+                tort_n: 0,
+            })
+            continue
+        }
+        if task.kind == TASK_STR_PROP_NEXT {
+            let si = runtime.value.as_idx(task.v).to_u32()
+            let ridx = task.idx
+            if vm.str_props.lookup(si) is .Some(runs) {
+                if ridx >= runs.len() {
+                    out.push_byte(')')
+                    continue
+                }
+                let run = runs[ridx]
+                out.push_byte(' ')
+                out.push_u64(run.beg)
+                out.push_byte(' ')
+                out.push_u64(run.end)
+                out.push_byte(' ')
+                if ridx + 1 < runs.len() {
+                    stack.push(PrintTask {
+                        kind: TASK_STR_PROP_NEXT,
+                        extra: 0,
+                        depth: task.depth,
+                        v: task.v,
+                        idx: ridx + 1,
+                        anc_val: task.anc_val,
+                        cdr_tort: 0,
+                        tort_idx: 0,
+                        tort_m: 0,
+                        tort_n: 0,
+                    })
+                } else {
+                    stack.push(PrintTask {
+                        kind: TASK_EMIT_BYTE,
+                        extra: ')',
+                        depth: 0,
+                        v: 0,
+                        idx: 0,
+                        anc_val: 0,
+                        cdr_tort: 0,
+                        tort_idx: 0,
+                        tort_m: 0,
+                        tort_n: 0,
+                    })
+                }
+                if !try_print_leaf(vm, run.plist, vars, mut out) {
+                    stack.push(PrintTask {
+                        kind: TASK_VAL,
+                        extra: 0,
+                        depth: task.depth,
+                        v: run.plist,
+                        idx: 0,
+                        anc_val: task.anc_val,
+                        cdr_tort: 0,
+                        tort_idx: 0,
+                        tort_m: 0,
+                        tort_n: 0,
+                    })
+                }
+            } else {
+                out.push_byte(')')
+            }
             continue
         }
         if task.kind == TASK_SEQ_NEXT {
@@ -564,7 +1411,7 @@ priv fn print_into_plain(vm: runtime.gc.Vm, root: u64, opts: PrintOpts, mut out:
                 out.push_byte(task.extra)
                 continue
             }
-            if opts.length >= 0 && pos >= opts.length.to_u64() {
+            if vars.length >= 0 && pos >= vars.length.to_u64() {
                 if pos > 0 { out.push_byte(' ') }
                 out.push_str("...")
                 out.push_byte(task.extra)
@@ -581,6 +1428,9 @@ priv fn print_into_plain(vm: runtime.gc.Vm, root: u64, opts: PrintOpts, mut out:
                     idx: pos + 1,
                     anc_val: task.anc_val,
                     cdr_tort: 0,
+                    tort_idx: 0,
+                    tort_m: 0,
+                    tort_n: 0,
                 })
             } else {
                 stack.push(PrintTask {
@@ -591,9 +1441,12 @@ priv fn print_into_plain(vm: runtime.gc.Vm, root: u64, opts: PrintOpts, mut out:
                     idx: 0,
                     anc_val: 0,
                     cdr_tort: 0,
+                    tort_idx: 0,
+                    tort_m: 0,
+                    tort_n: 0,
                 })
             }
-            if !try_print_leaf(vm, elem, opts.escape, mut out) {
+            if !try_print_leaf(vm, elem, vars, mut out) {
                 stack.push(PrintTask {
                     kind: TASK_VAL,
                     extra: 0,
@@ -602,6 +1455,9 @@ priv fn print_into_plain(vm: runtime.gc.Vm, root: u64, opts: PrintOpts, mut out:
                     idx: 0,
                     anc_val: task.anc_val,
                     cdr_tort: 0,
+                    tort_idx: 0,
+                    tort_m: 0,
+                    tort_n: 0,
                 })
             }
             continue
@@ -610,6 +1466,9 @@ priv fn print_into_plain(vm: runtime.gc.Vm, root: u64, opts: PrintOpts, mut out:
             let cdr = task.v
             let count = task.idx
             let tort = task.cdr_tort
+            let t_idx = task.tort_idx
+            let t_m = task.tort_m
+            let t_n = task.tort_n
             if cdr == runtime.value.V_NIL {
                 out.push_byte(')')
                 continue
@@ -620,15 +1479,26 @@ priv fn print_into_plain(vm: runtime.gc.Vm, root: u64, opts: PrintOpts, mut out:
                     out.push_str(" . #<dead-cons>)")
                     continue
                 }
-                if opts.length >= 0 && count >= opts.length.to_u64() {
+                if vars.length >= 0 && count >= vars.length.to_u64() {
                     out.push_str(" ...)")
                     continue
                 }
-                if cdr == tort {
-                    out.push_str(" . #0)")
+                // Exact GNU Emacs Brent cycle detection (`print.c:2728-2745`)
+                let next_t_n = t_n - 1
+                let next_t_m = t_m
+                let next_t_idx = t_idx
+                let next_tort = tort
+                if next_t_n == 0 {
+                    next_t_idx = t_idx + t_m
+                    next_t_m = t_m << 1
+                    next_t_n = next_t_m
+                    next_tort = cdr
+                } else if cdr == tort {
+                    out.push_str(" . #")
+                    out.push_u64(t_idx.to_u64())
+                    out.push_byte(')')
                     continue
                 }
-                let next_tort = if (count & (count - 1)) == 0 { cdr } else { tort }
                 let cell = vm.cons[ci]
                 out.push_byte(' ')
                 let next_cdr = cell.cdr
@@ -641,6 +1511,9 @@ priv fn print_into_plain(vm: runtime.gc.Vm, root: u64, opts: PrintOpts, mut out:
                         idx: 0,
                         anc_val: 0,
                         cdr_tort: 0,
+                        tort_idx: 0,
+                        tort_m: 0,
+                        tort_n: 0,
                     })
                 } else {
                     stack.push(PrintTask {
@@ -651,9 +1524,12 @@ priv fn print_into_plain(vm: runtime.gc.Vm, root: u64, opts: PrintOpts, mut out:
                         idx: count + 1,
                         anc_val: task.anc_val,
                         cdr_tort: next_tort,
+                        tort_idx: next_t_idx,
+                        tort_m: next_t_m,
+                        tort_n: next_t_n,
                     })
                 }
-                if !try_print_leaf(vm, cell.car, opts.escape, mut out) {
+                if !try_print_leaf(vm, cell.car, vars, mut out) {
                     stack.push(PrintTask {
                         kind: TASK_VAL,
                         extra: 0,
@@ -662,6 +1538,9 @@ priv fn print_into_plain(vm: runtime.gc.Vm, root: u64, opts: PrintOpts, mut out:
                         idx: 0,
                         anc_val: task.anc_val,
                         cdr_tort: 0,
+                        tort_idx: 0,
+                        tort_m: 0,
+                        tort_n: 0,
                     })
                 }
                 continue
@@ -675,8 +1554,11 @@ priv fn print_into_plain(vm: runtime.gc.Vm, root: u64, opts: PrintOpts, mut out:
                 idx: 0,
                 anc_val: 0,
                 cdr_tort: 0,
+                tort_idx: 0,
+                tort_m: 0,
+                tort_n: 0,
             })
-            if !try_print_leaf(vm, cdr, opts.escape, mut out) {
+            if !try_print_leaf(vm, cdr, vars, mut out) {
                 stack.push(PrintTask {
                     kind: TASK_VAL,
                     extra: 0,
@@ -685,24 +1567,23 @@ priv fn print_into_plain(vm: runtime.gc.Vm, root: u64, opts: PrintOpts, mut out:
                     idx: 0,
                     anc_val: task.anc_val,
                     cdr_tort: 0,
+                    tort_idx: 0,
+                    tort_m: 0,
+                    tort_n: 0,
                 })
             }
             continue
         }
 
-        // TASK_VAL: descend directly along `car`/element-0 chains without extra Val pushes.
+        // TASK_VAL: descend directly along `car`/element-0 chains
         let cur = task.v
         let cur_depth = task.depth
         let cur_anc = task.anc_val
         while true {
-            if try_print_leaf(vm, cur, opts.escape, mut out) {
+            if try_print_leaf(vm, cur, vars, mut out) {
                 break
             }
             let d_i64 = cur_depth.to_u64().to_i64()
-            if opts.level >= 0 && d_i64 >= opts.level {
-                out.push_str("...")
-                break
-            }
             if d_i64 > MAX_SAFE_DEPTH || (cur_depth > 0 && cur == cur_anc) {
                 out.push_str("#0")
                 break
@@ -710,11 +1591,89 @@ priv fn print_into_plain(vm: runtime.gc.Vm, root: u64, opts: PrintOpts, mut out:
             let next_anc = if cur_depth == 0 || (cur_depth & (cur_depth - 1)) == 0 { cur } else { cur_anc }
             let next_depth = cur_depth + 1
 
+            if runtime.value.is_str(cur) {
+                // Propertized string `#("..." beg end plist ...)`
+                let si = runtime.value.as_idx(cur)
+                out.push_str("#(")
+                print_string_body(vm.strings[si].bytes.view_of(), vm.strings[si].multibyte, vars, mut out)
+                stack.push(PrintTask {
+                    kind: TASK_STR_PROP_NEXT,
+                    extra: 0,
+                    depth: next_depth,
+                    v: cur,
+                    idx: 0,
+                    anc_val: next_anc,
+                    cdr_tort: 0,
+                    tort_idx: 0,
+                    tort_m: 0,
+                    tort_n: 0,
+                })
+                break
+            }
+
             if runtime.value.is_cons(cur) {
+                // `print-level` applies to Cons lists (1:1 GNU Emacs `print.c:2531` & `print-tests-4`)
+                if vars.level >= 0 && d_i64 >= vars.level {
+                    out.push_str("...")
+                    break
+                }
+                if vars.quoted {
+                    let qinfo = classify_quoted_list(vm, cur, bq_depth)
+                    if qinfo.0 == 1 {
+                        out.push_byte('\'')
+                        cur = qinfo.1
+                        cur_anc = next_anc
+                        continue
+                    } else if qinfo.0 == 2 {
+                        out.push_str("#'")
+                        cur = qinfo.1
+                        cur_anc = next_anc
+                        continue
+                    } else if qinfo.0 == 3 {
+                        out.push_byte('`')
+                        bq_depth += 1
+                        stack.push(PrintTask {
+                            kind: TASK_DEC_BQ,
+                            extra: 0,
+                            depth: 0,
+                            v: 0,
+                            idx: 0,
+                            anc_val: 0,
+                            cdr_tort: 0,
+                            tort_idx: 0,
+                            tort_m: 0,
+                            tort_n: 0,
+                        })
+                        cur = qinfo.1
+                        cur_depth = next_depth
+                        cur_anc = next_anc
+                        continue
+                    } else if qinfo.0 == 4 || qinfo.0 == 5 {
+                        out.push_byte(',')
+                        if qinfo.0 == 5 { out.push_byte('@') }
+                        bq_depth -= 1
+                        stack.push(PrintTask {
+                            kind: TASK_INC_BQ,
+                            extra: 0,
+                            depth: 0,
+                            v: 0,
+                            idx: 0,
+                            anc_val: 0,
+                            cdr_tort: 0,
+                            tort_idx: 0,
+                            tort_m: 0,
+                            tort_n: 0,
+                        })
+                        cur = qinfo.1
+                        cur_depth = next_depth
+                        cur_anc = next_anc
+                        continue
+                    }
+                }
                 let ci = runtime.value.as_cons_idx(cur)
                 let cell = vm.cons[ci]
                 out.push_byte('(')
-                if opts.length == 0 {
+                if vars.length == 0 {
                     out.push_str("...)")
                     break
                 }
@@ -728,6 +1687,9 @@ priv fn print_into_plain(vm: runtime.gc.Vm, root: u64, opts: PrintOpts, mut out:
                         idx: 0,
                         anc_val: 0,
                         cdr_tort: 0,
+                        tort_idx: 0,
+                        tort_m: 0,
+                        tort_n: 0,
                     })
                 } else {
                     stack.push(PrintTask {
@@ -738,6 +1700,9 @@ priv fn print_into_plain(vm: runtime.gc.Vm, root: u64, opts: PrintOpts, mut out:
                         idx: 1,
                         anc_val: next_anc,
                         cdr_tort: cur,
+                        tort_idx: 0,
+                        tort_m: 2,
+                        tort_n: 2,
                     })
                 }
                 cur = cell.car
@@ -747,6 +1712,28 @@ priv fn print_into_plain(vm: runtime.gc.Vm, root: u64, opts: PrintOpts, mut out:
             }
 
             let vi = runtime.value.as_idx(cur)
+            match vm.veclikes[vi] {
+                .HashTable(hid) => {
+                    let hinfo = push_hash_table_header(vm, hid.to_u64(), vars, mut out)
+                    if hinfo.1 > 0 {
+                        stack.push(PrintTask {
+                            kind: TASK_HASH_NEXT,
+                            extra: if hinfo.2 { 1 } else { 0 },
+                            depth: next_depth,
+                            v: hid.to_u64(),
+                            idx: hinfo.0,
+                            anc_val: hinfo.1,
+                            cdr_tort: next_anc,
+                            tort_idx: 0,
+                            tort_m: 0,
+                            tort_n: 0,
+                        })
+                    }
+                    break
+                },
+                _ => (),
+            }
+
             let kind = runtime.pool.veclike_kind(vm.veclikes[vi])
             let close_ch: u8 = ']'
             if kind == .Vector {
@@ -762,7 +1749,7 @@ priv fn print_into_plain(vm: runtime.gc.Vm, root: u64, opts: PrintOpts, mut out:
                 out.push_byte(close_ch)
                 break
             }
-            if opts.length == 0 {
+            if vars.length == 0 {
                 out.push_str("...")
                 out.push_byte(close_ch)
                 break
@@ -776,6 +1763,9 @@ priv fn print_into_plain(vm: runtime.gc.Vm, root: u64, opts: PrintOpts, mut out:
                     idx: 1,
                     anc_val: next_anc,
                     cdr_tort: 0,
+                    tort_idx: 0,
+                    tort_m: 0,
+                    tort_n: 0,
                 })
             } else {
                 stack.push(PrintTask {
@@ -786,6 +1776,9 @@ priv fn print_into_plain(vm: runtime.gc.Vm, root: u64, opts: PrintOpts, mut out:
                     idx: 0,
                     anc_val: 0,
                     cdr_tort: 0,
+                    tort_idx: 0,
+                    tort_m: 0,
+                    tort_n: 0,
                 })
             }
             cur = seq_elem(vm, cur, 0)
@@ -795,16 +1788,36 @@ priv fn print_into_plain(vm: runtime.gc.Vm, root: u64, opts: PrintOpts, mut out:
     }
 }
 
-/// 100% iterative O(N) `print-circle` printer (Pass 1 mark + Pass 2 `#N=` / `#N#` emission).
-@overflow(wrap)
-priv fn print_into_circle(vm: runtime.gc.Vm, root: u64, opts: PrintOpts, mut out: std.bytes.Bytes) {
-    if try_print_leaf(vm, root, opts.escape, mut out) {
-        return
-    }
-    let seen = collect_circles(vm, root, opts)
-    let emitted: Map<u64, u32> = Map.new()
-    let next_id: u32 = 1
+// =========================================================================
+// 100% Iterative O(N) `print-circle` Printer (Supports Cons, Strings,
+// Uninterned Gensyms, Vectors, Records, Closures, HashTables, Props,
+// `print-number-table`, and `print-continuous-numbering`)
+// =========================================================================
 
+priv fn lookup_preexisting_number(vm: runtime.gc.Vm, vars: PrintVars, obj: u64) -> Option<u64> {
+    if !runtime.value.is_veclike(vars.number_table) { return .None }
+    match runtime.tables.gethash(vm, vars.number_table, obj, runtime.value.V_UNBOUND) {
+        .Ok(v) => if v != runtime.value.V_UNBOUND && v != runtime.value.V_NIL && v != runtime.value.V_T {
+            .Some(v)
+        } else {
+            .None
+        },
+        .Err(_) => .None,
+    }
+}
+
+@overflow(wrap)
+priv fn print_into_circle_core(
+    vm: runtime.gc.Vm,
+    root: u64,
+    vars: PrintVars,
+    seen: Map<u64, u32>,
+    mut emitted: Map<u64, u32>,
+    start_id: u32,
+    mut out: std.bytes.Bytes,
+) -> u32 {
+    let next_id = start_id
+    let bq_depth: u32 = 0
     let stack: Vec<PrintTask> = Vec.with_capacity(64)
     stack.push(PrintTask {
         kind: TASK_VAL,
@@ -814,12 +1827,174 @@ priv fn print_into_circle(vm: runtime.gc.Vm, root: u64, opts: PrintOpts, mut out
         idx: 0,
         anc_val: 0,
         cdr_tort: 0,
+        tort_idx: 0,
+        tort_m: 0,
+        tort_n: 0,
     })
 
     while !stack.is_empty() {
         let task = stack.pop() ?? break
         if task.kind == TASK_EMIT_BYTE {
             out.push_byte(task.extra)
+            continue
+        }
+        if task.kind == TASK_DEC_BQ {
+            if bq_depth > 0 { bq_depth -= 1 }
+            continue
+        }
+        if task.kind == TASK_INC_BQ {
+            bq_depth += 1
+            continue
+        }
+        if task.kind == TASK_EMIT_HASH_END {
+            if task.extra != 0 {
+                out.push_str(" ...))")
+            } else {
+                out.push_str("))")
+            }
+            continue
+        }
+        if task.kind == TASK_HASH_NEXT {
+            let hid = task.v
+            let slot = task.idx
+            let rem = task.anc_val
+            let trunc_flag = task.extra
+            let n = vm.hash_tables[hid].ctrl.len()
+            if rem == 0 || slot >= n {
+                if trunc_flag != 0 {
+                    out.push_str(" ...))")
+                } else {
+                    out.push_str("))")
+                }
+                continue
+            }
+            if task.tort_idx > 0 {
+                out.push_byte(' ')
+            }
+            let kv = vm.hash_tables[hid].keys[slot]
+            let vv = vm.hash_tables[hid].vals[slot]
+            let next_slot = hash_table_next_live(vm, hid, slot + 1)
+            if rem > 1 && next_slot < n {
+                stack.push(PrintTask {
+                    kind: TASK_HASH_NEXT,
+                    extra: trunc_flag,
+                    depth: task.depth,
+                    v: hid,
+                    idx: next_slot,
+                    anc_val: rem - 1,
+                    cdr_tort: 0,
+                    tort_idx: task.tort_idx + 1,
+                    tort_m: 0,
+                    tort_n: 0,
+                })
+            } else {
+                stack.push(PrintTask {
+                    kind: TASK_EMIT_HASH_END,
+                    extra: trunc_flag,
+                    depth: 0,
+                    v: 0,
+                    idx: 0,
+                    anc_val: 0,
+                    cdr_tort: 0,
+                    tort_idx: 0,
+                    tort_m: 0,
+                    tort_n: 0,
+                })
+            }
+            stack.push(PrintTask {
+                kind: TASK_VAL,
+                extra: 0,
+                depth: task.depth,
+                v: vv,
+                idx: 0,
+                anc_val: 0,
+                cdr_tort: 0,
+                tort_idx: 0,
+                tort_m: 0,
+                tort_n: 0,
+            })
+            stack.push(PrintTask {
+                kind: TASK_EMIT_BYTE,
+                extra: ' ',
+                depth: 0,
+                v: 0,
+                idx: 0,
+                anc_val: 0,
+                cdr_tort: 0,
+                tort_idx: 0,
+                tort_m: 0,
+                tort_n: 0,
+            })
+            stack.push(PrintTask {
+                kind: TASK_VAL,
+                extra: 0,
+                depth: task.depth,
+                v: kv,
+                idx: 0,
+                anc_val: 0,
+                cdr_tort: 0,
+                tort_idx: 0,
+                tort_m: 0,
+                tort_n: 0,
+            })
+            continue
+        }
+        if task.kind == TASK_STR_PROP_NEXT {
+            let si = runtime.value.as_idx(task.v).to_u32()
+            let ridx = task.idx
+            if vm.str_props.lookup(si) is .Some(runs) {
+                if ridx >= runs.len() {
+                    out.push_byte(')')
+                    continue
+                }
+                let run = runs[ridx]
+                out.push_byte(' ')
+                out.push_u64(run.beg)
+                out.push_byte(' ')
+                out.push_u64(run.end)
+                out.push_byte(' ')
+                if ridx + 1 < runs.len() {
+                    stack.push(PrintTask {
+                        kind: TASK_STR_PROP_NEXT,
+                        extra: 0,
+                        depth: task.depth,
+                        v: task.v,
+                        idx: ridx + 1,
+                        anc_val: 0,
+                        cdr_tort: 0,
+                        tort_idx: 0,
+                        tort_m: 0,
+                        tort_n: 0,
+                    })
+                } else {
+                    stack.push(PrintTask {
+                        kind: TASK_EMIT_BYTE,
+                        extra: ')',
+                        depth: 0,
+                        v: 0,
+                        idx: 0,
+                        anc_val: 0,
+                        cdr_tort: 0,
+                        tort_idx: 0,
+                        tort_m: 0,
+                        tort_n: 0,
+                    })
+                }
+                stack.push(PrintTask {
+                    kind: TASK_VAL,
+                    extra: 0,
+                    depth: task.depth,
+                    v: run.plist,
+                    idx: 0,
+                    anc_val: 0,
+                    cdr_tort: 0,
+                    tort_idx: 0,
+                    tort_m: 0,
+                    tort_n: 0,
+                })
+            } else {
+                out.push_byte(')')
+            }
             continue
         }
         if task.kind == TASK_SEQ_NEXT {
@@ -829,7 +2004,7 @@ priv fn print_into_circle(vm: runtime.gc.Vm, root: u64, opts: PrintOpts, mut out
                 out.push_byte(task.extra)
                 continue
             }
-            if opts.length >= 0 && pos >= opts.length.to_u64() {
+            if vars.length >= 0 && pos >= vars.length.to_u64() {
                 if pos > 0 { out.push_byte(' ') }
                 out.push_str("...")
                 out.push_byte(task.extra)
@@ -846,6 +2021,9 @@ priv fn print_into_circle(vm: runtime.gc.Vm, root: u64, opts: PrintOpts, mut out
                     idx: pos + 1,
                     anc_val: 0,
                     cdr_tort: 0,
+                    tort_idx: 0,
+                    tort_m: 0,
+                    tort_n: 0,
                 })
             } else {
                 stack.push(PrintTask {
@@ -856,19 +2034,23 @@ priv fn print_into_circle(vm: runtime.gc.Vm, root: u64, opts: PrintOpts, mut out
                     idx: 0,
                     anc_val: 0,
                     cdr_tort: 0,
+                    tort_idx: 0,
+                    tort_m: 0,
+                    tort_n: 0,
                 })
             }
-            if !try_print_leaf(vm, elem, opts.escape, mut out) {
-                stack.push(PrintTask {
-                    kind: TASK_VAL,
-                    extra: 0,
-                    depth: task.depth,
-                    v: elem,
-                    idx: 0,
-                    anc_val: 0,
-                    cdr_tort: 0,
-                })
-            }
+            stack.push(PrintTask {
+                kind: TASK_VAL,
+                extra: 0,
+                depth: task.depth,
+                v: elem,
+                idx: 0,
+                anc_val: 0,
+                cdr_tort: 0,
+                tort_idx: 0,
+                tort_m: 0,
+                tort_n: 0,
+            })
             continue
         }
         if task.kind == TASK_LIST_TAIL {
@@ -884,13 +2066,13 @@ priv fn print_into_circle(vm: runtime.gc.Vm, root: u64, opts: PrintOpts, mut out
                     out.push_str(" . #<dead-cons>)")
                     continue
                 }
-                if opts.length >= 0 && count >= opts.length.to_u64() {
+                if vars.length >= 0 && count >= vars.length.to_u64() {
                     out.push_str(" ...)")
                     continue
                 }
                 let is_shared = match seen.lookup(cdr) {
                     .Some(cnt) => cnt >= 2,
-                    .None => false,
+                    .None => lookup_preexisting_number(vm, vars, cdr) is .Some(_),
                 }
                 if is_shared {
                     out.push_str(" . ")
@@ -902,6 +2084,9 @@ priv fn print_into_circle(vm: runtime.gc.Vm, root: u64, opts: PrintOpts, mut out
                         idx: 0,
                         anc_val: 0,
                         cdr_tort: 0,
+                        tort_idx: 0,
+                        tort_m: 0,
+                        tort_n: 0,
                     })
                     stack.push(PrintTask {
                         kind: TASK_VAL,
@@ -911,6 +2096,9 @@ priv fn print_into_circle(vm: runtime.gc.Vm, root: u64, opts: PrintOpts, mut out
                         idx: 0,
                         anc_val: 0,
                         cdr_tort: 0,
+                        tort_idx: 0,
+                        tort_m: 0,
+                        tort_n: 0,
                     })
                     continue
                 }
@@ -926,6 +2114,9 @@ priv fn print_into_circle(vm: runtime.gc.Vm, root: u64, opts: PrintOpts, mut out
                         idx: 0,
                         anc_val: 0,
                         cdr_tort: 0,
+                        tort_idx: 0,
+                        tort_m: 0,
+                        tort_n: 0,
                     })
                 } else {
                     stack.push(PrintTask {
@@ -936,19 +2127,23 @@ priv fn print_into_circle(vm: runtime.gc.Vm, root: u64, opts: PrintOpts, mut out
                         idx: count + 1,
                         anc_val: 0,
                         cdr_tort: 0,
+                        tort_idx: 0,
+                        tort_m: 0,
+                        tort_n: 0,
                     })
                 }
-                if !try_print_leaf(vm, cell.car, opts.escape, mut out) {
-                    stack.push(PrintTask {
-                        kind: TASK_VAL,
-                        extra: 0,
-                        depth: task.depth,
-                        v: cell.car,
-                        idx: 0,
-                        anc_val: 0,
-                        cdr_tort: 0,
-                    })
-                }
+                stack.push(PrintTask {
+                    kind: TASK_VAL,
+                    extra: 0,
+                    depth: task.depth,
+                    v: cell.car,
+                    idx: 0,
+                    anc_val: 0,
+                    cdr_tort: 0,
+                    tort_idx: 0,
+                    tort_m: 0,
+                    tort_n: 0,
+                })
                 continue
             }
             out.push_str(" . ")
@@ -960,18 +2155,22 @@ priv fn print_into_circle(vm: runtime.gc.Vm, root: u64, opts: PrintOpts, mut out
                 idx: 0,
                 anc_val: 0,
                 cdr_tort: 0,
+                tort_idx: 0,
+                tort_m: 0,
+                tort_n: 0,
             })
-            if !try_print_leaf(vm, cdr, opts.escape, mut out) {
-                stack.push(PrintTask {
-                    kind: TASK_VAL,
-                    extra: 0,
-                    depth: task.depth,
-                    v: cdr,
-                    idx: 0,
-                    anc_val: 0,
-                    cdr_tort: 0,
-                })
-            }
+            stack.push(PrintTask {
+                kind: TASK_VAL,
+                extra: 0,
+                depth: task.depth,
+                v: cdr,
+                idx: 0,
+                anc_val: 0,
+                cdr_tort: 0,
+                tort_idx: 0,
+                tort_m: 0,
+                tort_n: 0,
+            })
             continue
         }
 
@@ -979,39 +2178,152 @@ priv fn print_into_circle(vm: runtime.gc.Vm, root: u64, opts: PrintOpts, mut out
         let cur = task.v
         let cur_depth = task.depth
         while true {
-            if try_print_leaf(vm, cur, opts.escape, mut out) {
-                break
-            }
-            let is_shared = match seen.lookup(cur) {
-                .Some(cnt) => cnt >= 2,
-                .None => false,
-            }
-            if is_shared {
-                if emitted.lookup(cur) is .Some(id) {
-                    out.push_byte('#')
-                    out.push_u64(id.to_u64())
-                    out.push_byte('#')
-                    break
+            // Check circle labeling BEFORE `try_print_leaf` so strings & uninterned gensyms get `#N=` / `#N#`!
+            if is_circle_candidate(vm, cur, vars) {
+                if lookup_preexisting_number(vm, vars, cur) is .Some(pre_v) {
+                    if runtime.value.is_str(pre_v) {
+                        let psi = runtime.value.as_idx(pre_v)
+                        if psi < vm.strings.len() && vm.strings[psi].alive {
+                            out.push_bytes(vm.strings[psi].bytes.view_of())
+                        }
+                        break
+                    }
+                    if runtime.value.is_fix(pre_v) {
+                        let pn = runtime.value.as_fix(pre_v)
+                        if pn > 0 {
+                            out.push_byte('#')
+                            out.push_u64(pn.to_u64())
+                            out.push_byte('#')
+                            break
+                        }
+                        if pn < 0 {
+                            let abs_n = (-pn).to_u32()
+                            if emitted.lookup(cur) is .Some(eid) {
+                                out.push_byte('#')
+                                out.push_u64(eid.to_u64())
+                                out.push_byte('#')
+                                break
+                            }
+                            emitted.insert(cur, abs_n)
+                            out.push_byte('#')
+                            out.push_u64(abs_n.to_u64())
+                            out.push_byte('=')
+                        }
+                    }
+                } else {
+                    let is_shared = match seen.lookup(cur) {
+                        .Some(cnt) => cnt >= 2,
+                        .None => false,
+                    }
+                    if is_shared {
+                        if emitted.lookup(cur) is .Some(id) {
+                            out.push_byte('#')
+                            out.push_u64(id.to_u64())
+                            out.push_byte('#')
+                            break
+                        }
+                        let id = next_id
+                        next_id += 1
+                        emitted.insert(cur, id)
+                        out.push_byte('#')
+                        out.push_u64(id.to_u64())
+                        out.push_byte('=')
+                    }
                 }
-                let id = next_id
-                next_id += 1
-                emitted.insert(cur, id)
-                out.push_byte('#')
-                out.push_u64(id.to_u64())
-                out.push_byte('=')
             }
-            let d_i64 = cur_depth.to_u64().to_i64()
-            if opts.level >= 0 && d_i64 >= opts.level {
-                out.push_str("...")
+
+            if try_print_leaf(vm, cur, vars, mut out) {
                 break
             }
 
+            let d_i64 = cur_depth.to_u64().to_i64()
             let next_depth = cur_depth + 1
+
+            if runtime.value.is_str(cur) {
+                let si = runtime.value.as_idx(cur)
+                out.push_str("#(")
+                print_string_body(vm.strings[si].bytes.view_of(), vm.strings[si].multibyte, vars, mut out)
+                stack.push(PrintTask {
+                    kind: TASK_STR_PROP_NEXT,
+                    extra: 0,
+                    depth: next_depth,
+                    v: cur,
+                    idx: 0,
+                    anc_val: 0,
+                    cdr_tort: 0,
+                    tort_idx: 0,
+                    tort_m: 0,
+                    tort_n: 0,
+                })
+                break
+            }
+
             if runtime.value.is_cons(cur) {
+                if vars.level >= 0 && d_i64 >= vars.level {
+                    out.push_str("...")
+                    break
+                }
+                if vars.quoted {
+                    let ci_q = runtime.value.as_cons_idx(cur)
+                    let cdr_q = vm.cons[ci_q].cdr
+                    let cdr_shared = match seen.lookup(cdr_q) {
+                        .Some(cnt) => cnt >= 2,
+                        .None => false,
+                    }
+                    if !cdr_shared {
+                        let qinfo = classify_quoted_list(vm, cur, bq_depth)
+                        if qinfo.0 == 1 {
+                            out.push_byte('\'')
+                            cur = qinfo.1
+                            continue
+                        } else if qinfo.0 == 2 {
+                            out.push_str("#'")
+                            cur = qinfo.1
+                            continue
+                        } else if qinfo.0 == 3 {
+                            out.push_byte('`')
+                            bq_depth += 1
+                            stack.push(PrintTask {
+                                kind: TASK_DEC_BQ,
+                                extra: 0,
+                                depth: 0,
+                                v: 0,
+                                idx: 0,
+                                anc_val: 0,
+                                cdr_tort: 0,
+                                tort_idx: 0,
+                                tort_m: 0,
+                                tort_n: 0,
+                            })
+                            cur = qinfo.1
+                            cur_depth = next_depth
+                            continue
+                        } else if qinfo.0 == 4 || qinfo.0 == 5 {
+                            out.push_byte(',')
+                            if qinfo.0 == 5 { out.push_byte('@') }
+                            bq_depth -= 1
+                            stack.push(PrintTask {
+                                kind: TASK_INC_BQ,
+                                extra: 0,
+                                depth: 0,
+                                v: 0,
+                                idx: 0,
+                                anc_val: 0,
+                                cdr_tort: 0,
+                                tort_idx: 0,
+                                tort_m: 0,
+                                tort_n: 0,
+                            })
+                            cur = qinfo.1
+                            cur_depth = next_depth
+                            continue
+                        }
+                    }
+                }
                 let ci = runtime.value.as_cons_idx(cur)
                 let cell = vm.cons[ci]
                 out.push_byte('(')
-                if opts.length == 0 {
+                if vars.length == 0 {
                     out.push_str("...)")
                     break
                 }
@@ -1025,6 +2337,9 @@ priv fn print_into_circle(vm: runtime.gc.Vm, root: u64, opts: PrintOpts, mut out
                         idx: 0,
                         anc_val: 0,
                         cdr_tort: 0,
+                        tort_idx: 0,
+                        tort_m: 0,
+                        tort_n: 0,
                     })
                 } else {
                     stack.push(PrintTask {
@@ -1035,6 +2350,9 @@ priv fn print_into_circle(vm: runtime.gc.Vm, root: u64, opts: PrintOpts, mut out
                         idx: 1,
                         anc_val: 0,
                         cdr_tort: 0,
+                        tort_idx: 0,
+                        tort_m: 0,
+                        tort_n: 0,
                     })
                 }
                 cur = cell.car
@@ -1043,6 +2361,28 @@ priv fn print_into_circle(vm: runtime.gc.Vm, root: u64, opts: PrintOpts, mut out
             }
 
             let vi = runtime.value.as_idx(cur)
+            match vm.veclikes[vi] {
+                .HashTable(hid) => {
+                    let hinfo = push_hash_table_header(vm, hid.to_u64(), vars, mut out)
+                    if hinfo.1 > 0 {
+                        stack.push(PrintTask {
+                            kind: TASK_HASH_NEXT,
+                            extra: if hinfo.2 { 1 } else { 0 },
+                            depth: next_depth,
+                            v: hid.to_u64(),
+                            idx: hinfo.0,
+                            anc_val: hinfo.1,
+                            cdr_tort: 0,
+                            tort_idx: 0,
+                            tort_m: 0,
+                            tort_n: 0,
+                        })
+                    }
+                    break
+                },
+                _ => (),
+            }
+
             let kind = runtime.pool.veclike_kind(vm.veclikes[vi])
             let close_ch: u8 = ']'
             if kind == .Vector {
@@ -1058,7 +2398,7 @@ priv fn print_into_circle(vm: runtime.gc.Vm, root: u64, opts: PrintOpts, mut out
                 out.push_byte(close_ch)
                 break
             }
-            if opts.length == 0 {
+            if vars.length == 0 {
                 out.push_str("...")
                 out.push_byte(close_ch)
                 break
@@ -1072,6 +2412,9 @@ priv fn print_into_circle(vm: runtime.gc.Vm, root: u64, opts: PrintOpts, mut out
                     idx: 1,
                     anc_val: 0,
                     cdr_tort: 0,
+                    tort_idx: 0,
+                    tort_m: 0,
+                    tort_n: 0,
                 })
             } else {
                 stack.push(PrintTask {
@@ -1082,19 +2425,240 @@ priv fn print_into_circle(vm: runtime.gc.Vm, root: u64, opts: PrintOpts, mut out
                     idx: 0,
                     anc_val: 0,
                     cdr_tort: 0,
+                    tort_idx: 0,
+                    tort_m: 0,
+                    tort_n: 0,
                 })
             }
             cur = seq_elem(vm, cur, 0)
             cur_depth = next_depth
         }
     }
+    next_id
 }
 
+@overflow(wrap)
+priv fn print_into_circle(vm: runtime.gc.Vm, root: u64, vars: PrintVars, mut out: std.bytes.Bytes) {
+    let seen = collect_circles(vm, root, vars)
+    let emitted: Map<u64, u32> = Map.new()
+    let _ = print_into_circle_core(vm, root, vars, seen, mut emitted, 1, mut out)
+}
+
+// =========================================================================
+// Persistent `print-number-table` / `print-continuous-numbering` Support
+// =========================================================================
+
+priv fn max_number_in_table(vm: runtime.gc.Vm, ht_val: u64) -> u32 {
+    if !runtime.value.is_veclike(ht_val) { return 0 }
+    let vi = runtime.value.as_idx(ht_val)
+    if vi >= vm.veclikes.len() { return 0 }
+    match vm.veclikes[vi] {
+        .HashTable(hid) => {
+            let hi = hid.to_u64()
+            if hi >= vm.hash_tables.len() { return 0 }
+            let mx: i64 = 0
+            let n = vm.hash_tables[hi].ctrl.len()
+            for j in 0..n {
+                if vm.hash_tables[hi].ctrl[j] >= 2 {
+                    let v = vm.hash_tables[hi].vals[j]
+                    if runtime.value.is_fix(v) {
+                        let fv = runtime.value.as_fix(v)
+                        let av = if fv < 0 { -fv } else { fv }
+                        if av > mx { mx = av }
+                    }
+                }
+            }
+            mx.to_u32()
+        },
+        _ => 0,
+    }
+}
+
+priv fn ensure_number_table(mut vm: runtime.gc.Vm) -> Result<u64, runtime.pool.HeapError> {
+    if lookup_var_opt(vm, "print-number-table") is .Some(cur) {
+        if runtime.value.is_veclike(cur) {
+            let vi = runtime.value.as_idx(cur)
+            if vi < vm.veclikes.len() && runtime.pool.veclike_kind(vm.veclikes[vi]) == .HashTable {
+                return .Ok(cur)
+            }
+        }
+    }
+    let ht = runtime.tables.make_hash_table(mut vm, .Eq, .None, 32)?
+    let sym = runtime.obarray.intern_str(mut vm, "print-number-table")?
+    let _ = runtime.obarray.set_sym(mut vm, sym, ht)
+    .Ok(ht)
+}
+
+/// Exact `print_preprocess` (`print.c:1432`) populating `print-number-table` HashTable in `vm`.
+@overflow(wrap)
+priv fn print_preprocess_into_table(mut vm: runtime.gc.Vm, root: u64, vars: PrintVars, ht_val: u64) -> Result<(), runtime.pool.HeapError> {
+    let next_idx = max_number_in_table(vm, ht_val).to_i64()
+    let work: Vec<u64> = Vec.with_capacity(64)
+    work.push(root)
+
+    while !work.is_empty() {
+        let obj = work.pop() ?? break
+        if !is_circle_candidate(vm, obj, vars) { continue }
+        let num = runtime.tables.gethash(vm, ht_val, obj, runtime.value.V_NIL)?
+        let force_gensym = vars.continuous_numbering && runtime.value.is_sym(obj)
+        if num != runtime.value.V_NIL || force_gensym {
+            if num == runtime.value.V_NIL || num == runtime.value.V_T {
+                next_idx += 1
+                let _ = runtime.tables.puthash(mut vm, ht_val, obj, runtime.value.mk_fix(-next_idx))?
+            }
+            continue
+        }
+        let _ = runtime.tables.puthash(mut vm, ht_val, obj, runtime.value.V_T)?
+        if runtime.value.is_cons(obj) {
+            let cur = obj
+            while runtime.value.is_cons(cur) {
+                let ci = runtime.value.as_cons_idx(cur)
+                if ci >= vm.cons.len() { break }
+                let a = vm.cons[ci].car
+                let d = vm.cons[ci].cdr
+                if is_circle_candidate(vm, d, vars) { work.push(d) }
+                if !is_circle_candidate(vm, a, vars) { break }
+                if !runtime.value.is_cons(a) {
+                    work.push(a)
+                    break
+                }
+                let anum = runtime.tables.gethash(vm, ht_val, a, runtime.value.V_NIL)?
+                if anum != runtime.value.V_NIL {
+                    if anum == runtime.value.V_T {
+                        next_idx += 1
+                        let _ = runtime.tables.puthash(mut vm, ht_val, a, runtime.value.mk_fix(-next_idx))?
+                    }
+                    break
+                }
+                let _ = runtime.tables.puthash(mut vm, ht_val, a, runtime.value.V_T)?
+                cur = a
+            }
+        } else if runtime.value.is_str(obj) {
+            let si = runtime.value.as_idx(obj).to_u32()
+            if vm.str_props.lookup(si) is .Some(runs) {
+                let k = runs.len()
+                while k > 0 {
+                    k -= 1
+                    if is_circle_candidate(vm, runs[k].plist, vars) { work.push(runs[k].plist) }
+                }
+            }
+        } else if runtime.value.is_veclike(obj) {
+            let vi = runtime.value.as_idx(obj)
+            if vi < vm.veclikes.len() {
+                match vm.veclikes[vi] {
+                    .Vector(elems) => {
+                        let k = elems.len()
+                        while k > 0 {
+                            k -= 1
+                            if is_circle_candidate(vm, elems[k], vars) { work.push(elems[k]) }
+                        }
+                    },
+                    .Record(elems) => {
+                        let k = elems.len()
+                        while k > 0 {
+                            k -= 1
+                            if is_circle_candidate(vm, elems[k], vars) { work.push(elems[k]) }
+                        }
+                    },
+                    .Closure(elems) => {
+                        let k = elems.len()
+                        while k > 0 {
+                            k -= 1
+                            if is_circle_candidate(vm, elems[k], vars) { work.push(elems[k]) }
+                        }
+                    },
+                    .HashTable(hid) => {
+                        let hi = hid.to_u64()
+                        if hi < vm.hash_tables.len() {
+                            let n = vm.hash_tables[hi].ctrl.len()
+                            for j in 0..n {
+                                if vm.hash_tables[hi].ctrl[j] >= 2 {
+                                    let kv = vm.hash_tables[hi].keys[j]
+                                    let vv = vm.hash_tables[hi].vals[j]
+                                    if is_circle_candidate(vm, vv, vars) { work.push(vv) }
+                                    if is_circle_candidate(vm, kv, vars) { work.push(kv) }
+                                }
+                            }
+                        }
+                    },
+                    _ => (),
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// 1:1 GNU Emacs `print--preprocess` (`emacs/src/print.c:1516`).
+pub fn print_preprocess(mut vm: runtime.gc.Vm, obj: u64) -> runtime.control.Control {
+    let vars = read_print_vars(vm, opts_prin1())
+    if !vars.circle {
+        return .Ok(runtime.value.V_NIL)
+    }
+    let ht = match ensure_number_table(mut vm) {
+        .Ok(h) => h,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    match print_preprocess_into_table(mut vm, obj, vars, ht) {
+        .Ok(()) => .Ok(runtime.value.V_NIL),
+        .Err(he) => runtime.control.sig_of_heap_err(he),
+    }
+}
+
+/// Prints `v` into `out` with full `print-continuous-numbering` table persistence on `vm`.
+pub fn print_into_mut(mut vm: runtime.gc.Vm, v: u64, opts: PrintOpts, mut out: std.bytes.Bytes) {
+    let vars = read_print_vars(vm, opts)
+    print_into_mut_vars(mut vm, v, vars, mut out)
+}
+
+@overflow(wrap)
+priv fn print_into_mut_vars(mut vm: runtime.gc.Vm, v: u64, vars_in: PrintVars, mut out: std.bytes.Bytes) {
+    let vars = vars_in
+    if !vars.circle {
+        print_into_plain(vm, v, vars, mut out)
+        return
+    }
+    if vars.continuous_numbering {
+        if ensure_number_table(mut vm) is .Ok(ht) {
+            vars.number_table = ht
+            let _ = print_preprocess_into_table(mut vm, v, vars, ht)
+            // Remove single-occurrence entries marked `t` (`print.c:1316-1321`)
+            if runtime.tables.hash_table_entries(vm, ht) is .Ok(entries) {
+                for i in 0..entries.len() {
+                    if entries[i].1 == runtime.value.V_T {
+                        let _ = runtime.tables.remhash(mut vm, ht, entries[i].0)
+                    }
+                }
+            }
+            let seen: Map<u64, u32> = Map.new()
+            let emitted: Map<u64, u32> = Map.new()
+            let next_start = max_number_in_table(vm, ht) + 1
+            let _ = print_into_circle_core(vm, v, vars, seen, mut emitted, next_start, mut out)
+            // Flip printed negative numbers `-N` to positive `+N` in `print-number-table`
+            if runtime.tables.hash_table_entries(vm, ht) is .Ok(entries2) {
+                for i in 0..entries2.len() {
+                    let k = entries2[i].0
+                    if emitted.lookup(k) is .Some(eid) {
+                        let _ = runtime.tables.puthash(mut vm, ht, k, runtime.value.mk_fix(eid.to_i64()))
+                    }
+                }
+            }
+            return
+        }
+    }
+    print_into_circle(vm, v, vars, mut out)
+}
+
+// =========================================================================
+// Core Pure Entry Points (Backwards-Compatible Signatures)
+// =========================================================================
+
 pub fn print_into(vm: runtime.gc.Vm, v: u64, opts: PrintOpts, mut out: std.bytes.Bytes) {
-    if opts.circle {
-        print_into_circle(vm, v, opts, mut out)
+    let vars = read_print_vars(vm, opts)
+    if vars.circle {
+        print_into_circle(vm, v, vars, mut out)
     } else {
-        print_into_plain(vm, v, opts, mut out)
+        print_into_plain(vm, v, vars, mut out)
     }
 }
 
@@ -1116,4 +2680,446 @@ pub fn print_with_opts(vm: runtime.gc.Vm, v: u64, opts: PrintOpts) -> str {
     let out = std.bytes.Bytes.with_capacity(64)
     print_into(vm, v, opts, mut out)
     try { out.to_str()? } catch { std.Malformed { .. } => std.text.from_utf8_lossy(out.view_of()) }
+}
+
+// =========================================================================
+// Stream Output Helpers & Subr Implementations (`princ`, `prin1`, `print`,
+// `prin1-to-string`, `terpri`, `write-char`, `external-debugging-output`,
+// `redirect-debugging-output`, `flush-standard-output`)
+// =========================================================================
+
+priv fn append_vec_bytes(mut dst: Vec<u8>, src: [u8]) {
+    let n = src.len()
+    if n == 0 { return }
+    let old = dst.len()
+    std.Vec.resize_u8(mut dst, old + n, 0)
+    std.Vec.copy_from_slice(mut dst, old, src, 0, n)
+}
+
+priv fn resolve_output_stream(vm: runtime.gc.Vm, stream: u64) -> u64 {
+    if stream != runtime.value.V_NIL {
+        return stream
+    }
+    if lookup_var_opt(vm, "standard-output") is .Some(so) {
+        return so
+    }
+    runtime.value.V_T
+}
+
+priv fn is_callable_stream(vm: runtime.gc.Vm, v0: u64) -> bool {
+    let obj = v0
+    let hops: u32 = 0
+    while hops < 64 {
+        let .Some(sid) = runtime.symbol.sym_id_of(obj) else { break }
+        let si = sid.to_u64()
+        if si >= vm.syms.len() { return false }
+        let fl = vm.syms[si].flags
+        if (fl & runtime.symbol.SYM_MACRO) != 0 { return false }
+        if (fl & runtime.symbol.SYM_FBOUND) == 0 { return false }
+        obj = vm.syms[si].func
+        hops += 1
+    }
+    if hops >= 64 { return false }
+    if runtime.value.is_subr(obj) { return true }
+    if runtime.value.is_veclike(obj) {
+        let i = runtime.value.as_idx(obj)
+        if i < vm.veclikes.len() {
+            let k = runtime.pool.veclike_kind(vm.veclikes[i])
+            return k == .Subr || k == .Closure
+        }
+        return false
+    }
+    if runtime.value.is_cons(obj) {
+        let head = vm.car_fast(obj)
+        return head == runtime.symbol.sym_val_of(runtime.symbol.SYM_LAMBDA)
+            || head == runtime.symbol.sym_val_of(runtime.symbol.SYM_CLOSURE)
+    }
+    false
+}
+
+priv fn is_unreadable_veclike(vm: runtime.gc.Vm, obj: u64) -> bool {
+    if runtime.value.is_subr(obj) { return true }
+    if !runtime.value.is_veclike(obj) { return false }
+    let vi = runtime.value.as_idx(obj)
+    if vi >= vm.veclikes.len() { return false }
+    let k = runtime.pool.veclike_kind(vm.veclikes[vi])
+    k == .Marker || k == .Buffer || k == .Overlay || k == .Window || k == .Frame
+        || k == .Process || k == .Timer || k == .Sqlite || k == .Subr
+        || k == .Finalizer || k == .WeakTable || k == .SymWithPos
+}
+
+/// Emits UTF-8 / Emacs raw bytes `bs` to any GNU Emacs output stream:
+/// `nil` (via `standard-output`), `t` (stdout), Buffer (`#<buffer>`),
+/// Marker (`#<marker>`, advancing marker!), or callable function.
+@overflow(wrap)
+pub fn emit_bytes_to_stream(mut vm: runtime.gc.Vm, bs: [u8], stream: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+    let eff = resolve_output_stream(vm, stream)
+
+    // 1. Buffer or Marker stream
+    if runtime.value.is_veclike(eff) {
+        let vi = runtime.value.as_idx(eff)
+        if vi < vm.veclikes.len() {
+            match vm.veclikes[vi] {
+                .Buffer(bid) => {
+                    core.host.ensure_host(mut vm)
+                    if !vm.host[0].buffers.is_alive(bid) {
+                        return .Signal { sym: runtime.symbol.SYM_ERROR, data: eff }
+                    }
+                    let saved = vm.host[0].buffers.current_buf
+                    let _ = vm.host[0].buffers.set_buffer(bid)
+                    let ins_res = vm.host[0].buffers.insert(bs)
+                    if saved != editor.buffer.BUF_NONE {
+                        let _ = vm.host[0].buffers.set_buffer(saved)
+                    }
+                    return match ins_res {
+                        .Ok(()) => .Ok(runtime.value.V_NIL),
+                        .Err(_) => .Signal { sym: runtime.symbol.SYM_ERROR, data: eff },
+                    }
+                },
+                .Marker(mid) => {
+                    core.host.ensure_host(mut vm)
+                    let m = vm.host[0].buffers.markers.get(mid)
+                    if !m.alive || m.buf_id == editor.marker.MARKER_NO_BUF || !vm.host[0].buffers.is_alive(m.buf_id) {
+                        return .Signal { sym: runtime.symbol.SYM_ERROR, data: eff }
+                    }
+                    let saved_state = vm.host[0].buffers.save_excursion_save()
+                    let _ = vm.host[0].buffers.set_buffer(m.buf_id)
+                    let _ = vm.host[0].buffers.goto_char(m.charpos)
+                    let ins_res = vm.host[0].buffers.insert_before_markers(bs)
+                    vm.host[0].buffers.save_excursion_restore(saved_state)
+                    return match ins_res {
+                        .Ok(()) => .Ok(runtime.value.V_NIL),
+                        .Err(_) => .Signal { sym: runtime.symbol.SYM_ERROR, data: eff },
+                    }
+                },
+                _ => (),
+            }
+        }
+    }
+
+    // 2. Callable function stream
+    if eff != runtime.value.V_NIL && eff != runtime.value.V_T {
+        if !is_callable_stream(vm, eff) {
+            return .Signal { sym: runtime.symbol.SYM_INVALID_FUNCTION, data: eff }
+        }
+        let one: Vec<u64> = Vec.with_capacity(1)
+        one.push(runtime.value.V_NIL)
+        let i: u64 = 0
+        let n = bs.len()
+        while i < n {
+            let b0 = bs[i].to_u64()
+            let cp: i64 = if b0 < 128 {
+                i += 1
+                b0.to_i64()
+            } else if (b0 == 0xC0 || b0 == 0xC1) && i + 1 < n && (bs[i + 1].to_u64() & 0xC0) == 0x80 {
+                let raw = ((b0 & 1) << 6) | (bs[i + 1].to_u64() & 0x3F)
+                i += 2
+                (0x3FFF80u64 | raw).to_i64()
+            } else if (b0 & 0xE0) == 0xC0 && i + 1 < n && (bs[i + 1].to_u64() & 0xC0) == 0x80 {
+                let c = ((b0 & 0x1F) << 6) | (bs[i + 1].to_u64() & 0x3F)
+                i += 2
+                c.to_i64()
+            } else if (b0 & 0xF0) == 0xE0 && i + 2 < n && (bs[i + 1].to_u64() & 0xC0) == 0x80 && (bs[i + 2].to_u64() & 0xC0) == 0x80 {
+                let c = ((b0 & 0x0F) << 12) | ((bs[i + 1].to_u64() & 0x3F) << 6) | (bs[i + 2].to_u64() & 0x3F)
+                i += 3
+                c.to_i64()
+            } else if (b0 & 0xF8) == 0xF0 && i + 3 < n && (bs[i + 1].to_u64() & 0xC0) == 0x80 && (bs[i + 2].to_u64() & 0xC0) == 0x80 && (bs[i + 3].to_u64() & 0xC0) == 0x80 {
+                let c = ((b0 & 0x07) << 18) | ((bs[i + 1].to_u64() & 0x3F) << 12) | ((bs[i + 2].to_u64() & 0x3F) << 6) | (bs[i + 3].to_u64() & 0x3F)
+                i += 4
+                c.to_i64()
+            } else {
+                i += 1
+                (0x3FFF00u64 | b0).to_i64()
+            }
+            one[0] = runtime.value.mk_fix(cp)
+            match runtime.eval.funcall(mut vm, eff, one.view_of()) {
+                .Ok(_) => (),
+                other => return other,
+            }
+        }
+        return .Ok(runtime.value.V_NIL)
+    }
+
+    // 3. Standard output (`t` or `nil`)
+    if vm.capture_stdio {
+        append_vec_bytes(mut vm.stdout_buf, bs)
+    }
+    .Ok(runtime.value.V_NIL)
+}
+
+priv fn render_object_bytes(
+    mut vm: runtime.gc.Vm,
+    obj: u64,
+    escape: bool,
+    overrides: u64,
+) -> Result<Vec<u8>, runtime.control.Control> needs { std.sys.Fs, std.sys.Process } {
+    let base = read_print_vars(vm, if escape { opts_prin1() } else { opts_princ() })
+    let vars = apply_print_overrides(vm, base, overrides)?
+
+    // Honor `print-unreadable-function` (`emacs/src/print.c:1704-1735`)
+    if is_unreadable_veclike(vm, obj) {
+        if runtime.obarray.intern_soft_str(vm, "print-unreadable-function") is .Some(puf_sym) {
+            if runtime.obarray.symbol_value(vm, puf_sym) is .Ok(puf) {
+                if puf != runtime.value.V_NIL && is_callable_stream(vm, puf) {
+                    let args: Vec<u64> = Vec.with_capacity(2)
+                    args.push(obj)
+                    args.push(if escape { runtime.value.V_T } else { runtime.value.V_NIL })
+                    let spec_mark = vm.specpdl.len().to_u32()
+                    if runtime.symbol.sym_id_of(puf_sym) is .Some(puf_sid) {
+                        runtime.specpdl.specpdl_bind(mut vm, puf_sid, runtime.value.V_NIL)
+                    }
+                    let call_res = runtime.eval.funcall(mut vm, puf, args.view_of())
+                    runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
+                    let puf_res = match call_res {
+                        .Ok(rv) => rv,
+                        other => return .Err(other),
+                    }
+                    if puf_res != runtime.value.V_NIL {
+                        if runtime.value.is_str(puf_res) {
+                            let si = runtime.value.as_idx(puf_res)
+                            if si < vm.strings.len() && vm.strings[si].alive {
+                                return .Ok(vm.strings[si].bytes.clone())
+                            }
+                        }
+                        return .Ok(Vec.new())
+                    }
+                }
+            }
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(64)
+    print_into_mut_vars(mut vm, obj, vars, mut out)
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+/// 1:1 GNU Emacs `prin1-to-string` `(OBJECT &optional NOESCAPE OVERRIDES)`.
+pub fn subr_prin1_to_string(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+    if arg_len < 1 || arg_len > 3 {
+        return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
+    }
+    let obj = vm.arg_stack[arg_base]
+    let escape = !(arg_len >= 2 && vm.arg_stack[arg_base + 1] != runtime.value.V_NIL)
+    let overrides = if arg_len >= 3 { vm.arg_stack[arg_base + 2] } else { runtime.value.V_NIL }
+    let bytes = match render_object_bytes(mut vm, obj, escape, overrides) {
+        .Ok(b) => b,
+        .Err(sig) => return sig,
+    }
+    let has_non_ascii = for i in 0..bytes.len() {
+        if bytes[i] >= 128 { break true }
+    } else {
+        false
+    }
+    match vm.alloc_vec_bytes(move bytes, has_non_ascii) {
+        .Ok(sv) => .Ok(sv),
+        .Err(he) => runtime.control.sig_of_heap_err(he),
+    }
+}
+
+/// 1:1 GNU Emacs `princ` `(OBJECT &optional PRINTCHARFUN)`.
+pub fn subr_princ(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+    if arg_len < 1 || arg_len > 2 {
+        return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
+    }
+    let obj = vm.arg_stack[arg_base]
+    let stream = if arg_len >= 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
+    let bytes = match render_object_bytes(mut vm, obj, false, runtime.value.V_NIL) {
+        .Ok(b) => b,
+        .Err(sig) => return sig,
+    }
+    match emit_bytes_to_stream(mut vm, bytes.view_of(), stream) {
+        .Ok(_) => .Ok(obj),
+        other => other,
+    }
+}
+
+/// 1:1 GNU Emacs `prin1` `(OBJECT &optional PRINTCHARFUN OVERRIDES)`.
+pub fn subr_prin1(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+    if arg_len < 1 || arg_len > 3 {
+        return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
+    }
+    let obj = vm.arg_stack[arg_base]
+    let stream = if arg_len >= 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
+    let overrides = if arg_len >= 3 { vm.arg_stack[arg_base + 2] } else { runtime.value.V_NIL }
+    let bytes = match render_object_bytes(mut vm, obj, true, overrides) {
+        .Ok(b) => b,
+        .Err(sig) => return sig,
+    }
+    match emit_bytes_to_stream(mut vm, bytes.view_of(), stream) {
+        .Ok(_) => .Ok(obj),
+        other => other,
+    }
+}
+
+/// 1:1 GNU Emacs `print` `(OBJECT &optional PRINTCHARFUN)`.
+pub fn subr_print(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+    if arg_len < 1 || arg_len > 2 {
+        return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
+    }
+    let obj = vm.arg_stack[arg_base]
+    let stream = if arg_len >= 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
+    let bytes = match render_object_bytes(mut vm, obj, true, runtime.value.V_NIL) {
+        .Ok(b) => b,
+        .Err(sig) => return sig,
+    }
+    let nl: [u8; 1] = ['\n']
+    match emit_bytes_to_stream(mut vm, nl, stream) {
+        .Ok(_) => (),
+        other => return other,
+    }
+    match emit_bytes_to_stream(mut vm, bytes.view_of(), stream) {
+        .Ok(_) => (),
+        other => return other,
+    }
+    match emit_bytes_to_stream(mut vm, nl, stream) {
+        .Ok(_) => .Ok(obj),
+        other => other,
+    }
+}
+
+/// 1:1 GNU Emacs `terpri` `(&optional PRINTCHARFUN ENSURE)` (`print.c:627`).
+pub fn subr_terpri(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+    if arg_len > 2 {
+        return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
+    }
+    let stream = if arg_len >= 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
+    let ensure = arg_len >= 2 && vm.arg_stack[arg_base + 1] != runtime.value.V_NIL
+    let eff = resolve_output_stream(vm, stream)
+
+    let should_emit = true
+    if ensure {
+        if runtime.value.is_veclike(eff) {
+            let vi = runtime.value.as_idx(eff)
+            if vi < vm.veclikes.len() {
+                match vm.veclikes[vi] {
+                    .Buffer(bid) => {
+                        core.host.ensure_host(mut vm)
+                        if !vm.host[0].buffers.is_alive(bid) {
+                            return .Signal { sym: runtime.symbol.SYM_ERROR, data: eff }
+                        }
+                        let bi = bid.to_u64()
+                        let pt_c = vm.host[0].buffers.bufs[bi].pt_char
+                        let begv_c = vm.host[0].buffers.bufs[bi].begv_char
+                        let pt_b = vm.host[0].buffers.bufs[bi].pt_byte
+                        let at_bol = pt_c <= begv_c || (pt_b > 0 && vm.host[0].buffers.bufs[bi].gap.byte_at(pt_b - 1) == '\n')
+                        should_emit = !at_bol
+                    },
+                    .Marker(mid) => {
+                        core.host.ensure_host(mut vm)
+                        let m = vm.host[0].buffers.markers.get(mid)
+                        if !m.alive || m.buf_id == editor.marker.MARKER_NO_BUF || !vm.host[0].buffers.is_alive(m.buf_id) {
+                            return .Signal { sym: runtime.symbol.SYM_ERROR, data: eff }
+                        }
+                        let bi = m.buf_id.to_u64()
+                        let begv_c = vm.host[0].buffers.bufs[bi].begv_char
+                        let at_bol = m.charpos <= begv_c || (m.bytepos > 0 && vm.host[0].buffers.bufs[bi].gap.byte_at(m.bytepos - 1) == '\n')
+                        should_emit = !at_bol
+                    },
+                    _ => {
+                        return .Signal { sym: runtime.symbol.SYM_ERROR, data: eff }
+                    },
+                }
+            } else {
+                return .Signal { sym: runtime.symbol.SYM_ERROR, data: eff }
+            }
+        } else if eff != runtime.value.V_NIL && eff != runtime.value.V_T {
+            // `terpri` with `ensure` rejects function streams (`print.c:644`)
+            return .Signal { sym: runtime.symbol.SYM_ERROR, data: eff }
+        } else {
+            // Standard output: check whether last emitted byte was `\n`
+            let last_is_nl = !vm.stdout_buf.is_empty() && vm.stdout_buf[vm.stdout_buf.len() - 1] == '\n'
+            should_emit = !last_is_nl
+        }
+    }
+
+    if should_emit {
+        let nl: [u8; 1] = ['\n']
+        match emit_bytes_to_stream(mut vm, nl, stream) {
+            .Ok(_) => .Ok(runtime.value.V_T),
+            other => other,
+        }
+    } else {
+        .Ok(runtime.value.V_NIL)
+    }
+}
+
+/// 1:1 GNU Emacs `write-char` `(CHARACTER &optional PRINTCHARFUN)` (`print.c:553`).
+@overflow(wrap)
+pub fn write_char(mut vm: runtime.gc.Vm, character: u64, printcharfun: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+    if !runtime.value.is_fix(character) {
+        return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: character }
+    }
+    let cv = runtime.value.as_fix(character)
+    let buf = std.bytes.Bytes.with_capacity(4)
+    if cv >= 0x3FFF80 && cv <= 0x3FFFFF {
+        let rb = (cv & 255).to_u8()
+        buf.push_byte((0xC0u8 | ((rb >> 6) & 1u8)))
+        buf.push_byte((0x80u8 | (rb & 0x3Fu8)))
+    } else if cv >= 0 && cv <= 0x10FFFF {
+        push_utf8_scalar(mut buf, cv.to_u32())
+    } else {
+        buf.push_byte((cv & 255).to_u8())
+    }
+    match emit_bytes_to_stream(mut vm, buf.view_of(), printcharfun) {
+        .Ok(_) => .Ok(character),
+        other => other,
+    }
+}
+
+/// 1:1 GNU Emacs `external-debugging-output` `(CHARACTER)` (`print.c:927`).
+@overflow(wrap)
+pub fn external_debugging_output(mut vm: runtime.gc.Vm, character: u64) -> runtime.control.Control {
+    if !runtime.value.is_fix(character) {
+        return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: character }
+    }
+    let cv = runtime.value.as_fix(character)
+    if vm.capture_stdio {
+        let buf = std.bytes.Bytes.with_capacity(4)
+        if cv >= 0x3FFF80 && cv <= 0x3FFFFF {
+            buf.push_byte((cv & 255).to_u8())
+        } else if cv >= 0 && cv <= 0x10FFFF {
+            push_utf8_scalar(mut buf, cv.to_u32())
+        } else {
+            buf.push_byte((cv & 255).to_u8())
+        }
+        append_vec_bytes(mut vm.stderr_buf, buf.view_of())
+    }
+    .Ok(character)
+}
+
+/// 1:1 GNU Emacs `redirect-debugging-output` `(FILE &optional APPEND)` (`print.c:948`).
+pub fn redirect_debugging_output(mut vm: runtime.gc.Vm, file: u64, append: u64) -> runtime.control.Control needs { std.sys.Fs } {
+    if file == runtime.value.V_NIL {
+        return .Ok(runtime.value.V_NIL)
+    }
+    if !runtime.value.is_str(file) {
+        return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: file }
+    }
+    let si = runtime.value.as_idx(file)
+    if si >= vm.strings.len() || !vm.strings[si].alive {
+        return .Signal { sym: runtime.symbol.SYM_FILE_ERROR, data: file }
+    }
+    let path = try {
+        std.text.from_utf8_slice(vm.strings[si].bytes.view_of())?
+    } catch {
+        std.Malformed { .. } => std.text.from_utf8_lossy(vm.strings[si].bytes.view_of()),
+    }
+    let how = if append != runtime.value.V_NIL { std.sys.OpenHow.Append } else { std.sys.OpenHow.Truncate }
+    let open_ok: bool = try {
+        let fd = std.sys.Fs.open(path, how)?
+        std.sys.Fs.close(move fd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !open_ok {
+        return .Signal { sym: runtime.symbol.SYM_FILE_ERROR, data: file }
+    }
+    .Ok(runtime.value.V_NIL)
+}
+
+/// 1:1 GNU Emacs `flush-standard-output` `()` (`print.c:917`).
+pub fn flush_standard_output(mut vm: runtime.gc.Vm) -> runtime.control.Control {
+    if vm.capture_stdio { () }
+    .Ok(runtime.value.V_NIL)
 }

@@ -25,7 +25,7 @@
 ## Волна 1 — Core Checkpoint (`937 DEFUN`, `loadup.el` 108/108, `.bdmp`, Core `src-tests` + `lisp/emacs-lisp`)
 
 - [x] 13 PoC-конвейер Core: `loadup.el` 108/108 и компактный `.bdmp` (<= 20 МБ, <= 20 мс) -- `tasks/13-core-loadup-and-dump.md` -- G12 -> G13 -- `scenarios/13-core-loadup-and-dump.feature`
-- [ ] 14 Core Runtime & Data 100%: `eval`, `data`, `fns`, `lread`, `print`, `bignum`, `bytecode` -- `tasks/14-core-runtime-data-parity.md` -- G13 -> G14 -- `scenarios/14-core-runtime-data-parity.feature`
+- [x] 14 Core Runtime & Data 100%: `eval`, `data`, `fns`, `lread`, `print`, `bignum`, `bytecode` -- `tasks/14-core-runtime-data-parity.md` -- G13 -> G14 -- `scenarios/14-core-runtime-data-parity.feature`
 - [ ] 15 RETRO-1 (Core Runtime): переоценка курса, Zero-Trust аудит, профиль и долг -- `tasks/15-retro-core-runtime.md` -- G14 -> G15 -- `scenarios/15-retro-core-runtime.feature`
 - [ ] 16 Core Editor & Search 100%: `buffer`, `editfns`, `marker`, `intervals`, `undo`, `search`, `regex`, `syntax` -- `tasks/16-core-editor-search-parity.md` -- G15 -> G16 -- `scenarios/16-core-editor-search-parity.feature`
 - [ ] 17 Core OS, Codings & Formats 100%: `fileio`, `process`, `coding`, `charset`, `inotify`, `json`, `zlib`, `sqlite`, `emacs-module` -- `tasks/17-core-os-formats-parity.md` -- G15 -> G17 -- `scenarios/17-core-os-formats-parity.feature`

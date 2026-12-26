@@ -1783,13 +1783,20 @@ priv fn is_macro_cons(vm: runtime.gc.Vm, v: u64) -> bool {
 
 @inline(always)
 priv fn is_callable_cleanup(vm: runtime.gc.Vm, v: u64) -> bool {
-    if is_bytecode_closure(vm, v) || runtime.value.is_subr(v) { return true }
+    if is_bytecode_closure(vm, v) { return true }
+    if runtime.value.is_subr(v) {
+        let sid = runtime.value.as_subr_id(v)
+        return !(sid >= 560 && sid <= 576)
+    }
     if runtime.symbol.sym_id_of(v) is .Some(_) { return true }
     if runtime.value.is_veclike(v) {
         let vi = runtime.value.as_idx(v)
         if vi < vm.veclikes.len() {
-            let k = runtime.pool.veclike_kind(vm.veclikes[vi])
-            return k == .Closure || k == .Subr
+            return match vm.veclikes[vi] {
+                .Closure(_) => true,
+                .Subr(sid) => !(sid >= 560 && sid <= 576),
+                _ => false,
+            }
         }
     }
     if runtime.value.is_cons(v) {
@@ -2031,28 +2038,28 @@ priv fn bind_dynamic_arglist(
         let sym_v = vm.car_fast(p)
         p = vm.cdr_fast(p)
         let .Some(sid) = runtime.symbol.sym_id_of(sym_v) else {
-            runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
+            runtime.eval.spec_unwind_to(mut vm, spec_mark)
             return .Some(.Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: sym_v })
         }
         if sid == runtime.symbol.SYM_AMP_OPTIONAL {
             if mode != 0 {
-                runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
-                return .Some(.Signal { sym: runtime.symbol.SYM_ERROR, data: runtime.value.V_NIL })
+                runtime.eval.spec_unwind_to(mut vm, spec_mark)
+                return .Some(.Signal { sym: runtime.symbol.SYM_INVALID_FUNCTION, data: arglist })
             }
             mode = 1
             continue
         }
         if sid == runtime.symbol.SYM_AMP_REST {
             if mode >= 2 {
-                runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
-                return .Some(.Signal { sym: runtime.symbol.SYM_ERROR, data: runtime.value.V_NIL })
+                runtime.eval.spec_unwind_to(mut vm, spec_mark)
+                return .Some(.Signal { sym: runtime.symbol.SYM_INVALID_FUNCTION, data: arglist })
             }
             mode = 2
             continue
         }
         let val = if mode == 0 {
             if arg_idx >= arg_len {
-                runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
+                runtime.eval.spec_unwind_to(mut vm, spec_mark)
                 return .Some(.Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL })
             }
             let av = args[arg_idx]
@@ -2074,7 +2081,7 @@ priv fn bind_dynamic_arglist(
                 match vm.alloc_cons(args[j], rest_list) {
                     .Ok(c) => { rest_list = c },
                     .Err(he) => {
-                        runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
+                        runtime.eval.spec_unwind_to(mut vm, spec_mark)
                         return .Some(runtime.control.sig_of_heap_err(he))
                     },
                 }
@@ -2083,35 +2090,35 @@ priv fn bind_dynamic_arglist(
             mode = 3
             rest_list
         } else {
-            runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
-            return .Some(.Signal { sym: runtime.symbol.SYM_ERROR, data: runtime.value.V_NIL })
+            runtime.eval.spec_unwind_to(mut vm, spec_mark)
+            return .Some(.Signal { sym: runtime.symbol.SYM_INVALID_FUNCTION, data: arglist })
         }
 
         let si = sid.to_u64()
         if si >= vm.syms.len() {
-            runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
+            runtime.eval.spec_unwind_to(mut vm, spec_mark)
             return .Some(.Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: sym_v })
         }
         let fl = vm.syms[si].flags
         if (fl & runtime.symbol.SYM_CONSTANT) != 0 {
             if !((fl & runtime.symbol.SYM_KEYWORD) != 0 && val == sym_v) {
-                runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
+                runtime.eval.spec_unwind_to(mut vm, spec_mark)
                 return .Some(.Signal { sym: runtime.symbol.SYM_SETTING_CONSTANT, data: sym_v })
             }
         } else {
-            runtime.specpdl.specpdl_bind(mut vm, sid, val)
+            runtime.eval.spec_bind_dyn(mut vm, sid, val)
         }
     }
     if p != runtime.value.V_NIL {
-        runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
+        runtime.eval.spec_unwind_to(mut vm, spec_mark)
         return .Some(.Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: p })
     }
     if mode == 2 {
-        runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
-        return .Some(.Signal { sym: runtime.symbol.SYM_ERROR, data: runtime.value.V_NIL })
+        runtime.eval.spec_unwind_to(mut vm, spec_mark)
+        return .Some(.Signal { sym: runtime.symbol.SYM_INVALID_FUNCTION, data: arglist })
     }
     if arg_idx < arg_len {
-        runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
+        runtime.eval.spec_unwind_to(mut vm, spec_mark)
         return .Some(.Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL })
     }
     .None
@@ -2216,6 +2223,7 @@ priv fn bc_hash_idx(bsi: u64, cvi: u64) -> u64 {
 
 @inline(never)
 priv fn BcCache.sync_epochs(mut c: BcCache, vm: runtime.gc.Vm, can_clear: bool) {
+    let need_const_resync = false
     if c.gc_epoch != vm.gc_epoch {
         for i in 0..256 {
             c.vi_hash[i] = 0
@@ -2230,6 +2238,7 @@ priv fn BcCache.sync_epochs(mut c: BcCache, vm: runtime.gc.Vm, can_clear: bool) 
             c.active_floor = 0
         } else {
             c.active_floor = c.metas.len()
+            need_const_resync = true
         }
         c.gc_epoch = vm.gc_epoch
     }
@@ -2240,6 +2249,10 @@ priv fn BcCache.sync_epochs(mut c: BcCache, vm: runtime.gc.Vm, can_clear: bool) 
             c.vi_hash[i] = 0
             c.bc_hash[i] = 0
         }
+        need_const_resync = true
+        c.mut_epoch = vm.mut_epoch
+    }
+    if need_const_resync {
         for m_idx in 0..c.metas.len() {
             let m = c.metas[m_idx]
             if m.cvi < vm.veclikes.len() {
@@ -2257,7 +2270,6 @@ priv fn BcCache.sync_epochs(mut c: BcCache, vm: runtime.gc.Vm, can_clear: bool) 
                 }
             }
         }
-        c.mut_epoch = vm.mut_epoch
     }
 }
 
@@ -2598,11 +2610,17 @@ pub fn subr_byte_code(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> run
     if ci >= vm.veclikes.len() || runtime.pool.veclike_kind(vm.veclikes[ci]) != .Vector {
         return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: consts }
     }
+    let rmark = vm.roots_stack.len()
+    vm.roots_stack.push(bytestr)
+    vm.roots_stack.push(consts)
     let cache = BcCache.new()
     let .Some(meta_idx) = cache.resolve_raw_bc(mut vm, bsi, ci, md_i.to_u32(), true) else {
+        vm.roots_stack.truncate(rmark)
         return .Signal { sym: runtime.symbol.SYM_ERROR, data: bytestr }
     }
-    exec_bytecode_loop(mut vm, mut cache, meta_idx, [], 0)
+    let res = exec_bytecode_loop(mut vm, mut cache, meta_idx, [], 0)
+    vm.roots_stack.truncate(rmark)
+    res
 }
 
 // =========================================================================
@@ -2795,7 +2813,7 @@ priv fn run_one_bc_unwind(
     depth: u32
 ) -> Option<runtime.control.Control> needs { std.sys.Fs, std.sys.Process } {
     if u.kind == .VarBind {
-        runtime.specpdl.specpdl_unwind_to(mut vm, u.spec_idx)
+        runtime.eval.spec_unwind_to(mut vm, u.spec_idx)
         return .None
     }
     if u.kind == .UnwindProtect {
@@ -2851,6 +2869,11 @@ priv fn eval_legacy_condition_case(
     let hmark = runtime.control.handler_push(mut vm, .ConditionCase, handlers, 0)
     let spec_mark = vm.specpdl.len().to_u32()
     let bres = runtime.eval.eval(mut vm, body_form)
+    if bres is .Signal { sym, data } {
+        if runtime.eval.has_active_handler_bind(vm) {
+            bres = runtime.eval.maybe_run_handler_binds(mut vm, sym, data)
+        }
+    }
     runtime.control.handler_pop_to(mut vm, hmark)
     let sig_sym: u32 = 0
     let sig_data: u64 = runtime.value.V_NIL
@@ -2859,15 +2882,23 @@ priv fn eval_legacy_condition_case(
         .Throw { .. } => return bres,
         .Exit(_) => return bres,
         .Signal { sym, data } => {
+            if runtime.eval.signal_skips_hmark(vm, hmark) {
+                runtime.eval.spec_unwind_to(mut vm, spec_mark)
+                return bres
+            }
             sig_sym = sym
             sig_data = data
         },
         .Quit => {
+            if runtime.eval.signal_skips_hmark(vm, hmark) {
+                runtime.eval.spec_unwind_to(mut vm, spec_mark)
+                return bres
+            }
             sig_sym = runtime.symbol.SYM_QUIT
             sig_data = runtime.value.V_NIL
         },
     }
-    runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
+    runtime.eval.spec_unwind_to(mut vm, spec_mark)
     let cur = handlers
     while runtime.value.is_cons(cur) {
         let clause = vm.car_fast(cur)
@@ -2879,15 +2910,19 @@ priv fn eval_legacy_condition_case(
             let inner_spec = vm.specpdl.len().to_u32()
             if var_sym != runtime.value.V_NIL {
                 if runtime.symbol.sym_id_of(var_sym) is .Some(vsid) {
-                    let err_cell = match vm.alloc_cons(runtime.symbol.sym_val_of(sig_sym), sig_data) {
+                    let err_cell = match runtime.eval.take_or_alloc_error_cell(mut vm, sig_sym, sig_data) {
                         .Ok(c) => c,
                         .Err(he) => return runtime.control.sig_of_heap_err(he),
                     }
-                    runtime.specpdl.specpdl_bind(mut vm, vsid, err_cell)
+                    runtime.eval.spec_bind_dyn(mut vm, vsid, err_cell)
+                } else {
+                    runtime.eval.clear_signal_state(mut vm)
                 }
+            } else {
+                runtime.eval.clear_signal_state(mut vm)
             }
             let res = eval_progn_list(mut vm, hbody)
-            runtime.specpdl.specpdl_unwind_to(mut vm, inner_spec)
+            runtime.eval.spec_unwind_to(mut vm, inner_spec)
             return res
         }
     }
@@ -3186,7 +3221,10 @@ priv fn exec_cold_op(
         102 => {
             // QOP_VARREF
             let sym = cache.consts[cbase + arg.to_u64()]
-            match runtime.obarray.symbol_value(vm, sym) {
+            let tsym = if runtime.symbol.sym_id_of(sym) is .Some(sid0) {
+                runtime.symbol.sym_val_of(runtime.eval.resolve_var_alias(vm, sid0))
+            } else { sym }
+            match runtime.obarray.symbol_value(vm, tsym) {
                 .Ok(v) => { vm.bc_stack[sp] = v; sp += 1 },
                 .Err(.VoidVariable { .. }) => return .Some(.Signal { sym: runtime.symbol.SYM_VOID_VARIABLE, data: sym }),
                 .Err(he) => return .Some(runtime.control.sig_of_heap_err(he)),
@@ -3195,8 +3233,11 @@ priv fn exec_cold_op(
         103 => {
             // QOP_VARSET
             let sym = cache.consts[cbase + arg.to_u64()]
+            let tsym = if runtime.symbol.sym_id_of(sym) is .Some(sid0) {
+                runtime.symbol.sym_val_of(runtime.eval.resolve_var_alias(vm, sid0))
+            } else { sym }
             sp -= 1
-            match runtime.obarray.set_sym(mut vm, sym, vm.bc_stack[sp]) {
+            match runtime.obarray.set_sym(mut vm, tsym, vm.bc_stack[sp]) {
                 .Ok(_) => (),
                 .Err(he) => return .Some(runtime.control.sig_of_heap_err(he)),
             }
@@ -3213,14 +3254,14 @@ priv fn exec_cold_op(
                     if (fl & runtime.symbol.SYM_CONSTANT) != 0 {
                         if (fl & runtime.symbol.SYM_KEYWORD) != 0 && val == sym {
                             let spec_idx = vm.specpdl.len().to_u32()
-                            runtime.specpdl.specpdl_bind(mut vm, sid, val)
+                            runtime.eval.spec_bind_dyn(mut vm, sid, val)
                             push_bc_unwind(mut bc_unwinds, BcUnwind { kind: .VarBind, spec_idx: spec_idx, handler_mark: 0, cleanup_val: 0 })
                         } else {
                             return .Some(.Signal { sym: runtime.symbol.SYM_SETTING_CONSTANT, data: sym })
                         }
                     } else {
                         let spec_idx = vm.specpdl.len().to_u32()
-                        runtime.specpdl.specpdl_bind(mut vm, sid, val)
+                        runtime.eval.spec_bind_dyn(mut vm, sid, val)
                         push_bc_unwind(mut bc_unwinds, BcUnwind { kind: .VarBind, spec_idx: spec_idx, handler_mark: 0, cleanup_val: 0 })
                     }
                 } else {
@@ -3291,7 +3332,7 @@ priv fn exec_cold_op(
                 .Ok(v) => { vm.bc_stack[sp - 1] = v },
                 .Throw { tag: t2, val } => {
                     if t2 == tag {
-                        runtime.specpdl.specpdl_unwind_to(mut vm, smark)
+                        runtime.eval.spec_unwind_to(mut vm, smark)
                         vm.bc_stack[sp - 1] = val
                     } else {
                         return .Some(eres)
@@ -4261,7 +4302,7 @@ priv fn return_unwind_slow(
         }
     }
     if vm.specpdl.len().to_u32() > st.cur_spec_mark {
-        runtime.specpdl.specpdl_unwind_to(mut vm, st.cur_spec_mark)
+        runtime.eval.spec_unwind_to(mut vm, st.cur_spec_mark)
     }
     if vm.handlers.len().to_u32() > st.cur_handler_mark {
         runtime.control.handler_pop_to(mut vm, st.cur_handler_mark)
@@ -4314,9 +4355,20 @@ priv fn handle_non_local(
 ) -> Option<runtime.control.Control> needs { std.sys.Fs, std.sys.Process } {
     if !st.frame_unwinds_synced { sync_frame_unwinds_cold(mut st) }
     let active_ctrl = init_ctrl
+    if active_ctrl is .Signal { sym, data } {
+        if runtime.eval.has_active_handler_bind(vm) {
+            active_ctrl = runtime.eval.maybe_run_handler_binds(mut vm, sym, data)
+            if cache.gc_epoch != vm.gc_epoch || cache.mut_epoch != vm.mut_epoch {
+                cache.sync_epochs(vm, false)
+                st.last_vi = std.u64.MAX
+                st.last_closure_val = runtime.value.V_UNBOUND
+                st.last_sym_val = runtime.value.V_UNBOUND
+            }
+        }
+    }
     while true {
         if active_ctrl is .Exit(exit_code) {
-            runtime.specpdl.specpdl_unwind_to(mut vm, st.init_spec_mark)
+            runtime.eval.spec_unwind_to(mut vm, st.init_spec_mark)
             runtime.control.handler_pop_to(mut vm, st.init_handler_mark)
             return .Some(.Exit(exit_code))
         }
@@ -4338,24 +4390,24 @@ priv fn handle_non_local(
                 continue
             }
             st.bc_handlers.truncate(top_h_idx)
-            runtime.specpdl.specpdl_unwind_to(mut vm, top_h.spec_top)
+            runtime.eval.spec_unwind_to(mut vm, top_h.spec_top)
             runtime.control.handler_pop_to(mut vm, top_h.handler_mark)
 
             let matched = match active_ctrl {
                 .Throw { tag, .. } => top_h.kind == .Catch && top_h.tag_or_clauses == tag,
-                .Signal { sym, .. } => top_h.kind == .ConditionCase && bc_condition_spec_matches(vm, top_h.tag_or_clauses, sym),
-                .Quit => top_h.kind == .ConditionCase && bc_condition_spec_matches(vm, top_h.tag_or_clauses, runtime.symbol.SYM_QUIT),
+                .Signal { sym, .. } => top_h.kind == .ConditionCase && !runtime.eval.signal_skips_hmark(vm, top_h.handler_mark) && bc_condition_spec_matches(vm, top_h.tag_or_clauses, sym),
+                .Quit => top_h.kind == .ConditionCase && !runtime.eval.signal_skips_hmark(vm, top_h.handler_mark) && bc_condition_spec_matches(vm, top_h.tag_or_clauses, runtime.symbol.SYM_QUIT),
                 .Ok(_) => false,
                 .Exit(_) => false,
             }
             if matched {
                 let pushed_val = match active_ctrl {
                     .Throw { val, .. } => val,
-                    .Signal { sym, data } => match vm.alloc_cons(runtime.symbol.sym_val_of(sym), data) {
+                    .Signal { sym, data } => match runtime.eval.take_or_alloc_error_cell(mut vm, sym, data) {
                         .Ok(c) => c,
                         .Err(he) => { active_ctrl = runtime.control.sig_of_heap_err(he); continue },
                     },
-                    .Quit => match vm.alloc_cons(runtime.symbol.sym_val_of(runtime.symbol.SYM_QUIT), runtime.value.V_NIL) {
+                    .Quit => match runtime.eval.take_or_alloc_error_cell(mut vm, runtime.symbol.SYM_QUIT, runtime.value.V_NIL) {
                         .Ok(c) => c,
                         .Err(he) => { active_ctrl = runtime.control.sig_of_heap_err(he); continue },
                     },
@@ -4388,7 +4440,7 @@ priv fn handle_non_local(
             continue
         }
 
-        runtime.specpdl.specpdl_unwind_to(mut vm, st.cur_spec_mark)
+        runtime.eval.spec_unwind_to(mut vm, st.cur_spec_mark)
         runtime.control.handler_pop_to(mut vm, st.cur_handler_mark)
 
         if st.fp > 0 {
@@ -4445,6 +4497,17 @@ priv fn exec_bytecode_loop(
     }
     for i in 0..init_args.len() {
         vm.bc_stack[entry_bc_len + i] = init_args[i]
+    }
+
+    let init_root_mark = vm.roots_stack.len()
+    for mi in cache.active_floor..cache.metas.len() {
+        let mm = cache.metas[mi]
+        if mm.vi != std.u64.MAX {
+            vm.roots_stack.push(runtime.value.mk_veclike(mm.vi.to_u32()))
+        } else {
+            if mm.bsi != std.u64.MAX { vm.roots_stack.push(runtime.value.mk_str(mm.bsi.to_u32())) }
+            if mm.cvi != std.u64.MAX { vm.roots_stack.push(runtime.value.mk_veclike(mm.cvi.to_u32())) }
+        }
     }
 
     let init_spec = vm.specpdl.len().to_u32()
@@ -5060,7 +5123,7 @@ priv fn exec_bytecode_loop(
             24 => {
                 // QOP_EQ
                 sp -= 1
-                stack[sp - 1] = if stack[sp - 1] == stack[sp] { runtime.value.V_T } else { runtime.value.V_NIL }
+                stack[sp - 1] = if vm.eq_val(stack[sp - 1], stack[sp]) { runtime.value.V_T } else { runtime.value.V_NIL }
                 continue
             },
             25 => {
@@ -5947,7 +6010,10 @@ priv fn exec_bytecode_loop(
             102 => {
                 // QOP_VARREF direct lookup without leaving the hot loop
                 let sym = consts[cbase + arg.to_u64()]
-                match runtime.obarray.symbol_value(vm, sym) {
+                let tsym = if runtime.symbol.sym_id_of(sym) is .Some(sid0) {
+                    runtime.symbol.sym_val_of(runtime.eval.resolve_var_alias(vm, sid0))
+                } else { sym }
+                match runtime.obarray.symbol_value(vm, tsym) {
                     .Ok(v) => { stack[sp] = v; sp += 1; continue },
                     .Err(.VoidVariable { .. }) => { non_local = .Some(.Signal { sym: runtime.symbol.SYM_VOID_VARIABLE, data: sym }) },
                     .Err(he) => { non_local = .Some(runtime.control.sig_of_heap_err(he)) },
@@ -5991,7 +6057,7 @@ priv fn exec_bytecode_loop(
             116 => {
                 // QOP_FUSED_EQ_JNIL (decoder guarantees forward jump > pc!)
                 sp -= 2
-                if stack[sp] != stack[sp + 1] {
+                if !vm.eq_val(stack[sp], stack[sp + 1]) {
                     pc = arg.to_u64()
                 }
                 continue
@@ -6103,6 +6169,7 @@ priv fn exec_bytecode_loop(
 
     stack.truncate(entry_bc_len)
     vm.bc_stack = move stack
+    vm.roots_stack.truncate(init_root_mark)
     cache.insns = move insns
     cache.consts = move consts
     if frames.len() > cache.frames.len() {
@@ -6115,7 +6182,7 @@ priv fn exec_bytecode_loop(
         return rc
     }
     let _ = unwind_bc_to(mut vm, mut cache, mut st.bc_unwinds, 0, st.init_depth + st.fp.to_u32())
-    runtime.specpdl.specpdl_unwind_to(mut vm, st.init_spec_mark)
+    runtime.eval.spec_unwind_to(mut vm, st.init_spec_mark)
     runtime.control.handler_pop_to(mut vm, st.init_handler_mark)
     .Signal { sym: runtime.symbol.SYM_ERROR, data: runtime.value.V_NIL }
 }
@@ -6128,12 +6195,18 @@ pub fn exec_bytecode(mut vm: runtime.gc.Vm, code: QuickCode, args: [u64]) -> run
     if q.has_switch {
         validate_switch_targets(vm, mut q)
     }
+    let rmark = vm.roots_stack.len()
+    for ci in 0..q.consts.len() {
+        vm.roots_stack.push(q.consts[ci])
+    }
     let cache = BcCache.new()
     cache.gc_epoch = vm.gc_epoch
     cache.mut_epoch = vm.mut_epoch
     let flags: u16 = if q.has_switch { META_FLAG_HAS_SWITCH } else { 0 }
     let meta_idx = cache.append_quickcode(q, std.u64.MAX, std.u64.MAX, std.u64.MAX, 0, 0, flags)
-    exec_bytecode_loop(mut vm, mut cache, meta_idx, args, 0)
+    let res = exec_bytecode_loop(mut vm, mut cache, meta_idx, args, 0)
+    vm.roots_stack.truncate(rmark)
+    res
 }
 
 pub fn exec_closure(mut vm: runtime.gc.Vm, closure_val: u64, args: [u64]) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
@@ -6175,9 +6248,13 @@ priv fn exec_closure_depth(
     args: [u64],
     depth: u32
 ) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
-    vm.root_push(.Stack, closure_val)
+    let rmark = vm.roots_stack.len()
+    vm.roots_stack.push(closure_val)
+    for ai in 0..args.len() {
+        vm.roots_stack.push(args[ai])
+    }
     let res = exec_closure_depth_inner(mut vm, mut cache, closure_val, args, depth)
-    let _ = vm.root_pop(.Stack)
+    vm.roots_stack.truncate(rmark)
     res
 }
 
@@ -6248,6 +6325,6 @@ priv fn exec_closure_depth_inner(
         return err
     }
     let res = exec_bytecode_loop(mut vm, mut cache, meta_idx, [], depth + 1)
-    runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
+    runtime.eval.spec_unwind_to(mut vm, spec_mark)
     res
 }

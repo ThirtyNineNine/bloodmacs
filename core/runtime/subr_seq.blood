@@ -539,19 +539,29 @@ priv fn subr_aset(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime
         }
         let pos = span.0
         let old_len = span.1
-        let enc = std.bytes.Bytes.with_capacity(5)
-        push_emacs_char(mut enc, ch)
-        let new_len = enc.len()
-        if new_len == old_len {
-            let ev = enc.view_of()
-            for k in 0..new_len {
-                vm.strings[si].bytes[pos + k] = ev[k]
+        if ch >= 128 {
+            let msg_str = match vm.alloc_bytes("Attempt to store non-ASCII char into multibyte string", false) {
+                .Ok(sv) => sv,
+                .Err(he) => return runtime.control.sig_of_heap_err(he),
             }
-            vm.note_str_mut(si)
-            return .Ok(newelt)
+            let data = match vm.alloc_cons(msg_str, runtime.value.V_NIL) {
+                .Ok(c) => c,
+                .Err(he) => return runtime.control.sig_of_heap_err(he),
+            }
+            return .Signal { sym: runtime.symbol.SYM_ERROR, data: data }
         }
-        let new_bytes = rebuild_mb_str(vm.strings[si].bytes.view_of(), pos, old_len, enc.view_of())
-        vm.strings[si].bytes = new_bytes
+        if old_len != 1 || vm.strings[si].bytes[pos] >= 128 {
+            let msg_str = match vm.alloc_bytes("Attempt to replace non-ASCII char in multibyte string", false) {
+                .Ok(sv) => sv,
+                .Err(he) => return runtime.control.sig_of_heap_err(he),
+            }
+            let data = match vm.alloc_cons(msg_str, runtime.value.V_NIL) {
+                .Ok(c) => c,
+                .Err(he) => return runtime.control.sig_of_heap_err(he),
+            }
+            return .Signal { sym: runtime.symbol.SYM_ERROR, data: data }
+        }
+        vm.strings[si].bytes[pos] = ch.to_u8()
         vm.note_str_mut(si)
         return .Ok(newelt)
     }
@@ -560,7 +570,7 @@ priv fn subr_aset(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime
         let vi = runtime.value.as_idx(array)
         if vi >= vm.veclikes.len() { return sig_wta(array) }
         let kind = runtime.pool.veclike_kind(vm.veclikes[vi])
-        if kind == .Vector || kind == .Record {
+        if kind == .Vector || kind == .Record || kind == .Closure || kind == .BoolVector {
             if is_bignum(vm, idx_v) { return sig_oob(idx_v) }
             if !runtime.value.is_fix(idx_v) { return sig_wta(idx_v) }
             let idx_i = runtime.value.as_fix(idx_v)
@@ -611,6 +621,7 @@ priv fn subr_aset(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime
                         }
                     }
                     let _ = std.Vec.replace(mut vm.veclikes, vi, move runtime.pool.VecLikeData.BoolVector { len: len, bytes: bytes }) ?? runtime.pool.VecLikeData.Free
+                    vm.note_veclike_mut(vi)
                     return .Ok(newelt)
                 },
                 other => {
@@ -760,10 +771,20 @@ priv fn subr_copy_sequence(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -
         if si >= vm.strings.len() || !vm.strings[si].alive { return sig_wta(arg) }
         let mb = vm.strings[si].multibyte
         let cp = vm.strings[si].bytes.clone()
-        return match vm.alloc_vec_bytes(move cp, mb) {
-            .Ok(v) => .Ok(v),
-            .Err(he) => runtime.control.sig_of_heap_err(he),
+        let new_s = match vm.alloc_vec_bytes(move cp, mb) {
+            .Ok(v) => v,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
         }
+        if !vm.str_props.is_empty() {
+            if vm.str_props.get_view(si.to_u32()) is .Some(runs) {
+                if !runs.is_empty() {
+                    let rcp: Vec<runtime.pool.StrPropRun> = Vec.with_capacity(runs.len())
+                    for k in 0..runs.len() { rcp.push(runs[k]) }
+                    vm.str_props.insert(runtime.value.as_idx(new_s).to_u32(), move rcp)
+                }
+            }
+        }
+        return .Ok(new_s)
     }
 
     if runtime.value.is_veclike(arg) {
@@ -786,6 +807,20 @@ priv fn subr_copy_sequence(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -
                 _ => Vec.new(),
             }
             return match vm.alloc_veclike(move runtime.pool.VecLikeData.Record(cp)) {
+                .Ok(v) => .Ok(v),
+                .Err(he) => runtime.control.sig_of_heap_err(he),
+            }
+        }
+        if kind == .BoolVector {
+            let bv_len: u64 = 0
+            let bv_bytes: Vec<u8> = match vm.veclikes[vi] {
+                .BoolVector { len, bytes } => {
+                    bv_len = len
+                    bytes.clone()
+                },
+                _ => Vec.new(),
+            }
+            return match vm.alloc_veclike(move runtime.pool.VecLikeData.BoolVector { len: bv_len, bytes: bv_bytes }) {
                 .Ok(v) => .Ok(v),
                 .Err(he) => runtime.control.sig_of_heap_err(he),
             }
@@ -873,6 +908,33 @@ priv fn subr_fillarray(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> ru
                 },
             }
         }
+        if kind == .BoolVector {
+            let old = std.Vec.replace(mut vm.veclikes, vi, move runtime.pool.VecLikeData.Free) ?? runtime.pool.VecLikeData.Free
+            match move old {
+                .BoolVector { len, bytes } => {
+                    let nbytes = (len + 7) >> 3
+                    let fill_t = item != runtime.value.V_NIL
+                    let fill_b: u8 = if fill_t { 0xFFu8 } else { 0u8 }
+                    let new_bytes: Vec<u8> = if bytes.len() == nbytes {
+                        for k in 0..nbytes { bytes[k] = fill_b }
+                        bytes
+                    } else {
+                        Vec.filled(nbytes, fill_b)
+                    }
+                    if fill_t && nbytes > 0 && (len & 7) != 0 {
+                        let mask: u8 = ((1u64 << (len & 7)) - 1u64).to_u8()
+                        new_bytes[nbytes - 1] = new_bytes[nbytes - 1] & mask
+                    }
+                    let _ = std.Vec.replace(mut vm.veclikes, vi, move runtime.pool.VecLikeData.BoolVector { len: len, bytes: new_bytes }) ?? runtime.pool.VecLikeData.Free
+                    vm.note_veclike_mut(vi)
+                    return .Ok(array)
+                },
+                other => {
+                    let _ = std.Vec.replace(mut vm.veclikes, vi, move other) ?? runtime.pool.VecLikeData.Free
+                    return sig_wta(array)
+                },
+            }
+        }
         if kind == .CharTable {
             return match runtime.tables.set_char_table_range(mut vm, array, runtime.value.V_T, item) {
                 .Ok(_) => .Ok(array),
@@ -934,6 +996,7 @@ priv fn subr_vconcat(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runt
             if vi >= vm.veclikes.len() { return sig_wta(a) }
             match vm.veclikes[vi] {
                 .Vector(elems) => { total += elems.len() },
+                .BoolVector { len, .. } => { total += len },
                 _ => return sig_wta(a),
             }
         } else {
@@ -984,6 +1047,14 @@ priv fn subr_vconcat(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runt
                 .Vector(elems) => {
                     for j in 0..elems.len() {
                         out[w] = elems[j]
+                        w += 1
+                    }
+                },
+                .BoolVector { len, bytes } => {
+                    for j in 0..len {
+                        let bi = j >> 3
+                        let set = bi < bytes.len() && (bytes[bi] & (1u8 << (j & 7).to_u8())) != 0
+                        out[w] = if set { runtime.value.V_T } else { runtime.value.V_NIL }
                         w += 1
                     }
                 },
@@ -1167,6 +1238,113 @@ priv fn subr_max_char(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime
 // 420..=439: Strings (HOT PATHS: concat & substring!)
 // =========================================================================
 
+priv fn concat_plist_get(vm: runtime.gc.Vm, pl: u64, key: u64) -> u64 {
+    let cur = pl
+    let steps: u32 = 0
+    while runtime.value.is_cons(cur) && steps < 4096 {
+        let k = vm.car_fast(cur)
+        let rest = vm.cdr_fast(cur)
+        if !runtime.value.is_cons(rest) { break }
+        if k == key { return vm.car_fast(rest) }
+        cur = vm.cdr_fast(rest)
+        steps += 1
+    }
+    runtime.value.V_NIL
+}
+
+priv fn concat_plists_eq(vm: runtime.gc.Vm, p1: u64, p2: u64) -> bool {
+    if p1 == p2 { return true }
+    if p1 == runtime.value.V_NIL || p2 == runtime.value.V_NIL { return false }
+    let c1 = p1
+    let s1: u32 = 0
+    while runtime.value.is_cons(c1) && s1 < 4096 {
+        let k = vm.car_fast(c1)
+        let r1 = vm.cdr_fast(c1)
+        if !runtime.value.is_cons(r1) { break }
+        let v1 = concat_plist_get(vm, p1, k)
+        let v2 = concat_plist_get(vm, p2, k)
+        if v1 != v2 && !vm.equal(v1, v2) { return false }
+        c1 = vm.cdr_fast(r1)
+        s1 += 1
+    }
+    let c2 = p2
+    let s2: u32 = 0
+    while runtime.value.is_cons(c2) && s2 < 4096 {
+        let k = vm.car_fast(c2)
+        let r2 = vm.cdr_fast(c2)
+        if !runtime.value.is_cons(r2) { break }
+        let v1 = concat_plist_get(vm, p1, k)
+        let v2 = concat_plist_get(vm, p2, k)
+        if v1 != v2 && !vm.equal(v1, v2) { return false }
+        c2 = vm.cdr_fast(r2)
+        s2 += 1
+    }
+    true
+}
+
+priv fn attach_concat_str_props(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64, res_val: u64) {
+    if vm.str_props.is_empty() { return }
+    let any_props = false
+    for i in 0..arg_len {
+        let a = vm.arg_stack[arg_base + i]
+        if runtime.value.is_str(a) {
+            let si = runtime.value.as_idx(a).to_u32()
+            if vm.str_props.get_view(si) is .Some(rs) {
+                if !rs.is_empty() {
+                    any_props = true
+                    break
+                }
+            }
+        }
+    }
+    if !any_props { return }
+    let merged: Vec<runtime.pool.StrPropRun> = Vec.with_capacity(8)
+    let char_off: u64 = 0
+    for i in 0..arg_len {
+        let a = vm.arg_stack[arg_base + i]
+        if a == runtime.value.V_NIL { continue }
+        if runtime.value.is_str(a) {
+            let si = runtime.value.as_idx(a)
+            let arg_clen = if !vm.strings[si].multibyte {
+                vm.strings[si].bytes.len()
+            } else {
+                mb_char_len(vm.strings[si].bytes.view_of())
+            }
+            if vm.str_props.get_view(si.to_u32()) is .Some(runs) {
+                for j in 0..runs.len() {
+                    let r = runs[j]
+                    if r.beg < r.end && r.plist != runtime.value.V_NIL {
+                        let nb = char_off + r.beg
+                        let ne = char_off + r.end
+                        let ml = merged.len()
+                        if ml > 0 && merged[ml - 1].end == nb && concat_plists_eq(vm, merged[ml - 1].plist, r.plist) {
+                            merged[ml - 1].end = ne
+                        } else {
+                            merged.push(runtime.pool.StrPropRun { beg: nb, end: ne, plist: r.plist })
+                        }
+                    }
+                }
+            }
+            char_off += arg_clen
+        } else if runtime.value.is_cons(a) {
+            let cur = a
+            while runtime.value.is_cons(cur) {
+                char_off += 1
+                cur = vm.cdr_fast(cur)
+            }
+        } else if runtime.value.is_veclike(a) {
+            let vi = runtime.value.as_idx(a)
+            match vm.veclikes[vi] {
+                .Vector(elems) => { char_off += elems.len() },
+                _ => (),
+            }
+        }
+    }
+    if !merged.is_empty() {
+        vm.str_props.insert(runtime.value.as_idx(res_val).to_u32(), move merged)
+    }
+}
+
 @overflow(wrap)
 priv fn subr_concat(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
     if arg_len == 0 {
@@ -1197,29 +1375,26 @@ priv fn subr_concat(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runti
         break
     }
     if all_str && !(any_mb && any_uni) {
-        return match vm.alloc_str_concat_args(arg_base, arg_len, total_fast, any_mb) {
-            .Ok(v) => .Ok(v),
-            .Err(he) => runtime.control.sig_of_heap_err(he),
+        let res_v = match vm.alloc_str_concat_args(arg_base, arg_len, total_fast, any_mb) {
+            .Ok(v) => v,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
         }
+        attach_concat_str_props(mut vm, arg_base, arg_len, res_v)
+        return .Ok(res_v)
     }
 
     // General path: Pass 1 validates lists (cycle + improper + char range), vectors, strings,
     // and determines whether output is multibyte.
     let need_mb = false
     let any_mb_flag = false
-    let any_nonascii_uni = false
     for i in 0..arg_len {
         let a = vm.arg_stack[arg_base + i]
         if a == runtime.value.V_NIL { continue }
         if runtime.value.is_str(a) {
             let si = runtime.value.as_idx(a)
             if si >= vm.strings.len() || !vm.strings[si].alive { return sig_wta(a) }
-            let bs = vm.strings[si].bytes.view_of()
             if vm.strings[si].multibyte {
                 any_mb_flag = true
-                if !need_mb && !is_all_ascii(bs) { need_mb = true }
-            } else if !any_nonascii_uni && !is_all_ascii(bs) {
-                any_nonascii_uni = true
             }
         } else if runtime.value.is_cons(a) {
             let cur = a
@@ -1232,8 +1407,6 @@ priv fn subr_concat(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runti
                 let ch = runtime.value.as_fix(c)
                 if ch >= 128 && ch < 4194176 {
                     need_mb = true
-                } else if ch >= 4194176 {
-                    any_nonascii_uni = true
                 }
                 cur = vm.cdr_fast(cur)
                 if cur == tort { return sig_circ(a) }
@@ -1256,8 +1429,6 @@ priv fn subr_concat(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runti
                         let ch = runtime.value.as_fix(c)
                         if ch >= 128 && ch < 4194176 {
                             need_mb = true
-                        } else if ch >= 4194176 {
-                            any_nonascii_uni = true
                         }
                     }
                 },
@@ -1268,7 +1439,7 @@ priv fn subr_concat(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runti
         }
     }
 
-    let res_mb = if need_mb { true } else if any_nonascii_uni { false } else { any_mb_flag }
+    let res_mb = need_mb || any_mb_flag
 
     // Pass 2: compute exact byte length so we allocate ONE buffer.
     let total_bytes: u64 = 0
@@ -1278,7 +1449,7 @@ priv fn subr_concat(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runti
         if runtime.value.is_str(a) {
             let si = runtime.value.as_idx(a)
             let bs = vm.strings[si].bytes.view_of()
-            if need_mb && !vm.strings[si].multibyte {
+            if res_mb && !vm.strings[si].multibyte {
                 total_bytes += count_unibyte_as_multibyte_len(bs)
             } else {
                 total_bytes += bs.len()
@@ -1287,14 +1458,14 @@ priv fn subr_concat(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runti
             let cur = a
             while runtime.value.is_cons(cur) {
                 let ch = runtime.value.as_fix(vm.car_fast(cur)).to_u32()
-                total_bytes += if need_mb { emacs_char_encoded_len(ch) } else { 1 }
+                total_bytes += if res_mb { emacs_char_encoded_len(ch) } else { 1 }
                 cur = vm.cdr_fast(cur)
             }
         } else if runtime.value.is_veclike(a) {
             let vi = runtime.value.as_idx(a)
             match vm.veclikes[vi] {
                 .Vector(elems) => {
-                    if !need_mb {
+                    if !res_mb {
                         total_bytes += elems.len()
                     } else {
                         for j in 0..elems.len() {
@@ -1315,7 +1486,7 @@ priv fn subr_concat(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runti
         if runtime.value.is_str(a) {
             let si = runtime.value.as_idx(a)
             let bs = vm.strings[si].bytes.view_of()
-            if need_mb && !vm.strings[si].multibyte {
+            if res_mb && !vm.strings[si].multibyte {
                 push_unibyte_as_multibyte(mut out, bs)
             } else {
                 out.push_bytes(bs)
@@ -1324,7 +1495,7 @@ priv fn subr_concat(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runti
             let cur = a
             while runtime.value.is_cons(cur) {
                 let ch = runtime.value.as_fix(vm.car_fast(cur)).to_u32()
-                if need_mb {
+                if res_mb {
                     push_emacs_char(mut out, ch)
                 } else {
                     out.push_byte((ch & 255).to_u8())
@@ -1337,7 +1508,7 @@ priv fn subr_concat(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runti
                 .Vector(elems) => {
                     for j in 0..elems.len() {
                         let ch = runtime.value.as_fix(elems[j]).to_u32()
-                        if need_mb {
+                        if res_mb {
                             push_emacs_char(mut out, ch)
                         } else {
                             out.push_byte((ch & 255).to_u8())
@@ -1349,10 +1520,12 @@ priv fn subr_concat(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runti
         }
     }
 
-    match vm.alloc_vec_bytes(move std.bytes.Bytes.into_vec(move out), res_mb) {
-        .Ok(v) => .Ok(v),
-        .Err(he) => runtime.control.sig_of_heap_err(he),
+    let res_v = match vm.alloc_vec_bytes(move std.bytes.Bytes.into_vec(move out), res_mb) {
+        .Ok(v) => v,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
     }
+    attach_concat_str_props(mut vm, arg_base, arg_len, res_v)
+    .Ok(res_v)
 }
 
 priv fn subr_substring(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64, allow_vector: bool) -> runtime.control.Control {
@@ -2225,11 +2398,12 @@ priv fn subr_downcase(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> run
     sig_wta(v)
 }
 
-priv fn resolve_str_byte_span(
+priv fn resolve_str_byte_span_ex(
     vm: runtime.gc.Vm,
     s_v: u64,
     start_v: u64,
-    end_v: u64
+    end_v: u64,
+    clamp_end: bool
 ) -> Result<(u64, u64), runtime.control.Control> {
     let si = runtime.value.as_idx(s_v)
     if si >= vm.strings.len() || !vm.strings[si].alive {
@@ -2253,14 +2427,16 @@ priv fn resolve_str_byte_span(
     if !mb || is_all_ascii(bs) {
         let len_i = blen.to_i64()
         let f = if s_raw < 0 { s_raw + len_i } else { s_raw }
-        let t = if !has_end { len_i } else if e_raw < 0 { e_raw + len_i } else { e_raw }
+        let t_raw = if !has_end { len_i } else if e_raw < 0 { e_raw + len_i } else { e_raw }
+        let t = if clamp_end && has_end && e_raw > len_i { len_i } else { t_raw }
         if f < 0 || t < f || t > len_i { return .Err(sig_oob(s_v)) }
         return .Ok((f.to_u64(), t.to_u64()))
     }
     let clen = mb_char_len(bs)
     let len_i = clen.to_i64()
     let f = if s_raw < 0 { s_raw + len_i } else { s_raw }
-    let t = if !has_end { len_i } else if e_raw < 0 { e_raw + len_i } else { e_raw }
+    let t_raw = if !has_end { len_i } else if e_raw < 0 { e_raw + len_i } else { e_raw }
+    let t = if clamp_end && has_end && e_raw > len_i { len_i } else { t_raw }
     if f < 0 || t < f || t > len_i { return .Err(sig_oob(s_v)) }
     let fu = f.to_u64()
     let tu = t.to_u64()
@@ -2283,11 +2459,12 @@ priv fn subr_compare_strings(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> 
     if !is_live_str(vm, s1) { return sig_wta(s1) }
     if !is_live_str(vm, s2) { return sig_wta(s2) }
 
-    let span1 = match resolve_str_byte_span(vm, s1, start1_v, end1_v) {
+    // 1:1 GNU Emacs fns.c:377: silently bring too-large positive end values into range.
+    let span1 = match resolve_str_byte_span_ex(vm, s1, start1_v, end1_v, true) {
         .Ok(r) => r,
         .Err(sig) => return sig,
     }
-    let span2 = match resolve_str_byte_span(vm, s2, start2_v, end2_v) {
+    let span2 = match resolve_str_byte_span_ex(vm, s2, start2_v, end2_v, true) {
         .Ok(r) => r,
         .Err(sig) => return sig,
     }

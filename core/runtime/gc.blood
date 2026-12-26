@@ -86,6 +86,12 @@ pub struct Vm {
 
     // Propertized string runs (`#("str" beg end plist ...)`) — empty unless propertized strings exist
     pub str_props: Map<u32, Vec<runtime.pool.StrPropRun>>
+    // Raw unibyte byte sequences for `SYM_UNIBYTE` symbols — empty unless unibyte symbols exist
+    pub sym_raw_names: Map<u32, Vec<u8>>
+    // Fast 1-byte guard so normal eval / condition-case pays 0 string lookups when no backtrace/handler-bind state is dirty
+    pub signal_dirty: bool
+    // Fast 1-byte guard: true iff any `.SymWithPos` has been created in this VM (0 overhead on eq/memq/assq/hash-table when false!)
+    pub has_sympos: bool
 
     // Unified Emacs host state (buffers, overlays, windows, frames, timers, file handlers) — len 0 until first host subr
     pub host: Vec<core.host.HostState>
@@ -146,6 +152,9 @@ pub fn Vm.new(capacity: u64) -> Vm {
         stdout_buf: Vec.new(),
         stderr_buf: Vec.new(),
         str_props: Map.new(),
+        sym_raw_names: Map.new(),
+        signal_dirty: false,
+        has_sympos: false,
         host: Vec.new(),
     }
     runtime.obarray.init_core_symbols(mut vm)
@@ -1042,9 +1051,81 @@ priv fn is_live_val(vm: Vm, v: u64) -> bool {
     false
 }
 
+@inline(always)
+priv fn is_sym_with_pos(vm: Vm, v: u64) -> bool {
+    if !runtime.value.is_veclike(v) { return false }
+    let i = runtime.value.as_idx(v)
+    if i >= vm.veclikes.len() { return false }
+    match vm.veclikes[i] {
+        .SymWithPos { .. } => true,
+        _ => false,
+    }
+}
+
+@inline(always)
+priv fn strip_sym_pos(vm: Vm, v: u64) -> u64 {
+    if runtime.value.is_veclike(v) {
+        let i = runtime.value.as_idx(v)
+        if i < vm.veclikes.len() {
+            match vm.veclikes[i] {
+                .SymWithPos { sym, .. } => return sym,
+                _ => (),
+            }
+        }
+    }
+    v
+}
+
+@inline(never)
+priv fn symbols_with_pos_is_enabled(vm: Vm) -> bool {
+    if runtime.obarray.intern_soft_str(vm, "symbols-with-pos-enabled") is .Some(sv) {
+        if runtime.symbol.sym_id_of(sv) is .Some(sid) {
+            let si = sid.to_u64()
+            if si < vm.syms.len() && (vm.syms[si].flags & runtime.symbol.SYM_BOUND) != 0 {
+                return vm.syms[si].val != runtime.value.V_NIL
+            }
+        }
+    }
+    false
+}
+
+@inline(never)
+priv fn eq_sympos_slow(vm: Vm, a: u64, b: u64) -> bool {
+    if !is_sym_with_pos(vm, a) && !is_sym_with_pos(vm, b) {
+        return false
+    }
+    if !symbols_with_pos_is_enabled(vm) {
+        return false
+    }
+    strip_sym_pos(vm, a) == strip_sym_pos(vm, b)
+}
+
+@inline(never)
+pub fn Vm.strip_sym_pos_if_enabled(vm: Vm, v: u64) -> u64 {
+    if !is_sym_with_pos(vm, v) { return v }
+    if !symbols_with_pos_is_enabled(vm) { return v }
+    strip_sym_pos(vm, v)
+}
+
+@inline(always)
+pub fn Vm.eq_val(vm: Vm, a: u64, b: u64) -> bool {
+    if a == b { return true }
+    if !vm.has_sympos { return false }
+    if !runtime.value.is_veclike(a) && !runtime.value.is_veclike(b) {
+        return false
+    }
+    eq_sympos_slow(vm, a, b)
+}
+
 pub fn Vm.eql(vm: Vm, a: u64, b: u64) -> bool {
     if !is_live_val(vm, a) || !is_live_val(vm, b) { return false }
     if a == b { return true }
+    if is_sym_with_pos(vm, a) || is_sym_with_pos(vm, b) {
+        if symbols_with_pos_is_enabled(vm) {
+            return strip_sym_pos(vm, a) == strip_sym_pos(vm, b)
+        }
+        return false
+    }
     if runtime.value.is_float(a) && runtime.value.is_float(b) {
         let ia = runtime.value.as_idx(a)
         let ib = runtime.value.as_idx(b)
@@ -1169,6 +1250,7 @@ priv fn push_char_table_pairs(vm: Vm, ca: u64, cb: u64, mut sa: Vec<u64>, mut sb
 /// - Respects multibyte vs unibyte parity: equal if identical bytes AND (same multibyte flag OR pure ASCII).
 pub fn Vm.equal(vm: Vm, a0: u64, b0: u64) -> bool {
     if vm.eql(a0, b0) { return true }
+    let swp_state: u8 = 0
     let sa: Vec<u64> = Vec.with_capacity(16)
     let sb: Vec<u64> = Vec.with_capacity(16)
     let seen: Set<(u64, u64)> = Set.new()
@@ -1178,6 +1260,27 @@ pub fn Vm.equal(vm: Vm, a0: u64, b0: u64) -> bool {
         let a = sa.pop() ?? break
         let b = sb.pop() ?? break
         if vm.eql(a, b) { continue }
+        if is_sym_with_pos(vm, a) || is_sym_with_pos(vm, b) {
+            if swp_state == 0 {
+                swp_state = if symbols_with_pos_is_enabled(vm) { 2 } else { 1 }
+            }
+            if swp_state == 2 {
+                if strip_sym_pos(vm, a) != strip_sym_pos(vm, b) { return false }
+                continue
+            }
+            if !is_sym_with_pos(vm, a) || !is_sym_with_pos(vm, b) { return false }
+            let ia = runtime.value.as_idx(a)
+            let ib = runtime.value.as_idx(b)
+            let eq_swp = match vm.veclikes[ia] {
+                .SymWithPos { sym: sym_a, pos: pos_a } => match vm.veclikes[ib] {
+                    .SymWithPos { sym: sym_b, pos: pos_b } => sym_a == sym_b && pos_a == pos_b,
+                    _ => false,
+                },
+                _ => false,
+            }
+            if !eq_swp { return false }
+            continue
+        }
         if runtime.value.is_cons(a) && runtime.value.is_cons(b) {
             let ia = runtime.value.as_cons_idx(a)
             let ib = runtime.value.as_cons_idx(b)
@@ -1251,6 +1354,23 @@ pub fn Vm.equal(vm: Vm, a0: u64, b0: u64) -> bool {
                         if vm.char_tables[ca].extras.len() != vm.char_tables[cb].extras.len() { return false }
                         if !seen.insert((a, b)) { continue }
                         push_char_table_pairs(vm, ca, cb, mut sa, mut sb)
+                    },
+                    _ => return false,
+                },
+                .BoolVector { len: la, bytes: ba } => match vm.veclikes[ib] {
+                    .BoolVector { len: lb, bytes: bb } => {
+                        if la != lb { return false }
+                        let nbytes = (la + 7) / 8
+                        if ba.len() < nbytes || bb.len() < nbytes { return false }
+                        let full = la / 8
+                        for k in 0..full {
+                            if ba[k] != bb[k] { return false }
+                        }
+                        let rem = la % 8
+                        if rem > 0 {
+                            let mask = ((1u64 << rem) - 1u64).to_u8()
+                            if (ba[full] & mask) != (bb[full] & mask) { return false }
+                        }
                     },
                     _ => return false,
                 },
@@ -1375,6 +1495,10 @@ priv fn drain_mark_worklist(mut vm: Vm) {
                 },
                 .Finalizer { payload, .. } => {
                     let _ = mark_push(mut vm, payload)
+                },
+                .SymWithPos { sym, pos } => {
+                    let _ = mark_push(mut vm, sym)
+                    let _ = mark_push(mut vm, pos)
                 },
                 .HashTable(hid) => {
                     let hi = hid.to_u64()
@@ -1850,6 +1974,12 @@ pub fn Vm.compact_cons(mut vm: Vm) {
                 runtime.pool.VecLikeData.Finalizer {
                     payload: remap_cons_val(payload, remap_ro),
                     fired: fired,
+                }
+            },
+            .SymWithPos { sym, pos } => {
+                runtime.pool.VecLikeData.SymWithPos {
+                    sym: remap_cons_val(sym, remap_ro),
+                    pos: remap_cons_val(pos, remap_ro),
                 }
             },
             .WeakTable { weakness, entries } => {
