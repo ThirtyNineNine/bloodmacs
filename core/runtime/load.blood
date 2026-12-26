@@ -67,6 +67,7 @@ pub fn register(mut vm: runtime.gc.Vm) {
     init_special(mut vm, "load-suffixes", runtime.value.V_NIL)
     init_special(mut vm, "recursive-load-depth-limit", runtime.value.mk_fix(50))
     init_special(mut vm, "default-directory", runtime.value.V_NIL)
+    init_special(mut vm, "lread--unescaped-character-literals", runtime.value.V_NIL)
 
     // Internal dynamic cycle-tracking stacks (automatically GC-rooted & specpdl-unwound!)
     init_special(mut vm, VAR_LOADING_FILES, runtime.value.V_NIL)
@@ -956,6 +957,284 @@ priv fn record_top_level_def(mut vm: runtime.gc.Vm, form: u64) -> Result<(), run
     .Ok(())
 }
 
+priv fn force_resolve_lazy_docs_in_form(mut vm: runtime.gc.Vm, form: u64, src: [u8]) {
+    let work: Vec<u64> = Vec.with_capacity(16)
+    let seen: Set<u64> = Set.new()
+    work.push(form)
+    while !work.is_empty() {
+        let v = work.pop() ?? break
+        if runtime.value.is_cons(v) {
+            if !seen.insert(v) { continue }
+            work.push(vm.cdr_fast(v))
+            work.push(vm.car_fast(v))
+            continue
+        }
+        if runtime.value.is_veclike(v) {
+            if !seen.insert(v) { continue }
+            let vi = runtime.value.as_idx(v)
+            if vi >= vm.veclikes.len() { continue }
+            let doc_fix_opt: Option<u64> = .None
+            let children: Vec<u64> = Vec.new()
+            match vm.veclikes[vi] {
+                .Closure(elems) => {
+                    children.reserve(elems.len())
+                    for ei in 0..elems.len() {
+                        children.push(elems[ei])
+                    }
+                    if elems.len() >= 5 {
+                        let d = elems[4]
+                        if runtime.value.is_cons(d)
+                            && runtime.value.is_str(vm.car_fast(d))
+                            && runtime.value.is_fix(vm.cdr_fast(d))
+                        {
+                            let off_i = runtime.value.as_fix(vm.cdr_fast(d))
+                            let off = if off_i < 0 { (-off_i).to_u64() } else { off_i.to_u64() }
+                            doc_fix_opt = .Some(off)
+                        }
+                    }
+                },
+                .Vector(elems) => {
+                    children.reserve(elems.len())
+                    for ei in 0..elems.len() {
+                        children.push(elems[ei])
+                    }
+                },
+                .Record(elems) => {
+                    children.reserve(elems.len())
+                    for ei in 0..elems.len() {
+                        children.push(elems[ei])
+                    }
+                },
+                _ => (),
+            }
+            if doc_fix_opt is .Some(off) {
+                if runtime.elc_loader.resolve_lazy_doc_bytes(src, off) is .Ok(doc_bs) {
+                    if vm.alloc_bytes(doc_bs.view_of(), true) is .Ok(doc_sv) {
+                        let old = std.Vec.replace(mut vm.veclikes, vi, move runtime.pool.VecLikeData.Free) ?? runtime.pool.VecLikeData.Free
+                        match move old {
+                            .Closure(elems) => {
+                                if elems.len() >= 5 {
+                                    elems[4] = doc_sv
+                                }
+                                let _ = std.Vec.replace(mut vm.veclikes, vi, move runtime.pool.VecLikeData.Closure(elems)) ?? runtime.pool.VecLikeData.Free
+                            },
+                            other => {
+                                let _ = std.Vec.replace(mut vm.veclikes, vi, move other) ?? runtime.pool.VecLikeData.Free
+                            },
+                        }
+                    }
+                }
+            }
+            for ci in 0..children.len() {
+                work.push(children[ci])
+            }
+        }
+    }
+}
+
+priv fn is_unescaped_warn_char(b: u8) -> bool {
+    b == '"' || b == '(' || b == ')' || b == ';' || b == '[' || b == ']'
+}
+
+priv fn is_token_start_prev(b: u8) -> bool {
+    is_ws_byte(b) || b == '(' || b == ')' || b == '[' || b == ']'
+        || b == '\'' || b == '`' || b == ',' || b == '@'
+}
+
+priv fn is_char_lit_after(src: [u8], pos: u64) -> bool {
+    let n = src.len()
+    if pos >= n { return true }
+    let b = src[pos]
+    is_ws_byte(b) || b == '(' || b == ')' || b == '[' || b == ']'
+        || b == '"' || b == ';' || b == '\'' || b == '`' || b == ','
+}
+
+/// Scans raw `.el` bytes for unescaped character literals `?"`, `?(`, `?)`, `?;`, `?[`, `?]`,
+/// skipping string literals and `;...\n` comments (1:1 GNU Emacs Bug#20852).
+priv fn scan_unescaped_char_literals(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(6)
+    let seen_mask: u32 = 0
+    let n = src.len()
+    let i: u64 = 0
+    while i < n {
+        let b = src[i]
+        if b == ';' {
+            i = std.bytes.find_byte(src, i + 1, n, '\n')
+            if i < n { i += 1 }
+            continue
+        }
+        if b == '"' {
+            i += 1
+            while i < n {
+                if src[i] == '\\' {
+                    i += 2
+                    continue
+                }
+                if src[i] == '"' {
+                    i += 1
+                    break
+                }
+                i += 1
+            }
+            continue
+        }
+        if b == '?' && i + 1 < n {
+            let prev_ok = i == 0 || is_token_start_prev(src[i - 1])
+            if prev_ok {
+                let nxt = src[i + 1]
+                if nxt == '\\' {
+                    // Escaped character literal (`?\"`, `?\(`, `?\;`, `?\C-x`, etc.): skip `?\X` so `"` / `;` aren't misparsed!
+                    i += if i + 2 < n { 3 } else { 2 }
+                    continue
+                }
+                if is_unescaped_warn_char(nxt) && is_char_lit_after(src, i + 2) {
+                    let bit: u32 = if nxt == '"' { 1 }
+                        else if nxt == '(' { 2 }
+                        else if nxt == ')' { 4 }
+                        else if nxt == ';' { 8 }
+                        else if nxt == '[' { 16 }
+                        else { 32 }
+                    if (seen_mask & bit) == 0 {
+                        seen_mask = seen_mask | bit
+                        out.push(nxt)
+                    }
+                    i += 2
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn warn_unescaped_char_literals_if_any(
+    mut vm: runtime.gc.Vm,
+    src: [u8],
+    path_v: u64
+) needs { std.sys.Fs, std.sys.Process } {
+    let found = scan_unescaped_char_literals(src)
+    if found.is_empty() { return }
+    let .Some(warn_fn) = runtime.obarray.intern_soft_str(vm, "byte-run--unescaped-character-literals-warning") else {
+        return
+    }
+    let .Some(wsid) = runtime.symbol.sym_id_of(warn_fn) else { return }
+    let wsi = wsid.to_u64()
+    if wsi >= vm.syms.len() || (vm.syms[wsi].flags & runtime.symbol.SYM_FBOUND) == 0 {
+        return
+    }
+    let lst = runtime.value.V_NIL
+    let j = found.len()
+    while j > 0 {
+        j -= 1
+        match vm.alloc_cons(runtime.value.mk_fix(found[j].to_i64()), lst) {
+            .Ok(c) => { lst = c },
+            .Err(_) => return,
+        }
+    }
+    let smark = vm.specpdl.len().to_u32()
+    specbind_named(mut vm, "lread--unescaped-character-literals", lst)
+    let no_args: Vec<u64> = []
+    let wres = runtime.eval.funcall(mut vm, warn_fn, no_args.view_of())
+    runtime.specpdl.specpdl_unwind_to(mut vm, smark)
+    if wres is .Ok(wstr) {
+        if runtime.value.is_str(wstr) {
+            if runtime.obarray.intern_soft_str(vm, "message") is .Some(msg_fn) {
+                if alloc_lisp_str(mut vm, "Loading `%s': %s") is .Ok(fmt_v) {
+                    let margs: [u64; 3] = [fmt_v, path_v, wstr]
+                    let _ = runtime.eval.funcall(mut vm, msg_fn, margs)
+                }
+            }
+        }
+    }
+}
+
+priv fn get_eager_macroexpand_fn(vm: runtime.gc.Vm) -> Option<u64> {
+    let .Some(imfl) = runtime.obarray.intern_soft_str(vm, "internal-macroexpand-for-load") else {
+        return .None
+    }
+    let .Some(sid) = runtime.symbol.sym_id_of(imfl) else { return .None }
+    let si = sid.to_u64()
+    if si >= vm.syms.len() { return .None }
+    let fl = vm.syms[si].flags
+    if (fl & runtime.symbol.SYM_FBOUND) == 0 || (fl & runtime.symbol.SYM_MACRO) != 0 {
+        return .None
+    }
+    if is_autoload_obj(vm, vm.syms[si].func) {
+        return .None
+    }
+    .Some(imfl)
+}
+
+/// 1:1 GNU Emacs `lread.c:readevalloop_eager_expand_eval`:
+/// Non-recursively macroexpands top-level form; if it yields `(progn ...)`,
+/// recursively eager-expands and evaluates each subform sequentially so macros
+/// defined earlier in the `progn` take effect for later subforms; otherwise
+/// runs full `(internal-macroexpand-for-load val t)` and evaluates.
+priv fn eager_expand_eval(
+    mut vm: runtime.gc.Vm,
+    form: u64,
+    imfl: u64,
+    depth: u32
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+    if depth > 256 {
+        return runtime.eval.eval(mut vm, form)
+    }
+    let args1: [u64; 2] = [form, runtime.value.V_NIL]
+    let exp1 = match runtime.eval.funcall(mut vm, imfl, args1) {
+        .Ok(v) => v,
+        other => return other,
+    }
+    if runtime.value.is_cons(exp1)
+        && vm.car_fast(exp1) == runtime.symbol.sym_val_of(runtime.symbol.SYM_PROGN)
+    {
+        vm.root_push(.Stack, exp1)
+        let sub = vm.cdr_fast(exp1)
+        let slow = sub
+        let step: u64 = 0
+        let last_val = runtime.value.V_NIL
+        while runtime.value.is_cons(sub) {
+            let elem = vm.car_fast(sub)
+            match eager_expand_eval(mut vm, elem, imfl, depth + 1) {
+                .Ok(v) => {
+                    last_val = v
+                    vm.root_push(.Stack, last_val)
+                    let rec_r = record_top_level_def(mut vm, elem)
+                    last_val = vm.root_pop(.Stack)
+                    if rec_r is .Err(he) {
+                        let _ = vm.root_pop(.Stack)
+                        return runtime.control.sig_of_heap_err(he)
+                    }
+                },
+                other => {
+                    let _ = vm.root_pop(.Stack)
+                    return other
+                },
+            }
+            sub = vm.cdr_fast(sub)
+            step += 1
+            if (step & 1) == 0 && runtime.value.is_cons(slow) {
+                slow = vm.cdr_fast(slow)
+                if sub == slow { break }
+            }
+        }
+        let _ = vm.root_pop(.Stack)
+        return .Ok(last_val)
+    }
+    vm.root_push(.Stack, exp1)
+    let args2: [u64; 2] = [exp1, runtime.value.V_T]
+    let exp2_res = runtime.eval.funcall(mut vm, imfl, args2)
+    let _ = vm.root_pop(.Stack)
+    let exp2 = match exp2_res {
+        .Ok(v) => v,
+        other => return other,
+    }
+    vm.root_push(.Stack, exp2)
+    let ev_res = runtime.eval.eval(mut vm, exp2)
+    let _ = vm.root_pop(.Stack)
+    ev_res
+}
+
 priv fn load_internal(
     mut vm: runtime.gc.Vm,
     file_str: str,
@@ -968,7 +1247,7 @@ priv fn load_internal(
         if noerror { return .Ok(runtime.value.V_NIL) }
         return sig_file_missing(mut vm, "Cannot open load file", file_str)
     }
-    let norm_path = normalize_path(resolved_path)
+    let norm_path = expand_file_path(vm, resolved_path, .None)
 
     // 1:1 GNU Emacs `lread.c:1310-1314`: allow up to 3 nested loads of the same file before signaling Recursive load
     let active_files = get_var_val(vm, VAR_LOADING_FILES)
@@ -1015,10 +1294,19 @@ priv fn load_internal(
     vm.root_push(.Stack, old_features)
     vm.root_push(.Stack, old_load_history)
 
+    let init_cll = match vm.alloc_cons(path_v, runtime.value.V_NIL) {
+        .Ok(c) => c,
+        .Err(he) => {
+            let _ = vm.root_pop(.Stack)
+            let _ = vm.root_pop(.Stack)
+            return runtime.control.sig_of_heap_err(he)
+        },
+    }
+
     let spec_mark = vm.specpdl.len().to_u32()
     specbind_named(mut vm, "load-file-name", path_v)
     specbind_named(mut vm, "load-in-progress", runtime.value.V_T)
-    specbind_named(mut vm, "current-load-list", runtime.value.V_NIL)
+    specbind_named(mut vm, "current-load-list", init_cll)
     specbind_named(mut vm, VAR_LOADING_FILES, new_active)
     runtime.specpdl.specpdl_bind(mut vm, runtime.symbol.SYM_LEXICAL_BINDING, file_lex_v)
 
@@ -1029,6 +1317,7 @@ priv fn load_internal(
 
     let is_elc = n >= 4 && src[0] == ';' && src[1] == 'E' && src[2] == 'L' && src[3] == 'C'
     if is_elc {
+        let force_docs = get_var_val(vm, "load-force-doc-strings") != runtime.value.V_NIL
         match runtime.elc_loader.parse_elc_file(mut vm, src, norm_path) {
             .Ok(parsed) => {
                 // Root ALL remaining top-level forms across GC for the entire file load (NEW-M1)
@@ -1038,6 +1327,9 @@ priv fn load_internal(
                 }
                 for fi in 0..parsed.forms.len() {
                     let form = parsed.forms[fi]
+                    if force_docs {
+                        force_resolve_lazy_docs_in_form(mut vm, form, src)
+                    }
                     match runtime.elc_loader.eval_elc_form_ctrl(mut vm, form) {
                         .Ok(.Ok(_)) => {
                             if record_top_level_def(mut vm, form) is .Err(he) {
@@ -1074,6 +1366,12 @@ priv fn load_internal(
             },
         }
     } else {
+        // 1:1 GNU Emacs `lread.c:2181-2222`: resolve `internal-macroexpand-for-load` ONCE
+        // before the read-eval loop and specbind `macroexp--dynvars` to its current value.
+        let eager_expand_fn = get_eager_macroexpand_fn(vm)
+        if eager_expand_fn is .Some(_) {
+            specbind_named(mut vm, "macroexp--dynvars", get_var_val(vm, "macroexp--dynvars"))
+        }
         while pos < n {
             let next_pos = match skip_ws_and_comments_eof(src, pos) {
                 .Ok(p) => p,
@@ -1095,7 +1393,10 @@ priv fn load_internal(
             pos = read_pair.1
 
             vm.root_push(.Stack, form)
-            let ev_res = runtime.eval.eval(mut vm, form)
+            let ev_res = match eager_expand_fn {
+                .Some(imfl) => eager_expand_eval(mut vm, form, imfl, 0),
+                .None => runtime.eval.eval(mut vm, form),
+            }
             let _ = vm.root_pop(.Stack)
 
             match ev_res {
@@ -1123,10 +1424,19 @@ priv fn load_internal(
         return err_ctrl
     }
 
-    // Success: commit `(cons loaded-file (nreverse current-load-list))` to `load-history`
+    // Success: commit `(nreverse current-load-list)` to `load-history`
+    // (1:1 `lread.c:build_load_history`: `current-load-list` already ends with `path_v`, so `nreverse` puts `path_v` first!)
     let cur_list = get_var_val(vm, "current-load-list")
     let rev_list = nreverse_list(mut vm, cur_list)
-    let entry_res = vm.alloc_cons(path_v, rev_list)
+    let entry_res: Result<u64, runtime.pool.HeapError> = if runtime.value.is_cons(rev_list) && vm.car_fast(rev_list) == path_v {
+        .Ok(rev_list)
+    } else {
+        vm.alloc_cons(path_v, rev_list)
+    }
+
+    if !is_elc {
+        warn_unescaped_char_literals_if_any(mut vm, src, path_v)
+    }
 
     runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
     let _ = vm.root_pop(.Stack)
@@ -1144,7 +1454,7 @@ priv fn load_internal(
 
     // Collect any `(provide . feature)` entries committed during this load BEFORE running hooks
     let provided_feats: Vec<u64> = Vec.with_capacity(4)
-    let pscan = rev_list
+    let pscan = if runtime.value.is_cons(entry) { vm.cdr_fast(entry) } else { runtime.value.V_NIL }
     let psteps: u64 = 0
     while runtime.value.is_cons(pscan) && psteps < 65536 {
         let item = vm.car_fast(pscan)
@@ -1716,7 +2026,7 @@ priv fn subr_file_truename(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -
     let resolved = match try std.sys.Fs.resolve(expanded) {
         .Ok(r) => r,
         .Err(e) => {
-            if e.kind is .NotFound {
+            if e.kind is .NotFound || e.kind is .NotDir {
                 expanded
             } else {
                 let ev = match alloc_lisp_str(mut vm, expanded) {

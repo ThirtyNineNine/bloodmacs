@@ -73,6 +73,22 @@ priv fn hash_bigint(b: runtime.value.BigInt) -> u64 {
 }
 
 @overflow(wrap)
+priv fn hash_bool_vector(len: u64, bytes: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037u64 ^ len
+    let full = len >> 3
+    let full_lim = if full < bytes.len() { full } else { bytes.len() }
+    for k in 0..full_lim {
+        h = (h ^ bytes[k].to_u64()) * 1099511628211u64
+    }
+    let rem = len & 7
+    if rem > 0 && full < bytes.len() {
+        let mask = ((1u64 << rem) - 1u64).to_u8()
+        h = (h ^ (bytes[full] & mask).to_u64()) * 1099511628211u64
+    }
+    hash_u64(h)
+}
+
+@overflow(wrap)
 priv fn hash_eql(vm: runtime.gc.Vm, v: u64) -> u64 {
     if runtime.value.is_float(v) {
         let i = runtime.value.as_idx(v)
@@ -85,6 +101,12 @@ priv fn hash_eql(vm: runtime.gc.Vm, v: u64) -> u64 {
         if i < vm.veclikes.len() {
             match vm.veclikes[i] {
                 .Bignum(b) => return hash_bigint(b),
+                .SymWithPos { .. } => {
+                    if vm.has_sympos {
+                        let s = vm.strip_sym_pos_if_enabled(v)
+                        return hash_u64(s)
+                    }
+                },
                 _ => (),
             }
         }
@@ -209,6 +231,26 @@ priv fn sxhash_equal_rec(vm: runtime.gc.Vm, v: u64, depth: u32) -> u64 {
                         return hash_u64(h)
                     }
                 },
+                .BoolVector { len, bytes } => return hash_bool_vector(len, bytes.view_of()),
+                .SymWithPos { sym, pos } => {
+                    let s = vm.strip_sym_pos_if_enabled(v)
+                    if s != v {
+                        return hash_u64(s)
+                    }
+                    return hash_combine(hash_u64(sym), hash_u64(pos))
+                },
+                .Marker(mid) => {
+                    let h: u64 = 0x517cc1b727220a95u64
+                    if !vm.host.is_empty() {
+                        let mi = mid.to_u64()
+                        if mi < vm.host[0].buffers.markers.markers.len() && vm.host[0].buffers.markers.markers[mi].alive {
+                            let m = vm.host[0].buffers.markers.markers[mi]
+                            h = (h ^ m.buf_id.to_u64()) * 1099511628211u64
+                            h = (h ^ m.charpos) * 1099511628211u64
+                        }
+                    }
+                    return hash_u64(h)
+                },
                 _ => (),
             }
         }
@@ -220,7 +262,12 @@ priv fn sxhash_equal_rec(vm: runtime.gc.Vm, v: u64, depth: u32) -> u64 {
 @overflow(wrap)
 priv fn hash_key(vm: runtime.gc.Vm, kind: HashTest, key: u64) -> u64 {
     match kind {
-        .Eq => hash_u64(key),
+        .Eq => {
+            if vm.has_sympos && runtime.value.is_veclike(key) {
+                return hash_u64(vm.strip_sym_pos_if_enabled(key))
+            }
+            hash_u64(key)
+        },
         .Eql => hash_eql(vm, key),
         .Equal => sxhash_equal_rec(vm, key, 3),
     }
@@ -229,7 +276,7 @@ priv fn hash_key(vm: runtime.gc.Vm, kind: HashTest, key: u64) -> u64 {
 @inline(always)
 priv fn keys_match(vm: runtime.gc.Vm, kind: HashTest, a: u64, b: u64) -> bool {
     match kind {
-        .Eq => a == b,
+        .Eq => vm.eq_val(a, b),
         .Eql => vm.eql(a, b),
         .Equal => vm.equal(a, b),
     }
@@ -345,7 +392,7 @@ priv fn ht_probe_ro(vm: runtime.gc.Vm, hi: u64, key: u64) -> (bool, u64, u64) {
             }
             if c == HT_DELETED {
                 if first_tomb == std.u64.MAX { first_tomb = slot }
-            } else if c == tag && keys[slot] == key {
+            } else if c == tag && vm.eq_val(keys[slot], key) {
                 return (true, slot, h)
             }
             slot = (slot + 1) & mask

@@ -51,6 +51,7 @@ priv const VL_TAG_PROCESS: u8 = 15
 priv const VL_TAG_TIMER: u8 = 16
 priv const VL_TAG_SQLITE: u8 = 17
 priv const VL_TAG_BOOL_VECTOR: u8 = 18
+priv const VL_TAG_SYM_WITH_POS: u8 = 19
 
 @derive(Eq, Show)
 pub enum DumpError {
@@ -428,7 +429,9 @@ pub fn current_build_fingerprint() -> Vec<u8> {
     buf.push_u64_le(SEGMENT_COUNT)
     buf.push_u32_le(runtime.symbol.SYM_FILE_MISSING + 1)
     buf.push_u32_le(runtime.symbol.SYM_FBOUND)
+    buf.push_u32_le(runtime.symbol.SYM_UNIBYTE)
     buf.push_byte(VL_TAG_SUBR)
+    buf.push_byte(VL_TAG_SYM_WITH_POS)
     buf.push_u64_le(runtime.value.V_NIL)
     buf.push_u64_le(runtime.value.V_T)
     buf.push_u64_le(runtime.value.V_UNBOUND)
@@ -740,6 +743,11 @@ priv fn write_seg_veclikes(vm: runtime.gc.Vm, mut out: std.bytes.Bytes) {
                     out.push_byte(bytes[j])
                 }
             },
+            .SymWithPos { sym, pos } => {
+                out.push_byte(VL_TAG_SYM_WITH_POS)
+                out.push_u64_le(sym)
+                out.push_u64_le(pos)
+            },
         }
     }
 }
@@ -756,6 +764,18 @@ priv fn write_seg_symbols(vm: runtime.gc.Vm, mut out: std.bytes.Bytes) {
         let nb: [u8] = vm.syms[i].name
         out.push_u32_le(nb.len().to_u32())
         out.push_bytes(nb)
+    }
+    let rkeys = vm.sym_raw_names.keys_view()
+    out.push_u64_le(rkeys.len())
+    for i in 0..rkeys.len() {
+        let sid = rkeys[i]
+        out.push_u32_le(sid)
+        if vm.sym_raw_names.get_view(sid) is .Some(raw_bs) {
+            out.push_u32_le(raw_bs.len().to_u32())
+            out.push_bytes(raw_bs.view_of())
+        } else {
+            out.push_u32_le(0u32)
+        }
     }
 }
 
@@ -1198,6 +1218,7 @@ priv struct VecLikeLoad {
     live: u64
     ht_refs: Vec<u32>
     ct_refs: Vec<u32>
+    has_sympos: bool
 }
 
 priv fn load_seg_veclikes(raw: [u8], off: u64, len: u64) -> Result<VecLikeLoad, DumpError> {
@@ -1212,6 +1233,7 @@ priv fn load_seg_veclikes(raw: [u8], off: u64, len: u64) -> Result<VecLikeLoad, 
     let ht_refs: Vec<u32> = Vec.new()
     let ct_refs: Vec<u32> = Vec.new()
     let live: u64 = 0
+    let has_sympos = false
     for i in 0..count {
         let tag = read_u8(raw, mut c, seg)?
         if tag == VL_TAG_FREE {
@@ -1329,6 +1351,12 @@ priv fn load_seg_veclikes(raw: [u8], off: u64, len: u64) -> Result<VecLikeLoad, 
             }
             veclikes.push(runtime.pool.VecLikeData.BoolVector { len: bv_len, bytes: bits })
             live += 1
+        } else if tag == VL_TAG_SYM_WITH_POS {
+            let sym = read_u64_le(raw, mut c, seg)?
+            let pos = read_u64_le(raw, mut c, seg)?
+            veclikes.push(runtime.pool.VecLikeData.SymWithPos { sym: sym, pos: pos })
+            has_sympos = true
+            live += 1
         } else {
             return .Err(.CorruptSegment { segment: seg.clone(), detail: "unknown veclike tag" })
         }
@@ -1336,10 +1364,15 @@ priv fn load_seg_veclikes(raw: [u8], off: u64, len: u64) -> Result<VecLikeLoad, 
     if cur_rem(c) != 0 {
         return .Err(.CorruptSegment { segment: seg.clone(), detail: "trailing bytes in VecLikes segment" })
     }
-    .Ok(VecLikeLoad { veclikes: veclikes, free: free, live: live, ht_refs: ht_refs, ct_refs: ct_refs })
+    .Ok(VecLikeLoad { veclikes: veclikes, free: free, live: live, ht_refs: ht_refs, ct_refs: ct_refs, has_sympos: has_sympos })
 }
 
-priv fn load_seg_symbols(raw: [u8], off: u64, len: u64) -> Result<Vec<runtime.symbol.SymbolCell>, DumpError> {
+priv struct SymbolLoad {
+    syms: Vec<runtime.symbol.SymbolCell>
+    sym_raw_names: Map<u32, Vec<u8>>
+}
+
+priv fn load_seg_symbols(raw: [u8], off: u64, len: u64) -> Result<SymbolLoad, DumpError> {
     let seg = "Symbols"
     let c = Cursor { pos: off, end: off + len }
     let count = read_u64_le(raw, mut c, seg)?
@@ -1370,7 +1403,7 @@ priv fn load_seg_symbols(raw: [u8], off: u64, len: u64) -> Result<Vec<runtime.sy
             .Ok(s) => s,
             .Err(_) => return .Err(.CorruptSegment { segment: seg.clone(), detail: "invalid UTF-8 in symbol name" }),
         }
-        if runtime.obarray.hash_str(name) != hash {
+        if (flags & runtime.symbol.SYM_UNIBYTE) == 0 && runtime.obarray.hash_str(name) != hash {
             return .Err(.CorruptSegment { segment: seg.clone(), detail: "symbol hash mismatch" })
         }
         syms.push(runtime.symbol.SymbolCell {
@@ -1383,10 +1416,38 @@ priv fn load_seg_symbols(raw: [u8], off: u64, len: u64) -> Result<Vec<runtime.sy
         })
     }
     c.pos = p
+    let raw_count = read_u64_le(raw, mut c, seg)?
+    if raw_count > count || raw_count > cur_rem(c) / 8 {
+        return .Err(.CorruptSegment { segment: seg.clone(), detail: "sym_raw_names count out of bounds" })
+    }
+    let sym_raw_names: Map<u32, Vec<u8>> = Map.new()
+    for _ in 0..raw_count {
+        let sid = read_u32_le(raw, mut c, seg)?
+        let rlen = read_u32_le(raw, mut c, seg)?.to_u64()
+        if sid.to_u64() >= count || rlen > cur_rem(c) {
+            return .Err(.CorruptSegment { segment: seg.clone(), detail: "sym_raw_names entry out of bounds" })
+        }
+        let rbs = if rlen == 0 { Vec.new() } else { raw[c.pos..c.pos + rlen].to_vec() }
+        c.pos += rlen
+        sym_raw_names.insert(sid, move rbs)
+    }
+    for i in 0..count {
+        if (syms[i].flags & runtime.symbol.SYM_UNIBYTE) != 0 {
+            let ok_h = runtime.obarray.hash_str(syms[i].name) == syms[i].hash
+                || match sym_raw_names.get_view(i.to_u32()) {
+                    .Some(rbs) => runtime.obarray.hash_bytes(rbs.view_of()) == syms[i].hash
+                        || runtime.obarray.hash_unibyte_sym(rbs.view_of()) == syms[i].hash,
+                    .None => false,
+                }
+            if !ok_h {
+                return .Err(.CorruptSegment { segment: seg.clone(), detail: "unibyte symbol hash mismatch" })
+            }
+        }
+    }
     if cur_rem(c) != 0 {
         return .Err(.CorruptSegment { segment: seg.clone(), detail: "trailing bytes in Symbols segment" })
     }
-    .Ok(syms)
+    .Ok(SymbolLoad { syms: syms, sym_raw_names: sym_raw_names })
 }
 
 priv struct ObarrayLoad {
@@ -1784,8 +1845,8 @@ pub fn load_vm_from_bytes(raw: [u8]) -> Result<runtime.gc.Vm, DumpError> {
     let float_ld = load_seg_floats(raw, segs[1].offset, segs[1].length)?
     let str_ld = load_seg_strings(raw, segs[2].offset, segs[2].length)?
     let vl_ld = load_seg_veclikes(raw, segs[3].offset, segs[3].length)?
-    let syms = load_seg_symbols(raw, segs[4].offset, segs[4].length)?
-    let ob_ld = load_seg_obarray(raw, segs[5].offset, segs[5].length, syms.len())?
+    let sym_ld = load_seg_symbols(raw, segs[4].offset, segs[4].length)?
+    let ob_ld = load_seg_obarray(raw, segs[5].offset, segs[5].length, sym_ld.syms.len())?
     let hash_tables = load_seg_hash_tables(raw, segs[6].offset, segs[6].length)?
     let char_tables = load_seg_char_tables(raw, segs[7].offset, segs[7].length)?
 
@@ -1937,7 +1998,7 @@ pub fn load_vm_from_bytes(raw: [u8]) -> Result<runtime.gc.Vm, DumpError> {
         free_strings: str_ld.free,
         veclikes: vl_ld.veclikes,
         free_veclikes: vl_ld.free,
-        syms: syms,
+        syms: sym_ld.syms,
         obarray: ob_ld.obarray,
         pure_str_table: pure_str_table,
         hash_tables: hash_tables,
@@ -1965,6 +2026,9 @@ pub fn load_vm_from_bytes(raw: [u8]) -> Result<runtime.gc.Vm, DumpError> {
         stdout_buf: Vec.new(),
         stderr_buf: Vec.new(),
         str_props: Map.new(),
+        sym_raw_names: sym_ld.sym_raw_names,
+        signal_dirty: false,
+        has_sympos: vl_ld.has_sympos,
         host: Vec.new(),
     })
 }

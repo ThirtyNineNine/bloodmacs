@@ -254,7 +254,7 @@ pub fn intern_soft_str(vm: runtime.gc.Vm, name: str) -> Option<u64> {
         if c == CTRL_EMPTY { return .None }
         if c == tag {
             let id = sym_ids[slot]
-            if syms[id.to_u64()].hash == h && syms[id.to_u64()].name == name {
+            if (syms[id.to_u64()].flags & runtime.symbol.SYM_UNIBYTE) == 0 && syms[id.to_u64()].hash == h && syms[id.to_u64()].name == name {
                 return .Some(runtime.symbol.sym_val_of(id))
             }
         }
@@ -280,7 +280,7 @@ pub fn intern_str(mut vm: runtime.gc.Vm, name: str) -> Result<u64, runtime.pool.
             if first_tomb == std.u64.MAX { first_tomb = slot }
         } else if c == tag {
             let id = sym_ids[slot]
-            if syms[id.to_u64()].hash == h && syms[id.to_u64()].name == name {
+            if (syms[id.to_u64()].flags & runtime.symbol.SYM_UNIBYTE) == 0 && syms[id.to_u64()].hash == h && syms[id.to_u64()].name == name {
                 return .Ok(runtime.symbol.sym_val_of(id))
             }
         }
@@ -342,12 +342,154 @@ pub fn unintern_str(mut vm: runtime.gc.Vm, name: str) -> bool {
         if c == CTRL_EMPTY { return false }
         if c == tag {
             let id = vm.obarray.syms[slot]
-            if vm.syms[id.to_u64()].hash == h && vm.syms[id.to_u64()].name == name {
+            if (vm.syms[id.to_u64()].flags & runtime.symbol.SYM_UNIBYTE) == 0 && vm.syms[id.to_u64()].hash == h && vm.syms[id.to_u64()].name == name {
                 vm.obarray.ctrl[slot] = CTRL_DELETED
                 vm.obarray.count -= 1
                 vm.obarray.tombstones += 1
                 vm.syms[id.to_u64()].flags = vm.syms[id.to_u64()].flags & (std.u32.MAX ^ runtime.symbol.SYM_INTERNED)
                 return true
+            }
+        }
+        slot = (slot + 1) & mask
+    }
+    false
+}
+
+priv fn bytes_slice_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+@overflow(wrap)
+pub fn hash_unibyte_sym(raw: [u8]) -> u64 {
+    hash_bytes(raw) ^ 0x9e3779b97f4a7c15u64
+}
+
+@overflow(wrap)
+pub fn intern_soft_unibyte_bytes(vm: runtime.gc.Vm, raw: [u8]) -> Option<u64> {
+    let h = hash_unibyte_sym(raw)
+    let tag = h2_tag(h)
+    let mask = vm.obarray.mask
+    let slot = h & mask
+    while true {
+        let c = vm.obarray.ctrl[slot]
+        if c == CTRL_EMPTY { return .None }
+        if c == tag {
+            let id = vm.obarray.syms[slot]
+            let si = id.to_u64()
+            if (vm.syms[si].flags & runtime.symbol.SYM_UNIBYTE) != 0 && vm.syms[si].hash == h {
+                if vm.sym_raw_names.get_view(id) is .Some(stored) {
+                    if bytes_slice_eq(stored.view_of(), raw) {
+                        return .Some(runtime.symbol.sym_val_of(id))
+                    }
+                }
+            }
+        }
+        slot = (slot + 1) & mask
+    }
+    .None
+}
+
+@overflow(wrap)
+pub fn intern_unibyte_bytes(mut vm: runtime.gc.Vm, raw: [u8]) -> Result<u64, runtime.pool.HeapError> {
+    let h = hash_unibyte_sym(raw)
+    let tag = h2_tag(h)
+    let mask = vm.obarray.mask
+    let slot = h & mask
+    let first_tomb: u64 = std.u64.MAX
+    while true {
+        let c = vm.obarray.ctrl[slot]
+        if c == CTRL_EMPTY { break }
+        if c == CTRL_DELETED {
+            if first_tomb == std.u64.MAX { first_tomb = slot }
+        } else if c == tag {
+            let id = vm.obarray.syms[slot]
+            let si = id.to_u64()
+            if (vm.syms[si].flags & runtime.symbol.SYM_UNIBYTE) != 0 && vm.syms[si].hash == h {
+                if vm.sym_raw_names.get_view(id) is .Some(stored) {
+                    if bytes_slice_eq(stored.view_of(), raw) {
+                        return .Ok(runtime.symbol.sym_val_of(id))
+                    }
+                }
+            }
+        }
+        slot = (slot + 1) & mask
+    }
+
+    let cap = vm.obarray.ctrl.len()
+    if (vm.obarray.count + vm.obarray.tombstones + 1) * 4 >= cap * 3 {
+        let next_cap = if vm.obarray.count * 2 >= cap { cap << 1 } else { cap }
+        obarray_rehash(mut vm.obarray, vm.syms.view_of(), next_cap)
+        let nmask = vm.obarray.mask
+        slot = h & nmask
+        while vm.obarray.ctrl[slot] != CTRL_EMPTY {
+            slot = (slot + 1) & nmask
+        }
+        first_tomb = std.u64.MAX
+    }
+
+    let id = vm.syms.len().to_u32()
+    let v = runtime.symbol.sym_val_of(id)
+    let is_kw = raw.len() > 0 && raw[0] == ':'
+    let base_flags = if is_kw {
+        runtime.symbol.SYM_INTERNED | runtime.symbol.SYM_KEYWORD | runtime.symbol.SYM_CONSTANT | runtime.symbol.SYM_BOUND
+    } else {
+        runtime.symbol.SYM_INTERNED
+    }
+    let flags = base_flags | runtime.symbol.SYM_UNIBYTE
+    let init_val = if is_kw { v } else { runtime.value.V_UNBOUND }
+    let lossy_name = std.text.from_utf8_lossy(raw)
+    vm.syms.push(runtime.symbol.SymbolCell {
+        name: lossy_name,
+        val: init_val,
+        func: runtime.value.V_UNBOUND,
+        plist: runtime.value.V_NIL,
+        hash: h,
+        flags: flags,
+    })
+    let raw_copy: Vec<u8> = Vec.with_capacity(raw.len())
+    for k in 0..raw.len() { raw_copy.push(raw[k]) }
+    vm.sym_raw_names.insert(id, move raw_copy)
+
+    let target = if first_tomb != std.u64.MAX {
+        vm.obarray.tombstones -= 1
+        first_tomb
+    } else {
+        slot
+    }
+    vm.obarray.ctrl[target] = tag
+    vm.obarray.syms[target] = id
+    vm.obarray.count += 1
+    .Ok(v)
+}
+
+@overflow(wrap)
+pub fn unintern_unibyte_bytes(mut vm: runtime.gc.Vm, raw: [u8]) -> bool {
+    let h = hash_unibyte_sym(raw)
+    let tag = h2_tag(h)
+    let mask = vm.obarray.mask
+    let slot = h & mask
+    while true {
+        let c = vm.obarray.ctrl[slot]
+        if c == CTRL_EMPTY { return false }
+        if c == tag {
+            let id = vm.obarray.syms[slot]
+            let si = id.to_u64()
+            if (vm.syms[si].flags & runtime.symbol.SYM_UNIBYTE) != 0 && vm.syms[si].hash == h {
+                let matched = match vm.sym_raw_names.get_view(id) {
+                    .Some(stored) => bytes_slice_eq(stored.view_of(), raw),
+                    .None => false,
+                }
+                if matched {
+                    vm.obarray.ctrl[slot] = CTRL_DELETED
+                    vm.obarray.count -= 1
+                    vm.obarray.tombstones += 1
+                    vm.syms[si].flags = vm.syms[si].flags & (std.u32.MAX ^ runtime.symbol.SYM_INTERNED)
+                    return true
+                }
             }
         }
         slot = (slot + 1) & mask
@@ -491,4 +633,132 @@ pub fn setplist(mut vm: runtime.gc.Vm, sym: u64, plist: u64) -> Result<u64, runt
     if i >= vm.syms.len() { return .Err(.InvalidArgument { what: "invalid-symbol" }) }
     vm.syms[i].plist = plist
     .Ok(plist)
+}
+
+priv fn custom_obarray_ht(vm: runtime.gc.Vm, ob: u64) -> Option<u64> {
+    if !runtime.value.is_veclike(ob) { return .None }
+    let i = runtime.value.as_idx(ob)
+    if i >= vm.veclikes.len() { return .None }
+    match vm.veclikes[i] {
+        .Record(elems) => {
+            if elems.len() >= 2 {
+                if runtime.symbol.sym_id_of(elems[0]) is .Some(sid) {
+                    if sid.to_u64() < vm.syms.len() && vm.syms[sid.to_u64()].name == "obarray" {
+                        return .Some(elems[1])
+                    }
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+/// 1:1 GNU Emacs `lread.c:Funintern` (sid 148 live override):
+/// - If NAME is a string, remove any symbol with that name from OBARRAY.
+/// - If NAME is a symbol, remove it ONLY if the symbol currently interned under
+///   `(symbol-name NAME)` in OBARRAY is `eq` to NAME; otherwise return `nil`.
+pub fn subr_unintern_live(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len < 1 || arg_len > 2 {
+        return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
+    }
+    let v = vm.arg_stack[arg_base]
+    let ob = if arg_len == 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
+    if ob != runtime.value.V_NIL {
+        if custom_obarray_ht(vm, ob) is .Some(ht) {
+            if runtime.value.is_str(v) {
+                return match runtime.tables.remhash(mut vm, ht, v) {
+                    .Ok(removed) => .Ok(if removed { runtime.value.V_T } else { runtime.value.V_NIL }),
+                    .Err(he) => runtime.control.sig_of_heap_err(he),
+                }
+            }
+            if runtime.symbol.sym_id_of(v) is .Some(sid) {
+                let si = sid.to_u64()
+                if si >= vm.syms.len() { return .Ok(runtime.value.V_NIL) }
+                let key_v = if (vm.syms[si].flags & runtime.symbol.SYM_UNIBYTE) != 0 {
+                    let raw_opt: Option<Vec<u8>> = match vm.sym_raw_names.get_view(sid) {
+                        .Some(rv) => .Some(rv.to_owned()),
+                        .None => .None,
+                    }
+                    match raw_opt {
+                        .Some(rvec) => match vm.alloc_bytes(rvec.view_of(), false) {
+                            .Ok(sv) => sv,
+                            .Err(he) => return runtime.control.sig_of_heap_err(he),
+                        },
+                        .None => {
+                            let bs: [u8] = vm.syms[si].name.clone()
+                            match vm.alloc_bytes(bs, false) {
+                                .Ok(sv) => sv,
+                                .Err(he) => return runtime.control.sig_of_heap_err(he),
+                            }
+                        },
+                    }
+                } else {
+                    let bs: [u8] = vm.syms[si].name.clone()
+                    let has_hi = false
+                    for k in 0..bs.len() { if bs[k] >= 128u8 { has_hi = true; break } }
+                    match vm.alloc_bytes(bs, has_hi) {
+                        .Ok(sv) => sv,
+                        .Err(he) => return runtime.control.sig_of_heap_err(he),
+                    }
+                }
+                let found = match runtime.tables.gethash(vm, ht, key_v, runtime.value.V_UNBOUND) {
+                    .Ok(fv) => fv,
+                    .Err(he) => return runtime.control.sig_of_heap_err(he),
+                }
+                if found != v {
+                    return .Ok(runtime.value.V_NIL)
+                }
+                return match runtime.tables.remhash(mut vm, ht, key_v) {
+                    .Ok(removed) => .Ok(if removed { runtime.value.V_T } else { runtime.value.V_NIL }),
+                    .Err(he) => runtime.control.sig_of_heap_err(he),
+                }
+            }
+            return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: v }
+        }
+    }
+    if runtime.value.is_str(v) {
+        let si = runtime.value.as_idx(v)
+        if si >= vm.strings.len() || !vm.strings[si].alive {
+            return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: v }
+        }
+        if !vm.strings[si].multibyte {
+            let has_hi = false
+            let n = vm.strings[si].bytes.len()
+            for k in 0..n { if vm.strings[si].bytes[k] >= 128u8 { has_hi = true; break } }
+            if has_hi {
+                let raw_copy = vm.strings[si].bytes.clone()
+                return .Ok(if unintern_unibyte_bytes(mut vm, raw_copy.view_of()) { runtime.value.V_T } else { runtime.value.V_NIL })
+            }
+        }
+        let s = std.text.from_utf8_lossy(vm.strings[si].bytes.view_of())
+        return .Ok(if unintern_str(mut vm, s) { runtime.value.V_T } else { runtime.value.V_NIL })
+    }
+    if runtime.symbol.sym_id_of(v) is .Some(sid) {
+        let si = sid.to_u64()
+        if si < vm.syms.len() {
+            if (vm.syms[si].flags & runtime.symbol.SYM_UNIBYTE) != 0 {
+                let raw_opt: Option<Vec<u8>> = match vm.sym_raw_names.get_view(sid) {
+                    .Some(rv) => .Some(rv.to_owned()),
+                    .None => .None,
+                }
+                if raw_opt is .Some(rvec) {
+                    if intern_soft_unibyte_bytes(vm, rvec.view_of()) is .Some(found) {
+                        if found == v {
+                            return .Ok(if unintern_unibyte_bytes(mut vm, rvec.view_of()) { runtime.value.V_T } else { runtime.value.V_NIL })
+                        }
+                    }
+                    return .Ok(runtime.value.V_NIL)
+                }
+            }
+            let name = vm.syms[si].name.clone()
+            if intern_soft_str(vm, name) is .Some(found) {
+                if found == v {
+                    return .Ok(if unintern_str(mut vm, name) { runtime.value.V_T } else { runtime.value.V_NIL })
+                }
+            }
+        }
+        return .Ok(runtime.value.V_NIL)
+    }
+    .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: v }
 }

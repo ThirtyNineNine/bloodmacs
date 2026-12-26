@@ -285,15 +285,239 @@ priv fn flush_stdio(mut vm: runtime.gc.Vm) needs { std.sys.Stdio } fails { std.s
     }
 }
 
-priv fn handle_control(mut vm: runtime.gc.Vm, ctrl: runtime.control.Control) -> Option<u8> needs { std.sys.Stdio } fails { std.sys.IoError } {
+priv fn cli_plist_get(vm: runtime.gc.Vm, si: u64, key: u64) -> u64 {
+    if si >= vm.syms.len() { return runtime.value.V_NIL }
+    let cur = vm.syms[si].plist
+    let steps: u32 = 0
+    while runtime.value.is_cons(cur) && steps < 256 {
+        let k = vm.car_fast(cur)
+        let rest = vm.cdr_fast(cur)
+        if !runtime.value.is_cons(rest) { break }
+        if k == key { return vm.car_fast(rest) }
+        cur = vm.cdr_fast(rest)
+        steps += 1
+    }
+    runtime.value.V_NIL
+}
+
+priv fn cli_plist_put(mut vm: runtime.gc.Vm, si: u64, key: u64, val: u64) {
+    if si >= vm.syms.len() { return }
+    let cur = vm.syms[si].plist
+    let steps: u32 = 0
+    while runtime.value.is_cons(cur) && steps < 256 {
+        let k = vm.car_fast(cur)
+        let rest = vm.cdr_fast(cur)
+        if !runtime.value.is_cons(rest) { break }
+        if k == key {
+            vm.cons[runtime.value.as_cons_idx(rest)].car = val
+            return
+        }
+        cur = vm.cdr_fast(rest)
+        steps += 1
+    }
+    if vm.alloc_cons(val, vm.syms[si].plist) is .Ok(c2) {
+        if vm.alloc_cons(key, c2) is .Ok(c1) {
+            vm.syms[si].plist = c1
+        }
+    }
+}
+
+priv fn init_per_buffer_c_vars(mut vm: runtime.gc.Vm) {
+    core.host.ensure_host(mut vm)
+    // Ensure `vertical-scroll-bar` (default t) and `overwrite-mode` (default nil) exist
+    if runtime.obarray.intern_str(mut vm, "vertical-scroll-bar") is .Ok(vsb_sym) {
+        if runtime.symbol.sym_id_of(vsb_sym) is .Some(sid) {
+            let si = sid.to_u64()
+            if (vm.syms[si].flags & runtime.symbol.SYM_BOUND) == 0 {
+                vm.syms[si].val = runtime.value.V_T
+                vm.syms[si].flags = vm.syms[si].flags | runtime.symbol.SYM_SPECIAL | runtime.symbol.SYM_BOUND
+            }
+            if runtime.obarray.intern_str(mut vm, "choice") is .Ok(ckey) {
+                if cli_plist_get(vm, si, ckey) == runtime.value.V_NIL {
+                    let s_left = runtime.obarray.intern_str(mut vm, "left")
+                    let s_right = runtime.obarray.intern_str(mut vm, "right")
+                    if s_left is .Ok(vl) && s_right is .Ok(vr) {
+                        if vm.alloc_cons(vr, runtime.value.V_NIL) is .Ok(c4) {
+                            if vm.alloc_cons(vl, c4) is .Ok(c3) {
+                                if vm.alloc_cons(runtime.value.V_T, c3) is .Ok(c2) {
+                                    if vm.alloc_cons(runtime.value.V_NIL, c2) is .Ok(c1) {
+                                        cli_plist_put(mut vm, si, ckey, c1)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if runtime.obarray.intern_str(mut vm, "overwrite-mode") is .Ok(om_sym) {
+        if runtime.symbol.sym_id_of(om_sym) is .Some(sid) {
+            let si = sid.to_u64()
+            if (vm.syms[si].flags & runtime.symbol.SYM_BOUND) == 0 {
+                vm.syms[si].val = runtime.value.V_NIL
+                vm.syms[si].flags = vm.syms[si].flags | runtime.symbol.SYM_SPECIAL | runtime.symbol.SYM_BOUND
+            }
+            if runtime.obarray.intern_str(mut vm, "choice") is .Ok(ckey) {
+                if cli_plist_get(vm, si, ckey) == runtime.value.V_NIL {
+                    let s_txt = runtime.obarray.intern_str(mut vm, "overwrite-mode-textual")
+                    let s_bin = runtime.obarray.intern_str(mut vm, "overwrite-mode-binary")
+                    if s_txt is .Ok(vt) && s_bin is .Ok(vb) {
+                        if vm.alloc_cons(vb, runtime.value.V_NIL) is .Ok(c3) {
+                            if vm.alloc_cons(vt, c3) is .Ok(c2) {
+                                if vm.alloc_cons(runtime.value.V_NIL, c2) is .Ok(c1) {
+                                    cli_plist_put(mut vm, si, ckey, c1)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Register oracle-verified GNU Emacs 32 `DEFVAR_PER_BUFFER` auto-local variables
+    let per_buf_vars: [str; 20] = [
+        "left-margin",
+        "cursor-in-non-selected-windows",
+        "scroll-up-aggressively",
+        "scroll-down-aggressively",
+        "vertical-scroll-bar",
+        "overwrite-mode",
+        "line-spacing",
+        "case-fold-search",
+        "tab-width",
+        "fill-column",
+        "truncate-lines",
+        "word-wrap",
+        "indent-tabs-mode",
+        "selective-display",
+        "ctl-arrow",
+        "abbrev-mode",
+        "auto-fill-function",
+        "cursor-type",
+        "display-line-numbers",
+        "display-fill-column-indicator"
+    ]
+    for i in 0..per_buf_vars.len() {
+        if runtime.obarray.intern_str(mut vm, per_buf_vars[i]) is .Ok(sv) {
+            if runtime.symbol.sym_id_of(sv) is .Some(sid) {
+                let si = sid.to_u64()
+                if si < vm.syms.len() {
+                    let cur_v = if (vm.syms[si].flags & runtime.symbol.SYM_BOUND) != 0 {
+                        vm.syms[si].val
+                    } else {
+                        runtime.value.V_UNBOUND
+                    }
+                    if vm.host[0].buffers.default_value(sid) is .None {
+                        vm.host[0].buffers.setq_default(sid, cur_v)
+                    }
+                    vm.host[0].buffers.make_variable_buffer_local(sid)
+                }
+            }
+        }
+    }
+}
+
+priv fn print_batch_backtrace_if_enabled(
+    mut vm: runtime.gc.Vm,
+    sig_sym: u32,
+    data: u64
+) needs { std.sys.Stdio } {
+    let is_noninteractive = match runtime.obarray.intern_soft_str(vm, "noninteractive") {
+        .Some(ns) => match runtime.obarray.symbol_value(vm, ns) {
+            .Ok(v) => v != runtime.value.V_NIL,
+            .Err(_) => false,
+        },
+        .None => false,
+    }
+    if !is_noninteractive {
+        runtime.eval.clear_signal_state(mut vm)
+        return
+    }
+    let bt_en = match runtime.obarray.intern_soft_str(vm, "bloodmacs--bt-enabled") {
+        .Some(bs) => match runtime.obarray.symbol_value(vm, bs) {
+            .Ok(v) => v,
+            .Err(_) => runtime.value.V_UNBOUND,
+        },
+        .None => runtime.value.V_UNBOUND,
+    }
+    let should_print = if bt_en == runtime.value.V_NIL {
+        false
+    } else if bt_en == runtime.value.V_T {
+        true
+    } else {
+        match runtime.obarray.intern_soft_str(vm, "backtrace-on-error-noninteractive") {
+            .Some(bs) => match runtime.obarray.symbol_value(vm, bs) {
+                .Ok(v) => v != runtime.value.V_NIL,
+                .Err(_) => false,
+            },
+            .None => false,
+        }
+    }
+    if !should_print {
+        runtime.eval.clear_signal_state(mut vm)
+        return
+    }
+    let sym_name = if sig_sym.to_u64() < vm.syms.len() {
+        vm.syms[sig_sym.to_u64()].name.clone()
+    } else {
+        "error"
+    }
+    let data_s = runtime.printer.prin1_to_str(vm, data)
+    std.sys.Stdio.eprintln("Error: ${sym_name} ${data_s}")
+    let frames_val = match runtime.obarray.intern_soft_str(vm, "bloodmacs--bt-frames") {
+        .Some(fs) => match runtime.obarray.symbol_value(vm, fs) {
+            .Ok(v) => v,
+            .Err(_) => runtime.value.V_NIL,
+        },
+        .None => runtime.value.V_NIL,
+    }
+    let lines: Vec<str> = Vec.with_capacity(16)
+    lines.reserve(16)
+    let cur = frames_val
+    let steps: u32 = 0
+    while runtime.value.is_cons(cur) && steps < 256 {
+        let it = vm.car_fast(cur)
+        if runtime.value.is_str(it) {
+            let si = runtime.value.as_idx(it)
+            if si < vm.strings.len() && vm.strings[si].alive {
+                lines.push(bytes_to_str_lossy(vm.strings[si].bytes.view_of()))
+            }
+        }
+        cur = vm.cdr_fast(cur)
+        steps += 1
+    }
+    let k = lines.len()
+    while k > 0 {
+        k -= 1
+        std.sys.Stdio.eprintln(lines[k])
+    }
+    std.sys.Stdio.eprintln("  command-line()")
+    std.sys.Stdio.eprintln("  normal-top-level()")
+    std.sys.Stdio.eprintln("")
+    runtime.eval.clear_signal_state(mut vm)
+}
+
+priv fn handle_control(mut vm: runtime.gc.Vm, ctrl: runtime.control.Control) -> Option<u8> needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
     match ctrl {
         .Ok(_) => .None,
         .Exit(code) => {
             flush_stdio(mut vm)?
+            if code == 0 && !vm.host.is_empty() && !vm.host[0].pending_dump_path.is_empty() {
+                let outp = vm.host[0].pending_dump_path.clone()
+                vm.host[0].pending_dump_path = ""
+                vm.compact_cons()
+                if bootstrap.dump.write_dump_atomic_fast(outp, vm) is .Err(_) {
+                    std.sys.Stdio.eprintln("bloodmacs: failed to write dump file \"${outp}\"")
+                    return .Some(1)
+                }
+            }
             .Some(code)
         },
         .Signal { sym, data } => {
             flush_stdio(mut vm)?
+            print_batch_backtrace_if_enabled(mut vm, sym, data)
             let msg_bs = runtime.subr_data.format_signal_message(vm, runtime.symbol.sym_val_of(sym), data)
             std.sys.Stdio.eprintln(bytes_to_str_lossy(msg_bs.view_of()))
             .Some(255)
@@ -648,13 +872,18 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Proc
     } else {
         core.host.init_session_vars(mut vm)
     }
+    init_per_buffer_c_vars(mut vm)
     bind_special_var(mut vm, "init-file-debug", if opts.debug_init { runtime.value.V_T } else { runtime.value.V_NIL })
     bind_special_var(mut vm, "noninteractive", if opts.batch { runtime.value.V_T } else { runtime.value.V_NIL })
     // 1:1 GNU Emacs 32: `default-directory` is initialized to CWD with trailing `/`
     let cwd_raw = try { std.sys.Fs.read_link("/proc/self/cwd")? } catch { std.sys.IoError { .. } => "." }
     let cwd_dir = if cwd_raw.ends_with("/") { cwd_raw } else { "${cwd_raw}/" }
     let cwd_bs: [u8] = cwd_dir
-    if vm.alloc_bytes(cwd_bs, true) is .Ok(cwd_v) {
+    let cwd_mb = false
+    for ci in 0..cwd_bs.len() {
+        if cwd_bs[ci] >= 128 { cwd_mb = true; break }
+    }
+    if vm.alloc_bytes(cwd_bs, cwd_mb) is .Ok(cwd_v) {
         bind_special_var(mut vm, "default-directory", cwd_v)
     }
     let tmp_raw = std.sys.Env.var("TMPDIR") ?? "/tmp"

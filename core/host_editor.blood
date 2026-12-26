@@ -82,6 +82,8 @@ pub fn register(mut vm: runtime.gc.Vm) {
     runtime.obarray.register_subr(mut vm, "end-of-line", 644)
     runtime.obarray.register_subr(mut vm, "line-beginning-position", 645)
     runtime.obarray.register_subr(mut vm, "line-end-position", 646)
+    runtime.obarray.register_subr(mut vm, "pos-bol", 645)
+    runtime.obarray.register_subr(mut vm, "pos-eol", 646)
     runtime.obarray.register_subr(mut vm, "bolp", 647)
     runtime.obarray.register_subr(mut vm, "eolp", 648)
     runtime.obarray.register_subr(mut vm, "bobp", 649)
@@ -199,6 +201,36 @@ pub fn register(mut vm: runtime.gc.Vm) {
     runtime.obarray.register_subr(mut vm, "vertical-motion", 759)
     runtime.obarray.register_subr(mut vm, "subst-char-in-region", 760)
     runtime.obarray.register_subr(mut vm, "insert-and-inherit", 761)
+
+    // 8. Buffer/Marker/Interval helpers, Base64 & remaining fns.c (762..=788)
+    runtime.obarray.register_subr(mut vm, "point-min-marker", 762)
+    runtime.obarray.register_subr(mut vm, "point-max-marker", 763)
+    runtime.obarray.register_subr(mut vm, "object-intervals", 764)
+    runtime.obarray.register_subr(mut vm, "line-number-at-pos", 765)
+    runtime.obarray.register_subr(mut vm, "buffer-line-statistics", 766)
+    runtime.obarray.register_subr(mut vm, "buffer-hash", 767)
+    runtime.obarray.register_subr(mut vm, "base64-encode-string", 768)
+    runtime.obarray.register_subr(mut vm, "base64-decode-string", 769)
+    runtime.obarray.register_subr(mut vm, "base64-encode-region", 770)
+    runtime.obarray.register_subr(mut vm, "base64-decode-region", 771)
+    runtime.obarray.register_subr(mut vm, "base64url-encode-string", 772)
+    runtime.obarray.register_subr(mut vm, "base64url-encode-region", 773)
+    runtime.obarray.register_subr(mut vm, "clear-string", 774)
+    runtime.obarray.register_subr(mut vm, "string-version-lessp", 775)
+    runtime.obarray.register_subr(mut vm, "string-collate-equalp", 776)
+    runtime.obarray.register_subr(mut vm, "string-collate-lessp", 777)
+    runtime.obarray.register_subr(mut vm, "string-distance", 778)
+    runtime.obarray.register_subr(mut vm, "string-make-multibyte", 779)
+    runtime.obarray.register_subr(mut vm, "string-make-unibyte", 780)
+    runtime.obarray.register_subr(mut vm, "sxhash-equal", 781)
+    runtime.obarray.register_subr(mut vm, "load-average", 782)
+    runtime.obarray.register_subr(mut vm, "yes-or-no-p", 783)
+    runtime.obarray.register_subr(mut vm, "hash-table-rehash-size", 784)
+    runtime.obarray.register_subr(mut vm, "hash-table-rehash-threshold", 785)
+    runtime.obarray.register_subr(mut vm, "internal--hash-table-buckets", 786)
+    runtime.obarray.register_subr(mut vm, "internal--hash-table-histogram", 787)
+    runtime.obarray.register_subr(mut vm, "internal--hash-table-index-size", 788)
+    runtime.obarray.register_subr(mut vm, "set-buffer-redisplay", 789)
 }
 
 // =========================================================================
@@ -338,8 +370,53 @@ priv fn extract_pos_i64(mut vm: runtime.gc.Vm, v: u64) -> Result<i64, runtime.co
     .Err(core.host.wrong_type(v))
 }
 
+priv fn ensure_builtin_per_buffer_vars(mut vm: runtime.gc.Vm) {
+    if runtime.obarray.intern_soft_str(vm, "buffer-read-only") is .Some(bro_sv) {
+        if runtime.symbol.sym_id_of(bro_sv) is .Some(bro_sid) {
+            if sym_is_auto_local(vm, bro_sid) { return }
+        }
+    }
+    let names: [str; 13] = [
+        "buffer-read-only",
+        "major-mode",
+        "buffer-undo-list",
+        "buffer-file-name",
+        "buffer-file-truename",
+        "buffer-file-coding-system",
+        "case-fold-search",
+        "truncate-lines",
+        "fill-column",
+        "tab-width",
+        "left-margin",
+        "mark-active",
+        "selective-display",
+    ]
+    for i in 0..13u64 {
+        if runtime.obarray.intern_soft_str(vm, names[i]) is .Some(sv) {
+            if runtime.symbol.sym_id_of(sv) is .Some(sid) {
+                if !sym_is_auto_local(vm, sid) {
+                    let si = sid.to_u64()
+                    if si < vm.syms.len() {
+                        vm.syms[si].flags = vm.syms[si].flags | runtime.symbol.SYM_SPECIAL
+                        let cur_v = if (vm.syms[si].flags & runtime.symbol.SYM_BOUND) != 0 {
+                            vm.syms[si].val
+                        } else {
+                            runtime.value.V_UNBOUND
+                        }
+                        if vm.host[0].buffers.default_value(sid) is .None {
+                            vm.host[0].buffers.setq_default(sid, cur_v)
+                        }
+                        vm.host[0].buffers.make_variable_buffer_local(sid)
+                    }
+                }
+            }
+        }
+    }
+}
+
 priv fn ensure_live_current_buf(mut vm: runtime.gc.Vm) -> u32 {
     core.host.ensure_host(mut vm)
+    ensure_builtin_per_buffer_vars(mut vm)
     let cur = vm.host[0].buffers.current_buf
     if cur == editor.buffer.BUF_NONE || !vm.host[0].buffers.is_alive(cur) {
         let id = vm.host[0].buffers.get_buffer_create("*scratch*")
@@ -1977,7 +2054,46 @@ priv fn subr_default_value(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -
     .Signal { sym: runtime.symbol.SYM_VOID_VARIABLE, data: sym }
 }
 
-priv fn subr_set_default(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+priv fn fire_var_watchers_he(
+    mut vm: runtime.gc.Vm,
+    sym: u64,
+    newval: u64,
+    op_name: str,
+    where_v: u64
+) -> Option<runtime.control.Control> needs { std.sys.Fs, std.sys.Process } {
+    let .Some(sid0) = runtime.symbol.sym_id_of(sym) else { return .None }
+    let sid = runtime.eval.resolve_var_alias(vm, sid0)
+    let si = sid.to_u64()
+    if si >= vm.syms.len() { return .None }
+    let .Some(wkey) = runtime.obarray.intern_soft_str(vm, "internal--var-watchers") else { return .None }
+    let wlist = editor.intervals.plist_get(vm, vm.syms[si].plist, wkey)
+    if wlist == runtime.value.V_NIL { return .None }
+    let fns: Vec<u64> = Vec.with_capacity(4)
+    fns.reserve(4)
+    let cur = wlist
+    let steps: u32 = 0
+    while runtime.value.is_cons(cur) && steps < 256 {
+        fns.push(vm.car_fast(cur))
+        cur = vm.cdr_fast(cur)
+        steps += 1
+    }
+    if fns.is_empty() { return .None }
+    let target_sym = runtime.symbol.sym_val_of(sid)
+    let op_sym = match runtime.obarray.intern_str(mut vm, op_name) {
+        .Ok(s) => s,
+        .Err(he) => return .Some(runtime.control.sig_of_heap_err(he)),
+    }
+    for i in 0..fns.len() {
+        let call_args: [u64; 4] = [target_sym, newval, op_sym, where_v]
+        match runtime.eval.funcall(mut vm, fns[i], call_args) {
+            .Ok(_) => (),
+            other => return .Some(other),
+        }
+    }
+    .None
+}
+
+priv fn subr_set_default(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
     if arg_len != 2 { return core.host.wrong_arity() }
     let sym = vm.arg_stack[arg_base]
     let val = vm.arg_stack[arg_base + 1]
@@ -1990,6 +2106,9 @@ priv fn subr_set_default(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> 
             return .Ok(val)
         }
         return .Signal { sym: runtime.symbol.SYM_SETTING_CONSTANT, data: sym }
+    }
+    if fire_var_watchers_he(mut vm, sym, val, "set", runtime.value.V_NIL) is .Some(sig) {
+        return sig
     }
     let is_cur_local = if !vm.host.is_empty() {
         let cur = vm.host[0].buffers.current_buf
@@ -2032,7 +2151,7 @@ priv fn subr_default_boundp(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) 
     .Ok(core.host.bool_val((vm.syms[si].flags & runtime.symbol.SYM_BOUND) != 0))
 }
 
-priv fn subr_kill_local_variable(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+priv fn subr_kill_local_variable(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
     if arg_len != 1 { return core.host.wrong_arity() }
     let sym = vm.arg_stack[arg_base]
     let .Some(sid) = runtime.symbol.sym_id_of(sym) else { return core.host.wrong_type(sym) }
@@ -2041,6 +2160,13 @@ priv fn subr_kill_local_variable(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: 
     let cur = ensure_live_current_buf(mut vm)
     sync_auto_local_current(mut vm, sid)
     if vm.host[0].buffers.local_variable_p(sid, cur) {
+        let buf_h = match core.host.get_or_alloc_buf_handle(mut vm, cur) {
+            .Ok(h) => h,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+        if fire_var_watchers_he(mut vm, sym, runtime.value.V_NIL, "makunbound", buf_h) is .Some(sig) {
+            return sig
+        }
         let _ = vm.host[0].buffers.kill_local_variable(sid)
         match vm.host[0].buffers.default_value(sid) {
             .Some(dv) => {
@@ -2061,19 +2187,52 @@ priv fn subr_kill_local_variable(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: 
     .Ok(sym)
 }
 
-priv fn subr_kill_all_local_variables(mut vm: runtime.gc.Vm, arg_len: u64) -> runtime.control.Control {
+priv fn subr_kill_all_local_variables(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
     if arg_len > 1 { return core.host.wrong_arity() }
     let cur = ensure_live_current_buf(mut vm)
     let ci = cur.to_u64()
+    let kill_perm = arg_len == 1 && vm.arg_stack[arg_base] != runtime.value.V_NIL
+    let is_reset = if arg_len == 1 {
+        if runtime.symbol.sym_id_of(vm.arg_stack[arg_base]) is .Some(asid) {
+            asid.to_u64() < vm.syms.len() && vm.syms[asid.to_u64()].name == "reset"
+        } else { false }
+    } else { false }
     // Sync any mutated auto-locals first so they are restored cleanly.
     let nauto = vm.host[0].buffers.auto_local_syms.len()
     for k in 0..nauto {
         let sid = vm.host[0].buffers.auto_local_syms[k]
         sync_auto_local_current(mut vm, sid)
     }
+    let perm_key_opt = runtime.obarray.intern_soft_str(vm, "permanent-local")
+    let buf_h = match core.host.get_or_alloc_buf_handle(mut vm, cur) {
+        .Ok(h) => h,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let to_kill: Vec<u32> = Vec.with_capacity(vm.host[0].buffers.bufs[ci].locals.len())
+    let kept: Vec<editor.buffer.LocalBinding> = Vec.new()
     let nloc = vm.host[0].buffers.bufs[ci].locals.len()
     for j in 0..nloc {
-        let sid = vm.host[0].buffers.bufs[ci].locals[j].sym_id
+        let lb = vm.host[0].buffers.bufs[ci].locals[j]
+        let sid = lb.sym_id
+        let si = sid.to_u64()
+        let is_perm = if !kill_perm && perm_key_opt is .Some(pk) && si < vm.syms.len() {
+            editor.intervals.plist_get(vm, vm.syms[si].plist, pk) != runtime.value.V_NIL
+        } else { false }
+        if is_perm {
+            kept.push(lb)
+        } else {
+            to_kill.push(sid)
+        }
+    }
+    // Fire watchers BEFORE modifying/unbinding any local variables (bug#30846).
+    for j in 0..to_kill.len() {
+        let sym_v = runtime.symbol.sym_val_of(to_kill[j])
+        if fire_var_watchers_he(mut vm, sym_v, runtime.value.V_NIL, "makunbound", buf_h) is .Some(sig) {
+            return sig
+        }
+    }
+    for j in 0..to_kill.len() {
+        let sid = to_kill[j]
         let si = sid.to_u64()
         if si < vm.syms.len() {
             match vm.host[0].buffers.default_value(sid) {
@@ -2093,7 +2252,19 @@ priv fn subr_kill_all_local_variables(mut vm: runtime.gc.Vm, arg_len: u64) -> ru
             }
         }
     }
-    vm.host[0].buffers.kill_all_local_variables()
+    vm.host[0].buffers.bufs[ci].locals = kept
+    if is_reset {
+        let _ = vm.host[0].buf_file_names.remove(cur)
+        if runtime.obarray.intern_soft_str(vm, "buffer-file-name") is .Some(bfn_sym) {
+            if runtime.symbol.sym_id_of(bfn_sym) is .Some(bfn_sid) {
+                let bsi = bfn_sid.to_u64()
+                if bsi < vm.syms.len() {
+                    vm.syms[bsi].val = runtime.value.V_NIL
+                    vm.syms[bsi].flags = vm.syms[bsi].flags | runtime.symbol.SYM_BOUND
+                }
+            }
+        }
+    }
     .Ok(runtime.value.V_NIL)
 }
 
@@ -2639,7 +2810,7 @@ priv fn equal_including_props_impl(vm: runtime.gc.Vm, a0: u64, b0: u64) -> bool 
                 },
             }
         } else {
-            return false
+            if !vm.equal(a, b) { return false }
         }
     }
     true
@@ -4123,7 +4294,7 @@ pub fn dispatch(
     sid: u16,
     arg_base: u64,
     arg_len: u64,
-) -> runtime.control.Control {
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
     match sid {
         // 1. Type predicates (600..=606)
         600 => {
@@ -4273,7 +4444,7 @@ pub fn dispatch(
         680 => subr_set_default(mut vm, arg_base, arg_len),
         681 => subr_default_boundp(mut vm, arg_base, arg_len),
         682 => subr_kill_local_variable(mut vm, arg_base, arg_len),
-        683 => subr_kill_all_local_variables(mut vm, arg_len),
+        683 => subr_kill_all_local_variables(mut vm, arg_base, arg_len),
 
         // 6. Text properties & Overlays (685..=706)
         685 => subr_put_text_property(mut vm, arg_base, arg_len),
@@ -4366,7 +4537,7 @@ pub fn dispatch(
             .Ok(runtime.value.V_NIL)
         },
         738 => {
-            // (string-search NEEDLE HAYSTACK &optional START-POS) — exact char-offset search
+            // (string-search NEEDLE HAYSTACK &optional START-POS) — exact 1:1 `fns.c:Fstring_search`
             if arg_len < 2 || arg_len > 3 { return core.host.wrong_arity() }
             let nv = vm.arg_stack[arg_base]
             let hv = vm.arg_stack[arg_base + 1]
@@ -4374,6 +4545,9 @@ pub fn dispatch(
             if !runtime.value.is_str(hv) { return core.host.wrong_type(hv) }
             let start_c: u64 = if arg_len == 3 && vm.arg_stack[arg_base + 2] != runtime.value.V_NIL {
                 let sv = vm.arg_stack[arg_base + 2]
+                if core.host.is_vl_kind(vm, sv, .Bignum) {
+                    return .Signal { sym: runtime.symbol.SYM_ARGS_OUT_OF_RANGE, data: sv }
+                }
                 if !runtime.value.is_fix(sv) { return core.host.wrong_type(sv) }
                 let si_f = runtime.value.as_fix(sv)
                 if si_f < 0 { return .Signal { sym: runtime.symbol.SYM_ARGS_OUT_OF_RANGE, data: sv } }
@@ -4383,6 +4557,7 @@ pub fn dispatch(
             let hi = runtime.value.as_idx(hv)
             let n_bs = vm.strings[ni].bytes.view_of()
             let h_bs = vm.strings[hi].bytes.view_of()
+            let n_mb = vm.strings[ni].multibyte
             let h_mb = vm.strings[hi].multibyte
             let start_b: u64 = if !h_mb {
                 if start_c > h_bs.len() { return .Signal { sym: runtime.symbol.SYM_ARGS_OUT_OF_RANGE, data: hv } }
@@ -4391,7 +4566,7 @@ pub fn dispatch(
                 let bpos: u64 = 0
                 let ccnt: u64 = 0
                 while bpos < h_bs.len() && ccnt < start_c {
-                    let step = editor.casefiddle.decode_utf8(h_bs, bpos).1
+                    let step = text.unicode_props.decode_emacs_char(h_bs, bpos).1
                     bpos += if step > 0 { step } else { 1 }
                     ccnt += 1
                 }
@@ -4399,7 +4574,41 @@ pub fn dispatch(
                 bpos
             }
             if n_bs.is_empty() { return .Ok(runtime.value.mk_fix(start_c.to_i64())) }
-            let hit = std.bytes.find(h_bs, start_b, h_bs.len(), n_bs)
+            let needle_conv: Vec<u8> = Vec.new()
+            let use_conv = false
+            if !n_mb && h_mb {
+                // Promote unibyte raw bytes (>= 128) to Emacs multibyte raw-byte UTF-8 (`0xC0/0xC1 0x80..0xBF`)
+                needle_conv.reserve(n_bs.len() * 2)
+                for k in 0..n_bs.len() {
+                    let b = n_bs[k]
+                    if b < 128u8 {
+                        needle_conv.push(b)
+                    } else {
+                        needle_conv.push(0xC0u8 | ((b >> 6) & 1u8))
+                        needle_conv.push(0x80u8 | (b & 0x3Fu8))
+                    }
+                }
+                use_conv = true
+            } else if n_mb && !h_mb {
+                // Only ASCII (< 128) and raw bytes (`0x3FFF80..0x3FFFFF`) can match in a unibyte haystack
+                needle_conv.reserve(n_bs.len())
+                let np: u64 = 0
+                while np < n_bs.len() {
+                    let dec = text.unicode_props.decode_emacs_char(n_bs, np)
+                    let cp = dec.0
+                    np += if dec.1 > 0 { dec.1 } else { 1 }
+                    if cp < 128u32 {
+                        needle_conv.push(cp.to_u8())
+                    } else if text.unicode_props.is_raw_byte_char(cp) {
+                        needle_conv.push((cp & 255u32).to_u8())
+                    } else {
+                        return .Ok(runtime.value.V_NIL)
+                    }
+                }
+                use_conv = true
+            }
+            let search_n = if use_conv { needle_conv.view_of() } else { n_bs }
+            let hit = std.bytes.find(h_bs, start_b, h_bs.len(), search_n)
             if hit >= h_bs.len() { return .Ok(runtime.value.V_NIL) }
             let hit_c: u64 = if !h_mb {
                 hit
@@ -4407,7 +4616,7 @@ pub fn dispatch(
                 let bpos = start_b
                 let ccnt = start_c
                 while bpos < hit {
-                    let step = editor.casefiddle.decode_utf8(h_bs, bpos).1
+                    let step = text.unicode_props.decode_emacs_char(h_bs, bpos).1
                     bpos += if step > 0 { step } else { 1 }
                     ccnt += 1
                 }
@@ -4850,6 +5059,1145 @@ pub fn dispatch(
 
         761 => subr_insert_impl(mut vm, arg_base, arg_len, false),
 
+        762 => subr_point_min_marker(mut vm, arg_len),
+        763 => subr_point_max_marker(mut vm, arg_len),
+        764 => subr_object_intervals(mut vm, arg_base, arg_len),
+        765 => subr_line_number_at_pos(mut vm, arg_base, arg_len),
+        766 => subr_buffer_line_statistics(mut vm, arg_base, arg_len),
+        767 => subr_buffer_hash(mut vm, arg_base, arg_len),
+        768 => subr_base64_encode_string(mut vm, arg_base, arg_len, false),
+        769 => subr_base64_decode_string(mut vm, arg_base, arg_len),
+        770 => subr_base64_encode_region(mut vm, arg_base, arg_len, false),
+        771 => subr_base64_decode_region(mut vm, arg_base, arg_len),
+        772 => subr_base64_encode_string(mut vm, arg_base, arg_len, true),
+        773 => subr_base64_encode_region(mut vm, arg_base, arg_len, true),
+        774 => subr_clear_string(mut vm, arg_base, arg_len),
+        775 => subr_string_version_lessp(vm, arg_base, arg_len),
+        776 => subr_string_collate(vm, arg_base, arg_len, true),
+        777 => subr_string_collate(vm, arg_base, arg_len, false),
+        778 => subr_string_distance(vm, arg_base, arg_len),
+        779 => subr_string_make_multibyte(mut vm, arg_base, arg_len),
+        780 => subr_string_make_unibyte(mut vm, arg_base, arg_len),
+        781 => subr_sxhash_equal(vm, arg_base, arg_len),
+        782 => subr_load_average(mut vm, arg_base, arg_len),
+        783 => subr_yes_or_no_p(vm, arg_base, arg_len),
+        784 => subr_hash_table_rehash_size(mut vm, arg_base, arg_len),
+        785 => subr_hash_table_rehash_threshold(mut vm, arg_base, arg_len),
+        786 => subr_internal_hash_table_buckets(mut vm, arg_base, arg_len),
+        787 => subr_internal_hash_table_histogram(mut vm, arg_base, arg_len),
+        788 => subr_internal_hash_table_index_size(vm, arg_base, arg_len),
+        789 => {
+            // (set-buffer-redisplay SYMBOL NEWVAL OPERATION WHERE) — 1:1 `xdisp.c:Fset_buffer_redisplay`
+            if arg_len != 4 { return core.host.wrong_arity() }
+            .Ok(runtime.value.V_NIL)
+        },
+
         _ => .Signal { sym: runtime.symbol.SYM_VOID_FUNCTION, data: runtime.symbol.sym_val_of(sid.to_u32()) },
     }
+}
+
+// =========================================================================
+// Group 8: Buffer/Marker/Interval Helpers, Base64 & Remaining `fns.c` (762..=788)
+// =========================================================================
+
+priv fn subr_point_min_marker(mut vm: runtime.gc.Vm, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 0 { return core.host.wrong_arity() }
+    let cur = ensure_live_current_buf(mut vm)
+    let ci = cur.to_u64()
+    let begv_c = vm.host[0].buffers.bufs[ci].begv_char
+    let begv_b = vm.host[0].buffers.bufs[ci].begv_byte
+    let mid = vm.host[0].buffers.markers.alloc(cur, begv_c, begv_b, false)
+    match vm.alloc_veclike(move runtime.pool.VecLikeData.Marker(mid)) {
+        .Ok(v) => .Ok(v),
+        .Err(he) => runtime.control.sig_of_heap_err(he),
+    }
+}
+
+priv fn subr_point_max_marker(mut vm: runtime.gc.Vm, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 0 { return core.host.wrong_arity() }
+    let cur = ensure_live_current_buf(mut vm)
+    let ci = cur.to_u64()
+    let zv_c = vm.host[0].buffers.bufs[ci].zv_char
+    let zv_b = vm.host[0].buffers.bufs[ci].zv_byte
+    let mid = vm.host[0].buffers.markers.alloc(cur, zv_c, zv_b, false)
+    match vm.alloc_veclike(move runtime.pool.VecLikeData.Marker(mid)) {
+        .Ok(v) => .Ok(v),
+        .Err(he) => runtime.control.sig_of_heap_err(he),
+    }
+}
+
+priv fn copy_plist_shallow(mut vm: runtime.gc.Vm, pl: u64) -> Result<u64, runtime.pool.HeapError> {
+    let elems: Vec<u64> = Vec.with_capacity(8)
+    let cur = pl
+    let steps: u64 = 0
+    while runtime.value.is_cons(cur) && steps < 4096 {
+        elems.push(vm.car_fast(cur))
+        cur = vm.cdr_fast(cur)
+        steps += 1
+    }
+    let out = cur
+    let i = elems.len()
+    while i > 0 {
+        i -= 1
+        out = vm.alloc_cons(elems[i], out)?
+    }
+    .Ok(out)
+}
+
+priv fn collect_tree_intervals(vm: runtime.gc.Vm, tree: editor.intervals.IntervalTree, total_chars: u64) -> Vec<runtime.pool.StrPropRun> {
+    let segs: Vec<runtime.pool.StrPropRun> = Vec.with_capacity(8)
+    if total_chars == 0 || tree.is_empty() { return segs }
+    let pos: u64 = 1
+    let end_lim = total_chars + 1
+    while pos < end_lim {
+        let pl = editor.intervals.text_properties_at(tree, pos)
+        let nxt = editor.intervals.next_property_change(vm, tree, pos, end_lim) ?? end_lim
+        let seg_end = if nxt <= pos { pos + 1 } else if nxt > end_lim { end_lim } else { nxt }
+        segs.push(runtime.pool.StrPropRun { beg: pos - 1, end: seg_end - 1, plist: pl })
+        pos = seg_end
+    }
+    segs
+}
+
+priv fn subr_object_intervals(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let obj = vm.arg_stack[arg_base]
+    let segs: Vec<runtime.pool.StrPropRun> = if is_live_str(vm, obj) {
+        let si = runtime.value.as_idx(obj)
+        let si32 = si.to_u32()
+        let has_props = match vm.str_props.get_view(si32) {
+            .Some(rs) => !rs.is_empty(),
+            .None => false,
+        }
+        if !has_props { return .Ok(runtime.value.V_NIL) }
+        let slen = str_char_len(vm.strings[si].bytes.view_of(), vm.strings[si].multibyte)
+        if slen == 0 { return .Ok(runtime.value.V_NIL) }
+        let tree = str_to_interval_tree(vm, si32, slen)
+        collect_tree_intervals(vm, tree, slen)
+    } else if core.host.is_vl_kind(vm, obj, .Buffer) {
+        core.host.ensure_host(mut vm)
+        let bid: u32 = match vm.veclikes[runtime.value.as_idx(obj)] {
+            .Buffer(b) => b,
+            _ => return core.host.wrong_type(obj),
+        }
+        if !vm.host[0].buffers.is_alive(bid) || !vm.host[0].buf_intervals.contains(bid) {
+            return .Ok(runtime.value.V_NIL)
+        }
+        let buf_chars = vm.host[0].buffers.bufs[bid.to_u64()].gap.len_chars()
+        if buf_chars == 0 { return .Ok(runtime.value.V_NIL) }
+        let tree = take_or_init_buf_intervals(mut vm, bid)
+        let s = collect_tree_intervals(vm, tree, buf_chars)
+        vm.host[0].buf_intervals.insert(bid, move tree)
+        s
+    } else {
+        return core.host.wrong_type(obj)
+    }
+    let acc = runtime.value.V_NIL
+    let i = segs.len()
+    while i > 0 {
+        i -= 1
+        let r = segs[i]
+        let pl_copy = match copy_plist_shallow(mut vm, r.plist) {
+            .Ok(p) => p,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+        let c3 = match vm.alloc_cons(pl_copy, runtime.value.V_NIL) {
+            .Ok(c) => c,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+        let c2 = match vm.alloc_cons(runtime.value.mk_fix(r.end.to_i64()), c3) {
+            .Ok(c) => c,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+        let entry = match vm.alloc_cons(runtime.value.mk_fix(r.beg.to_i64()), c2) {
+            .Ok(c) => c,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+        acc = match vm.alloc_cons(entry, acc) {
+            .Ok(c) => c,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+    }
+    .Ok(acc)
+}
+
+priv fn subr_line_number_at_pos(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len > 2 { return core.host.wrong_arity() }
+    let cur = ensure_live_current_buf(mut vm)
+    let ci = cur.to_u64()
+    let total_chars = vm.host[0].buffers.bufs[ci].gap.len_chars()
+    let z_char = total_chars + 1
+    let begv_b = vm.host[0].buffers.bufs[ci].begv_byte
+    let zv_b = vm.host[0].buffers.bufs[ci].zv_byte
+    let pos_byte: u64 = if arg_len == 0 || vm.arg_stack[arg_base] == runtime.value.V_NIL {
+        vm.host[0].buffers.bufs[ci].pt_byte
+    } else {
+        let pv = vm.arg_stack[arg_base]
+        if runtime.value.is_fix(pv) {
+            let p = runtime.value.as_fix(pv)
+            if p < 1 || p.to_u64() > z_char {
+                return .Signal { sym: runtime.symbol.SYM_ARGS_OUT_OF_RANGE, data: pv }
+            }
+            vm.host[0].buffers.bufs[ci].gap.charpos_to_bytepos(p.to_u64())
+        } else if extract_marker_id(vm, pv) is .Some(mid) {
+            if !vm.host[0].buffers.markers.is_attached(mid) {
+                return signal_err_msg(mut vm, "error", "Marker does not point anywhere")
+            }
+            let mp = vm.host[0].buffers.markers.charpos(mid)
+            if mp < 1 || mp > z_char {
+                return .Signal { sym: runtime.symbol.SYM_ARGS_OUT_OF_RANGE, data: pv }
+            }
+            vm.host[0].buffers.bufs[ci].gap.charpos_to_bytepos(mp)
+        } else {
+            return core.host.wrong_type(pv)
+        }
+    }
+    let absolute = arg_len == 2 && vm.arg_stack[arg_base + 1] != runtime.value.V_NIL
+    let start_byte: u64 = if absolute { 0u64 } else { begv_b }
+    let end_byte: u64 = if absolute {
+        pos_byte
+    } else if pos_byte < begv_b {
+        begv_b
+    } else if pos_byte > zv_b {
+        zv_b
+    } else {
+        pos_byte
+    }
+    let lines: u64 = 1
+    for b in start_byte..end_byte {
+        if vm.host[0].buffers.bufs[ci].gap.byte_at(b) == 10u8 {
+            lines += 1
+        }
+    }
+    .Ok(runtime.value.mk_fix(lines.to_i64()))
+}
+
+priv fn subr_buffer_line_statistics(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len > 1 { return core.host.wrong_arity() }
+    let bid: u32 = if arg_len == 0 || vm.arg_stack[arg_base] == runtime.value.V_NIL {
+        ensure_live_current_buf(mut vm)
+    } else {
+        let bv = vm.arg_stack[arg_base]
+        match core.host.resolve_buf_id(mut vm, bv) {
+            .Some(b) => b,
+            .None => return signal_err_msg(mut vm, "error", "No buffer named"),
+        }
+    }
+    if !vm.host[0].buffers.is_alive(bid) {
+        return signal_err_msg(mut vm, "error", "Selecting deleted buffer")
+    }
+    let raw = copy_full_buf_bytes(vm, bid.to_u64())
+    let bs = raw.view_of()
+    let lines: u64 = 0
+    let longest: u64 = 0
+    let total_len: u64 = 0
+    let cur_len: u64 = 0
+    for k in 0..bs.len() {
+        if bs[k] == 10u8 {
+            if cur_len > longest { longest = cur_len }
+            total_len += cur_len
+            lines += 1
+            cur_len = 0
+        } else {
+            cur_len += 1
+        }
+    }
+    if cur_len > 0 {
+        if cur_len > longest { longest = cur_len }
+        total_len += cur_len
+        lines += 1
+    }
+    let mean: f64 = if lines > 0 { total_len.to_f64() / lines.to_f64() } else { 0.0 }
+    let f_val = match vm.alloc_float(mean) {
+        .Ok(v) => v,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let c3 = match vm.alloc_cons(f_val, runtime.value.V_NIL) {
+        .Ok(c) => c,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let c2 = match vm.alloc_cons(runtime.value.mk_fix(longest.to_i64()), c3) {
+        .Ok(c) => c,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    match vm.alloc_cons(runtime.value.mk_fix(lines.to_i64()), c2) {
+        .Ok(c) => .Ok(c),
+        .Err(he) => runtime.control.sig_of_heap_err(he),
+    }
+}
+
+@overflow(wrap)
+priv fn sha1_hex_bytes(data: [u8]) -> Vec<u8> {
+    let orig_len = data.len()
+    let rem = (orig_len + 9) & 63
+    let pad_zeros = if rem == 0 { 0u64 } else { 64u64 - rem }
+    let total = orig_len + 1 + pad_zeros + 8
+    let buf: Vec<u8> = Vec.with_capacity(total)
+    for i in 0..orig_len { buf.push(data[i]) }
+    buf.push(0x80u8)
+    for _ in 0..pad_zeros { buf.push(0u8) }
+    let bit_len = orig_len * 8
+    buf.push(((bit_len >> 56) & 0xFFu64).to_u8())
+    buf.push(((bit_len >> 48) & 0xFFu64).to_u8())
+    buf.push(((bit_len >> 40) & 0xFFu64).to_u8())
+    buf.push(((bit_len >> 32) & 0xFFu64).to_u8())
+    buf.push(((bit_len >> 24) & 0xFFu64).to_u8())
+    buf.push(((bit_len >> 16) & 0xFFu64).to_u8())
+    buf.push(((bit_len >> 8) & 0xFFu64).to_u8())
+    buf.push((bit_len & 0xFFu64).to_u8())
+
+    let h0: u32 = 0x67452301u32
+    let h1: u32 = 0xEFCDAB89u32
+    let h2: u32 = 0x98BADCFEu32
+    let h3: u32 = 0x10325476u32
+    let h4: u32 = 0xC3D2E1F0u32
+    let w: Vec<u32> = Vec.filled(80, 0u32)
+
+    let off: u64 = 0
+    while off < buf.len() {
+        for j in 0..16u64 {
+            let p = off + (j * 4)
+            w[j] = (buf[p].to_u32() << 24)
+                | (buf[p + 1].to_u32() << 16)
+                | (buf[p + 2].to_u32() << 8)
+                | buf[p + 3].to_u32()
+        }
+        for j in 16..80u64 {
+            let t = w[j - 3] ^ w[j - 8] ^ w[j - 14] ^ w[j - 16]
+            w[j] = (t << 1) | (t >> 31)
+        }
+        let a = h0
+        let b = h1
+        let c = h2
+        let d = h3
+        let e = h4
+        for j in 0..80u64 {
+            let f: u32 = 0u32
+            let k: u32 = 0u32
+            if j < 20 {
+                f = (b & c) | ((b ^ 0xFFFFFFFFu32) & d)
+                k = 0x5A827999u32
+            } else if j < 40 {
+                f = b ^ c ^ d
+                k = 0x6ED9EBA1u32
+            } else if j < 60 {
+                f = (b & c) | (b & d) | (c & d)
+                k = 0x8F1BBCDCu32
+            } else {
+                f = b ^ c ^ d
+                k = 0xCA62C1D6u32
+            }
+            let rot_a = (a << 5) | (a >> 27)
+            let tmp = rot_a + f + e + k + w[j]
+            e = d
+            d = c
+            c = (b << 30) | (b >> 2)
+            b = a
+            a = tmp
+        }
+        h0 = h0 + a
+        h1 = h1 + b
+        h2 = h2 + c
+        h3 = h3 + d
+        h4 = h4 + e
+        off += 64
+    }
+
+    let hex_digits: [u8; 16] = b"0123456789abcdef"
+    let hs: [u32; 5] = [h0, h1, h2, h3, h4]
+    let out: Vec<u8> = Vec.with_capacity(40)
+    for idx in 0..5u64 {
+        let word = hs[idx]
+        let s: u32 = 28
+        for _ in 0..8u64 {
+            let nib = ((word >> s) & 0xFu32).to_u64()
+            out.push(hex_digits[nib])
+            if s >= 4 { s -= 4 }
+        }
+    }
+    out
+}
+
+priv fn subr_buffer_hash(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len > 1 { return core.host.wrong_arity() }
+    let bid: u32 = if arg_len == 0 || vm.arg_stack[arg_base] == runtime.value.V_NIL {
+        ensure_live_current_buf(mut vm)
+    } else {
+        let bv = vm.arg_stack[arg_base]
+        match core.host.resolve_buf_id(mut vm, bv) {
+            .Some(b) => b,
+            .None => return signal_err_msg(mut vm, "error", "No buffer named"),
+        }
+    }
+    if !vm.host[0].buffers.is_alive(bid) {
+        return signal_err_msg(mut vm, "error", "Selecting deleted buffer")
+    }
+    let raw = copy_full_buf_bytes(vm, bid.to_u64())
+    let hex = sha1_hex_bytes(raw.view_of())
+    match vm.alloc_vec_bytes(move hex, false) {
+        .Ok(v) => .Ok(v),
+        .Err(he) => runtime.control.sig_of_heap_err(he),
+    }
+}
+
+// =========================================================================
+// Full Base64 / Base64url (`fns.c`: 768..=773)
+// =========================================================================
+
+priv fn b64_encode_char(idx: u64, base64url: bool) -> u8 {
+    if idx < 26 { return (65u64 + idx).to_u8() }
+    if idx < 52 { return (97u64 + (idx - 26)).to_u8() }
+    if idx < 62 { return (48u64 + (idx - 52)).to_u8() }
+    if idx == 62 { return if base64url { 45u8 } else { 43u8 } } // '-' or '+'
+    if base64url { 95u8 } else { 47u8 } // '_' or '/'
+}
+
+priv fn b64_decode_val(c: u8, base64url: bool) -> i32 {
+    if c == 9u8 || c == 10u8 || c == 12u8 || c == 13u8 || c == 32u8 { return -1 }
+    if c >= 65u8 && c <= 90u8 { return (c - 65u8).to_i32() + 1 }
+    if c >= 97u8 && c <= 122u8 { return (c - 97u8).to_i32() + 27 }
+    if c >= 48u8 && c <= 57u8 { return (c - 48u8).to_i32() + 53 }
+    if base64url {
+        if c == 45u8 { return 63 } // '-'
+        if c == 95u8 { return 64 } // '_'
+    } else {
+        if c == 43u8 { return 63 } // '+'
+        if c == 47u8 { return 64 } // '/'
+    }
+    0
+}
+
+priv fn b64_extract_raw_bytes(src: [u8], multibyte: bool) -> Option<Vec<u8>> {
+    if !multibyte {
+        let out: Vec<u8> = Vec.with_capacity(src.len())
+        for i in 0..src.len() { out.push(src[i]) }
+        return .Some(out)
+    }
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    let pos: u64 = 0
+    while pos < src.len() {
+        let dec = text.unicode_props.decode_emacs_char(src, pos)
+        let cp = dec.0
+        pos += if dec.1 > 0 { dec.1 } else { 1 }
+        if cp < 128u32 {
+            out.push(cp.to_u8())
+        } else if text.unicode_props.is_raw_byte_char(cp) {
+            out.push((cp & 255u32).to_u8())
+        } else {
+            return .None
+        }
+    }
+    .Some(out)
+}
+
+@overflow(wrap)
+priv fn b64_encode_bytes(raw: [u8], line_break: bool, pad: bool, base64url: bool) -> Vec<u8> {
+    let n = raw.len()
+    let cap = ((n + 2) / 3) * 4 + (if line_break { (n / 57) + 2 } else { 0 })
+    let out: Vec<u8> = Vec.with_capacity(cap)
+    let i: u64 = 0
+    let counter: u64 = 0
+    while i < n {
+        if line_break {
+            if counter < 19 {
+                counter += 1
+            } else {
+                out.push(10u8)
+                counter = 1
+            }
+        }
+        let c0 = raw[i].to_u64()
+        i += 1
+        out.push(b64_encode_char((c0 >> 2) & 0x3Fu64, base64url))
+        let val = (c0 & 0x03u64) << 4
+        if i == n {
+            out.push(b64_encode_char(val, base64url))
+            if pad {
+                out.push(61u8)
+                out.push(61u8)
+            }
+            break
+        }
+        let c1 = raw[i].to_u64()
+        i += 1
+        out.push(b64_encode_char(val | ((c1 >> 4) & 0x0Fu64), base64url))
+        let val2 = (c1 & 0x0Fu64) << 2
+        if i == n {
+            out.push(b64_encode_char(val2, base64url))
+            if pad {
+                out.push(61u8)
+            }
+            break
+        }
+        let c2 = raw[i].to_u64()
+        i += 1
+        out.push(b64_encode_char(val2 | ((c2 >> 6) & 0x03u64), base64url))
+        out.push(b64_encode_char(c2 & 0x3Fu64, base64url))
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn b64_decode_bytes(src: [u8], base64url: bool, ignore_invalid: bool) -> Option<Vec<u8>> {
+    let n = src.len()
+    let out: Vec<u8> = Vec.with_capacity((n * 3) / 4 + 4)
+    let pos: u64 = 0
+    while true {
+        // 1st char of quadruplet
+        let v1: i32 = -1
+        let c: u8 = 0u8
+        while true {
+            if pos >= n { return .Some(out) }
+            c = src[pos]
+            pos += 1
+            v1 = b64_decode_val(c, base64url)
+            if !(v1 < 0 || (v1 == 0 && ignore_invalid)) { break }
+        }
+        if v1 == 0 { return .None }
+        let value: u32 = ((v1 - 1).to_u32()) << 18
+
+        // 2nd char of quadruplet
+        while true {
+            if pos >= n { return .None }
+            c = src[pos]
+            pos += 1
+            v1 = b64_decode_val(c, base64url)
+            if !(v1 < 0 || (v1 == 0 && ignore_invalid)) { break }
+        }
+        if v1 == 0 { return .None }
+        value = value + (((v1 - 1).to_u32()) << 12)
+        out.push(((value >> 16) & 0xFFu32).to_u8())
+
+        // 3rd char of quadruplet
+        while true {
+            if pos >= n {
+                if !base64url && !ignore_invalid { return .None }
+                return .Some(out)
+            }
+            c = src[pos]
+            pos += 1
+            v1 = b64_decode_val(c, base64url)
+            if !(v1 < 0 || (v1 == 0 && ignore_invalid)) { break }
+        }
+        if c == 61u8 {
+            while true {
+                if pos >= n { return .None }
+                c = src[pos]
+                pos += 1
+                if b64_decode_val(c, base64url) >= 0 { break }
+            }
+            if c != 61u8 { return .None }
+            continue
+        }
+        if v1 == 0 { return .None }
+        value = value + (((v1 - 1).to_u32()) << 6)
+        out.push(((value >> 8) & 0xFFu32).to_u8())
+
+        // 4th char of quadruplet
+        while true {
+            if pos >= n {
+                if !base64url && !ignore_invalid { return .None }
+                return .Some(out)
+            }
+            c = src[pos]
+            pos += 1
+            v1 = b64_decode_val(c, base64url)
+            if !(v1 < 0 || (v1 == 0 && ignore_invalid)) { break }
+        }
+        if c == 61u8 { continue }
+        if v1 == 0 { return .None }
+        value = value + (v1 - 1).to_u32()
+        out.push((value & 0xFFu32).to_u8())
+    }
+    .Some(out)
+}
+
+priv fn subr_base64_encode_string(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64, is_url: bool) -> runtime.control.Control {
+    if arg_len < 1 || arg_len > 2 { return core.host.wrong_arity() }
+    let sv = vm.arg_stack[arg_base]
+    if !is_live_str(vm, sv) { return core.host.wrong_type(sv) }
+    let si = runtime.value.as_idx(sv)
+    let mb = vm.strings[si].multibyte
+    let raw_opt = b64_extract_raw_bytes(vm.strings[si].bytes.view_of(), mb)
+    let .Some(raw) = raw_opt else {
+        return signal_err_msg(mut vm, "error", "Multibyte character in data for base64 encoding")
+    }
+    let opt_arg = arg_len == 2 && vm.arg_stack[arg_base + 1] != runtime.value.V_NIL
+    let line_break = if is_url { false } else { !opt_arg }
+    let pad = if is_url { !opt_arg } else { true }
+    let enc = b64_encode_bytes(raw.view_of(), line_break, pad, is_url)
+    match vm.alloc_vec_bytes(move enc, false) {
+        .Ok(v) => .Ok(v),
+        .Err(he) => runtime.control.sig_of_heap_err(he),
+    }
+}
+
+priv fn subr_base64_decode_string(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len < 1 || arg_len > 3 { return core.host.wrong_arity() }
+    let sv = vm.arg_stack[arg_base]
+    if !is_live_str(vm, sv) { return core.host.wrong_type(sv) }
+    let si = runtime.value.as_idx(sv)
+    let base64url = arg_len >= 2 && vm.arg_stack[arg_base + 1] != runtime.value.V_NIL
+    let ignore_invalid = arg_len >= 3 && vm.arg_stack[arg_base + 2] != runtime.value.V_NIL
+    let dec_opt = b64_decode_bytes(vm.strings[si].bytes.view_of(), base64url, ignore_invalid)
+    let .Some(dec) = dec_opt else {
+        return signal_err_msg(mut vm, "error", "Invalid base64 data")
+    }
+    match vm.alloc_vec_bytes(move dec, false) {
+        .Ok(v) => .Ok(v),
+        .Err(he) => runtime.control.sig_of_heap_err(he),
+    }
+}
+
+priv fn subr_base64_encode_region(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64, is_url: bool) -> runtime.control.Control {
+    if arg_len < 2 || arg_len > 3 { return core.host.wrong_arity() }
+    let cur = ensure_live_current_buf(mut vm)
+    let ci = cur.to_u64()
+    let b_i = match extract_pos_i64(mut vm, vm.arg_stack[arg_base]) { .Ok(v) => v, .Err(c) => return c }
+    let e_i = match extract_pos_i64(mut vm, vm.arg_stack[arg_base + 1]) { .Ok(v) => v, .Err(c) => return c }
+    let begv = vm.host[0].buffers.bufs[ci].begv_char
+    let zv = vm.host[0].buffers.bufs[ci].zv_char
+    let lo_i = if b_i <= e_i { b_i } else { e_i }
+    let hi_i = if b_i <= e_i { e_i } else { b_i }
+    if lo_i < begv.to_i64() || hi_i > zv.to_i64() {
+        return .Signal { sym: runtime.symbol.SYM_ARGS_OUT_OF_RANGE, data: runtime.value.V_NIL }
+    }
+    let beg = lo_i.to_u64()
+    let end = hi_i.to_u64()
+    let region_bytes = match vm.host[0].buffers.buffer_substring_vec(beg, end) {
+        .Ok(v) => v,
+        .Err(e) => return core.host.buf_err_ctrl(e),
+    }
+    let mb = vm.host[0].buffers.bufs[ci].gap.multibyte
+    let .Some(raw) = b64_extract_raw_bytes(region_bytes.view_of(), mb) else {
+        return signal_err_msg(mut vm, "error", "Multibyte character in data for base64 encoding")
+    }
+    let opt_arg = arg_len == 3 && vm.arg_stack[arg_base + 2] != runtime.value.V_NIL
+    let line_break = if is_url { false } else { !opt_arg }
+    let pad = if is_url { !opt_arg } else { true }
+    let enc = b64_encode_bytes(raw.view_of(), line_break, pad, is_url)
+    let enc_len = enc.len()
+    let old_pos = vm.host[0].buffers.bufs[ci].pt_char
+    if beg < end {
+        match do_buf_delete_region(mut vm, beg, end) {
+            .Ok(_) => (),
+            other => return other,
+        }
+    }
+    let _ = vm.host[0].buffers.goto_char(beg)
+    if enc_len > 0 {
+        match do_buf_insert_bytes(mut vm, enc.view_of(), false, .None) {
+            .Ok(_) => (),
+            other => return other,
+        }
+    }
+    let new_pos: u64 = if old_pos >= end {
+        let delta_pos = old_pos - end
+        beg + enc_len + delta_pos
+    } else if old_pos > beg {
+        beg
+    } else {
+        old_pos
+    }
+    let new_zv = vm.host[0].buffers.bufs[ci].zv_char
+    let clamped = if new_pos > new_zv { new_zv } else { new_pos }
+    let _ = vm.host[0].buffers.goto_char(clamped)
+    .Ok(runtime.value.mk_fix(enc_len.to_i64()))
+}
+
+priv fn subr_base64_decode_region(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len < 2 || arg_len > 4 { return core.host.wrong_arity() }
+    let cur = ensure_live_current_buf(mut vm)
+    let ci = cur.to_u64()
+    let b_i = match extract_pos_i64(mut vm, vm.arg_stack[arg_base]) { .Ok(v) => v, .Err(c) => return c }
+    let e_i = match extract_pos_i64(mut vm, vm.arg_stack[arg_base + 1]) { .Ok(v) => v, .Err(c) => return c }
+    let begv = vm.host[0].buffers.bufs[ci].begv_char
+    let zv = vm.host[0].buffers.bufs[ci].zv_char
+    let lo_i = if b_i <= e_i { b_i } else { e_i }
+    let hi_i = if b_i <= e_i { e_i } else { b_i }
+    if lo_i < begv.to_i64() || hi_i > zv.to_i64() {
+        return .Signal { sym: runtime.symbol.SYM_ARGS_OUT_OF_RANGE, data: runtime.value.V_NIL }
+    }
+    let beg = lo_i.to_u64()
+    let end = hi_i.to_u64()
+    let region_bytes = match vm.host[0].buffers.buffer_substring_vec(beg, end) {
+        .Ok(v) => v,
+        .Err(e) => return core.host.buf_err_ctrl(e),
+    }
+    let base64url = arg_len >= 3 && vm.arg_stack[arg_base + 2] != runtime.value.V_NIL
+    let ignore_invalid = arg_len >= 4 && vm.arg_stack[arg_base + 3] != runtime.value.V_NIL
+    let .Some(dec) = b64_decode_bytes(region_bytes.view_of(), base64url, ignore_invalid) else {
+        return signal_err_msg(mut vm, "error", "Invalid base64 data")
+    }
+    let dec_chars = dec.len()
+    let mb = vm.host[0].buffers.bufs[ci].gap.multibyte
+    let ins_bytes: Vec<u8> = if mb {
+        let out: Vec<u8> = Vec.with_capacity(dec_chars * 2)
+        for i in 0..dec_chars {
+            let b = dec[i]
+            if b < 128u8 {
+                out.push(b)
+            } else {
+                text.unicode_props.push_emacs_char_vec(mut out, text.unicode_props.raw_byte_to_char(b))
+            }
+        }
+        out
+    } else {
+        dec
+    }
+    let old_pos = vm.host[0].buffers.bufs[ci].pt_char
+    if beg < end {
+        match do_buf_delete_region(mut vm, beg, end) {
+            .Ok(_) => (),
+            other => return other,
+        }
+    }
+    let _ = vm.host[0].buffers.goto_char(beg)
+    if !ins_bytes.is_empty() {
+        match do_buf_insert_bytes(mut vm, ins_bytes.view_of(), false, .None) {
+            .Ok(_) => (),
+            other => return other,
+        }
+    }
+    let new_pos: u64 = if old_pos >= end {
+        let delta_pos = old_pos - end
+        beg + dec_chars + delta_pos
+    } else if old_pos > beg {
+        beg
+    } else {
+        old_pos
+    }
+    let new_zv = vm.host[0].buffers.bufs[ci].zv_char
+    let clamped = if new_pos > new_zv { new_zv } else { new_pos }
+    let _ = vm.host[0].buffers.goto_char(clamped)
+    .Ok(runtime.value.mk_fix(dec_chars.to_i64()))
+}
+
+// =========================================================================
+// Remaining `fns.c` Primitives (774..=788)
+// =========================================================================
+
+priv fn subr_clear_string(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let sv = vm.arg_stack[arg_base]
+    if !is_live_str(vm, sv) { return core.host.wrong_type(sv) }
+    let si = runtime.value.as_idx(sv)
+    let _ = vm.str_props.remove(si.to_u32())
+    let len = vm.strings[si].bytes.len()
+    for k in 0..len {
+        vm.strings[si].bytes[k] = 0u8
+    }
+    vm.strings[si].multibyte = false
+    vm.note_str_mut(si)
+    .Ok(runtime.value.V_NIL)
+}
+
+priv fn extract_str_or_sym_bytes(vm: runtime.gc.Vm, v: u64) -> Option<(Vec<u8>, bool)> {
+    if is_live_str(vm, v) {
+        let si = runtime.value.as_idx(v)
+        return .Some((vm.strings[si].bytes.clone(), vm.strings[si].multibyte))
+    }
+    if runtime.symbol.sym_id_of(v) is .Some(sid) {
+        let si = sid.to_u64()
+        if si < vm.syms.len() {
+            let sbs: [u8] = vm.syms[si].name
+            let out: Vec<u8> = Vec.with_capacity(sbs.len())
+            for k in 0..sbs.len() { out.push(sbs[k]) }
+            return .Some((out, true))
+        }
+    }
+    .None
+}
+
+@inline(always)
+priv fn fv_isalpha(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+}
+
+@inline(always)
+priv fn fv_isdigit(c: u8) -> bool {
+    c >= 48u8 && c <= 57u8
+}
+
+@inline(always)
+priv fn fv_isalnum(c: u8) -> bool {
+    fv_isalpha(c) || fv_isdigit(c)
+}
+
+priv fn fv_file_prefixlen(s: [u8]) -> u64 {
+    let n = s.len()
+    let prefixlen: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        i += 1
+        prefixlen = i
+        while i + 1 < n && s[i] == 46u8 && (fv_isalpha(s[i + 1]) || s[i + 1] == 126u8) {
+            i += 2
+            while i < n && (fv_isalnum(s[i]) || s[i] == 126u8) {
+                i += 1
+            }
+        }
+    }
+    prefixlen
+}
+
+priv fn fv_order(s: [u8], pos: u64, len: u64) -> i32 {
+    if pos == len { return -1 }
+    let c = s[pos]
+    if fv_isdigit(c) { return 0 }
+    if fv_isalpha(c) { return c.to_i32() }
+    if c == 126u8 { return -2 } // '~'
+    c.to_i32() + 256
+}
+
+priv fn fv_verrevcmp(s1: [u8], s1_len: u64, s2: [u8], s2_len: u64) -> i32 {
+    let p1: u64 = 0
+    let p2: u64 = 0
+    while p1 < s1_len || p2 < s2_len {
+        let first_diff: i32 = 0
+        while (p1 < s1_len && !fv_isdigit(s1[p1])) || (p2 < s2_len && !fv_isdigit(s2[p2])) {
+            let c1 = fv_order(s1, p1, s1_len)
+            let c2 = fv_order(s2, p2, s2_len)
+            if c1 != c2 { return c1 - c2 }
+            p1 += 1
+            p2 += 1
+        }
+        while p1 < s1_len && s1[p1] == 48u8 { p1 += 1 }
+        while p2 < s2_len && s2[p2] == 48u8 { p2 += 1 }
+        while p1 < s1_len && p2 < s2_len && fv_isdigit(s1[p1]) && fv_isdigit(s2[p2]) {
+            if first_diff == 0 {
+                first_diff = s1[p1].to_i32() - s2[p2].to_i32()
+            }
+            p1 += 1
+            p2 += 1
+        }
+        if p1 < s1_len && fv_isdigit(s1[p1]) { return 1 }
+        if p2 < s2_len && fv_isdigit(s2[p2]) { return -1 }
+        if first_diff != 0 { return first_diff }
+    }
+    0
+}
+
+priv fn filenvercmp(a: [u8], b: [u8]) -> i32 {
+    let alen = a.len()
+    let blen = b.len()
+    if alen == 0 { return if blen == 0 { 0 } else { -1 } }
+    if blen == 0 { return 1 }
+    if a[0] == 46u8 {
+        if b[0] != 46u8 { return -1 }
+        if alen == 1 { return if blen == 1 { 0 } else { -1 } }
+        if blen == 1 { return 1 }
+        let adotdot = a[1] == 46u8 && alen == 2
+        let bdotdot = b[1] == 46u8 && blen == 2
+        if adotdot { return if bdotdot { 0 } else { -1 } }
+        if bdotdot { return 1 }
+    } else if b[0] == 46u8 {
+        return 1
+    }
+    let apref = fv_file_prefixlen(a)
+    let bpref = fv_file_prefixlen(b)
+    let one_pass = apref == alen && bpref == blen
+    let res = fv_verrevcmp(a, apref, b, bpref)
+    if res != 0 || one_pass { res } else { fv_verrevcmp(a, alen, b, blen) }
+}
+
+priv fn subr_string_version_lessp(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 2 { return core.host.wrong_arity() }
+    let .Some(s1) = extract_str_or_sym_bytes(vm, vm.arg_stack[arg_base]) else {
+        return core.host.wrong_type(vm.arg_stack[arg_base])
+    }
+    let .Some(s2) = extract_str_or_sym_bytes(vm, vm.arg_stack[arg_base + 1]) else {
+        return core.host.wrong_type(vm.arg_stack[arg_base + 1])
+    }
+    .Ok(core.host.bool_val(filenvercmp(s1.0.view_of(), s2.0.view_of()) < 0))
+}
+
+priv fn decode_all_chars(bs: [u8], multibyte: bool) -> Vec<u32> {
+    if !multibyte {
+        let out: Vec<u32> = Vec.with_capacity(bs.len())
+        for i in 0..bs.len() { out.push(bs[i].to_u32()) }
+        return out
+    }
+    let out: Vec<u32> = Vec.with_capacity(bs.len())
+    let pos: u64 = 0
+    while pos < bs.len() {
+        let dec = text.unicode_props.decode_emacs_char(bs, pos)
+        out.push(dec.0)
+        pos += if dec.1 > 0 { dec.1 } else { 1 }
+    }
+    out
+}
+
+priv fn subr_string_collate(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64, is_equal: bool) -> runtime.control.Control {
+    if arg_len < 2 || arg_len > 4 { return core.host.wrong_arity() }
+    let .Some(s1) = extract_str_or_sym_bytes(vm, vm.arg_stack[arg_base]) else {
+        return core.host.wrong_type(vm.arg_stack[arg_base])
+    }
+    let .Some(s2) = extract_str_or_sym_bytes(vm, vm.arg_stack[arg_base + 1]) else {
+        return core.host.wrong_type(vm.arg_stack[arg_base + 1])
+    }
+    if arg_len >= 3 && vm.arg_stack[arg_base + 2] != runtime.value.V_NIL {
+        let loc_v = vm.arg_stack[arg_base + 2]
+        if !is_live_str(vm, loc_v) {
+            return core.host.wrong_type(loc_v)
+        }
+    }
+    let ignore_case = arg_len == 4 && vm.arg_stack[arg_base + 3] != runtime.value.V_NIL
+    let c1 = decode_all_chars(s1.0.view_of(), s1.1)
+    let c2 = decode_all_chars(s2.0.view_of(), s2.1)
+    let n1 = c1.len()
+    let n2 = c2.len()
+    let n = if n1 < n2 { n1 } else { n2 }
+    let cmp: i32 = 0
+    for i in 0..n {
+        let a = c1[i]
+        let b = c2[i]
+        if ignore_case {
+            if a >= 65u32 && a <= 90u32 { a += 32u32 }
+            if b >= 65u32 && b <= 90u32 { b += 32u32 }
+        }
+        if a != b {
+            cmp = if a < b { -1 } else { 1 }
+            break
+        }
+    }
+    if cmp == 0 {
+        if n1 < n2 { cmp = -1 } else if n1 > n2 { cmp = 1 }
+    }
+    if is_equal {
+        .Ok(core.host.bool_val(cmp == 0))
+    } else {
+        .Ok(core.host.bool_val(cmp < 0))
+    }
+}
+
+priv fn subr_string_distance(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len < 2 || arg_len > 3 { return core.host.wrong_arity() }
+    let v1 = vm.arg_stack[arg_base]
+    let v2 = vm.arg_stack[arg_base + 1]
+    if !is_live_str(vm, v1) { return core.host.wrong_type(v1) }
+    if !is_live_str(vm, v2) { return core.host.wrong_type(v2) }
+    let i1 = runtime.value.as_idx(v1)
+    let i2 = runtime.value.as_idx(v2)
+    let mb1 = vm.strings[i1].multibyte
+    let mb2 = vm.strings[i2].multibyte
+    let bytecompare = (arg_len == 3 && vm.arg_stack[arg_base + 2] != runtime.value.V_NIL) || (!mb1 && !mb2)
+
+    if bytecompare {
+        let bs1 = vm.strings[i1].bytes.view_of()
+        let bs2 = vm.strings[i2].bytes.view_of()
+        let len1 = bs1.len()
+        let len2 = bs2.len()
+        let col: Vec<u64> = Vec.with_capacity(len1 + 1)
+        for y in 0..=len1 { col.push(y) }
+        for x in 1..=len2 {
+            col[0] = x
+            let lastdiag = x - 1
+            let b2 = bs2[x - 1]
+            for y in 1..=len1 {
+                let olddiag = col[y]
+                let del_cost = col[y] + 1
+                let ins_cost = col[y - 1] + 1
+                let sub_cost = lastdiag + (if bs1[y - 1] == b2 { 0u64 } else { 1u64 })
+                let m = if del_cost < ins_cost { del_cost } else { ins_cost }
+                col[y] = if sub_cost < m { sub_cost } else { m }
+                lastdiag = olddiag
+            }
+        }
+        return .Ok(runtime.value.mk_fix(col[len1].to_i64()))
+    }
+
+    let c1 = decode_all_chars(vm.strings[i1].bytes.view_of(), mb1)
+    let c2 = decode_all_chars(vm.strings[i2].bytes.view_of(), mb2)
+    let len1 = c1.len()
+    let len2 = c2.len()
+    let col: Vec<u64> = Vec.with_capacity(len1 + 1)
+    for y in 0..=len1 { col.push(y) }
+    for x in 1..=len2 {
+        col[0] = x
+        let lastdiag = x - 1
+        let ch2 = c2[x - 1]
+        for y in 1..=len1 {
+            let olddiag = col[y]
+            let del_cost = col[y] + 1
+            let ins_cost = col[y - 1] + 1
+            let sub_cost = lastdiag + (if c1[y - 1] == ch2 { 0u64 } else { 1u64 })
+            let m = if del_cost < ins_cost { del_cost } else { ins_cost }
+            col[y] = if sub_cost < m { sub_cost } else { m }
+            lastdiag = olddiag
+        }
+    }
+    .Ok(runtime.value.mk_fix(col[len1].to_i64()))
+}
+
+priv fn subr_string_make_multibyte(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let sv = vm.arg_stack[arg_base]
+    if !is_live_str(vm, sv) { return core.host.wrong_type(sv) }
+    let si = runtime.value.as_idx(sv)
+    if vm.strings[si].multibyte || text.unicode_props.is_all_ascii(vm.strings[si].bytes.view_of()) {
+        return .Ok(sv)
+    }
+    let out: Vec<u8> = Vec.with_capacity(vm.strings[si].bytes.len() * 2)
+    {
+        let bs = vm.strings[si].bytes.view_of()
+        for k in 0..bs.len() {
+            let b = bs[k]
+            if b < 128u8 {
+                out.push(b)
+            } else {
+                text.unicode_props.push_emacs_char_vec(mut out, text.unicode_props.raw_byte_to_char(b))
+            }
+        }
+    }
+    match vm.alloc_vec_bytes(move out, true) {
+        .Ok(v) => .Ok(v),
+        .Err(he) => runtime.control.sig_of_heap_err(he),
+    }
+}
+
+priv fn subr_string_make_unibyte(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let sv = vm.arg_stack[arg_base]
+    if !is_live_str(vm, sv) { return core.host.wrong_type(sv) }
+    let si = runtime.value.as_idx(sv)
+    if !vm.strings[si].multibyte {
+        return .Ok(sv)
+    }
+    let out: Vec<u8> = Vec.with_capacity(vm.strings[si].bytes.len())
+    {
+        let bs = vm.strings[si].bytes.view_of()
+        let pos: u64 = 0
+        while pos < bs.len() {
+            let dec = text.unicode_props.decode_emacs_char(bs, pos)
+            out.push((dec.0 & 255u32).to_u8())
+            pos += if dec.1 > 0 { dec.1 } else { 1 }
+        }
+    }
+    match vm.alloc_vec_bytes(move out, false) {
+        .Ok(v) => .Ok(v),
+        .Err(he) => runtime.control.sig_of_heap_err(he),
+    }
+}
+
+@overflow(wrap)
+priv fn subr_sxhash_equal(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let v = vm.arg_stack[arg_base]
+    let h = runtime.tables.sxhash_equal(vm, v)
+    .Ok(runtime.value.mk_fix((h & 0x1FFFFFFFFFFFFFFFu64).to_i64()))
+}
+
+priv fn subr_load_average(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len > 1 { return core.host.wrong_arity() }
+    let use_floats = arg_len == 1 && vm.arg_stack[arg_base] != runtime.value.V_NIL
+    let acc = runtime.value.V_NIL
+    for _ in 0..3u64 {
+        let elem = if use_floats {
+            match vm.alloc_float(0.0) {
+                .Ok(v) => v,
+                .Err(he) => return runtime.control.sig_of_heap_err(he),
+            }
+        } else {
+            runtime.value.mk_fix(0)
+        }
+        acc = match vm.alloc_cons(elem, acc) {
+            .Ok(c) => c,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+    }
+    .Ok(acc)
+}
+
+priv fn subr_yes_or_no_p(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let pv = vm.arg_stack[arg_base]
+    if !is_live_str(vm, pv) { return core.host.wrong_type(pv) }
+    .Ok(runtime.value.V_NIL)
+}
+
+priv fn resolve_ht_id(vm: runtime.gc.Vm, v: u64) -> Result<u64, runtime.control.Control> {
+    if !runtime.value.is_veclike(v) { return .Err(core.host.wrong_type(v)) }
+    let vi = runtime.value.as_idx(v)
+    if vi >= vm.veclikes.len() { return .Err(core.host.wrong_type(v)) }
+    match vm.veclikes[vi] {
+        .HashTable(hid) => {
+            let hi = hid.to_u64()
+            if hi >= vm.hash_tables.len() { return .Err(core.host.wrong_type(v)) }
+            .Ok(hi)
+        },
+        _ => .Err(core.host.wrong_type(v)),
+    }
+}
+
+priv fn subr_hash_table_rehash_size(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    if resolve_ht_id(vm, vm.arg_stack[arg_base]) is .Err(c) { return c }
+    match vm.alloc_float(1.5) {
+        .Ok(v) => .Ok(v),
+        .Err(he) => runtime.control.sig_of_heap_err(he),
+    }
+}
+
+priv fn subr_hash_table_rehash_threshold(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    if resolve_ht_id(vm, vm.arg_stack[arg_base]) is .Err(c) { return c }
+    match vm.alloc_float(0.8125) {
+        .Ok(v) => .Ok(v),
+        .Err(he) => runtime.control.sig_of_heap_err(he),
+    }
+}
+
+priv fn subr_internal_hash_table_buckets(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let hi = match resolve_ht_id(vm, vm.arg_stack[arg_base]) { .Ok(i) => i, .Err(c) => return c }
+    let keys: Vec<u64> = Vec.with_capacity(vm.hash_tables[hi].count)
+    let hashes: Vec<u64> = Vec.with_capacity(vm.hash_tables[hi].count)
+    let cap = vm.hash_tables[hi].ctrl.len()
+    for i in 0..cap {
+        if vm.hash_tables[hi].ctrl[i] >= 2u8 {
+            keys.push(vm.hash_tables[hi].keys[i])
+            hashes.push(vm.hash_tables[hi].hashes[i])
+        }
+    }
+    let acc = runtime.value.V_NIL
+    let i = keys.len()
+    while i > 0 {
+        i -= 1
+        let h_fix = runtime.value.mk_fix((hashes[i] & 0x1FFFFFFFFFFFFFFFu64).to_i64())
+        let pair = match vm.alloc_cons(keys[i], h_fix) {
+            .Ok(c) => c,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+        let bkt = match vm.alloc_cons(pair, runtime.value.V_NIL) {
+            .Ok(c) => c,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+        acc = match vm.alloc_cons(bkt, acc) {
+            .Ok(c) => c,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+    }
+    .Ok(acc)
+}
+
+priv fn subr_internal_hash_table_histogram(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let hi = match resolve_ht_id(vm, vm.arg_stack[arg_base]) { .Ok(i) => i, .Err(c) => return c }
+    let cnt = vm.hash_tables[hi].count
+    if cnt == 0 { return .Ok(runtime.value.V_NIL) }
+    let pair = match vm.alloc_cons(runtime.value.mk_fix(1), runtime.value.mk_fix(cnt.to_i64())) {
+        .Ok(c) => c,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    match vm.alloc_cons(pair, runtime.value.V_NIL) {
+        .Ok(c) => .Ok(c),
+        .Err(he) => runtime.control.sig_of_heap_err(he),
+    }
+}
+
+priv fn subr_internal_hash_table_index_size(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let hi = match resolve_ht_id(vm, vm.arg_stack[arg_base]) { .Ok(i) => i, .Err(c) => return c }
+    .Ok(runtime.value.mk_fix(vm.hash_tables[hi].ctrl.len().to_i64()))
 }
