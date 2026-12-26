@@ -1502,13 +1502,18 @@ pub fn do_buf_delete_region_hooked(
     // (`insdel.c` `PRESERVE_START_END` / `FETCH_START` / `FETCH_END`).
     let cur = ensure_live_current_buf(mut vm)
     let ci = cur.to_u64()
+    // `prepare_to_modify_buffer` passes `&from` as the value to preserve, so a third marker
+    // holds the deletion start and is the one `del_range_1` reads back.
+    let pm = vm.host[0].buffers.markers.alloc(cur, a, vm.host[0].buffers.bufs[ci].gap.charpos_to_bytepos(a), false)
     let sm = vm.host[0].buffers.markers.alloc(cur, a, vm.host[0].buffers.bufs[ci].gap.charpos_to_bytepos(a), false)
     let em = vm.host[0].buffers.markers.alloc(cur, b, vm.host[0].buffers.bufs[ci].gap.charpos_to_bytepos(b), false)
     let bc_args: [u64; 2] = [runtime.value.mk_fix(a.to_i64()), runtime.value.mk_fix(b.to_i64())]
     let hook_res = core.host_editor_edit.run_change_hooks(mut vm, "before-change-functions", bc_args)
-    let na = vm.host[0].buffers.markers.charpos(sm)
+    let na = vm.host[0].buffers.markers.charpos(pm)
     let nb = vm.host[0].buffers.markers.charpos(em)
-    // `detach_marker`: the temporary markers stay allocated (they may sit on the undo list).
+    // `RESTORE_VALUE` unchains the preserve marker; `detach_marker`: the start/end markers stay
+    // allocated (they may sit on the undo list).
+    vm.host[0].buffers.markers.set_pos(pm, editor.marker.MARKER_NO_BUF, 0, 0)
     vm.host[0].buffers.markers.set_pos(sm, editor.marker.MARKER_NO_BUF, 0, 0)
     vm.host[0].buffers.markers.set_pos(em, editor.marker.MARKER_NO_BUF, 0, 0)
     match hook_res {
@@ -1522,6 +1527,8 @@ pub fn do_buf_delete_region_hooked(
     let a2 = if na < begv { begv } else { na }
     let want_end = a2 + (b - a)
     let b3 = if want_end > zv { zv } else { want_end }
+    // `del_range_1`: `from` is the preserved position (clamped to BEGV), `to` keeps the original
+    // length of the range.
     if b3 <= a2 {
         return .Ok(runtime.value.V_NIL)
     }
