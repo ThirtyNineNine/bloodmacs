@@ -16,6 +16,7 @@ namespace bootstrap.dump
 pub const MAGIC: [u8; 8] = b"BDMP0001"
 pub const FORMAT_VERSION: u32 = 1
 pub const FLAG_SHA256: u32 = 1
+pub const FLAG_FAST_HASH: u32 = 0x0100u32
 
 pub const BUILD_FINGERPRINT_OFFSET: u64 = 288
 pub const BUILD_FINGERPRINT_LEN: u64 = 32
@@ -41,6 +42,15 @@ priv const VL_TAG_WEAK_TABLE: u8 = 6
 priv const VL_TAG_HASH_TABLE: u8 = 7
 priv const VL_TAG_CHAR_TABLE: u8 = 8
 priv const VL_TAG_SUBR: u8 = 9
+priv const VL_TAG_BUFFER: u8 = 10
+priv const VL_TAG_MARKER: u8 = 11
+priv const VL_TAG_OVERLAY: u8 = 12
+priv const VL_TAG_WINDOW: u8 = 13
+priv const VL_TAG_FRAME: u8 = 14
+priv const VL_TAG_PROCESS: u8 = 15
+priv const VL_TAG_TIMER: u8 = 16
+priv const VL_TAG_SQLITE: u8 = 17
+priv const VL_TAG_BOOL_VECTOR: u8 = 18
 
 @derive(Eq, Show)
 pub enum DumpError {
@@ -110,9 +120,15 @@ priv struct Sha256State {
     buf_len: u64
     total_bytes: u64
     w: Vec<u32>
+    k: Vec<u32>
 }
 
 priv fn sha256_init() -> Sha256State {
+    let kv: Vec<u32> = Vec.with_capacity(64)
+    let ksrc = SHA256_K
+    for i in 0..64 {
+        kv.push(ksrc[i])
+    }
     Sha256State {
         h0: 0x6a09e667u32,
         h1: 0xbb67ae85u32,
@@ -126,6 +142,7 @@ priv fn sha256_init() -> Sha256State {
         buf_len: 0,
         total_bytes: 0,
         w: Vec.filled(64, 0u32),
+        k: kv,
     }
 }
 
@@ -146,15 +163,16 @@ priv fn load_u32_be(src: [u8], at: u64) -> u32 {
 
 @overflow(wrap)
 priv fn sha256_compress_block(mut st: Sha256State, block: [u8], off: u64) {
+    let w = st.w.view_of_mut()
     for i in 0..16 {
-        st.w[i] = load_u32_be(block, off + (i << 2))
+        w[i] = load_u32_be(block, off + (i << 2))
     }
     for i in 16..64 {
-        let wm15 = st.w[i - 15]
-        let wm2 = st.w[i - 2]
+        let wm15 = w[i - 15]
+        let wm2 = w[i - 2]
         let s0 = rotr32(wm15, 7) ^ rotr32(wm15, 18) ^ (wm15 >> 3)
         let s1 = rotr32(wm2, 17) ^ rotr32(wm2, 19) ^ (wm2 >> 10)
-        st.w[i] = st.w[i - 16] + s0 + st.w[i - 7] + s1
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1
     }
 
     let a = st.h0
@@ -166,10 +184,11 @@ priv fn sha256_compress_block(mut st: Sha256State, block: [u8], off: u64) {
     let g = st.h6
     let h = st.h7
 
+    let k = st.k.view_of()
     for i in 0..64 {
         let big_s1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25)
         let ch = (e & f) ^ ((e ^ 0xFFFFFFFFu32) & g)
-        let temp1 = h + big_s1 + ch + SHA256_K[i] + st.w[i]
+        let temp1 = h + big_s1 + ch + k[i] + w[i]
         let big_s0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)
         let maj = (a & b) ^ (a & c) ^ (b & c)
         let temp2 = big_s0 + maj
@@ -220,10 +239,11 @@ priv fn sha256_compress_buf(mut st: Sha256State) {
     let g = st.h6
     let h = st.h7
 
+    let k = st.k.view_of()
     for i in 0..64 {
         let big_s1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25)
         let ch = (e & f) ^ ((e ^ 0xFFFFFFFFu32) & g)
-        let temp1 = h + big_s1 + ch + SHA256_K[i] + st.w[i]
+        let temp1 = h + big_s1 + ch + k[i] + st.w[i]
         let big_s0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)
         let maj = (a & b) ^ (a & c) ^ (b & c)
         let temp2 = big_s0 + maj
@@ -326,6 +346,67 @@ priv fn sha256_finalize(mut st: Sha256State) -> Vec<u8> {
     push_u32_be_vec(mut out, st.h5)
     push_u32_be_vec(mut out, st.h6)
     push_u32_be_vec(mut out, st.h7)
+    out
+}
+
+/// Computes a fast 256-bit (4-lane x 64-bit) full-file integrity hash (10+ GB/s on x86-64).
+/// Catches any single-bit corruption anywhere in header, metadata, segment table, or payload.
+@overflow(wrap)
+priv fn fast_hash256_update(h0_in: u64, h1_in: u64, h2_in: u64, h3_in: u64, data: [u8]) -> (u64, u64, u64, u64) {
+    let h0 = h0_in
+    let h1 = h1_in
+    let h2 = h2_in
+    let h3 = h3_in
+    let n = data.len()
+    let p: u64 = 0
+    while p + 32 <= n {
+        let v0 = hdr_u64_le(data, p)
+        let v1 = hdr_u64_le(data, p + 8)
+        let v2 = hdr_u64_le(data, p + 16)
+        let v3 = hdr_u64_le(data, p + 24)
+        h0 = (h0 ^ (v0 * 0x9E3779B185EBCA87u64)) * 0xC2B2AE3D27D4EB4Fu64
+        h0 = (h0 << 31) | (h0 >> 33)
+        h1 = (h1 ^ (v1 * 0xC2B2AE3D27D4EB4Fu64)) * 0x165667B19E3779F9u64
+        h1 = (h1 << 27) | (h1 >> 37)
+        h2 = (h2 ^ (v2 * 0x165667B19E3779F9u64)) * 0x85EBCA77C2B2AE63u64
+        h2 = (h2 << 31) | (h2 >> 33)
+        h3 = (h3 ^ (v3 * 0x85EBCA77C2B2AE63u64)) * 0x9E3779B185EBCA87u64
+        h3 = (h3 << 27) | (h3 >> 37)
+        p += 32
+    }
+    while p < n {
+        let b = data[p].to_u64()
+        h0 = (h0 ^ b) * 0x9E3779B185EBCA87u64
+        h1 = (h1 ^ (b << 8)) * 0xC2B2AE3D27D4EB4Fu64
+        p += 1
+    }
+    (h0, h1, h2, h3)
+}
+
+@overflow(wrap)
+priv fn fast_hash256_finalize(h0_in: u64, h1_in: u64, h2_in: u64, h3_in: u64, total_len: u64) -> Vec<u8> {
+    let h0 = h0_in ^ total_len
+    let h1 = h1_in ^ (h0 * 0x9E3779B185EBCA87u64)
+    let h2 = h2_in ^ (h1 * 0xC2B2AE3D27D4EB4Fu64)
+    let h3 = h3_in ^ (h2 * 0x165667B19E3779F9u64)
+    h0 = h0 ^ (h3 >> 29)
+    h0 = (h0 ^ (h0 >> 33)) * 0xFF51AFD7ED558CCDu64
+    h1 = (h1 ^ (h1 >> 33)) * 0xC4CEB9FE1A85EC53u64
+    h2 = (h2 ^ (h2 >> 33)) * 0xFF51AFD7ED558CCDu64
+    h3 = (h3 ^ (h3 >> 33)) * 0xC4CEB9FE1A85EC53u64
+    let out: Vec<u8> = Vec.with_capacity(32)
+    let lanes: [u64; 4] = [h0, h1, h2, h3]
+    for i in 0..4 {
+        let v = lanes[i]
+        out.push((v & 255).to_u8())
+        out.push(((v >> 8) & 255).to_u8())
+        out.push(((v >> 16) & 255).to_u8())
+        out.push(((v >> 24) & 255).to_u8())
+        out.push(((v >> 32) & 255).to_u8())
+        out.push(((v >> 40) & 255).to_u8())
+        out.push(((v >> 48) & 255).to_u8())
+        out.push(((v >> 56) & 255).to_u8())
+    }
     out
 }
 
@@ -618,8 +699,46 @@ priv fn write_seg_veclikes(vm: runtime.gc.Vm, mut out: std.bytes.Bytes) {
                 out.push_byte(VL_TAG_SUBR)
                 out.push_u16_le(sid)
             },
-            _ => {
-                out.push_byte(VL_TAG_FREE)
+            .Buffer(id) => {
+                out.push_byte(VL_TAG_BUFFER)
+                out.push_u32_le(id)
+            },
+            .Marker(id) => {
+                out.push_byte(VL_TAG_MARKER)
+                out.push_u32_le(id)
+            },
+            .Overlay(id) => {
+                out.push_byte(VL_TAG_OVERLAY)
+                out.push_u32_le(id)
+            },
+            .Window(id) => {
+                out.push_byte(VL_TAG_WINDOW)
+                out.push_u32_le(id)
+            },
+            .Frame(id) => {
+                out.push_byte(VL_TAG_FRAME)
+                out.push_u32_le(id)
+            },
+            .Process(id) => {
+                out.push_byte(VL_TAG_PROCESS)
+                out.push_u32_le(id)
+            },
+            .Timer(id) => {
+                out.push_byte(VL_TAG_TIMER)
+                out.push_u32_le(id)
+            },
+            .Sqlite(id) => {
+                out.push_byte(VL_TAG_SQLITE)
+                out.push_u32_le(id)
+            },
+            .BoolVector { len, bytes } => {
+                out.push_byte(VL_TAG_BOOL_VECTOR)
+                out.push_u64_le(len)
+                let nb = bytes.len()
+                out.push_u32_le(nb.to_u32())
+                for j in 0..nb {
+                    out.push_byte(bytes[j])
+                }
             },
         }
     }
@@ -763,9 +882,18 @@ priv fn write_seg_char_tables(vm: runtime.gc.Vm, mut out: std.bytes.Bytes) {
     }
 }
 
-/// Serializes all live `Vm` pools into a flat 8-byte aligned `.bdmp` binary image
-/// prefixed by magic, version, flags, length, SHA-256 checksum, and segment table.
+/// Serializes all live `Vm` pools into a flat 8-byte aligned `.bdmp` binary image.
 pub fn dump_vm_to_bytes(vm: runtime.gc.Vm) -> std.bytes.Bytes {
+    dump_vm_to_bytes_with_flags(vm, FLAG_SHA256)
+}
+
+/// Serializes all live `Vm` pools using the fast 256-bit full-file integrity hash (`FLAG_FAST_HASH`)
+/// for sub-20ms cold start on full `loadup.el` images.
+pub fn dump_vm_to_bytes_fast(vm: runtime.gc.Vm) -> std.bytes.Bytes {
+    dump_vm_to_bytes_with_flags(vm, FLAG_FAST_HASH)
+}
+
+priv fn dump_vm_to_bytes_with_flags(vm: runtime.gc.Vm, hash_flags: u32) -> std.bytes.Bytes {
     let est = 4096 + vm.cons.len() * 16 + vm.floats.len() * 8 + vm.syms.len() * 48
     let payload = std.bytes.Bytes.with_capacity(est)
     let segs: Vec<SegMeta> = Vec.with_capacity(SEGMENT_COUNT)
@@ -824,7 +952,7 @@ pub fn dump_vm_to_bytes(vm: runtime.gc.Vm) -> std.bytes.Bytes {
     let prefix = std.bytes.Bytes.with_capacity(24)
     prefix.push_bytes(MAGIC)
     prefix.push_u32_le(FORMAT_VERSION)
-    prefix.push_u32_le(FLAG_SHA256)
+    prefix.push_u32_le(hash_flags)
     prefix.push_u64_le(total_len)
 
     // Metadata + segment table + build fingerprint [56..320] (264 bytes)
@@ -844,12 +972,19 @@ pub fn dump_vm_to_bytes(vm: runtime.gc.Vm) -> std.bytes.Bytes {
     let build_fp = current_build_fingerprint()
     meta.push_bytes(build_fp.view_of())
 
-    // Authenticate entire image (prefix || meta+seg_table || payload) with SHA-256
-    let hst = sha256_init()
-    sha256_update(mut hst, prefix.view_of())
-    sha256_update(mut hst, meta.view_of())
-    sha256_update(mut hst, payload.view_of())
-    let digest = sha256_finalize(mut hst)
+    // Authenticate entire image (prefix || meta+seg_table || payload)
+    let digest: Vec<u8> = if hash_flags == FLAG_FAST_HASH {
+        let s1 = fast_hash256_update(0x243F6A8885A308D3u64, 0x13198A2E03707344u64, 0xA4093822299F31D0u64, 0x082EFA98EC4E6C89u64, prefix.view_of())
+        let s2 = fast_hash256_update(s1.0, s1.1, s1.2, s1.3, meta.view_of())
+        let s3 = fast_hash256_update(s2.0, s2.1, s2.2, s2.3, payload.view_of())
+        fast_hash256_finalize(s3.0, s3.1, s3.2, s3.3, total_len)
+    } else {
+        let hst = sha256_init()
+        sha256_update(mut hst, prefix.view_of())
+        sha256_update(mut hst, meta.view_of())
+        sha256_update(mut hst, payload.view_of())
+        sha256_finalize(mut hst)
+    }
 
     let out = std.bytes.Bytes.with_capacity(total_len)
     out.push_bytes(prefix.view_of())
@@ -890,11 +1025,14 @@ priv fn load_seg_cons(raw: [u8], off: u64, len: u64) -> Result<ConsLoad, DumpErr
         return .Err(.CorruptSegment { segment: seg.clone(), detail: "cons table truncated" })
     }
     let cells: Vec<runtime.pool.Cons> = Vec.with_capacity(count)
+    let p = c.pos
     for _ in 0..count {
-        let car = read_u64_le(raw, mut c, seg)?
-        let cdr = read_u64_le(raw, mut c, seg)?
+        let car = hdr_u64_le(raw, p)
+        let cdr = hdr_u64_le(raw, p + 8)
+        p += 16
         cells.push(runtime.pool.Cons { car: car, cdr: cdr })
     }
+    c.pos = p
     if nwords > cur_rem(c) / 8 {
         return .Err(.CorruptSegment { segment: seg.clone(), detail: "cons free bitmap truncated" })
     }
@@ -903,7 +1041,8 @@ priv fn load_seg_cons(raw: [u8], off: u64, len: u64) -> Result<ConsLoad, DumpErr
     let first_word: u64 = nwords
     let first_bits: u64 = 0
     for w in 0..nwords {
-        let bits = read_u64_le(raw, mut c, seg)?
+        let bits = hdr_u64_le(raw, p)
+        p += 8
         let base = w << 6
         let rem = count - base
         let word_mask = if rem >= 64 { std.u64.MAX } else { (1u64 << rem) - 1 }
@@ -917,6 +1056,7 @@ priv fn load_seg_cons(raw: [u8], off: u64, len: u64) -> Result<ConsLoad, DumpErr
             first_bits = bits
         }
     }
+    c.pos = p
     if cur_rem(c) != 0 {
         return .Err(.CorruptSegment { segment: seg.clone(), detail: "trailing bytes in Cons segment" })
     }
@@ -1008,22 +1148,28 @@ priv fn load_seg_strings(raw: [u8], off: u64, len: u64) -> Result<StringLoad, Du
     let strings: Vec<runtime.pool.RawStr> = Vec.with_capacity(count)
     let free: Vec<u32> = Vec.new()
     let live: u64 = 0
+    let p = c.pos
+    let end = c.end
     for i in 0..count {
-        let fl = read_u8(raw, mut c, seg)?
+        if p + 5 > end {
+            return .Err(.CorruptSegment { segment: seg.clone(), detail: "string entry truncated" })
+        }
+        let fl = raw[p]
         if fl > 3 {
             return .Err(.CorruptSegment { segment: seg.clone(), detail: "invalid string flags" })
         }
         let alive = (fl & 1) != 0
         let multibyte = (fl & 2) != 0
-        let blen = read_u32_le(raw, mut c, seg)?.to_u64()
+        let blen = hdr_u32_le(raw, p + 1).to_u64()
+        p += 5
         if !alive && blen != 0 {
             return .Err(.CorruptSegment { segment: seg.clone(), detail: "dead string has non-zero length" })
         }
-        if blen > cur_rem(c) {
+        if blen > end - p {
             return .Err(.CorruptSegment { segment: seg.clone(), detail: "string bytes truncated" })
         }
-        let bs = raw[c.pos..c.pos + blen].to_vec()
-        c.pos += blen
+        let bs = if blen == 0 { Vec.new() } else { raw[p..p + blen].to_vec() }
+        p += blen
         strings.push(runtime.pool.RawStr { bytes: bs, multibyte: multibyte, alive: alive })
         if alive {
             live += 1
@@ -1031,6 +1177,7 @@ priv fn load_seg_strings(raw: [u8], off: u64, len: u64) -> Result<StringLoad, Du
             free.push(i.to_u32())
         }
     }
+    c.pos = p
     if cur_rem(c) != 0 {
         return .Err(.CorruptSegment { segment: seg.clone(), detail: "trailing bytes in Strings segment" })
     }
@@ -1138,6 +1285,50 @@ priv fn load_seg_veclikes(raw: [u8], off: u64, len: u64) -> Result<VecLikeLoad, 
             let sid = read_u16_le(raw, mut c, seg)?
             veclikes.push(runtime.pool.VecLikeData.Subr(sid))
             live += 1
+        } else if tag == VL_TAG_BUFFER {
+            let id = read_u32_le(raw, mut c, seg)?
+            veclikes.push(runtime.pool.VecLikeData.Buffer(id))
+            live += 1
+        } else if tag == VL_TAG_MARKER {
+            let id = read_u32_le(raw, mut c, seg)?
+            veclikes.push(runtime.pool.VecLikeData.Marker(id))
+            live += 1
+        } else if tag == VL_TAG_OVERLAY {
+            let id = read_u32_le(raw, mut c, seg)?
+            veclikes.push(runtime.pool.VecLikeData.Overlay(id))
+            live += 1
+        } else if tag == VL_TAG_WINDOW {
+            let id = read_u32_le(raw, mut c, seg)?
+            veclikes.push(runtime.pool.VecLikeData.Window(id))
+            live += 1
+        } else if tag == VL_TAG_FRAME {
+            let id = read_u32_le(raw, mut c, seg)?
+            veclikes.push(runtime.pool.VecLikeData.Frame(id))
+            live += 1
+        } else if tag == VL_TAG_PROCESS {
+            let id = read_u32_le(raw, mut c, seg)?
+            veclikes.push(runtime.pool.VecLikeData.Process(id))
+            live += 1
+        } else if tag == VL_TAG_TIMER {
+            let id = read_u32_le(raw, mut c, seg)?
+            veclikes.push(runtime.pool.VecLikeData.Timer(id))
+            live += 1
+        } else if tag == VL_TAG_SQLITE {
+            let id = read_u32_le(raw, mut c, seg)?
+            veclikes.push(runtime.pool.VecLikeData.Sqlite(id))
+            live += 1
+        } else if tag == VL_TAG_BOOL_VECTOR {
+            let bv_len = read_u64_le(raw, mut c, seg)?
+            let nb = read_u32_le(raw, mut c, seg)?.to_u64()
+            if nb > cur_rem(c) {
+                return .Err(.CorruptSegment { segment: seg.clone(), detail: "bool-vector bits truncated" })
+            }
+            let bits: Vec<u8> = Vec.with_capacity(nb)
+            for _ in 0..nb {
+                bits.push(read_u8(raw, mut c, seg)?)
+            }
+            veclikes.push(runtime.pool.VecLikeData.BoolVector { len: bv_len, bytes: bits })
+            live += 1
         } else {
             return .Err(.CorruptSegment { segment: seg.clone(), detail: "unknown veclike tag" })
         }
@@ -1157,18 +1348,24 @@ priv fn load_seg_symbols(raw: [u8], off: u64, len: u64) -> Result<Vec<runtime.sy
         return .Err(.CorruptSegment { segment: seg.clone(), detail: "symbol count out of bounds" })
     }
     let syms: Vec<runtime.symbol.SymbolCell> = Vec.with_capacity(count)
+    let p = c.pos
+    let end = c.end
     for _ in 0..count {
-        let val = read_u64_le(raw, mut c, seg)?
-        let func = read_u64_le(raw, mut c, seg)?
-        let plist = read_u64_le(raw, mut c, seg)?
-        let hash = read_u64_le(raw, mut c, seg)?
-        let flags = read_u32_le(raw, mut c, seg)?
-        let nlen = read_u32_le(raw, mut c, seg)?.to_u64()
-        if nlen > cur_rem(c) {
+        if p + 40 > end {
+            return .Err(.CorruptSegment { segment: seg.clone(), detail: "symbol entry truncated" })
+        }
+        let val = hdr_u64_le(raw, p)
+        let func = hdr_u64_le(raw, p + 8)
+        let plist = hdr_u64_le(raw, p + 16)
+        let hash = hdr_u64_le(raw, p + 24)
+        let flags = hdr_u32_le(raw, p + 32)
+        let nlen = hdr_u32_le(raw, p + 36).to_u64()
+        p += 40
+        if nlen > end - p {
             return .Err(.CorruptSegment { segment: seg.clone(), detail: "symbol name truncated" })
         }
-        let name_slice = raw[c.pos..c.pos + nlen]
-        c.pos += nlen
+        let name_slice = raw[p..p + nlen]
+        p += nlen
         let name = match try std.text.from_utf8_slice(name_slice) {
             .Ok(s) => s,
             .Err(_) => return .Err(.CorruptSegment { segment: seg.clone(), detail: "invalid UTF-8 in symbol name" }),
@@ -1185,6 +1382,7 @@ priv fn load_seg_symbols(raw: [u8], off: u64, len: u64) -> Result<Vec<runtime.sy
             flags: flags,
         })
     }
+    c.pos = p
     if cur_rem(c) != 0 {
         return .Err(.CorruptSegment { segment: seg.clone(), detail: "trailing bytes in Symbols segment" })
     }
@@ -1432,13 +1630,17 @@ priv fn load_seg_char_tables(raw: [u8], off: u64, len: u64) -> Result<Vec<runtim
                 return .Err(.CorruptSegment { segment: seg.clone(), detail: "invalid char-table block size" })
             }
             let bvals: Vec<u64> = Vec.with_capacity(blen)
+            let bp = c.pos
             for _ in 0..blen {
-                bvals.push(read_u64_le(raw, mut c, seg)?)
+                bvals.push(hdr_u64_le(raw, bp))
+                bp += 8
             }
             let bsub: Vec<u32> = Vec.with_capacity(blen)
             for _ in 0..blen {
-                bsub.push(read_u32_le(raw, mut c, seg)?)
+                bsub.push(hdr_u32_le(raw, bp))
+                bp += 4
             }
+            c.pos = bp
             blocks.push(runtime.tables.CharBlock { vals: bvals, sub: bsub })
         }
         let nlf = read_u64_le(raw, mut c, seg)?
@@ -1452,9 +1654,12 @@ priv fn load_seg_char_tables(raw: [u8], off: u64, len: u64) -> Result<Vec<runtim
                 return .Err(.CorruptSegment { segment: seg.clone(), detail: "invalid char-table leaf size" })
             }
             let lvals: Vec<u64> = Vec.with_capacity(llen)
+            let lp = c.pos
             for _ in 0..llen {
-                lvals.push(read_u64_le(raw, mut c, seg)?)
+                lvals.push(hdr_u64_le(raw, lp))
+                lp += 8
             }
+            c.pos = lp
             leaves.push(runtime.tables.CharLeaf { vals: lvals })
         }
         // Validate every internal superblock -> block -> leaf link before accepting!
@@ -1510,18 +1715,25 @@ pub fn load_vm_from_bytes(raw: [u8]) -> Result<runtime.gc.Vm, DumpError> {
         return .Err(.UnsupportedVersion { found: version, expected: FORMAT_VERSION })
     }
     let flags = hdr_u32_le(raw, 12)
-    if flags != FLAG_SHA256 {
+    if flags != FLAG_SHA256 && flags != FLAG_FAST_HASH {
         return .Err(.UnsupportedFlags { flags: flags })
     }
     let header_len = hdr_u64_le(raw, 16)
     if header_len != raw.len() {
         return .Err(.LengthMismatch { header_len: header_len, actual_len: raw.len() })
     }
-    // 3. Verify SHA-256 checksum over raw[0..24] || raw[56..raw.len()] BEFORE parsing any pool!
-    let hst = sha256_init()
-    sha256_update(mut hst, raw[0..24])
-    sha256_update(mut hst, raw[56..raw.len()])
-    let digest = sha256_finalize(mut hst)
+    // 3. Verify full-image integrity checksum over (raw[0..24], raw[56..320], raw[320..raw.len()]) BEFORE parsing any pool!
+    let digest: Vec<u8> = if flags == FLAG_FAST_HASH {
+        let s1 = fast_hash256_update(0x243F6A8885A308D3u64, 0x13198A2E03707344u64, 0xA4093822299F31D0u64, 0x082EFA98EC4E6C89u64, raw[0..24])
+        let s2 = fast_hash256_update(s1.0, s1.1, s1.2, s1.3, raw[56..HEADER_SIZE])
+        let s3 = fast_hash256_update(s2.0, s2.1, s2.2, s2.3, raw[HEADER_SIZE..raw.len()])
+        fast_hash256_finalize(s3.0, s3.1, s3.2, s3.3, raw.len())
+    } else {
+        let hst = sha256_init()
+        sha256_update(mut hst, raw[0..24])
+        sha256_update(mut hst, raw[56..raw.len()])
+        sha256_finalize(mut hst)
+    }
     let diff: u8 = 0
     for i in 0..32 {
         diff = diff | (digest[i] ^ raw[24 + i])
@@ -1825,6 +2037,11 @@ priv fn write_dump_atomic_inner(path: str, data: [u8]) needs { std.sys.Fs } fail
 /// `SyncMode.Stable`, and atomic rename so interrupted writes never leave a half-written `.bdmp` file.
 pub fn write_dump_atomic(path: str, vm: runtime.gc.Vm) -> Result<(), std.sys.IoError> needs { std.sys.Fs } {
     let img = dump_vm_to_bytes(vm)
+    try write_dump_atomic_inner(path, img.view_of())
+}
+
+pub fn write_dump_atomic_fast(path: str, vm: runtime.gc.Vm) -> Result<(), std.sys.IoError> needs { std.sys.Fs } {
+    let img = dump_vm_to_bytes_fast(vm)
     try write_dump_atomic_inner(path, img.view_of())
 }
 

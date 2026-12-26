@@ -1348,3 +1348,112 @@ test "bad+happy: Task 19 audit regressions (C1 hygiene, M2-M5 dump/CLI/compiler 
         assert bm_q_skip.stdout == "skipped"
     }
 }
+
+test "compact_cons preserves 512+ hash-table Cons values (ctrl 128/129), eq/equal Cons keys, and FLAG_FAST_HASH integrity" {
+    let vm = runtime.gc.Vm.new(65536)
+    // 1. Allocate 1024 garbage cons cells first so live cons cells are guaranteed to move during compaction!
+    for i in 0..1024i64 {
+        let _ = vm.alloc_cons(runtime.value.mk_fix(i), runtime.value.V_NIL)
+    }
+    // 2. Build a hash table with 600 symbol->cons entries (guarantees ctrl == 128 and 129 slots exist!)
+    let ht_sym = match runtime.tables.make_hash_table(mut vm, runtime.tables.HashTest.Eq, runtime.tables.TableWeakness.None, 64) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; runtime.value.V_NIL },
+    }
+    let sym_ht = match runtime.obarray.intern_str(mut vm, "bm-t13-ht-sym") {
+        .Ok(s) => s,
+        .Err(_) => { assert false; runtime.value.V_NIL },
+    }
+    let _ = runtime.obarray.set_sym(mut vm, sym_ht, ht_sym)
+    for i in 0..600i64 {
+        let k = match runtime.obarray.intern_str(mut vm, "k-${i}") {
+            .Ok(s) => s,
+            .Err(_) => { assert false; runtime.value.V_NIL },
+        }
+        let v = match vm.alloc_cons(runtime.value.mk_fix(i), runtime.value.mk_fix(i * 3)) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; runtime.value.V_NIL },
+        }
+        let _ = runtime.tables.puthash(mut vm, ht_sym, k, v)
+    }
+
+    // 3. Build :test eq and :test equal hash tables with Cons keys!
+    let ht_eq = match runtime.tables.make_hash_table(mut vm, runtime.tables.HashTest.Eq, runtime.tables.TableWeakness.None, 16) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; runtime.value.V_NIL },
+    }
+    let ht_equal = match runtime.tables.make_hash_table(mut vm, runtime.tables.HashTest.Equal, runtime.tables.TableWeakness.None, 16) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; runtime.value.V_NIL },
+    }
+    let k_cons_eq = match vm.alloc_cons(runtime.value.mk_fix(42), runtime.value.mk_fix(99)) {
+        .Ok(c) => c,
+        .Err(_) => { assert false; runtime.value.V_NIL },
+    }
+    let k_cons_eq2 = match vm.alloc_cons(runtime.value.mk_fix(7), runtime.value.mk_fix(13)) {
+        .Ok(c) => c,
+        .Err(_) => { assert false; runtime.value.V_NIL },
+    }
+    let _ = runtime.tables.puthash(mut vm, ht_eq, k_cons_eq, runtime.value.mk_fix(777))
+    let _ = runtime.tables.puthash(mut vm, ht_equal, k_cons_eq2, runtime.value.mk_fix(888))
+    let s_eq = match runtime.obarray.intern_str(mut vm, "bm-t13-ht-eq") { .Ok(s) => s, .Err(_) => runtime.value.V_NIL }
+    let s_equal = match runtime.obarray.intern_str(mut vm, "bm-t13-ht-equal") { .Ok(s) => s, .Err(_) => runtime.value.V_NIL }
+    let s_k_eq = match runtime.obarray.intern_str(mut vm, "bm-t13-k-eq") { .Ok(s) => s, .Err(_) => runtime.value.V_NIL }
+    let _ = runtime.obarray.set_sym(mut vm, s_eq, ht_eq)
+    let _ = runtime.obarray.set_sym(mut vm, s_equal, ht_equal)
+    let _ = runtime.obarray.set_sym(mut vm, s_k_eq, k_cons_eq)
+
+    // 4. Compact cons + dump via FLAG_FAST_HASH + verify single-bit-flip fails + reload cleanly!
+    vm.compact_cons()
+    assert vm.cons.len() < 700
+    let img = bootstrap.dump.dump_vm_to_bytes_fast(vm)
+    let bad = img.view_of().to_vec()
+    bad[512] = bad[512] ^ 1u8
+    assert match bootstrap.dump.load_vm_from_bytes(bad.view_of()) {
+        .Err(e) => e == .ChecksumMismatch,
+        .Ok(_) => false,
+    }
+    let vm2 = match bootstrap.dump.load_vm_from_bytes(img.view_of()) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; runtime.gc.Vm.new(64) },
+    }
+
+    // 5. Verify EVERY SINGLE ONE of the 600 hash-table Cons values survived compaction intact!
+    let ht_sym2 = match runtime.obarray.intern_soft_str(vm2, "bm-t13-ht-sym") {
+        .Some(s) => match runtime.obarray.symbol_value(vm2, s) { .Ok(v) => v, .Err(_) => runtime.value.V_NIL },
+        .None => runtime.value.V_NIL,
+    }
+    for i in 0..600i64 {
+        let k = match runtime.obarray.intern_soft_str(vm2, "k-${i}") { .Some(s) => s, .None => runtime.value.V_NIL }
+        let v = match runtime.tables.gethash(vm2, ht_sym2, k, runtime.value.V_NIL) { .Ok(x) => x, .Err(_) => runtime.value.V_NIL }
+        assert runtime.value.is_cons(v)
+        assert vm2.car_fast(v) == runtime.value.mk_fix(i)
+        assert vm2.cdr_fast(v) == runtime.value.mk_fix(i * 3)
+    }
+
+    // 6. Verify :test eq and :test equal Cons-keyed hash tables survived compaction + rehash!
+    let ht_eq2 = match runtime.obarray.intern_soft_str(vm2, "bm-t13-ht-eq") {
+        .Some(s) => match runtime.obarray.symbol_value(vm2, s) { .Ok(v) => v, .Err(_) => runtime.value.V_NIL },
+        .None => runtime.value.V_NIL,
+    }
+    let k_eq2 = match runtime.obarray.intern_soft_str(vm2, "bm-t13-k-eq") {
+        .Some(s) => match runtime.obarray.symbol_value(vm2, s) { .Ok(v) => v, .Err(_) => runtime.value.V_NIL },
+        .None => runtime.value.V_NIL,
+    }
+    assert match runtime.tables.gethash(vm2, ht_eq2, k_eq2, runtime.value.V_NIL) {
+        .Ok(x) => x == runtime.value.mk_fix(777),
+        .Err(_) => false,
+    }
+    let ht_equal2 = match runtime.obarray.intern_soft_str(vm2, "bm-t13-ht-equal") {
+        .Some(s) => match runtime.obarray.symbol_value(vm2, s) { .Ok(v) => v, .Err(_) => runtime.value.V_NIL },
+        .None => runtime.value.V_NIL,
+    }
+    let probe_eq = match vm2.alloc_cons(runtime.value.mk_fix(7), runtime.value.mk_fix(13)) {
+        .Ok(c) => c,
+        .Err(_) => runtime.value.V_NIL,
+    }
+    assert match runtime.tables.gethash(vm2, ht_equal2, probe_eq, runtime.value.V_NIL) {
+        .Ok(x) => x == runtime.value.mk_fix(888),
+        .Err(_) => false,
+    }
+}

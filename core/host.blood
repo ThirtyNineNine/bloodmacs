@@ -57,6 +57,10 @@ pub struct HostState {
     pub active_watches: Vec<u32>
     pub host_name: str
     pub user_name: str
+    pub loaded_from_dump: bool
+    pub dump_file_name: str
+    pub dump_load_time_s: f64
+    pub pending_dump_path: str
 }
 
 pub fn HostState.new() -> HostState {
@@ -95,6 +99,10 @@ pub fn HostState.new() -> HostState {
         active_watches: Vec.new(),
         host_name: "localhost",
         user_name: "user",
+        loaded_from_dump: false,
+        dump_file_name: "",
+        dump_load_time_s: 0.0,
+        pending_dump_path: "",
     }
 }
 
@@ -194,6 +202,117 @@ pub fn push_host_gc_roots(mut vm: runtime.gc.Vm) {
 
     for i in 0..roots.len() {
         vm.mark_root_value(roots[i])
+    }
+}
+
+@inline(always)
+priv fn remap_cval(v: u64, remap: [u32]) -> u64 {
+    if runtime.value.is_cons(v) {
+        let old = runtime.value.as_cons_idx(v)
+        if old < remap.len() {
+            let nw = remap[old]
+            if nw != 0xFFFFFFFFu32 {
+                return runtime.value.mk_cons(nw)
+            }
+        }
+    }
+    v
+}
+
+/// Rewrites every live Cons reference stored inside `HostState` during `Vm.compact_cons()`.
+pub fn remap_host_cons(mut vm: runtime.gc.Vm, remap: [u32]) {
+    if vm.host.is_empty() { return }
+    vm.host[0].last_match_str = remap_cval(vm.host[0].last_match_str, remap)
+    vm.host[0].global_map = remap_cval(vm.host[0].global_map, remap)
+    vm.host[0].standard_case_table = remap_cval(vm.host[0].standard_case_table, remap)
+    vm.host[0].frame_params = remap_cval(vm.host[0].frame_params, remap)
+
+    let csk = vm.host[0].charset_plists.keys_view()
+    let csk_copy: Vec<u32> = Vec.with_capacity(csk.len())
+    for i in 0..csk.len() { csk_copy.push(csk[i]) }
+    for i in 0..csk_copy.len() {
+        let k = csk_copy[i]
+        if vm.host[0].charset_plists.lookup(k) is .Some(pv) {
+            vm.host[0].charset_plists.insert(k, remap_cval(pv, remap))
+        }
+    }
+
+    let cdk = vm.host[0].coding_plists.keys_view()
+    let cdk_copy: Vec<u32> = Vec.with_capacity(cdk.len())
+    for i in 0..cdk.len() { cdk_copy.push(cdk[i]) }
+    for i in 0..cdk_copy.len() {
+        let k = cdk_copy[i]
+        if vm.host[0].coding_plists.lookup(k) is .Some(pv) {
+            vm.host[0].coding_plists.insert(k, remap_cval(pv, remap))
+        }
+    }
+
+    let np = vm.host[0].processes.len()
+    for i in 0..np {
+        vm.host[0].processes[i].handle = remap_cval(vm.host[0].processes[i].handle, remap)
+        vm.host[0].processes[i].command = remap_cval(vm.host[0].processes[i].command, remap)
+        vm.host[0].processes[i].buffer = remap_cval(vm.host[0].processes[i].buffer, remap)
+        vm.host[0].processes[i].filter = remap_cval(vm.host[0].processes[i].filter, remap)
+        vm.host[0].processes[i].sentinel = remap_cval(vm.host[0].processes[i].sentinel, remap)
+        vm.host[0].processes[i].plist = remap_cval(vm.host[0].processes[i].plist, remap)
+        vm.host[0].processes[i].mark = remap_cval(vm.host[0].processes[i].mark, remap)
+    }
+
+    let lmkeys = vm.host[0].buf_local_maps.keys_view()
+    let lm_copy: Vec<u32> = Vec.with_capacity(lmkeys.len())
+    for i in 0..lmkeys.len() { lm_copy.push(lmkeys[i]) }
+    for i in 0..lm_copy.len() {
+        let k = lm_copy[i]
+        if vm.host[0].buf_local_maps.lookup(k) is .Some(mv) {
+            vm.host[0].buf_local_maps.insert(k, remap_cval(mv, remap))
+        }
+    }
+
+    let dl_len = vm.host[0].buffers.default_locals.len()
+    for i in 0..dl_len {
+        vm.host[0].buffers.default_locals[i].val = remap_cval(vm.host[0].buffers.default_locals[i].val, remap)
+    }
+
+    let nbufs = vm.host[0].buffers.bufs.len()
+    for i in 0..nbufs {
+        if vm.host[0].buffers.bufs[i].alive {
+            let nloc = vm.host[0].buffers.bufs[i].locals.len()
+            for j in 0..nloc {
+                vm.host[0].buffers.bufs[i].locals[j].val = remap_cval(vm.host[0].buffers.bufs[i].locals[j].val, remap)
+            }
+        }
+    }
+
+    let ikeys = vm.host[0].buf_intervals.keys_view()
+    let ik_copy: Vec<u32> = Vec.with_capacity(ikeys.len())
+    for i in 0..ikeys.len() { ik_copy.push(ikeys[i]) }
+    for i in 0..ik_copy.len() {
+        let bid = ik_copy[i]
+        if vm.host[0].buf_intervals.remove(bid) is .Some(tree) {
+            let t = tree
+            for j in 0..t.nodes.len() {
+                if t.nodes[j].len > 0 {
+                    t.nodes[j].props = remap_cval(t.nodes[j].props, remap)
+                }
+            }
+            vm.host[0].buf_intervals.insert(bid, move t)
+        }
+    }
+
+    let okeys = vm.host[0].buf_overlays.keys_view()
+    let ok_copy: Vec<u32> = Vec.with_capacity(okeys.len())
+    for i in 0..okeys.len() { ok_copy.push(okeys[i]) }
+    for i in 0..ok_copy.len() {
+        let bid = ok_copy[i]
+        if vm.host[0].buf_overlays.remove(bid) is .Some(otree) {
+            let ot = otree
+            for j in 0..ot.nodes.len() {
+                if ot.nodes[j].alive {
+                    ot.nodes[j].props = remap_cval(ot.nodes[j].props, remap)
+                }
+            }
+            vm.host[0].buf_overlays.insert(bid, move ot)
+        }
     }
 }
 
@@ -478,12 +597,142 @@ pub fn register_core_host_subrs(mut vm: runtime.gc.Vm) {
     bind_special(mut vm, "auto-save-default", runtime.value.V_T)
     bind_special(mut vm, "auto-save-timeout", runtime.value.mk_fix(30))
     bind_special(mut vm, "auto-save-interval", runtime.value.mk_fix(300))
+    bind_special(mut vm, "default-process-coding-system", runtime.value.V_NIL)
+    bind_special(mut vm, "meta-prefix-char", runtime.value.mk_fix(27))
+    bind_special(mut vm, "translation-table-for-input", runtime.value.V_NIL)
+    bind_special(mut vm, "obarray", runtime.value.V_NIL)
+    bind_special(mut vm, "password-word-equivalents", runtime.value.V_NIL)
+    bind_special(mut vm, "before-init-time", runtime.value.V_NIL)
+    bind_special(mut vm, "after-init-time", runtime.value.V_NIL)
+    bind_special(mut vm, "char-code-property-alist", runtime.value.V_NIL)
+    bind_special(mut vm, "text-property-default-nonsticky", runtime.value.V_NIL)
+    bind_special(mut vm, "garbage-collection-messages", runtime.value.V_NIL)
+    bind_special(mut vm, "gcs-done", runtime.value.mk_fix(0))
+    bind_special(mut vm, "post-gc-hook", runtime.value.V_NIL)
+    bind_special(mut vm, "load-force-doc-strings", runtime.value.V_NIL)
+    bind_special(mut vm, "byte-boolean-vars", runtime.value.V_NIL)
+    bind_special(mut vm, "print-length", runtime.value.V_NIL)
+    bind_special(mut vm, "print-level", runtime.value.V_NIL)
+    bind_special(mut vm, "print-circle", runtime.value.V_NIL)
+    bind_special(mut vm, "current-iso639-language", runtime.value.V_NIL)
+    bind_special(mut vm, "word-wrap-by-category", runtime.value.V_NIL)
+    bind_special(mut vm, "scroll-up-aggressively", runtime.value.V_NIL)
+    bind_special(mut vm, "scroll-down-aggressively", runtime.value.V_NIL)
+    bind_special(mut vm, "face--new-frame-defaults", runtime.value.V_NIL)
+    bind_special(mut vm, "image-load-path", runtime.value.V_NIL)
+
+    // Remaining `emacs.c`, `pdumper.c`, and `cus-start.el` built-in C DEFVARs (ZERO heap allocs!)
+    bind_special(mut vm, "dynamic-library-alist", runtime.value.V_NIL)
+    bind_special(mut vm, "installation-directory", runtime.value.V_NIL)
+    bind_special(mut vm, "shared-game-score-directory", runtime.value.V_NIL)
+    bind_special(mut vm, "line-spacing", runtime.value.V_NIL)
+    bind_special(mut vm, "cursor-in-non-selected-windows", runtime.value.V_T)
+    bind_special(mut vm, "bidi-paragraph-direction", runtime.value.V_NIL)
+    bind_special(mut vm, "delete-auto-save-files", runtime.value.V_T)
+    bind_special(mut vm, "kill-buffer-delete-auto-save-files", runtime.value.V_NIL)
+    bind_special(mut vm, "mark-even-if-inactive", runtime.value.V_T)
+    bind_special(mut vm, "charset-map-path", runtime.value.V_NIL)
+    bind_special(mut vm, "enable-character-translation", runtime.value.V_T)
+    bind_special(mut vm, "baud-rate", runtime.value.mk_fix(0))
+    bind_special(mut vm, "inverse-video", runtime.value.V_NIL)
+    bind_special(mut vm, "no-redraw-on-reenter", runtime.value.V_NIL)
+    bind_special(mut vm, "mouse-prefer-closest-glyph", runtime.value.V_NIL)
+    bind_special(mut vm, "text-quoting-style", runtime.value.V_NIL)
+    bind_special(mut vm, "debugger-stack-frame-as-list", runtime.value.V_NIL)
+    bind_special(mut vm, "delete-by-moving-to-trash", runtime.value.V_NIL)
+    bind_special(mut vm, "auto-save-visited-file-name", runtime.value.V_NIL)
+    bind_special(mut vm, "create-lockfiles", runtime.value.V_T)
+    bind_special(mut vm, "use-short-answers", runtime.value.V_NIL)
+    bind_special(mut vm, "focus-follows-mouse", runtime.value.V_NIL)
+    bind_special(mut vm, "mouse-highlight", runtime.value.V_T)
+    bind_special(mut vm, "make-pointer-invisible", runtime.value.V_T)
+    bind_special(mut vm, "resize-mini-frames", runtime.value.V_NIL)
+    bind_special(mut vm, "menu-bar-mode", runtime.value.V_NIL)
+    bind_special(mut vm, "frame-resize-pixelwise", runtime.value.V_NIL)
+    bind_special(mut vm, "alter-fullscreen-frames", runtime.value.V_NIL)
+    bind_special(mut vm, "frame-inhibit-implied-resize", runtime.value.V_T)
+    bind_special(mut vm, "tooltip-reuse-hidden-frame", runtime.value.V_NIL)
+    bind_special(mut vm, "use-system-tooltips", runtime.value.V_T)
+    bind_special(mut vm, "indent-tabs-mode", runtime.value.V_T)
+    bind_special(mut vm, "auto-save-no-message", runtime.value.V_NIL)
+    bind_special(mut vm, "echo-keystrokes-help", runtime.value.V_T)
+    bind_special(mut vm, "double-click-time", runtime.value.mk_fix(500))
+    bind_special(mut vm, "double-click-fuzz", runtime.value.mk_fix(3))
+    bind_special(mut vm, "menu-prompting", runtime.value.V_T)
+    bind_special(mut vm, "select-active-regions", runtime.value.V_T)
+    bind_special(mut vm, "translate-upper-case-key-bindings", runtime.value.V_T)
+    bind_special(mut vm, "record-all-keys", runtime.value.V_NIL)
+    bind_special(mut vm, "multiple-terminals-merge-keyboards", runtime.value.V_NIL)
+    bind_special(mut vm, "minibuffer-follows-selected-frame", runtime.value.V_T)
+    bind_special(mut vm, "history-delete-duplicates", runtime.value.V_NIL)
+    bind_special(mut vm, "read-buffer-completion-ignore-case", runtime.value.V_NIL)
+    bind_special(mut vm, "read-minibuffer-restore-windows", runtime.value.V_T)
+    bind_special(mut vm, "delete-exited-processes", runtime.value.V_T)
+    bind_special(mut vm, "process-error-pause-time", runtime.value.mk_fix(1))
+    bind_special(mut vm, "parse-sexp-ignore-comments", runtime.value.V_NIL)
+    bind_special(mut vm, "words-include-escapes", runtime.value.V_NIL)
+    bind_special(mut vm, "open-paren-in-column-0-is-defun-start", runtime.value.V_T)
+    bind_special(mut vm, "visible-cursor", runtime.value.V_T)
+    bind_special(mut vm, "undo-limit", runtime.value.mk_fix(160000))
+    bind_special(mut vm, "undo-strong-limit", runtime.value.mk_fix(240000))
+    bind_special(mut vm, "undo-outer-limit", runtime.value.V_NIL)
+    bind_special(mut vm, "temp-buffer-show-function", runtime.value.V_NIL)
+    bind_special(mut vm, "scroll-preserve-screen-position", runtime.value.V_NIL)
+    bind_special(mut vm, "window-combination-resize", runtime.value.V_NIL)
+    bind_special(mut vm, "fast-but-imprecise-scrolling", runtime.value.V_NIL)
+    bind_special(mut vm, "window-resize-pixelwise", runtime.value.V_NIL)
+    bind_special(mut vm, "mode-line-compact", runtime.value.V_NIL)
+    bind_special(mut vm, "truncate-partial-width-windows", runtime.value.mk_fix(50))
+    bind_special(mut vm, "make-cursor-line-fully-visible", runtime.value.V_T)
+    bind_special(mut vm, "mode-line-in-non-selected-windows", runtime.value.V_T)
+    bind_special(mut vm, "line-number-display-limit", runtime.value.V_NIL)
+    bind_special(mut vm, "line-number-display-limit-width", runtime.value.mk_fix(200))
+    bind_special(mut vm, "highlight-nonselected-windows", runtime.value.V_NIL)
+    bind_special(mut vm, "message-log-max", runtime.value.mk_fix(1000))
+    bind_special(mut vm, "unibyte-display-via-language-environment", runtime.value.V_NIL)
+    bind_special(mut vm, "blink-cursor-alist", runtime.value.V_NIL)
+    bind_special(mut vm, "overline-margin", runtime.value.mk_fix(2))
+    bind_special(mut vm, "underline-minimum-offset", runtime.value.mk_fix(1))
+    bind_special(mut vm, "mouse-autoselect-window", runtime.value.V_NIL)
+    bind_special(mut vm, "auto-hscroll-mode", runtime.value.V_T)
+    bind_special(mut vm, "display-hourglass", runtime.value.V_T)
+    bind_special(mut vm, "hourglass-delay", runtime.value.mk_fix(1))
+    bind_special(mut vm, "display-raw-bytes-as-hex", runtime.value.V_NIL)
+    bind_special(mut vm, "display-line-numbers", runtime.value.V_NIL)
+    bind_special(mut vm, "display-line-numbers-width", runtime.value.V_NIL)
+    bind_special(mut vm, "display-line-numbers-current-absolute", runtime.value.V_T)
+    bind_special(mut vm, "display-line-numbers-widen", runtime.value.V_NIL)
+    bind_special(mut vm, "display-line-numbers-major-tick", runtime.value.mk_fix(0))
+    bind_special(mut vm, "display-line-numbers-minor-tick", runtime.value.mk_fix(0))
+    bind_special(mut vm, "display-fill-column-indicator", runtime.value.V_NIL)
+    bind_special(mut vm, "display-fill-column-indicator-column", runtime.value.V_T)
+    bind_special(mut vm, "display-fill-column-indicator-character", runtime.value.V_NIL)
+    bind_special(mut vm, "composition-break-at-point", runtime.value.V_NIL)
+    if runtime.obarray.intern_str(mut vm, "iconify-top-level") is .Ok(sv) { bind_special(mut vm, "iconify-child-frame", sv) }
+    if runtime.obarray.intern_str(mut vm, "mru") is .Ok(sv) { bind_special(mut vm, "delete-frame-choose-selected", sv) }
+    if runtime.obarray.intern_str(mut vm, "sigusr2") is .Ok(sv) { bind_special(mut vm, "debug-on-event", sv) }
+    if runtime.obarray.intern_str(mut vm, "tty") is .Ok(sv) { bind_special(mut vm, "recenter-redisplay", sv) }
+    if runtime.obarray.intern_str(mut vm, "window-size") is .Ok(sv) { bind_special(mut vm, "window-combination-limit", sv) }
+    if runtime.obarray.intern_str(mut vm, "arrow") is .Ok(sv) { bind_special(mut vm, "void-text-area-pointer", sv) }
 }
 
 priv fn make_empty_keymap_cons(mut vm: runtime.gc.Vm) -> u64 {
     if runtime.obarray.intern_str(mut vm, "keymap") is .Ok(ks) {
         if vm.alloc_cons(ks, runtime.value.V_NIL) is .Ok(c) {
             return c
+        }
+    }
+    runtime.value.V_NIL
+}
+
+priv fn make_full_keymap_cons(mut vm: runtime.gc.Vm) -> u64 {
+    if runtime.obarray.intern_str(mut vm, "keymap") is .Ok(ks) {
+        if runtime.tables.make_char_table(mut vm, ks, runtime.value.V_NIL, 0) is .Ok(ct) {
+            if vm.alloc_cons(ct, runtime.value.V_NIL) is .Ok(c1) {
+                if vm.alloc_cons(ks, c1) is .Ok(c2) {
+                    return c2
+                }
+            }
         }
     }
     runtime.value.V_NIL
@@ -510,8 +759,73 @@ pub fn init_session_vars(mut vm: runtime.gc.Vm) {
     if vm.alloc_bytes(b"emacs/", true) is .Ok(v) { bind_special(mut vm, "source-directory", v) }
     if vm.alloc_bytes(b"/tmp/", true) is .Ok(v) { bind_special(mut vm, "temporary-file-directory", v) }
     if vm.alloc_bytes(b"~/.emacs.d/", true) is .Ok(v) { bind_special(mut vm, "user-emacs-directory", v) }
+    if vm.alloc_bytes(b"Copyright (C) 2026 Free Software Foundation, Inc.", true) is .Ok(v) { bind_special(mut vm, "emacs-copyright", v) }
+    if vm.alloc_bytes(b":", true) is .Ok(v) { bind_special(mut vm, "path-separator", v) }
+    if vm.alloc_bytes(b"bug-gnu-emacs@gnu.org", true) is .Ok(v) { bind_special(mut vm, "report-emacs-bug-address", v) }
+    if vm.alloc_bytes(b"bloodmacs-pdumper-32.0.50", true) is .Ok(v) { bind_special(mut vm, "pdumper-fingerprint", v) }
+    if vm.alloc_bytes(b"/bin/sh", true) is .Ok(v) { bind_special(mut vm, "shell-file-name", v) }
+    if vm.alloc_bytes(b"", true) is .Ok(v) { bind_special(mut vm, "user-full-name", v) }
+    if vm.alloc_bytes(b"(yes or no) ", true) is .Ok(v) { bind_special(mut vm, "yes-or-no-prompt", v) }
+    if vm.alloc_float(0.1) is .Ok(v) { bind_special(mut vm, "gc-cons-percentage", v) }
+    if vm.alloc_float(0.25) is .Ok(v) { bind_special(mut vm, "max-mini-window-height", v) }
+    if vm.alloc_float(2.0) is .Ok(v) { bind_special(mut vm, "polling-period", v) }
+    if vm.alloc_float(0.25) is .Ok(v) { bind_special(mut vm, "maximum-scroll-margin", v) }
+    // `character.c`: `translation-table-vector` is a 16-element vector of nil
+    let ttv: Vec<u64> = Vec.filled(16, runtime.value.V_NIL)
+    if vm.alloc_vector(move ttv) is .Ok(v) { bind_special(mut vm, "translation-table-vector", v) }
+    // Standard C `char-table-extra-slots` plists (`casetab.c`, `category.c`, `character.c`, `coding.c`, `fontset.c`, `xdisp.c`)
+    if runtime.obarray.intern_str(mut vm, "char-table-extra-slots") is .Ok(es_key) {
+        let es_specs: [(str, i64); 8] = [
+            ("case-table", 3),
+            ("category-table", 2),
+            ("char-script-table", 1),
+            ("translation-table", 2),
+            ("fontset", 8),
+            ("fontset-info", 1),
+            ("glyphless-char-display", 1),
+            ("display-table", 6),
+        ]
+        for i in 0..es_specs.len() {
+            if runtime.obarray.intern_str(mut vm, es_specs[i].0) is .Ok(psym) {
+                if runtime.symbol.sym_id_of(psym) is .Some(psid) {
+                    let psi = psid.to_u64()
+                    let nv = runtime.value.mk_fix(es_specs[i].1)
+                    if vm.alloc_cons(nv, vm.syms[psi].plist) is .Ok(p1) {
+                        if vm.alloc_cons(es_key, p1) is .Ok(p2) {
+                            vm.syms[psi].plist = p2
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Standard C-allocated char-tables (from `coding.c`, `chartab.c`, `composite.c`, `charset.c`, `xdisp.c`)
+    let ct_specs: [(str, str, u64); 11] = [
+        ("latin-extra-code-table", "translation-table", 2),
+        ("unicode-category-table", "char-code-property-table", 0),
+        ("composition-function-table", "composition-function-table", 0),
+        ("char-script-table", "char-script-table", 1),
+        ("char-width-table", "char-width-table", 0),
+        ("printable-chars", "printable-chars", 0),
+        ("auto-fill-chars", "auto-fill-chars", 0),
+        ("char-code-property-table", "char-code-property-table", 0),
+        ("ambiguous-width-chars", "char-width-table", 0),
+        ("glyphless-char-display", "glyphless-char-display", 1),
+        ("special-mirror-table", "special-mirror-table", 0),
+    ]
+    for i in 0..ct_specs.len() {
+        let vname = ct_specs[i].0
+        let pname = ct_specs[i].1
+        let extras = ct_specs[i].2
+        if runtime.obarray.intern_str(mut vm, pname) is .Ok(psym) {
+            if runtime.tables.make_char_table(mut vm, psym, runtime.value.V_NIL, extras) is .Ok(ct) {
+                bind_special(mut vm, vname, ct)
+            }
+        }
+    }
     // Standard C-defined Emacs 32 keymap variables (from `keymap.c` & `minibuf.c`)
-    let gmap = make_empty_keymap_cons(mut vm)
+    // `global-map` MUST be a full keymap `(keymap <char-table>)` per `keymap.c` & `mule-conf.el:260`!
+    let gmap = make_full_keymap_cons(mut vm)
     bind_special(mut vm, "global-map", gmap)
     ensure_host(mut vm)
     vm.host[0].global_map = gmap
@@ -579,6 +893,21 @@ pub fn init_session_vars(mut vm: runtime.gc.Vm) {
                     }
                 }
             }
+        }
+    }
+}
+
+/// Restores live `HostState` links (`global_map`, `*scratch*`, dump stats) after loading a dumped `.bdmp` image
+/// without clobbering any dumped Lisp definitions or variables.
+pub fn sync_host_after_dump_load(mut vm: runtime.gc.Vm, dump_path: str, load_secs: f64) {
+    ensure_host(mut vm)
+    vm.host[0].loaded_from_dump = true
+    vm.host[0].dump_file_name = dump_path.clone()
+    vm.host[0].dump_load_time_s = load_secs
+    let _ = vm.host[0].buffers.get_buffer_create("*scratch*")
+    if runtime.obarray.intern_soft_str(vm, "global-map") is .Some(gs) {
+        if runtime.obarray.symbol_value(vm, gs) is .Ok(gv) {
+            vm.host[0].global_map = gv
         }
     }
 }

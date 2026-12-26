@@ -868,3 +868,103 @@ pub fn purecopy(mut vm: runtime.gc.Vm, v: u64) -> Result<u64, runtime.pool.HeapE
     let seen: Map<u64, u64> = Map.new()
     purecopy_inner(mut vm, v, mut seen)
 }
+
+/// Collapses uniform leaves into their parent block slot and uniform blocks into their superblock slot,
+/// then compacts away all unreferenced blocks and leaves (1:1 GNU Emacs `optimize-char-table`).
+pub fn optimize_char_table_data(mut ct: CharTableData) {
+    if ct.blocks.is_empty() && ct.leaves.is_empty() {
+        return
+    }
+    // Step 1: collapse any uniform leaf into its parent block entry
+    for b in 0..ct.blocks.len() {
+        for j in 0..ct.blocks[b].sub.len() {
+            let li = ct.blocks[b].sub[j]
+            if li != SUB_NONE {
+                let lu = li.to_u64()
+                if lu < ct.leaves.len() && !ct.leaves[lu].vals.is_empty() {
+                    let first = ct.leaves[lu].vals[0]
+                    let uniform = true
+                    for k in 1..ct.leaves[lu].vals.len() {
+                        if ct.leaves[lu].vals[k] != first {
+                            uniform = false
+                            break
+                        }
+                    }
+                    if uniform {
+                        ct.blocks[b].vals[j] = first
+                        ct.blocks[b].sub[j] = SUB_NONE
+                    }
+                }
+            }
+        }
+    }
+
+    // Step 2: collapse any uniform block (all sub == SUB_NONE and all vals identical) into superblock
+    for s in 0..ct.super_sub.len() {
+        let bi = ct.super_sub[s]
+        if bi != SUB_NONE {
+            let bu = bi.to_u64()
+            if bu < ct.blocks.len() && !ct.blocks[bu].vals.is_empty() {
+                let first = ct.blocks[bu].vals[0]
+                let uniform = true
+                for j in 0..ct.blocks[bu].vals.len() {
+                    if ct.blocks[bu].sub[j] != SUB_NONE || ct.blocks[bu].vals[j] != first {
+                        uniform = false
+                        break
+                    }
+                }
+                if uniform {
+                    ct.super_vals[s] = first
+                    ct.super_sub[s] = SUB_NONE
+                }
+            }
+        }
+    }
+
+    // Step 3: compact live blocks and leaves into dense vectors
+    let blk_remap: Vec<u32> = Vec.filled(ct.blocks.len(), SUB_NONE)
+    let lf_remap: Vec<u32> = Vec.filled(ct.leaves.len(), SUB_NONE)
+    let new_blocks: Vec<CharBlock> = Vec.new()
+    let new_leaves: Vec<CharLeaf> = Vec.new()
+
+    let old_blocks = std.mem.take(mut ct.blocks)
+    let old_leaves = std.mem.take(mut ct.leaves)
+
+    for s in 0..ct.super_sub.len() {
+        let bi = ct.super_sub[s]
+        if bi != SUB_NONE {
+            let bu = bi.to_u64()
+            if bu < old_blocks.len() {
+                if blk_remap[bu] == SUB_NONE {
+                    let nbi = new_blocks.len().to_u32()
+                    blk_remap[bu] = nbi
+                    let blk = std.mem.replace(mut old_blocks[bu], CharBlock { vals: Vec.new(), sub: Vec.new() })
+                    for j in 0..blk.sub.len() {
+                        let li = blk.sub[j]
+                        if li != SUB_NONE {
+                            let lu = li.to_u64()
+                            if lu < old_leaves.len() {
+                                if lf_remap[lu] == SUB_NONE {
+                                    let nli = new_leaves.len().to_u32()
+                                    lf_remap[lu] = nli
+                                    let lf = std.mem.replace(mut old_leaves[lu], CharLeaf { vals: Vec.new() })
+                                    new_leaves.push(move lf)
+                                }
+                                blk.sub[j] = lf_remap[lu]
+                            } else {
+                                blk.sub[j] = SUB_NONE
+                            }
+                        }
+                    }
+                    new_blocks.push(move blk)
+                }
+                ct.super_sub[s] = blk_remap[bu]
+            } else {
+                ct.super_sub[s] = SUB_NONE
+            }
+        }
+    }
+
+    ct.blocks = move new_blocks
+    ct.leaves = move new_leaves
+}
