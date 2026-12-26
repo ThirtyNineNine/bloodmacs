@@ -1,8 +1,8 @@
 namespace core.host_os_proc_ext
 
 // -----------------------------------------------------------------------------
-// core.host_os_proc_ext -- Task 17 (w4 3/5): 18 GNU Emacs 32.0.50 process.c
-// DEFUNs, SubrId 1500..=1517.
+// core.host_os_proc_ext -- Task 17 (w4 3/5 + 4/5): 30 GNU Emacs 32.0.50
+// process.c DEFUNs, SubrId 1500..=1529.
 // Every primitive works on `vm.host[0].processes` (core.host.HostProcessEntry).
 // Per-process extension state (locking thread, inherit-coding-system flag) is
 // kept GC-visible inside the process plist under the interned key
@@ -590,8 +590,525 @@ priv fn p_set_process_window_size(mut vm: runtime.gc.Vm, arg_base: u64, arg_len:
 }
 
 // -----------------------------------------------------------------------------
-// Registration: zero heap allocations, register_subr calls only.
+// Part 2 (w4 4/5): 1518..=1529 network / serial / default hooks.
+// Every subprocess of this engine runs to completion synchronously and no
+// socket or serial event loop exists, so network and serial processes are
+// validated exactly like process.c and then reported as unsupported.
 // -----------------------------------------------------------------------------
+
+// plist_get over a keyword argument list (args in vm.arg_stack[base .. base + len]).
+priv fn kw_get(vm: runtime.gc.Vm, base: u64, len: u64, kw: str) -> u64 {
+    let i: u64 = 0
+    while i + 1 < len {
+        if is_sym_named(vm, vm.arg_stack[base + i], kw) {
+            return vm.arg_stack[base + i + 1]
+        }
+        i += 2
+    }
+    runtime.value.V_NIL
+}
+
+// plist_member over a keyword argument list.
+priv fn kw_member(vm: runtime.gc.Vm, base: u64, len: u64, kw: str) -> bool {
+    let i: u64 = 0
+    while i < len {
+        if is_sym_named(vm, vm.arg_stack[base + i], kw) {
+            return true
+        }
+        i += 2
+    }
+    false
+}
+
+// ---- 1522: format-network-address (ADDRESS &optional OMIT-PORT) ----
+
+// Fformat_network_address: nil -> nil, string -> the string, a cons ->
+// "<Family N>", a 4/5 element vector -> dotted IPv4, an 8/9 element vector ->
+// IPv6; every element must be a fixnum in 0..=65535 (IPv4 host parts in
+// 0..=255), otherwise nil.
+priv fn p_format_network_address(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len < 1 || arg_len > 2 {
+        return core.host.wrong_arity()
+    }
+    let addr: u64 = vm.arg_stack[arg_base]
+    let omit_port: u64 = if arg_len == 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
+    if addr == runtime.value.V_NIL {
+        return .Ok(runtime.value.V_NIL)
+    }
+    if core.host.extract_str(vm, addr) is .Some(_) {
+        return .Ok(addr)
+    }
+    if runtime.value.is_cons(addr) {
+        let out: str = match runtime.format.format_str(vm, "<Family %d>", [cons_car(vm, addr)]) {
+            .Ok(s) => s,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+        return core.host.alloc_str_ctrl(mut vm, out)
+    }
+    if !core.host.is_vl_kind(vm, addr, .Vector) {
+        return .Ok(runtime.value.V_NIL)
+    }
+    let ai: u64 = runtime.value.as_idx(addr)
+    let es: Vec<u64> = match vm.veclikes[ai] {
+        .Vector(e) => e.clone(),
+        _ => return .Ok(runtime.value.V_NIL),
+    }
+    let n: u64 = es.len()
+    // fmt selects the C format; 0 means "invalid size".
+    let fmt: str = if n == 4 {
+        "%d.%d.%d.%d"
+    } else if n == 5 {
+        if omit_port == runtime.value.V_NIL { "%d.%d.%d.%d:%d" } else { "%d.%d.%d.%d" }
+    } else if n == 8 {
+        "%x:%x:%x:%x:%x:%x:%x:%x"
+    } else if n == 9 {
+        if omit_port == runtime.value.V_NIL { "[%x:%x:%x:%x:%x:%x:%x:%x]:%d" } else { "%x:%x:%x:%x:%x:%x:%x:%x" }
+    } else {
+        ""
+    }
+    if fmt == "" {
+        return .Ok(runtime.value.V_NIL)
+    }
+    let host_parts: u64 = if n == 4 || n == 5 { 4 } else { 8 }
+    let i: u64 = 0
+    while i < n {
+        let ev: u64 = es[i]
+        if !runtime.value.is_fix(ev) {
+            return .Ok(runtime.value.V_NIL)
+        }
+        let x: i64 = runtime.value.as_fix(ev)
+        if x < 0 || x > 65535 || (i < host_parts && host_parts == 4 && x > 255) {
+            return .Ok(runtime.value.V_NIL)
+        }
+        i += 1
+    }
+    let args: [u64] = if n == 4 || (n == 5 && omit_port != runtime.value.V_NIL) {
+        [es[0], es[1], es[2], es[3]]
+    } else if n == 8 || (n == 9 && omit_port != runtime.value.V_NIL) {
+        [es[0], es[1], es[2], es[3], es[4], es[5], es[6], es[7]]
+    } else {
+        es.view_of()
+    }
+    let out: str = match runtime.format.format_str(vm, fmt, args) {
+        .Ok(s) => s,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    core.host.alloc_str_ctrl(mut vm, out)
+}
+
+// ---- 1523: network-interface-info (IFNAME) ----
+
+// SIOCGIFHWADDR / SIOCGIFADDR are not queried by this engine: like Emacs on
+// an unknown interface name, the answer is nil.  IFNAME must be a string.
+priv fn p_network_interface_info(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 1 {
+        return core.host.wrong_arity()
+    }
+    let ifname: u64 = vm.arg_stack[arg_base]
+    if ifname == runtime.value.V_NIL {
+        return .Ok(runtime.value.V_NIL)
+    }
+    if core.host.extract_str(vm, ifname) is .None {
+        return core.host.wrong_type(ifname)
+    }
+    .Ok(runtime.value.V_NIL)
+}
+
+// ---- 1524: network-interface-list (&optional FULL) ----
+
+// No interface enumeration is performed, so the list is empty.
+priv fn p_network_interface_list(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len > 1 {
+        return core.host.wrong_arity()
+    }
+    .Ok(runtime.value.V_NIL)
+}
+
+// Value of one hexadecimal digit, or 255 when not a hex digit.
+priv fn hex_digit(c: u8) -> u8 {
+    if c >= '0' && c <= '9' {
+        return c - '0'
+    }
+    if c >= 'a' && c <= 'f' {
+        return c - 'a' + 10
+    }
+    if c >= 'A' && c <= 'F' {
+        return c - 'A' + 10
+    }
+    255
+}
+
+// ---- 1525: network-lookup-address-info (NAME &optional HINT FAMILY) ----
+
+// Fnetwork_lookup_address_info: NAME must be a string; HINT must be nil or
+// `numeric', FAMILY nil, `ipv4' or `ipv6'.  Numeric addresses are parsed
+// directly; other names need a resolver, which this engine lacks, so the
+// answer is nil (the list of ((FAMILY . (ADDRESS . PORT))) entries).
+priv fn p_network_lookup_address_info(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len < 1 || arg_len > 3 {
+        return core.host.wrong_arity()
+    }
+    let name_v: u64 = vm.arg_stack[arg_base]
+    let host: str = match core.host.extract_str(vm, name_v) {
+        .Some(s) => s,
+        .None => return core.host.wrong_type(name_v),
+    }
+    let family: u64 = if arg_len == 3 { vm.arg_stack[arg_base + 2] } else { runtime.value.V_NIL }
+    if family != runtime.value.V_NIL
+        && !is_sym_named(vm, family, "ipv4")
+        && !is_sym_named(vm, family, "ipv6")
+    {
+        return error_str(mut vm, "Unsupported family")
+    }
+    let hint: u64 = if arg_len >= 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
+    if hint != runtime.value.V_NIL && !is_sym_named(vm, hint, "numeric") {
+        return error_str(mut vm, "Unsupported hints value")
+    }
+
+    let want_v4: bool = is_sym_named(vm, family, "ipv4")
+    let want_v6: bool = is_sym_named(vm, family, "ipv6")
+    let bs: [u8] = host
+    let parts: Vec<u64> = Vec.with_capacity(4)
+    let cur: i64 = 0
+    let ndot: u64 = 0
+    // A dotted quad has 1..=15 bytes and no trailing dot.
+    let ok_v4: bool = bs.len() > 0 && bs.len() <= 15 && bs[bs.len() - 1] != '.'
+    let j: u64 = 0
+    while ok_v4 && j < bs.len() {
+        let c: u8 = bs[j]
+        if c == '.' {
+            if cur > 255 {
+                break
+            }
+            parts.push(runtime.value.mk_fix(cur))
+            cur = 0
+            ndot += 1
+        } else if c >= '0' && c <= '9' {
+            cur = cur * 10 + (c - '0').to_i64()
+            if cur > 255 {
+                break
+            }
+        } else {
+            break
+        }
+        j += 1
+    }
+    let v4_done: bool = ok_v4 && j == bs.len() && ndot == 3 && cur <= 255
+    if v4_done && (family == runtime.value.V_NIL || want_v4) {
+        parts.push(runtime.value.mk_fix(cur))
+        let fam: u64 = match sym_val(mut vm, "ipv4") {
+            .Ok(s) => s,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+        let vec: u64 = match vm.alloc_veclike(move runtime.pool.VecLikeData.Vector(parts)) {
+            .Ok(v) => v,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+        let inner: u64 = match vm.alloc_cons(vec, runtime.value.V_NIL) {
+            .Ok(c) => c,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+        let entry: u64 = match vm.alloc_cons(fam, inner) {
+            .Ok(c) => c,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+        return match vm.alloc_cons(entry, runtime.value.V_NIL) {
+            .Ok(c) => .Ok(c),
+            .Err(he) => runtime.control.sig_of_heap_err(he),
+        }
+    }
+
+    // "[xxxx::xxxx]" or bare "xxxx::xxxx".
+    let v6_ok: bool = (family == runtime.value.V_NIL || want_v6)
+        && bs.len() >= 2
+        && bs.len() <= 46
+        && !(bs.len() >= 2 && bs[0] == '[' && bs[bs.len() - 1] != ']')
+    if !v6_ok {
+        return .Ok(runtime.value.V_NIL)
+    }
+    let words: Vec<u64> = Vec.with_capacity(8)
+    let k: u64 = 0
+    let end: u64 = if bs[0] == '[' { bs.len() - 1 } else { bs.len() }
+    let groups: Vec<u64> = Vec.with_capacity(8)
+    let gv: i64 = 0
+    let seen_digit: bool = false
+    let empty_at: i64 = -1
+    let prev_colon: bool = false
+    let parse_ok: bool = true
+    let colon: u8 = ':'
+    while k <= end && parse_ok {
+        let at_end: bool = k == end
+        let c: u8 = if at_end { colon } else { bs[k] }
+        let hd: u8 = hex_digit(c)
+        if hd != 255 {
+            gv = gv * 16 + hd.to_i64()
+            if gv > 65535 {
+                parse_ok = false
+            }
+            seen_digit = true
+            prev_colon = false
+        } else if c == ':' {
+            if !seen_digit {
+                if prev_colon {
+                    if empty_at >= 0 {
+                        parse_ok = false
+                    }
+                    empty_at = groups.len().to_i64()
+                } else {
+                    prev_colon = true
+                }
+            } else {
+                groups.push(runtime.value.mk_fix(gv))
+                gv = 0
+                seen_digit = false
+                prev_colon = true
+            }
+        } else {
+            parse_ok = false
+        }
+        k += 1
+        if at_end {
+            break
+        }
+    }
+    if seen_digit && parse_ok {
+        groups.push(runtime.value.mk_fix(gv))
+    }
+    if !parse_ok || groups.len() > 8 || (empty_at < 0 && groups.len() != 8) {
+        return .Ok(runtime.value.V_NIL)
+    }
+    let zeros: i64 = 8 - groups.len().to_i64()
+    let gap: i64 = if empty_at < 0 { 0 } else { empty_at }
+    let g: u64 = 0
+    while g < groups.len() {
+        if g.to_i64() == gap {
+            let z: u64 = 0
+            while z < zeros.to_u64() {
+                words.push(runtime.value.mk_fix(0))
+                z += 1
+            }
+        }
+        words.push(groups[g])
+        g += 1
+    }
+    if words.len() != 8 {
+        return .Ok(runtime.value.V_NIL)
+    }
+    let fam6: u64 = match sym_val(mut vm, "ipv6") {
+        .Ok(s) => s,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let vec6: u64 = match vm.alloc_veclike(move runtime.pool.VecLikeData.Vector(words)) {
+        .Ok(v) => v,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let inner6: u64 = match vm.alloc_cons(vec6, runtime.value.V_NIL) {
+        .Ok(c) => c,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let entry6: u64 = match vm.alloc_cons(fam6, inner6) {
+        .Ok(c) => c,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    match vm.alloc_cons(entry6, runtime.value.V_NIL) {
+        .Ok(c) => .Ok(c),
+        .Err(he) => runtime.control.sig_of_heap_err(he),
+    }
+}
+
+// ---- 1526: internal-default-interrupt-process (PROCESS &optional CURRENT-GROUP) ----
+
+// process_send_signal: CURRENT-GROUP only matters for a process owning a
+// pty; none does here, so nothing is signalled and nil is returned.
+priv fn p_internal_default_interrupt_process(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len > 2 {
+        return core.host.wrong_arity()
+    }
+    let idx: u64 = match find_proc(mut vm, vm.arg_stack[arg_base]) {
+        .Ok(i) => i,
+        .Err(c) => return c,
+    }
+    let _ = idx
+    .Ok(runtime.value.V_NIL)
+}
+
+// ---- 1527: internal-default-process-filter (PROC STRING) ----
+
+// Finternal_default_process_filter: insert STRING before markers into the
+// process buffer when it is live, otherwise discard it.
+priv fn p_internal_default_process_filter(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+    if arg_len != 2 {
+        return core.host.wrong_arity()
+    }
+    let idx: u64 = match check_proc(mut vm, vm.arg_stack[arg_base]) {
+        .Ok(i) => i,
+        .Err(c) => return c,
+    }
+    let text: u64 = vm.arg_stack[arg_base + 1]
+    if core.host.extract_str(vm, text) is .None {
+        return core.host.wrong_type(text)
+    }
+    let buf_v: u64 = vm.host[0].processes[idx].buffer
+    if buf_v == runtime.value.V_NIL {
+        return .Ok(runtime.value.V_NIL)
+    }
+    let bid: u32 = match core.host.resolve_buf_id(mut vm, buf_v) {
+        .Some(b) => b,
+        .None => return .Ok(runtime.value.V_NIL),
+    }
+    let bi: u64 = bid.to_u64()
+    if bi >= vm.host[0].buffers.bufs.len() {
+        return .Ok(runtime.value.V_NIL)
+    }
+    let saved: u32 = vm.host[0].buffers.current_buf
+    vm.host[0].buffers.current_buf = bid
+    // core.host_editor subr 631 = insert-before-markers.
+    let r: runtime.control.Control = core.host_editor.dispatch(mut vm, 631, arg_base + 1, 1)
+    vm.host[0].buffers.current_buf = saved
+    match r {
+        .Ok(_) => .Ok(runtime.value.V_NIL),
+        other => other,
+    }
+}
+
+// ---- 1528: internal-default-process-sentinel (PROC MSG) ----
+
+// Finternal_default_process_sentinel: prints a status change into the
+// process buffer.  A process of this engine is never live, so its status
+// never changes and the message is dropped; PROC and MSG are still checked.
+priv fn p_internal_default_process_sentinel(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 2 {
+        return core.host.wrong_arity()
+    }
+    let msg: u64 = vm.arg_stack[arg_base + 1]
+    if core.host.extract_str(vm, msg) is .None {
+        return core.host.wrong_type(msg)
+    }
+    match check_proc(mut vm, vm.arg_stack[arg_base]) {
+        .Ok(_) => .Ok(runtime.value.V_NIL),
+        .Err(c) => c,
+    }
+}
+
+// ---- 1529: internal-default-signal-process (PROCESS SIGCODE &optional REMOTE) ----
+
+// Finternal_default_signal_process: PROCESS is a process object, its name, a
+// pid number, or a string holding a pid.  A string that names no process and
+// is no number answers nil.  No process stays alive after creation here, so
+// no signal is delivered.
+priv fn p_internal_default_signal_process(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len < 2 || arg_len > 3 {
+        return core.host.wrong_arity()
+    }
+    let proc_v: u64 = vm.arg_stack[arg_base]
+    let sig_v: u64 = vm.arg_stack[arg_base + 1]
+    if !runtime.value.is_fix(sig_v) && !runtime.value.is_sym(sig_v) {
+        return core.host.wrong_type(sig_v)
+    }
+    if runtime.value.is_fix(proc_v) {
+        return .Ok(proc_v)
+    }
+    if core.host.extract_str(vm, proc_v) is .Some(pn) {
+        if idx_of_name(vm, pn) != runtime.value.V_UNBOUND {
+            return .Ok(runtime.value.V_NIL)
+        }
+        return .Ok(runtime.value.V_NIL)
+    }
+    match check_proc(mut vm, proc_v) {
+        .Ok(_) => .Ok(runtime.value.V_NIL),
+        .Err(c) => c,
+    }
+}
+
+// ---- 1521: set-network-process-option (PROCESS OPTION VALUE &optional NO-ERROR) ----
+
+// Fset_network_process_option: no process of this engine is a network
+// process, so the answer is always the C error text.
+priv fn p_set_network_process_option(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len < 3 || arg_len > 4 {
+        return core.host.wrong_arity()
+    }
+    match check_proc(mut vm, vm.arg_stack[arg_base]) {
+        .Ok(_) => error_str(mut vm, "Process is not a network process"),
+        .Err(c) => c,
+    }
+}
+
+// ---- 1518: make-network-process (&rest ARGS) ----
+
+// Fmake_network_process: `:name` must be a string, `:host` a string or nil,
+// `:service` a string or a fixnum.  No socket event loop exists here, so an
+// error follows the validation.
+priv fn p_make_network_process(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    let name: u64 = kw_get(vm, arg_base, arg_len, ":name")
+    if core.host.extract_str(vm, name) is .None {
+        return core.host.wrong_type(name)
+    }
+    if kw_member(vm, arg_base, arg_len, ":host") {
+        let host: u64 = kw_get(vm, arg_base, arg_len, ":host")
+        if host != runtime.value.V_NIL && core.host.extract_str(vm, host) is .None {
+            return core.host.wrong_type(host)
+        }
+    }
+    if kw_member(vm, arg_base, arg_len, ":service") {
+        let service: u64 = kw_get(vm, arg_base, arg_len, ":service")
+        if service != runtime.value.V_NIL && !runtime.value.is_fix(service) && core.host.extract_str(vm, service) is .None {
+            return core.host.wrong_type(service)
+        }
+    }
+    error_str(mut vm, "Network processes are not supported in this build")
+}
+
+// ---- 1519: make-serial-process (&rest ARGS) ----
+
+// Fmake_serial_process: `:port` is mandatory and a string, `:speed` must be
+// present and be nil or a fixnum, `:name` (default: the port) a string.
+// Serial ports are then reported unsupported.
+priv fn p_make_serial_process(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    let port: u64 = kw_get(vm, arg_base, arg_len, ":port")
+    if port == runtime.value.V_NIL {
+        return error_str(mut vm, "No port specified")
+    }
+    if core.host.extract_str(vm, port) is .None {
+        return core.host.wrong_type(port)
+    }
+    if !kw_member(vm, arg_base, arg_len, ":speed") {
+        return error_str(mut vm, ":speed not specified")
+    }
+    let speed: u64 = kw_get(vm, arg_base, arg_len, ":speed")
+    if speed != runtime.value.V_NIL && !runtime.value.is_fix(speed) {
+        return core.host.wrong_type(speed)
+    }
+    let name: u64 = kw_get(vm, arg_base, arg_len, ":name")
+    if name != runtime.value.V_NIL && core.host.extract_str(vm, name) is .None {
+        return core.host.wrong_type(name)
+    }
+    error_str(mut vm, "Serial processes are not supported on this system")
+}
+
+// ---- 1520: serial-process-configure (&rest ARGS) ----
+
+// Fserial_process_configure: the target is `:process`, else `:buffer`, else
+// `:port`; it is resolved with get_process and must be a serial process.
+priv fn p_serial_process_configure(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    let target: u64 = kw_get(vm, arg_base, arg_len, ":process")
+    if target == runtime.value.V_NIL {
+        target = kw_get(vm, arg_base, arg_len, ":buffer")
+    }
+    if target == runtime.value.V_NIL {
+        target = kw_get(vm, arg_base, arg_len, ":port")
+    }
+    let idx: u64 = match find_proc(mut vm, target) {
+        .Ok(i) => i,
+        .Err(c) => return c,
+    }
+    let _ = idx
+    error_str(mut vm, "Not a serial process")
+}
 pub fn register(mut vm: runtime.gc.Vm) {
     runtime.obarray.register_subr(mut vm, "continue-process", 1500)
     runtime.obarray.register_subr(mut vm, "interrupt-process", 1501)
@@ -611,12 +1128,29 @@ pub fn register(mut vm: runtime.gc.Vm) {
     runtime.obarray.register_subr(mut vm, "set-process-inherit-coding-system-flag", 1515)
     runtime.obarray.register_subr(mut vm, "set-process-thread", 1516)
     runtime.obarray.register_subr(mut vm, "set-process-window-size", 1517)
+    runtime.obarray.register_subr(mut vm, "make-network-process", 1518)
+    runtime.obarray.register_subr(mut vm, "make-serial-process", 1519)
+    runtime.obarray.register_subr(mut vm, "serial-process-configure", 1520)
+    runtime.obarray.register_subr(mut vm, "set-network-process-option", 1521)
+    runtime.obarray.register_subr(mut vm, "format-network-address", 1522)
+    runtime.obarray.register_subr(mut vm, "network-interface-info", 1523)
+    runtime.obarray.register_subr(mut vm, "network-interface-list", 1524)
+    runtime.obarray.register_subr(mut vm, "network-lookup-address-info", 1525)
+    runtime.obarray.register_subr(mut vm, "internal-default-interrupt-process", 1526)
+    runtime.obarray.register_subr(mut vm, "internal-default-process-filter", 1527)
+    runtime.obarray.register_subr(mut vm, "internal-default-process-sentinel", 1528)
+    runtime.obarray.register_subr(mut vm, "internal-default-signal-process", 1529)
 }
 
 // -----------------------------------------------------------------------------
 // Dispatch: args live in vm.arg_stack[arg_base .. arg_base + arg_len].
 // -----------------------------------------------------------------------------
-pub fn dispatch(mut vm: runtime.gc.Vm, sid: u16, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+pub fn dispatch(
+    mut vm: runtime.gc.Vm,
+    sid: u16,
+    arg_base: u64,
+    arg_len: u64,
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
     core.host.ensure_host(mut vm)
     match sid {
         1500 => send_signal(mut vm, arg_base, arg_len, "continue"),
@@ -637,6 +1171,18 @@ pub fn dispatch(mut vm: runtime.gc.Vm, sid: u16, arg_base: u64, arg_len: u64) ->
         1515 => p_set_process_inherit_coding_system_flag(mut vm, arg_base, arg_len),
         1516 => p_set_process_thread(mut vm, arg_base, arg_len),
         1517 => p_set_process_window_size(mut vm, arg_base, arg_len),
+        1518 => p_make_network_process(mut vm, arg_base, arg_len),
+        1519 => p_make_serial_process(mut vm, arg_base, arg_len),
+        1520 => p_serial_process_configure(mut vm, arg_base, arg_len),
+        1521 => p_set_network_process_option(mut vm, arg_base, arg_len),
+        1522 => p_format_network_address(mut vm, arg_base, arg_len),
+        1523 => p_network_interface_info(mut vm, arg_base, arg_len),
+        1524 => p_network_interface_list(mut vm, arg_base, arg_len),
+        1525 => p_network_lookup_address_info(mut vm, arg_base, arg_len),
+        1526 => p_internal_default_interrupt_process(mut vm, arg_base, arg_len),
+        1527 => p_internal_default_process_filter(mut vm, arg_base, arg_len),
+        1528 => p_internal_default_process_sentinel(mut vm, arg_base, arg_len),
+        1529 => p_internal_default_signal_process(mut vm, arg_base, arg_len),
         _ => .Signal { sym: runtime.symbol.SYM_ERROR, data: runtime.value.V_NIL },
     }
 }
