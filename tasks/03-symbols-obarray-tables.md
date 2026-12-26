@@ -8,7 +8,7 @@ gate_out: "G03"
 tz: ["FR-01", "NFR-01", "NFR-03", "NFR-05", "NFR-09", "NFR-10"]
 scenarios: ["scenarios/03-symbols-obarray-tables.feature"]
 contracts: ["docs/contracts/elisp-runtime.md", "docs/contracts/perf.md"]
-files: ["runtime/symbol.blood", "runtime/obarray.blood", "runtime/tables.blood", "tests/runtime-tables"]
+files: ["core/runtime/symbol.blood", "core/runtime/obarray.blood", "core/runtime/tables.blood", "tests/runtime-tables"]
 ---
 
 ## Outcome

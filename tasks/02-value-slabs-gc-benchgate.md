@@ -8,7 +8,7 @@ gate_out: "G02"
 tz: ["FR-01", "NFR-01", "NFR-02", "NFR-03", "NFR-05", "NFR-10"]
 scenarios: ["scenarios/02-value-slabs-gc-benchgate.feature"]
 contracts: ["docs/contracts/elisp-runtime.md", "docs/contracts/perf.md"]
-files: ["runtime/value.blood", "runtime/pool.blood", "runtime/gc.blood", "scripts/bench_gate", "tests/runtime-alloc"]
+files: ["core/runtime/value.blood", "core/runtime/pool.blood", "core/runtime/gc.blood", "scripts/bench_gate", "tests/runtime-alloc"]
 ---
 
 ## Outcome

@@ -8,7 +8,7 @@ gate_out: "G10"
 tz: ["FR-02", "NFR-01", "NFR-03", "NFR-05", "NFR-10"]
 scenarios: ["scenarios/10-compiler-frontend-cconv.feature"]
 contracts: ["docs/contracts/elisp-compiler.md", "docs/contracts/perf.md"]
-files: ["compiler/frontend.blood", "compiler/cconv.blood", "compiler/ir.blood", "tests/compiler-frontend"]
+files: ["compiler/frontend.blood", "compiler/cconv.blood", "compiler/ir.blood", "tests/compiler"]
 ---
 
 ## Outcome

@@ -8,7 +8,7 @@ gate_out: "G07"
 tz: ["FR-01", "FR-08", "NFR-01", "NFR-03", "NFR-04", "NFR-09", "NFR-10"]
 scenarios: ["scenarios/07-macros-load-env.feature"]
 contracts: ["docs/contracts/elisp-runtime.md", "docs/contracts/perf.md"]
-files: ["runtime/macro.blood", "runtime/load.blood", "tests/runtime-load"]
+files: ["core/runtime/macro.blood", "core/runtime/load.blood", "tests/runtime-load"]
 ---
 
 ## Outcome

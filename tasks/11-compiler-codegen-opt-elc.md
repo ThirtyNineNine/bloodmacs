@@ -8,7 +8,7 @@ gate_out: "G11"
 tz: ["FR-02", "NFR-01", "NFR-03", "NFR-04", "NFR-09", "NFR-10"]
 scenarios: ["scenarios/11-compiler-codegen-opt-elc.feature"]
 contracts: ["docs/contracts/elisp-compiler.md", "docs/contracts/perf.md"]
-files: ["compiler/codegen.blood", "compiler/opt.blood", "compiler/elc_emit.blood", "tests/compiler-codegen"]
+files: ["compiler/codegen.blood", "compiler/opt.blood", "compiler/elc_emit.blood", "tests/compiler"]
 ---
 
 ## Outcome

@@ -8,7 +8,7 @@ gate_out: "G04"
 tz: ["FR-01", "NFR-01", "NFR-03", "NFR-04", "NFR-05", "NFR-10"]
 scenarios: ["scenarios/04-reader-printer-format.feature"]
 contracts: ["docs/contracts/elisp-runtime.md", "docs/contracts/perf.md"]
-files: ["runtime/reader.blood", "runtime/printer.blood", "runtime/format.blood", "runtime/unicode.blood", "tests/runtime-reader"]
+files: ["core/runtime/reader.blood", "core/runtime/printer.blood", "core/runtime/format.blood", "core/runtime/unicode.blood", "tests/runtime-reader"]
 ---
 
 ## Outcome

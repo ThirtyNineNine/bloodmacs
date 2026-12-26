@@ -8,7 +8,7 @@ gate_out: "G06"
 tz: ["FR-01", "FR-11", "NFR-01", "NFR-03", "NFR-10"]
 scenarios: ["scenarios/06-core-subrs-builtins.feature"]
 contracts: ["docs/contracts/elisp-runtime.md", "docs/contracts/perf.md"]
-files: ["runtime/subr_data.blood", "runtime/subr_fns.blood", "runtime/subr_arith.blood", "runtime/subr_seq.blood", "tests/runtime-subrs"]
+files: ["core/runtime/subr_data.blood", "core/runtime/subr_fns.blood", "core/runtime/subr_arith.blood", "core/runtime/subr_seq.blood", "tests/runtime-subrs"]
 ---
 
 ## Outcome

@@ -8,7 +8,7 @@ gate_out: "G05"
 tz: ["FR-01", "NFR-01", "NFR-03", "NFR-04", "NFR-05", "NFR-09", "NFR-10"]
 scenarios: ["scenarios/05-evaluator-control-hybrid.feature"]
 contracts: ["docs/contracts/elisp-runtime.md", "docs/contracts/perf.md"]
-files: ["runtime/eval.blood", "runtime/specpdl.blood", "runtime/control.blood", "tests/runtime-eval"]
+files: ["core/runtime/eval.blood", "core/runtime/specpdl.blood", "core/runtime/control.blood", "tests/runtime-eval"]
 ---
 
 ## Outcome

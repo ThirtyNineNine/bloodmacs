@@ -30,8 +30,8 @@ printf "%-36s %-10s %s\n" "------------------------------------" "----------" "-
 for f in emacs/test/src/*-tests.el; do
   total=$((total + 1))
   base=$(basename "$f")
-  out=$(ulimit -s 8192 && BLOOD_JOBS=1 BLOOD_THREADS=1 nice -n 19 timeout "$TIMEOUT_S" \
-    "$BIN" -Q --batch -l "$f" -f ert-run-tests-batch-and-exit 2>&1)
+  out=$(ulimit -s 8192 && EMACS_TEST_DIRECTORY="$PWD/emacs/test" BLOOD_JOBS=1 BLOOD_THREADS=1 nice -n 19 timeout "$TIMEOUT_S" \
+    "$BIN" -Q --batch -L "$PWD/emacs/test" -l "$f" -f ert-run-tests-batch-and-exit 2>&1)
   rc=$?
   last=$(printf "%s\n" "$out" | tail -n 1)
 
