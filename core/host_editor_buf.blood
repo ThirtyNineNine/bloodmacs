@@ -677,13 +677,7 @@ priv fn subr_buffer_swap_text(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64
             }
         }
 
-        // 3. Swap undo logs
-        let un_cur = vm.host[0].buf_undos.remove(cur)
-        let un_oth = vm.host[0].buf_undos.remove(other_id)
-        if un_oth is .Some(u) { vm.host[0].buf_undos.insert(cur, move u) }
-        if un_cur is .Some(u) { vm.host[0].buf_undos.insert(other_id, move u) }
-
-        // 4. Swap `buffer-undo-list` local variable values
+        // 3. Swap the buffer-local `buffer-undo-list` values
         if runtime.obarray.intern_soft_str(vm, "buffer-undo-list") is .Some(bul_sym) {
             if runtime.symbol.sym_id_of(bul_sym) is .Some(bul_sid) {
                 sync_auto_local_current(mut vm, bul_sid)
@@ -695,35 +689,8 @@ priv fn subr_buffer_swap_text(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64
                     .Ok(v) => v,
                     _ => runtime.value.V_NIL,
                 }
-                // Update `other_id` local binding to `bul_cur_v`
-                let found_o = false
-                for j in 0..vm.host[0].buffers.bufs[oi].locals.len() {
-                    if vm.host[0].buffers.bufs[oi].locals[j].sym_id == bul_sid {
-                        vm.host[0].buffers.bufs[oi].locals[j].val = bul_cur_v
-                        found_o = true
-                        break
-                    }
-                }
-                if !found_o {
-                    vm.host[0].buffers.bufs[oi].locals.push(editor.buffer.LocalBinding { sym_id: bul_sid, val: bul_cur_v })
-                }
-                // Update `cur` local binding + live `vm.syms` to `bul_oth_v`
-                let found_c = false
-                for j in 0..vm.host[0].buffers.bufs[ci].locals.len() {
-                    if vm.host[0].buffers.bufs[ci].locals[j].sym_id == bul_sid {
-                        vm.host[0].buffers.bufs[ci].locals[j].val = bul_oth_v
-                        found_c = true
-                        break
-                    }
-                }
-                if !found_c {
-                    vm.host[0].buffers.bufs[ci].locals.push(editor.buffer.LocalBinding { sym_id: bul_sid, val: bul_oth_v })
-                }
-                let bsi = bul_sid.to_u64()
-                if bsi < vm.syms.len() {
-                    vm.syms[bsi].val = bul_oth_v
-                    vm.syms[bsi].flags = vm.syms[bsi].flags | runtime.symbol.SYM_BOUND
-                }
+                core.host_editor.set_buffer_local_value(mut vm, bul_sid, other_id, bul_cur_v)
+                core.host_editor.set_buffer_local_value(mut vm, bul_sid, cur, bul_oth_v)
             }
         }
     }
@@ -1365,23 +1332,12 @@ priv fn subr_markers_in(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> r
     vm.host[0].buffers.markers.markers_in(cur, ibeg, iend, mut mids)
     if mids.is_empty() { return .Ok(runtime.value.V_NIL) }
 
-    // Map `mid -> existing VecLikeData.Marker(mid)` in `vm.veclikes` to preserve `eq`/`memq` identity.
-    let mid_to_val: Map<u32, u64> = Map.new()
-    for i in 0..vm.veclikes.len() {
-        if vm.veclikes[i] is .Marker(m) {
-            mid_to_val.insert(m, runtime.value.mk_veclike(i.to_u32()))
-        }
-    }
-
     let acc = runtime.value.V_NIL
     for k in 0..mids.len() {
         let mid = mids[k]
-        let mval = match mid_to_val.lookup(mid) {
-            .Some(existing) => existing,
-            .None => match vm.alloc_veclike(move runtime.pool.VecLikeData.Marker(mid)) {
-                .Ok(v) => v,
-                .Err(he) => return runtime.control.sig_of_heap_err(he),
-            },
+        let mval = match core.host_editor.marker_handle(mut vm, mid) {
+            .Ok(v) => v,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
         }
         acc = match vm.alloc_cons(mval, acc) {
             .Ok(c) => c,
