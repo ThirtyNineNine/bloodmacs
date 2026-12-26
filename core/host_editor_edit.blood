@@ -353,7 +353,7 @@ priv fn convert_bytes_for_target(src: [u8], src_mb: bool, dst_mb: bool) -> Vec<u
 }
 
 priv fn take_or_init_buf_intervals(mut vm: runtime.gc.Vm, bid: u32) -> editor.intervals.IntervalTree {
-    let buf_chars = vm.host[0].buffers.bufs[bid.to_u64()].gap.len_chars()
+    let buf_chars = vm.host[0].buffers.gap_len_chars_at(bid.to_u64())
     let tree = match vm.host[0].buf_intervals.remove(bid) {
         .Some(t) => t,
         .None => editor.intervals.IntervalTree.with_len(buf_chars),
@@ -474,8 +474,11 @@ priv fn verify_buf_writable(
     }
 }
 
-/// Runs `before-change-functions` or `after-change-functions` if bound, non-nil, and not inhibited.
-priv fn run_change_hooks(
+/// Runs `before-change-functions` or `after-change-functions` plus the overlay modification hooks
+/// (`insert-in-front-hooks`, `insert-behind-hooks`, `modification-hooks`) 1:1 with GNU Emacs
+/// `insdel.c` `signal_before_change` / `signal_after_change`: nothing runs under
+/// `inhibit-modification-hooks`, and the hooks themselves run with that variable bound to `t`.
+pub fn run_change_hooks(
     mut vm: runtime.gc.Vm,
     var_name: str,
     args: [u64],
@@ -483,10 +486,30 @@ priv fn run_change_hooks(
     if read_special_bool(vm, "inhibit-modification-hooks", false) {
         return .None
     }
-    let hook_list = read_special_val(vm, var_name)
-    if hook_list == runtime.value.V_NIL {
-        return .None
+    let inh_sym = match runtime.obarray.intern_str(mut vm, "inhibit-modification-hooks") {
+        .Ok(s) => s,
+        .Err(he) => return .Some(runtime.control.sig_of_heap_err(he)),
     }
+    let inh_sid = match runtime.symbol.sym_id_of(inh_sym) {
+        .Some(sid) => sid,
+        .None => return .None,
+    }
+    let mark = vm.specpdl.len()
+    runtime.eval.spec_bind_dyn(mut vm, inh_sid, runtime.value.V_T)
+    let res = run_change_hooks_inner(mut vm, var_name, args)
+    runtime.specpdl.specpdl_unwind_to(mut vm, mark.to_u32())
+    res
+}
+
+priv fn run_change_hooks_inner(
+    mut vm: runtime.gc.Vm,
+    var_name: str,
+    args: [u64],
+) -> Option<runtime.control.Control> needs { std.sys.Fs, std.sys.Process } {
+    let is_before = var_name == "before-change-functions"
+    let hook_list = read_special_val(vm, var_name)
+    let has_list = hook_list != runtime.value.V_NIL
+    if has_list {
     // Snapshot functions first so hooks modifying the list don't corrupt traversal.
     let fns: Vec<u64> = Vec.with_capacity(4)
     if runtime.value.is_cons(hook_list) {
@@ -503,9 +526,20 @@ priv fn run_change_hooks(
     } else if hook_list != runtime.value.V_T {
         fns.push(hook_list)
     }
-    if fns.is_empty() { return .None }
     for i in 0..fns.len() {
         match runtime.eval.funcall(mut vm, fns[i], args) {
+            .Ok(_) => (),
+            other => return .Some(other),
+        }
+    }
+    }
+    if is_before {
+        match core.host_editor.report_overlay_modification(mut vm, false, args[0], args[1], runtime.value.V_NIL) {
+            .Ok(_) => (),
+            other => return .Some(other),
+        }
+    } else {
+        match core.host_editor.report_overlay_modification(mut vm, true, args[0], args[1], args[2]) {
             .Ok(_) => (),
             other => return .Some(other),
         }
@@ -565,10 +599,7 @@ priv fn delete_buf_range_unchecked(mut vm: runtime.gc.Vm, cur: u32, a: u64, b: u
     vm.host[0].buffers.bufs[ci].read_only = saved_ro
     match res {
         .Ok(()) => {
-            if vm.host[0].buf_overlays.remove(cur) is .Some(otree) {
-                editor.overlay.on_delete(mut otree, a, b)
-                vm.host[0].buf_overlays.insert(cur, move otree)
-            }
+            core.host_editor.adjust_overlays_delete(mut vm, cur, a, b)
             if vm.host[0].buf_intervals.remove(cur) is .Some(tree) {
                 editor.intervals.on_delete(vm, mut tree, a, b)
                 vm.host[0].buf_intervals.insert(cur, move tree)
@@ -601,7 +632,7 @@ priv fn insert_buf_bytes_ext(
     if verify_buf_writable(mut vm, cur, old_pt, old_pt) is .Some(sig) {
         return sig
     }
-    let old_chars = vm.host[0].buffers.bufs[ci].gap.len_chars()
+    let old_chars = vm.host[0].buffers.gap_len_chars_at(ci)
     let saved_ro = vm.host[0].buffers.bufs[ci].read_only
     vm.host[0].buffers.bufs[ci].read_only = false
     let res = if before_markers {
@@ -612,13 +643,10 @@ priv fn insert_buf_bytes_ext(
     vm.host[0].buffers.bufs[ci].read_only = saved_ro
     match res {
         .Ok(()) => {
-            let new_chars = vm.host[0].buffers.bufs[ci].gap.len_chars()
+            let new_chars = vm.host[0].buffers.gap_len_chars_at(ci)
             let delta = if new_chars >= old_chars { new_chars - old_chars } else { 0 }
             if delta > 0 {
-                if vm.host[0].buf_overlays.remove(cur) is .Some(otree) {
-                    editor.overlay.on_insert_with_mode(mut otree, old_pt, delta, before_markers)
-                    vm.host[0].buf_overlays.insert(cur, move otree)
-                }
+                core.host_editor.adjust_overlays_insert(mut vm, cur, old_pt, delta, before_markers)
                 if vm.host[0].buf_undos.remove(cur) is .Some(ulog) {
                     ulog.record_insert(old_pt, old_pt + delta)
                     vm.host[0].buf_undos.insert(cur, move ulog)
@@ -667,7 +695,7 @@ priv fn subr_byte_to_position(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64
     }
     let b0 = (pos_byte_1 - 1).to_u64()
     let len_b = vm.host[0].buffers.bufs[ci].gap.len_bytes()
-    let len_c = vm.host[0].buffers.bufs[ci].gap.len_chars()
+    let len_c = vm.host[0].buffers.gap_len_chars_at(ci)
     if b0 == len_b {
         return .Ok(runtime.value.mk_fix((len_c + 1).to_i64()))
     }
@@ -712,7 +740,7 @@ priv fn subr_position_bytes(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) 
         .Ok(v) => v,
         .Err(c) => return c,
     }
-    let z = vm.host[0].buffers.bufs[ci].gap.len_chars().to_i64() + 1
+    let z = vm.host[0].buffers.gap_len_chars_at(ci).to_i64() + 1
     if pos_i < 1 || pos_i > z {
         return .Ok(runtime.value.V_NIL)
     }
@@ -1217,7 +1245,7 @@ priv fn subr_internal_labeled_narrow(
     let label = vm.arg_stack[arg_base + 2]
     let cur = ensure_live_current_buf(mut vm)
     let ci = cur.to_u64()
-    let max_c = vm.host[0].buffers.bufs[ci].gap.len_chars().to_i64() + 1
+    let max_c = vm.host[0].buffers.gap_len_chars_at(ci).to_i64() + 1
     let lo = if s_i <= e_i { s_i } else { e_i }
     let hi = if s_i <= e_i { e_i } else { s_i }
     if lo < 1 || hi > max_c {
@@ -1505,7 +1533,7 @@ priv fn do_replace_range_atomic(
     let has_runs = !src_runs.is_empty()
     let has_tree = vm.host[0].buf_intervals.get_view(cur) is .Some(_)
     if has_tree || has_runs {
-        let total_before = (vm.host[0].buffers.bufs[ci].gap.len_chars().to_i64() - delta_chars_i).to_u64()
+        let total_before = (vm.host[0].buffers.gap_len_chars_at(ci).to_i64() - delta_chars_i).to_u64()
         let tree = match vm.host[0].buf_intervals.remove(cur) {
             .Some(t) => t,
             .None => editor.intervals.IntervalTree.with_len(total_before),
@@ -2530,7 +2558,7 @@ priv fn normalize_prop_range(vm: runtime.gc.Vm, target: PropTarget, start_i: i64
     let hi = if start_i <= end_i { end_i } else { start_i }
     match target {
         .Buf(bid) => {
-            let max_c = vm.host[0].buffers.bufs[bid.to_u64()].gap.len_chars().to_i64() + 1
+            let max_c = vm.host[0].buffers.gap_len_chars_at(bid.to_u64()).to_i64() + 1
             if lo < 1 || hi > max_c {
                 return .Err(.Signal { sym: runtime.symbol.SYM_ARGS_OUT_OF_RANGE, data: runtime.value.V_NIL })
             }
@@ -2657,7 +2685,7 @@ priv fn get_pos_prop_buf(mut vm: runtime.gc.Vm, bid: u32, pos: u64, prop: u64) -
 
     if vm.host[0].buf_overlays.get_view(bid) is .Some(otree) {
         let q_beg = if pos > 1 { pos - 1 } else { 1 }
-        let buf_z = vm.host[0].buffers.bufs[bid.to_u64()].gap.len_chars() + 1
+        let buf_z = vm.host[0].buffers.gap_len_chars_at(bid.to_u64()) + 1
         let tids: Vec<u32> = Vec.with_capacity(8)
         editor.overlay.overlays_in_z(otree, q_beg, pos + 1, buf_z, mut tids)
         for i in 0..tids.len() {
@@ -2708,7 +2736,7 @@ priv fn next_overlay_change_buf(vm: runtime.gc.Vm, bid: u32, pos: u64) -> u64 {
     let best = zv
     if vm.host[0].buf_overlays.get_view(bid) is .Some(otree) {
         let tids: Vec<u32> = Vec.with_capacity(16)
-        let buf_z = vm.host[0].buffers.bufs[bid.to_u64()].gap.len_chars() + 1
+        let buf_z = vm.host[0].buffers.gap_len_chars_at(bid.to_u64()) + 1
         editor.overlay.overlays_in_z(otree, pos, zv, buf_z, mut tids)
         for i in 0..tids.len() {
             let tid = tids[i]
@@ -2727,7 +2755,7 @@ priv fn prev_overlay_change_buf(vm: runtime.gc.Vm, bid: u32, pos: u64) -> u64 {
     let best = begv
     if vm.host[0].buf_overlays.get_view(bid) is .Some(otree) {
         let tids: Vec<u32> = Vec.with_capacity(16)
-        let buf_z = vm.host[0].buffers.bufs[bid.to_u64()].gap.len_chars() + 1
+        let buf_z = vm.host[0].buffers.gap_len_chars_at(bid.to_u64()) + 1
         editor.overlay.overlays_in_z(otree, begv, pos, buf_z, mut tids)
         for i in 0..tids.len() {
             let tid = tids[i]
@@ -2928,7 +2956,7 @@ priv fn subr_next_prev_char_prop_change(
     let cur = ensure_live_current_buf(mut vm)
     let ci = cur.to_u64()
     let p_i = match extract_pos_i64(mut vm, vm.arg_stack[arg_base]) { .Ok(v) => v, .Err(c) => return c }
-    let max_c = vm.host[0].buffers.bufs[ci].gap.len_chars().to_i64() + 1
+    let max_c = vm.host[0].buffers.gap_len_chars_at(ci).to_i64() + 1
     if p_i < 1 || p_i > max_c {
         return .Signal { sym: runtime.symbol.SYM_ARGS_OUT_OF_RANGE, data: runtime.value.mk_fix(p_i) }
     }
