@@ -1,0 +1,788 @@
+namespace core.host_libs_ext
+
+// Host C-Primitives extension (IDs 1570..=1590): `thread.c` (threads, mutexes, condition variables).
+//
+// Execution model: the VM is single-threaded, so Lisp threads are cooperative. `make-thread`
+// creates a live thread record whose function has not run yet. A thread runs to completion
+// (or until it parks on a condition variable) from `thread-yield`, `thread-join`, or when
+// another thread must wait for it (`mutex-lock`). A parked thread is restarted from the
+// beginning of its function once its condition variable is notified.
+//
+// Objects are `Record` Lisp values (GC-traced, `type-of` returns slot 0):
+//   thread:  [thread NAME STATE ERROR DISPOSITION BUFFER BLOCKER RESULT FUNCTION MAIN]
+//     STATE: 0 pending, 1 running, 2 parked, 3 done
+//   mutex:   [mutex NAME LOCKED OWNER COUNT]
+//   condvar: [condition-variable MUTEX NAME NOTIFY]   NOTIFY: nil | fixnum count | t
+
+priv const THR_NAME: u64 = 1
+priv const THR_STATE: u64 = 2
+priv const THR_ERROR: u64 = 3
+priv const THR_DISPO: u64 = 4
+priv const THR_BUFFER: u64 = 5
+priv const THR_BLOCKER: u64 = 6
+priv const THR_RESULT: u64 = 7
+priv const THR_FUNCTION: u64 = 8
+priv const THR_MAIN: u64 = 9
+
+priv const MTX_NAME: u64 = 1
+priv const MTX_LOCKED: u64 = 2
+priv const MTX_OWNER: u64 = 3
+priv const MTX_COUNT: u64 = 4
+
+priv const CV_MUTEX: u64 = 1
+priv const CV_NAME: u64 = 2
+priv const CV_NOTIFY: u64 = 3
+
+priv const ST_PENDING: u64 = 0
+priv const ST_RUNNING: u64 = 1
+priv const ST_PARKED: u64 = 2
+priv const ST_DONE: u64 = 3
+
+/// Registers the 21 `thread.c` C-primitives (`1570..=1590`) with ZERO VM heap allocations.
+pub fn register(mut vm: runtime.gc.Vm) {
+    runtime.obarray.register_subr(mut vm, "all-threads", 1570)
+    runtime.obarray.register_subr(mut vm, "current-thread", 1571)
+    runtime.obarray.register_subr(mut vm, "make-thread", 1572)
+    runtime.obarray.register_subr(mut vm, "thread-join", 1573)
+    runtime.obarray.register_subr(mut vm, "thread-live-p", 1574)
+    runtime.obarray.register_subr(mut vm, "thread-name", 1575)
+    runtime.obarray.register_subr(mut vm, "thread-signal", 1576)
+    runtime.obarray.register_subr(mut vm, "thread-yield", 1577)
+    runtime.obarray.register_subr(mut vm, "thread-last-error", 1578)
+    runtime.obarray.register_subr(mut vm, "thread--blocker", 1579)
+    runtime.obarray.register_subr(mut vm, "thread-buffer-disposition", 1580)
+    runtime.obarray.register_subr(mut vm, "thread-set-buffer-disposition", 1581)
+    runtime.obarray.register_subr(mut vm, "make-mutex", 1582)
+    runtime.obarray.register_subr(mut vm, "mutex-lock", 1583)
+    runtime.obarray.register_subr(mut vm, "mutex-unlock", 1584)
+    runtime.obarray.register_subr(mut vm, "mutex-name", 1585)
+    runtime.obarray.register_subr(mut vm, "make-condition-variable", 1586)
+    runtime.obarray.register_subr(mut vm, "condition-wait", 1587)
+    runtime.obarray.register_subr(mut vm, "condition-notify", 1588)
+    runtime.obarray.register_subr(mut vm, "condition-mutex", 1589)
+    runtime.obarray.register_subr(mut vm, "condition-name", 1590)
+}
+
+pub fn dispatch(
+    mut vm: runtime.gc.Vm,
+    sid: u16,
+    arg_base: u64,
+    arg_len: u64
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+    match sid {
+        1570 => subr_all_threads(mut vm, arg_len),
+        1571 => subr_current_thread(mut vm, arg_len),
+        1572 => subr_make_thread(mut vm, arg_base, arg_len),
+        1573 => subr_thread_join(mut vm, arg_base, arg_len),
+        1574 => subr_thread_live_p(vm, arg_base, arg_len),
+        1575 => subr_thread_name(vm, arg_base, arg_len),
+        1576 => subr_thread_signal(mut vm, arg_base, arg_len),
+        1577 => subr_thread_yield(mut vm, arg_len),
+        1578 => subr_thread_last_error(mut vm, arg_base, arg_len),
+        1579 => subr_thread_blocker(vm, arg_base, arg_len),
+        1580 => subr_thread_buffer_disposition(vm, arg_base, arg_len),
+        1581 => subr_thread_set_buffer_disposition(mut vm, arg_base, arg_len),
+        1582 => subr_make_mutex(mut vm, arg_base, arg_len),
+        1583 => subr_mutex_lock(mut vm, arg_base, arg_len),
+        1584 => subr_mutex_unlock(mut vm, arg_base, arg_len),
+        1585 => subr_mutex_name(vm, arg_base, arg_len),
+        1586 => subr_make_condition_variable(mut vm, arg_base, arg_len),
+        1587 => subr_condition_wait(mut vm, arg_base, arg_len),
+        1588 => subr_condition_notify(mut vm, arg_base, arg_len),
+        1589 => subr_condition_mutex(vm, arg_base, arg_len),
+        1590 => subr_condition_name(vm, arg_base, arg_len),
+        _ => .Signal { sym: runtime.symbol.SYM_VOID_FUNCTION, data: runtime.symbol.sym_val_of(sid.to_u32()) },
+    }
+}
+
+// =========================================================================
+// Record, Symbol & Error Helpers
+// =========================================================================
+
+/// Returns slot `k` of a record value, or `nil` for non-records / out-of-range slots.
+pub fn slot(vm: runtime.gc.Vm, v: u64, k: u64) -> u64 {
+    if !runtime.value.is_veclike(v) { return runtime.value.V_NIL }
+    let i = runtime.value.as_idx(v)
+    if i >= vm.veclikes.len() { return runtime.value.V_NIL }
+    match vm.veclikes[i] {
+        .Record(e) => if k < e.len() { e[k] } else { runtime.value.V_NIL },
+        _ => runtime.value.V_NIL,
+    }
+}
+
+/// Overwrites slot `k` of a record value in place (no allocation).
+pub fn set_slot(mut vm: runtime.gc.Vm, v: u64, k: u64, x: u64) {
+    if !runtime.value.is_veclike(v) { return }
+    let i = runtime.value.as_idx(v)
+    if i >= vm.veclikes.len() { return }
+    // Take the record out, mutate the slot, put it back (`gc.blood:aset` idiom).
+    let old = std.Vec.replace(mut vm.veclikes, i, move runtime.pool.VecLikeData.Free) ?? runtime.pool.VecLikeData.Free
+    match move old {
+        .Record(elems) => {
+            if k < elems.len() { elems[k] = x }
+            let _ = std.Vec.replace(mut vm.veclikes, i, move runtime.pool.VecLikeData.Record(elems)) ?? runtime.pool.VecLikeData.Free
+        },
+        other => {
+            let _ = std.Vec.replace(mut vm.veclikes, i, move other) ?? runtime.pool.VecLikeData.Free
+        },
+    }
+}
+
+/// True when `v` is a record whose slot 0 is the symbol named `name`.
+pub fn is_kind(vm: runtime.gc.Vm, v: u64, name: str) -> bool {
+    let t = slot(vm, v, 0)
+    if !runtime.value.is_sym(t) { return false }
+    let .Some(sid) = runtime.symbol.sym_id_of(t) else { return false }
+    let si = sid.to_u64()
+    si < vm.syms.len() && vm.syms[si].name == name
+}
+
+pub fn is_thread(vm: runtime.gc.Vm, v: u64) -> bool { is_kind(vm, v, "thread") }
+pub fn is_mutex(vm: runtime.gc.Vm, v: u64) -> bool { is_kind(vm, v, "mutex") }
+pub fn is_condvar(vm: runtime.gc.Vm, v: u64) -> bool { is_kind(vm, v, "condition-variable") }
+
+priv fn state_of(vm: runtime.gc.Vm, th: u64) -> u64 {
+    let s = slot(vm, th, THR_STATE)
+    if runtime.value.is_fix(s) { runtime.value.as_fix(s).to_u64() } else { ST_DONE }
+}
+
+priv fn mk_state(st: u64) -> u64 { runtime.value.mk_fix(st.to_i64()) }
+
+priv fn var_val(vm: runtime.gc.Vm, name: str) -> u64 {
+    if runtime.obarray.intern_soft_str(vm, name) is .Some(sv) {
+        if runtime.obarray.symbol_value(vm, sv) is .Ok(v) { return v }
+    }
+    runtime.value.V_NIL
+}
+
+priv fn var_set(mut vm: runtime.gc.Vm, name: str, v: u64) -> bool {
+    let sv = match runtime.obarray.intern_str(mut vm, name) {
+        .Ok(s) => s,
+        .Err(_) => return false,
+    }
+    match runtime.obarray.set_sym(mut vm, sv, v) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn intern_val(mut vm: runtime.gc.Vm, name: str) -> u64 {
+    match runtime.obarray.intern_str(mut vm, name) {
+        .Ok(sv) => sv,
+        .Err(_) => runtime.value.V_NIL,
+    }
+}
+
+priv fn alloc_record(mut vm: runtime.gc.Vm, move v: Vec<u64>) -> runtime.control.Control {
+    match vm.alloc_veclike(move runtime.pool.VecLikeData.Record(move v)) {
+        .Ok(r) => .Ok(r),
+        .Err(he) => runtime.control.sig_of_heap_err(he),
+    }
+}
+
+/// Two-argument `cons` that degrades to `nil` on allocation failure.
+priv fn cons2(mut vm: runtime.gc.Vm, a: u64, b: u64) -> u64 {
+    match vm.alloc_cons(a, b) {
+        .Ok(c) => c,
+        .Err(_) => runtime.value.V_NIL,
+    }
+}
+
+/// Builds `(a b)`; degrades to `nil` on allocation failure.
+priv fn list2(mut vm: runtime.gc.Vm, a: u64, b: u64) -> u64 {
+    cons2(mut vm, a, cons2(mut vm, b, runtime.value.V_NIL))
+}
+
+/// Signals `(error MESSAGE)` as an `error` condition.
+priv fn ctrl_error(mut vm: runtime.gc.Vm, msg: str) -> runtime.control.Control {
+    let s = match core.host.alloc_str_ctrl(mut vm, msg) {
+        .Ok(v) => v,
+        other => return other,
+    }
+    .Signal { sym: runtime.symbol.SYM_ERROR, data: cons2(mut vm, s, runtime.value.V_NIL) }
+}
+
+/// Signals the error condition named `name` with no data.
+priv fn ctrl_named_error(mut vm: runtime.gc.Vm, name: str) -> runtime.control.Control {
+    let sv = match runtime.obarray.intern_str(mut vm, name) {
+        .Ok(v) => v,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let .Some(sid) = runtime.symbol.sym_id_of(sv) else { return ctrl_error(mut vm, name) }
+    // Attach `error` as the parent condition once, so `condition-case` handlers for `error` match.
+    let si = sid.to_u64()
+    if si < vm.syms.len() {
+        let ec_key = runtime.symbol.sym_val_of(runtime.symbol.SYM_ERROR_CONDITIONS)
+        let err_sym = runtime.symbol.sym_val_of(runtime.symbol.SYM_ERROR)
+        let has: bool = false
+        let cur = vm.syms[si].plist
+        let steps: u32 = 0
+        while runtime.value.is_cons(cur) && steps < 256 {
+            if vm.car_fast(cur) == ec_key { has = true }
+            let rest = vm.cdr_fast(cur)
+            if !runtime.value.is_cons(rest) { break }
+            cur = vm.cdr_fast(rest)
+            steps += 1
+        }
+        if !has {
+            let conds = cons2(mut vm, sv, cons2(mut vm, err_sym, runtime.value.V_NIL))
+            let p = cons2(mut vm, ec_key, cons2(mut vm, conds, vm.syms[si].plist))
+            if p != runtime.value.V_NIL { vm.syms[si].plist = p }
+        }
+        .Signal { sym: sid, data: runtime.value.V_NIL }
+    } else {
+        ctrl_error(mut vm, name)
+    }
+}
+
+// =========================================================================
+// Main Thread & Thread List
+// =========================================================================
+
+/// Creates the main thread object (and the `threads` feature) on first use.
+priv fn ensure_main(mut vm: runtime.gc.Vm) -> u64 {
+    let mt = var_val(vm, "main-thread")
+    if is_thread(vm, mt) { return mt }
+    let tsym = intern_val(mut vm, "thread")
+    if tsym == runtime.value.V_NIL { return runtime.value.V_NIL }
+    let v: Vec<u64> = Vec.with_capacity(10)
+    v.push(tsym)
+    v.push(runtime.value.V_NIL)
+    v.push(mk_state(ST_RUNNING))
+    v.push(runtime.value.V_NIL)
+    v.push(runtime.value.V_NIL)
+    v.push(runtime.value.V_NIL)
+    v.push(runtime.value.V_NIL)
+    v.push(runtime.value.V_NIL)
+    v.push(runtime.value.V_NIL)
+    v.push(runtime.value.V_T)
+    let th = match alloc_record(mut vm, move v) {
+        .Ok(r) => r,
+        _ => return runtime.value.V_NIL,
+    }
+    var_set(mut vm, "main-thread", th)
+    var_set(mut vm, "thread--all-threads", cons2(mut vm, th, runtime.value.V_NIL))
+    // `(provide 'threads)`
+    let fsym = intern_val(mut vm, "threads")
+    let feats = var_val(vm, "features")
+    var_set(mut vm, "features", cons2(mut vm, fsym, feats))
+    th
+}
+
+/// Rebuilds the thread list (main thread first) dropping finished non-main threads.
+priv fn compact_threads(mut vm: runtime.gc.Vm) {
+    let all = var_val(vm, "thread--all-threads")
+    let items: Vec<u64> = Vec.with_capacity(8)
+    let walk = all
+    let steps: u32 = 0
+    while runtime.value.is_cons(walk) && steps < 65536 {
+        let th = vm.car_fast(walk)
+        if slot(vm, th, THR_MAIN) == runtime.value.V_T || state_of(vm, th) != ST_DONE {
+            items.push(th)
+        }
+        walk = vm.cdr_fast(walk)
+        steps += 1
+    }
+    let list = runtime.value.V_NIL
+    let i = items.len()
+    while i > 0 {
+        i -= 1
+        list = cons2(mut vm, items[i], list)
+    }
+    if !var_set(mut vm, "thread--all-threads", list) { return }
+}
+
+priv fn current_thread_val(vm: runtime.gc.Vm) -> u64 {
+    let cur = var_val(vm, "thread--current-thread")
+    if is_thread(vm, cur) { return cur }
+    var_val(vm, "main-thread")
+}
+
+// =========================================================================
+// Cooperative Scheduler
+// =========================================================================
+
+/// Marks `th` finished with `err` (`nil` for a normal exit) and records the last thread error.
+priv fn finish_thread(mut vm: runtime.gc.Vm, th: u64, err: u64) {
+    set_slot(mut vm, th, THR_STATE, mk_state(ST_DONE))
+    set_slot(mut vm, th, THR_ERROR, err)
+    set_slot(mut vm, th, THR_BLOCKER, runtime.value.V_NIL)
+    if err != runtime.value.V_NIL { var_set(mut vm, "thread--last-error", err) }
+    if current_thread_val(vm) == th { var_set(mut vm, "thread--current-thread", runtime.value.V_NIL) }
+    compact_threads(mut vm)
+}
+
+/// Consumes a pending signal sent to the main thread; returns `V_UNBOUND` when there is none.
+priv fn take_main_signal(mut vm: runtime.gc.Vm) -> runtime.control.Control {
+    let pend = var_val(vm, "thread--pending-main-signal")
+    if !runtime.value.is_cons(pend) { return .Ok(runtime.value.V_UNBOUND) }
+    var_set(mut vm, "thread--pending-main-signal", runtime.value.V_NIL)
+    let esym = vm.car_fast(pend)
+    let data = vm.cdr_fast(pend)
+    let .Some(sid) = runtime.symbol.sym_id_of(esym) else { return .Ok(runtime.value.V_UNBOUND) }
+    if sid == runtime.symbol.SYM_QUIT { return .Quit }
+    .Signal { sym: sid, data: data }
+}
+
+/// True when the parked thread `th` has a pending notification on its condition variable.
+priv fn parked_runnable(vm: runtime.gc.Vm, th: u64) -> bool {
+    let n = slot(vm, slot(vm, th, THR_BLOCKER), CV_NOTIFY)
+    n == runtime.value.V_T || runtime.value.is_fix(n)
+}
+
+/// Runs thread `th` until it finishes or parks. Propagates `.Exit` untouched.
+priv fn run_thread(mut vm: runtime.gc.Vm, th: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+    let st = state_of(vm, th)
+    if st == ST_DONE || st == ST_RUNNING { return .Ok(th) }
+    if st == ST_PARKED {
+        let cv = slot(vm, th, THR_BLOCKER)
+        if !is_condvar(vm, cv) || !parked_runnable(vm, th) { return .Ok(th) }
+        // Consume one notification (a `t` notification stays for every waiter).
+        let n = slot(vm, cv, CV_NOTIFY)
+        if n != runtime.value.V_T { set_slot(mut vm, cv, CV_NOTIFY, runtime.value.mk_fix(runtime.value.as_fix(n) - 1)) }
+        set_slot(mut vm, th, THR_STATE, mk_state(ST_PENDING))
+    }
+
+    let fun = slot(vm, th, THR_FUNCTION)
+    let prev_cur = var_val(vm, "thread--current-thread")
+    set_slot(mut vm, th, THR_STATE, mk_state(ST_RUNNING))
+    set_slot(mut vm, th, THR_BLOCKER, runtime.value.V_NIL)
+    var_set(mut vm, "thread--current-thread", th)
+
+    // `condition-wait` parks the thread by throwing to its own object as the catch tag.
+    let hmark = runtime.control.handler_push(mut vm, .Catch, th, 0)
+    let empty: Vec<u64> = Vec.new()
+    let res = runtime.eval.funcall(mut vm, fun, empty.view_of())
+    runtime.control.handler_pop_to(mut vm, hmark)
+    var_set(mut vm, "thread--current-thread", prev_cur)
+
+    if res is .Exit(_) { return res }
+    let parked: bool = match res {
+        .Throw { tag, .. } => tag == th,
+        _ => false,
+    }
+    if parked {
+        set_slot(mut vm, th, THR_STATE, mk_state(ST_PARKED))
+        return .Ok(th)
+    }
+    match res {
+        .Ok(v) => {
+            set_slot(mut vm, th, THR_RESULT, v)
+            finish_thread(mut vm, th, runtime.value.V_NIL)
+        },
+        .Quit => finish_thread(mut vm, th, list2(mut vm, runtime.symbol.sym_val_of(runtime.symbol.SYM_QUIT), runtime.value.V_NIL)),
+        .Signal { sym, data } => finish_thread(mut vm, th, cons2(mut vm, runtime.symbol.sym_val_of(sym), data)),
+        .Throw { tag, val } => return .Signal {
+            sym: runtime.symbol.SYM_NO_CATCH,
+            data: cons2(mut vm, tag, cons2(mut vm, val, runtime.value.V_NIL)),
+        },
+        .Exit(_) => (),
+    }
+    .Ok(th)
+}
+
+/// Runs every other runnable thread (pending, or parked with a notification). True if any ran.
+priv fn run_others(mut vm: runtime.gc.Vm) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let cur = current_thread_val(vm)
+    let todo: Vec<u64> = Vec.with_capacity(8)
+    let walk = var_val(vm, "thread--all-threads")
+    let steps: u32 = 0
+    while runtime.value.is_cons(walk) && steps < 65536 {
+        let th = vm.car_fast(walk)
+        let st = state_of(vm, th)
+        if th != cur && (st == ST_PENDING || (st == ST_PARKED && parked_runnable(vm, th))) {
+            todo.push(th)
+        }
+        walk = vm.cdr_fast(walk)
+        steps += 1
+    }
+    for i in 0..todo.len() {
+        run_thread(mut vm, todo[i])
+    }
+    todo.len() > 0
+}
+
+/// Runs `th` until it finishes; signals an error if it can never finish.
+priv fn join_thread(mut vm: runtime.gc.Vm, th: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+    let steps: u32 = 0
+    while state_of(vm, th) != ST_DONE && steps < 1_000_000 {
+        let r = run_thread(mut vm, th)
+        if r is .Exit(_) { return r }
+        if state_of(vm, th) == ST_DONE { break }
+        // Still parked: let the other threads notify it.
+        if !run_others(mut vm) { return ctrl_error(mut vm, "Deadlock detected in thread-join") }
+        steps += 1
+    }
+    .Ok(th)
+}
+
+// =========================================================================
+// 1570..=1581: Threads
+// =========================================================================
+
+priv fn subr_all_threads(mut vm: runtime.gc.Vm, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 0 { return core.host.wrong_arity() }
+    ensure_main(mut vm)
+    compact_threads(mut vm)
+    .Ok(var_val(vm, "thread--all-threads"))
+}
+
+priv fn subr_current_thread(mut vm: runtime.gc.Vm, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 0 { return core.host.wrong_arity() }
+    .Ok(ensure_main(mut vm))
+}
+
+priv fn subr_make_thread(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len < 1 || arg_len > 3 { return core.host.wrong_arity() }
+    let fun = vm.arg_stack[arg_base]
+    let name = if arg_len >= 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
+    if name != runtime.value.V_NIL && !runtime.value.is_str(name) { return core.host.wrong_type(name) }
+    let dispo = if arg_len >= 3 { vm.arg_stack[arg_base + 2] } else { runtime.value.V_NIL }
+    if ensure_main(mut vm) == runtime.value.V_NIL { return ctrl_error(mut vm, "Cannot make thread") }
+    compact_threads(mut vm)
+
+    // Buffer of the thread at creation time (`buffer-disposition`).
+    core.host.ensure_host(mut vm)
+    let cb = vm.host[0].buffers.current_buf
+    let buf = if cb == editor.buffer.BUF_NONE {
+        runtime.value.V_NIL
+    } else {
+        match core.host.get_or_alloc_buf_handle(mut vm, cb) {
+            .Ok(h) => h,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+    }
+
+    let v: Vec<u64> = Vec.with_capacity(10)
+    v.push(intern_val(mut vm, "thread"))
+    v.push(name)
+    v.push(mk_state(ST_PENDING))
+    v.push(runtime.value.V_NIL)
+    v.push(dispo)
+    v.push(buf)
+    v.push(runtime.value.V_NIL)
+    v.push(runtime.value.V_NIL)
+    v.push(fun)
+    v.push(runtime.value.V_NIL)
+    let th = match alloc_record(mut vm, move v) {
+        .Ok(r) => r,
+        other => return other,
+    }
+    // Append after the live threads (main thread stays first).
+    let items: Vec<u64> = Vec.with_capacity(8)
+    let walk = var_val(vm, "thread--all-threads")
+    while runtime.value.is_cons(walk) {
+        items.push(vm.car_fast(walk))
+        walk = vm.cdr_fast(walk)
+    }
+    let list = cons2(mut vm, th, runtime.value.V_NIL)
+    let i = items.len()
+    while i > 0 {
+        i -= 1
+        list = cons2(mut vm, items[i], list)
+    }
+    var_set(mut vm, "thread--all-threads", list)
+    .Ok(th)
+}
+
+/// True when the buffer a thread was created in has been killed.
+priv fn thread_buffer_dead(vm: runtime.gc.Vm, th: u64) -> bool {
+    let buf = slot(vm, th, THR_BUFFER)
+    if !runtime.value.is_veclike(buf) { return false }
+    let i = runtime.value.as_idx(buf)
+    if i >= vm.veclikes.len() { return true }
+    if vm.veclikes[i] is .Buffer(bid) {
+        let bi = bid.to_u64()
+        if vm.host.is_empty() || bi >= vm.host[0].buffers.bufs.len() { return true }
+        return !vm.host[0].buffers.bufs[bi].alive
+    }
+    true
+}
+
+priv fn subr_thread_join(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let th = vm.arg_stack[arg_base]
+    if !is_thread(vm, th) { return core.host.wrong_type(th) }
+    if th == current_thread_val(vm) { return ctrl_error(mut vm, "Cannot join current thread") }
+    if state_of(vm, th) != ST_DONE && thread_buffer_dead(vm, th) {
+        let dispo = slot(vm, th, THR_DISPO)
+        let silently: bool = match runtime.obarray.symbol_name(vm, dispo) {
+            .Ok(s) => s == "silently",
+            .Err(_) => false,
+        }
+        finish_thread(mut vm, th, runtime.value.V_NIL)
+        if dispo != runtime.value.V_T && !silently { return ctrl_named_error(mut vm, "thread-buffer-killed") }
+        return .Ok(runtime.value.V_NIL)
+    }
+    match join_thread(mut vm, th) {
+        .Ok(_) => (),
+        other => return other,
+    }
+    let err = slot(vm, th, THR_ERROR)
+    if err != runtime.value.V_NIL {
+        let esym = vm.car_fast(err)
+        if esym == runtime.symbol.sym_val_of(runtime.symbol.SYM_QUIT) { return .Quit }
+        let data = vm.cdr_fast(err)
+        match runtime.symbol.sym_id_of(esym) {
+            .Some(sid) => return .Signal { sym: sid, data: data },
+            .None => return .Signal { sym: runtime.symbol.SYM_ERROR, data: data },
+        }
+    }
+    .Ok(slot(vm, th, THR_RESULT))
+}
+
+priv fn subr_thread_live_p(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let th = vm.arg_stack[arg_base]
+    if !is_thread(vm, th) { return core.host.wrong_type(th) }
+    .Ok(core.host.bool_val(state_of(vm, th) != ST_DONE))
+}
+
+priv fn subr_thread_name(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let th = vm.arg_stack[arg_base]
+    if !is_thread(vm, th) { return core.host.wrong_type(th) }
+    .Ok(slot(vm, th, THR_NAME))
+}
+
+priv fn subr_thread_signal(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 3 { return core.host.wrong_arity() }
+    let th = vm.arg_stack[arg_base]
+    let esym = vm.arg_stack[arg_base + 1]
+    let data = vm.arg_stack[arg_base + 2]
+    if !is_thread(vm, th) { return core.host.wrong_type(th) }
+    if !runtime.value.is_sym(esym) { return core.host.wrong_type(esym) }
+    if state_of(vm, th) == ST_DONE { return .Ok(th) }
+    if slot(vm, th, THR_MAIN) == runtime.value.V_T {
+        // The main thread receives the signal at its next yield point.
+        if current_thread_val(vm) != th { var_set(mut vm, "thread--pending-main-signal", cons2(mut vm, esym, data)) }
+        return .Ok(th)
+    }
+    if th == current_thread_val(vm) {
+        // Signalling oneself raises the error right here.
+        let .Some(sid) = runtime.symbol.sym_id_of(esym) else { return core.host.wrong_type(esym) }
+        if sid == runtime.symbol.SYM_QUIT { return .Quit }
+        return .Signal { sym: sid, data: data }
+    }
+    finish_thread(mut vm, th, cons2(mut vm, esym, data))
+    .Ok(th)
+}
+
+priv fn subr_thread_yield(mut vm: runtime.gc.Vm, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+    if arg_len != 0 { return core.host.wrong_arity() }
+    let me = ensure_main(mut vm)
+    if slot(vm, me, THR_MAIN) == runtime.value.V_T {
+        // Deliver a signal sent to the main thread before running anybody else.
+        let pend = take_main_signal(mut vm)
+        if pend is .Ok(u) {
+            if u != runtime.value.V_UNBOUND { return pend }
+        } else {
+            return pend
+        }
+        // Run one other live thread.
+        let walk = var_val(vm, "thread--all-threads")
+        let steps: u32 = 0
+        while runtime.value.is_cons(walk) && steps < 65536 {
+            let th = vm.car_fast(walk)
+            if th != me && state_of(vm, th) != ST_DONE {
+                return run_thread(mut vm, th)
+            }
+            walk = vm.cdr_fast(walk)
+            steps += 1
+        }
+        return .Ok(runtime.value.V_NIL)
+    }
+    // Inside a non-main thread: run the other runnable threads; none means a deadlock.
+    if !run_others(mut vm) { return ctrl_error(mut vm, "Deadlock detected in thread-yield") }
+    .Ok(runtime.value.V_NIL)
+}
+
+priv fn subr_thread_last_error(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len > 1 { return core.host.wrong_arity() }
+    let err = var_val(vm, "thread--last-error")
+    if arg_len == 1 && vm.arg_stack[arg_base] != runtime.value.V_NIL {
+        var_set(mut vm, "thread--last-error", runtime.value.V_NIL)
+    }
+    .Ok(err)
+}
+
+priv fn subr_thread_blocker(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let th = vm.arg_stack[arg_base]
+    if !is_thread(vm, th) { return core.host.wrong_type(th) }
+    .Ok(slot(vm, th, THR_BLOCKER))
+}
+
+priv fn subr_thread_buffer_disposition(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let th = vm.arg_stack[arg_base]
+    if !is_thread(vm, th) { return core.host.wrong_type(th) }
+    .Ok(slot(vm, th, THR_DISPO))
+}
+
+priv fn subr_thread_set_buffer_disposition(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 2 { return core.host.wrong_arity() }
+    let th = vm.arg_stack[arg_base]
+    let val = vm.arg_stack[arg_base + 1]
+    if !is_thread(vm, th) { return core.host.wrong_type(th) }
+    if slot(vm, th, THR_MAIN) == runtime.value.V_T || state_of(vm, th) == ST_DONE {
+        return core.host.wrong_type(th)
+    }
+    set_slot(mut vm, th, THR_DISPO, val)
+    .Ok(val)
+}
+
+// =========================================================================
+// 1582..=1585: Mutexes
+// =========================================================================
+
+priv fn subr_make_mutex(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len > 1 { return core.host.wrong_arity() }
+    let name = if arg_len == 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
+    if name != runtime.value.V_NIL && !runtime.value.is_str(name) { return core.host.wrong_type(name) }
+    let msym = intern_val(mut vm, "mutex")
+    if msym == runtime.value.V_NIL { return ctrl_error(mut vm, "Cannot make mutex") }
+    let v: Vec<u64> = Vec.with_capacity(5)
+    v.push(msym)
+    v.push(name)
+    v.push(runtime.value.V_NIL)
+    v.push(runtime.value.V_NIL)
+    v.push(runtime.value.mk_fix(0))
+    alloc_record(mut vm, move v)
+}
+
+/// True when the mutex is held by a thread that is still alive (a dead owner releases it).
+priv fn mutex_held(vm: runtime.gc.Vm, mx: u64) -> bool {
+    let owner = slot(vm, mx, MTX_OWNER)
+    slot(vm, mx, MTX_LOCKED) == runtime.value.V_T && owner != runtime.value.V_NIL && state_of(vm, owner) != ST_DONE
+}
+
+priv fn subr_mutex_lock(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let mx = vm.arg_stack[arg_base]
+    if !is_mutex(vm, mx) { return core.host.wrong_type(mx) }
+    let me = current_thread_val(vm)
+    let steps: u32 = 0
+    while mutex_held(vm, mx) && slot(vm, mx, MTX_OWNER) != me && steps < 1_000_000 {
+        // Held by somebody else: run the other threads until it is released.
+        if !run_others(mut vm) { return ctrl_error(mut vm, "Deadlock detected in mutex-lock") }
+        steps += 1
+    }
+    if mutex_held(vm, mx) && slot(vm, mx, MTX_OWNER) == me {
+        // Recursive lock by the owner.
+        set_slot(mut vm, mx, MTX_COUNT, runtime.value.mk_fix(runtime.value.as_fix(slot(vm, mx, MTX_COUNT)) + 1))
+    } else {
+        set_slot(mut vm, mx, MTX_LOCKED, runtime.value.V_T)
+        set_slot(mut vm, mx, MTX_OWNER, me)
+        set_slot(mut vm, mx, MTX_COUNT, runtime.value.mk_fix(1))
+    }
+    .Ok(mx)
+}
+
+priv fn subr_mutex_unlock(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let mx = vm.arg_stack[arg_base]
+    if !is_mutex(vm, mx) { return core.host.wrong_type(mx) }
+    if !mutex_held(vm, mx) { return ctrl_error(mut vm, "Mutex is not locked") }
+    if slot(vm, mx, MTX_OWNER) != current_thread_val(vm) {
+        return ctrl_error(mut vm, "Cannot unlock a mutex owned by another thread")
+    }
+    let n = runtime.value.as_fix(slot(vm, mx, MTX_COUNT))
+    if n <= 1 {
+        set_slot(mut vm, mx, MTX_LOCKED, runtime.value.V_NIL)
+        set_slot(mut vm, mx, MTX_OWNER, runtime.value.V_NIL)
+        set_slot(mut vm, mx, MTX_COUNT, runtime.value.mk_fix(0))
+    } else {
+        set_slot(mut vm, mx, MTX_COUNT, runtime.value.mk_fix(n - 1))
+    }
+    .Ok(mx)
+}
+
+priv fn subr_mutex_name(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let mx = vm.arg_stack[arg_base]
+    if !is_mutex(vm, mx) { return core.host.wrong_type(mx) }
+    .Ok(slot(vm, mx, MTX_NAME))
+}
+
+// =========================================================================
+// 1586..=1590: Condition Variables
+// =========================================================================
+
+priv fn subr_make_condition_variable(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len < 1 || arg_len > 2 { return core.host.wrong_arity() }
+    let mx = vm.arg_stack[arg_base]
+    let name = if arg_len == 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
+    if !is_mutex(vm, mx) { return core.host.wrong_type(mx) }
+    if name != runtime.value.V_NIL && !runtime.value.is_str(name) { return core.host.wrong_type(name) }
+    let csym = intern_val(mut vm, "condition-variable")
+    if csym == runtime.value.V_NIL { return ctrl_error(mut vm, "Cannot make condition variable") }
+    let v: Vec<u64> = Vec.with_capacity(4)
+    v.push(csym)
+    v.push(mx)
+    v.push(name)
+    v.push(runtime.value.V_NIL)
+    alloc_record(mut vm, move v)
+}
+
+priv fn subr_condition_wait(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let cv = vm.arg_stack[arg_base]
+    if !is_condvar(vm, cv) { return core.host.wrong_type(cv) }
+    let me = current_thread_val(vm)
+    let mx = slot(vm, cv, CV_MUTEX)
+    if slot(vm, mx, MTX_OWNER) != me || !mutex_held(vm, mx) {
+        return ctrl_error(mut vm, "Condition variable's mutex is not held by the current thread")
+    }
+    let n = slot(vm, cv, CV_NOTIFY)
+    if runtime.value.is_fix(n) {
+        // Consume one pending notification.
+        set_slot(mut vm, cv, CV_NOTIFY, runtime.value.mk_fix(runtime.value.as_fix(n) - 1))
+        return .Ok(cv)
+    }
+    if n == runtime.value.V_T { return .Ok(cv) }
+    if slot(vm, me, THR_MAIN) == runtime.value.V_T {
+        // The main thread cannot park: wait for another thread to notify.
+        let steps: u32 = 0
+        while slot(vm, cv, CV_NOTIFY) == runtime.value.V_NIL && steps < 1_000_000 {
+            if !run_others(mut vm) { return ctrl_error(mut vm, "Deadlock detected in condition-wait") }
+            steps += 1
+        }
+        let n2 = slot(vm, cv, CV_NOTIFY)
+        if runtime.value.is_fix(n2) { set_slot(mut vm, cv, CV_NOTIFY, runtime.value.mk_fix(runtime.value.as_fix(n2) - 1)) }
+        return .Ok(cv)
+    }
+    // Park: unwind the thread (its `unwind-protect` forms release the mutex) and restart it
+    // from the beginning once notified.
+    set_slot(mut vm, me, THR_STATE, mk_state(ST_PARKED))
+    set_slot(mut vm, me, THR_BLOCKER, cv)
+    .Throw { tag: me, val: runtime.value.V_NIL }
+}
+
+priv fn subr_condition_notify(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len < 1 || arg_len > 2 { return core.host.wrong_arity() }
+    let cv = vm.arg_stack[arg_base]
+    if !is_condvar(vm, cv) { return core.host.wrong_type(cv) }
+    let all = arg_len == 2 && vm.arg_stack[arg_base + 1] != runtime.value.V_NIL
+    let n = slot(vm, cv, CV_NOTIFY)
+    if all {
+        set_slot(mut vm, cv, CV_NOTIFY, runtime.value.V_T)
+    } else if n != runtime.value.V_T {
+        set_slot(mut vm, cv, CV_NOTIFY, runtime.value.mk_fix(runtime.value.as_fix(n) + 1))
+    }
+    .Ok(cv)
+}
+
+priv fn subr_condition_mutex(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let cv = vm.arg_stack[arg_base]
+    if !is_condvar(vm, cv) { return core.host.wrong_type(cv) }
+    .Ok(slot(vm, cv, CV_MUTEX))
+}
+
+priv fn subr_condition_name(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let cv = vm.arg_stack[arg_base]
+    if !is_condvar(vm, cv) { return core.host.wrong_type(cv) }
+    .Ok(slot(vm, cv, CV_NAME))
+}
