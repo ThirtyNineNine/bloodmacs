@@ -67,6 +67,22 @@ priv fn push_u64_hex(mut out: std.bytes.Bytes, n: u64, upper: bool) {
 }
 
 @overflow(wrap)
+priv fn push_u64_bin(mut out: std.bytes.Bytes, n: u64) {
+    if n == 0 {
+        out.push_byte('0')
+        return
+    }
+    let z: u8 = '0'
+    let bits = 64 - std.u64.leading_zeros(n)
+    let shift = bits - 1
+    while true {
+        out.push_byte(z + ((n >> shift) & 1).to_u8())
+        if shift == 0 { break }
+        shift -= 1
+    }
+}
+
+@overflow(wrap)
 priv fn push_u64_oct(mut out: std.bytes.Bytes, n: u64) {
     if n == 0 {
         out.push_byte('0')
@@ -133,6 +149,27 @@ priv fn push_big_mag_hex(b: runtime.value.BigInt, upper: bool, mut out: std.byte
             out.push_byte(if d < 10 { z + d } else { a + (d - 10) })
             if shift == 0 { break }
             shift -= 4
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn push_big_mag_bin(b: runtime.value.BigInt, mut out: std.bytes.Bytes) {
+    if b.limbs.is_empty() {
+        out.push_byte('0')
+        return
+    }
+    let z: u8 = '0'
+    let i = b.limbs.len() - 1
+    push_u64_bin(mut out, b.limbs[i].to_u64())
+    while i > 0 {
+        i -= 1
+        let w = b.limbs[i].to_u64()
+        let shift: u64 = 31
+        while true {
+            out.push_byte(z + ((w >> shift) & 1).to_u8())
+            if shift == 0 { break }
+            shift -= 1
         }
     }
 }
@@ -743,7 +780,19 @@ priv fn format_integer(
             ""
         }
         let alt_s = if flag_alt && !is_zero {
-            if conv == 'x' { "0x" } else if conv == 'X' { "0X" } else if conv == 'o' { "0" } else { "" }
+            if conv == 'x' {
+                "0x"
+            } else if conv == 'X' {
+                "0X"
+            } else if conv == 'o' {
+                "0"
+            } else if conv == 'b' {
+                "0b"
+            } else if conv == 'B' {
+                "0B"
+            } else {
+                ""
+            }
         } else {
             ""
         }
@@ -769,6 +818,8 @@ priv fn format_integer(
                         push_u64_hex(mut tmp, mag, false)
                     } else if conv == 'X' {
                         push_u64_hex(mut tmp, mag, true)
+                    } else if conv == 'b' || conv == 'B' {
+                        push_u64_bin(mut tmp, mag)
                     } else {
                         push_u64_oct(mut tmp, mag)
                     }
@@ -781,6 +832,8 @@ priv fn format_integer(
                     push_big_mag_hex(b, false, mut tmp)
                 } else if conv == 'X' {
                     push_big_mag_hex(b, true, mut tmp)
+                } else if conv == 'b' || conv == 'B' {
+                    push_big_mag_bin(b, mut tmp)
                 } else {
                     push_big_mag_oct(b, mut tmp)
                 }
@@ -792,7 +845,13 @@ priv fn format_integer(
     }
 
     let dlen = tmp.len()
+    // `editfns.c`: the bignum digit string carries its own `-`, so an explicit precision counts the sign.
+    let sign_in_prec = has_prec && is_neg && !is_unsigned && match iv {
+        .Big(_) => true,
+        .Fix(_) => false,
+    }
     let prec_zeros: u64 = if has_prec && prec > dlen { prec - dlen } else { 0 }
+    let prec_zeros = if sign_in_prec && prec_zeros > 0 { prec_zeros - 1 } else { prec_zeros }
     // For %#o, if precision already added a leading zero, suppress redundant "0" prefix
     let eff_prefix = if conv == 'o' && prec_zeros > 0 {
         if prefix == "0" { "" } else if prefix == "-0" { "-" } else if prefix == "+0" { "+" } else if prefix == " 0" { " " } else { prefix }
@@ -806,7 +865,7 @@ priv fn format_integer(
 
 priv fn is_valid_conv(c: u8) -> bool {
     c == 's' || c == 'S' || c == 'd' || c == 'i' || c == 'u'
-        || c == 'x' || c == 'X' || c == 'o' || c == 'c'
+        || c == 'x' || c == 'X' || c == 'o' || c == 'b' || c == 'B' || c == 'c'
         || c == 'f' || c == 'e' || c == 'E' || c == 'g' || c == 'G'
 }
 
@@ -994,6 +1053,13 @@ pub fn format_bytes(vm: runtime.gc.Vm, fmt: [u8], args: [u64]) -> Result<Vec<u8>
                 mut out
             )
         } else {
+            // `%b'/`%B' reject non-finite floats (GNU Emacs `editfns.c`: overflow-error)
+            if (conv == 'b' || conv == 'B') && runtime.value.is_float(arg) {
+                let fbits = std.f64.to_bits(extract_f64_val(vm, arg)?)
+                if ((fbits >> 52) & 2047) == 2047 {
+                    return .Err(.ArithError { condition: "overflow-error" })
+                }
+            }
             let iv = extract_int_val(vm, arg)?
             format_integer(
                 iv,
@@ -1013,6 +1079,36 @@ pub fn format_bytes(vm: runtime.gc.Vm, fmt: [u8], args: [u64]) -> Result<Vec<u8>
     }
 
     .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Exact GNU Emacs signal for a `format_bytes` failure. Keeps the error text that the generic
+/// `sig_of_heap_err` drops: `(error "Not enough arguments for format string")`.
+pub fn format_err_ctrl(mut vm: runtime.gc.Vm, e: runtime.pool.HeapError) -> runtime.control.Control {
+    match e {
+        .InvalidArgument { what } => {
+            let bs: [u8] = what
+            match vm.alloc_bytes(bs, false) {
+                .Ok(sv) => match vm.alloc_cons(sv, runtime.value.V_NIL) {
+                    .Ok(data) => .Signal { sym: runtime.symbol.SYM_ERROR, data: data },
+                    .Err(he) => runtime.control.sig_of_heap_err(he),
+                },
+                .Err(he) => runtime.control.sig_of_heap_err(he),
+            }
+        },
+        other => runtime.control.sig_of_heap_err(other),
+    }
+}
+
+/// `format_bytes` + `format_err_ctrl` in one step (exact GNU Emacs `(error TEXT)` signals).
+pub fn format_bytes_or_signal(
+    mut vm: runtime.gc.Vm,
+    fmt: [u8],
+    args: [u64]
+) -> Result<Vec<u8>, runtime.control.Control> {
+    match format_bytes(vm, fmt, args) {
+        .Ok(bs) => .Ok(bs),
+        .Err(he) => .Err(format_err_ctrl(mut vm, he)),
+    }
 }
 
 pub fn format_str(vm: runtime.gc.Vm, fmt: str, args: [u64]) -> Result<str, runtime.pool.HeapError> {
