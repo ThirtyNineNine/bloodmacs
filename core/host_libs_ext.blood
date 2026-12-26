@@ -13,6 +13,11 @@ namespace core.host_libs_ext
 //     STATE: 0 pending, 1 running, 2 parked, 3 done
 //   mutex:   [mutex NAME LOCKED OWNER COUNT]
 //   condvar: [condition-variable MUTEX NAME NOTIFY]   NOTIFY: nil | fixnum count | t
+//
+// SQLite cursors (`sqlite.c` IDs 1594..=1599). A result set is a `VecLikeData.Sqlite(uid)` value with
+// `uid >= SET_UID_BASE`, so `(sqlitep set)` is true and the printer shows `#<sqlite>`. The handle is kept in
+// `vm.host[0].sqlite_handles` (never removed, so a stale set value never aliases a reused cursor slot).
+// `sqlite-select` is re-registered under 1594 with `set` support, replacing the 1222 binding.
 
 priv const THR_NAME: u64 = 1
 priv const THR_STATE: u64 = 2
@@ -32,6 +37,17 @@ priv const MTX_COUNT: u64 = 4
 priv const CV_MUTEX: u64 = 1
 priv const CV_NAME: u64 = 2
 priv const CV_NOTIFY: u64 = 3
+
+// 1594: `sqlite-select` with `set` return type (rebinds the symbol from `core.host_libs` ID 1222).
+pub const SUBR_SQLITE_SELECT: u16 = 1594
+pub const SUBR_SQLITE_COLUMNS: u16 = 1595
+pub const SUBR_SQLITE_FINALIZE: u16 = 1596
+pub const SUBR_SQLITE_LOAD_EXTENSION: u16 = 1597
+pub const SUBR_SQLITE_MORE_P: u16 = 1598
+pub const SUBR_SQLITE_NEXT: u16 = 1599
+
+/// Lowest Lisp-visible uid reserved for SQLite result sets (database uids count up from 1).
+pub const SET_UID_BASE: u32 = 0x80000000
 
 priv const ST_PENDING: u64 = 0
 priv const ST_RUNNING: u64 = 1
@@ -61,6 +77,12 @@ pub fn register(mut vm: runtime.gc.Vm) {
     runtime.obarray.register_subr(mut vm, "condition-notify", 1588)
     runtime.obarray.register_subr(mut vm, "condition-mutex", 1589)
     runtime.obarray.register_subr(mut vm, "condition-name", 1590)
+    runtime.obarray.register_subr(mut vm, "sqlite-select", SUBR_SQLITE_SELECT)
+    runtime.obarray.register_subr(mut vm, "sqlite-columns", SUBR_SQLITE_COLUMNS)
+    runtime.obarray.register_subr(mut vm, "sqlite-finalize", SUBR_SQLITE_FINALIZE)
+    runtime.obarray.register_subr(mut vm, "sqlite-load-extension", SUBR_SQLITE_LOAD_EXTENSION)
+    runtime.obarray.register_subr(mut vm, "sqlite-more-p", SUBR_SQLITE_MORE_P)
+    runtime.obarray.register_subr(mut vm, "sqlite-next", SUBR_SQLITE_NEXT)
 }
 
 pub fn dispatch(
@@ -91,6 +113,12 @@ pub fn dispatch(
         1588 => subr_condition_notify(mut vm, arg_base, arg_len),
         1589 => subr_condition_mutex(vm, arg_base, arg_len),
         1590 => subr_condition_name(vm, arg_base, arg_len),
+        1594 => subr_sqlite_select(mut vm, arg_base, arg_len),
+        1595 => subr_sqlite_columns(mut vm, arg_base, arg_len),
+        1596 => subr_sqlite_finalize(mut vm, arg_base, arg_len),
+        1597 => subr_sqlite_load_extension(mut vm, arg_base, arg_len),
+        1598 => subr_sqlite_more_p(mut vm, arg_base, arg_len),
+        1599 => subr_sqlite_next(mut vm, arg_base, arg_len),
         _ => .Signal { sym: runtime.symbol.SYM_VOID_FUNCTION, data: runtime.symbol.sym_val_of(sid.to_u32()) },
     }
 }
@@ -177,6 +205,59 @@ priv fn alloc_record(mut vm: runtime.gc.Vm, move v: Vec<u64>) -> runtime.control
     match vm.alloc_veclike(move runtime.pool.VecLikeData.Record(move v)) {
         .Ok(r) => .Ok(r),
         .Err(he) => runtime.control.sig_of_heap_err(he),
+    }
+}
+
+/// Interns the error condition `name` (parents `sqlite-error` -> `error`) and returns its `SymId`.
+priv fn sqlite_cond(mut vm: runtime.gc.Vm, name: str) -> u32 {
+    let sql_sym = match runtime.obarray.intern_str(mut vm, "sqlite-error") {
+        .Ok(v) => v,
+        .Err(_) => return runtime.symbol.SYM_ERROR,
+    }
+    let sv = match runtime.obarray.intern_str(mut vm, name) {
+        .Ok(v) => v,
+        .Err(_) => return runtime.symbol.SYM_ERROR,
+    }
+    let .Some(si) = runtime.symbol.sym_id_of(sv) else { return runtime.symbol.SYM_ERROR }
+    let err_sym = runtime.symbol.sym_val_of(runtime.symbol.SYM_ERROR)
+    let ec_key = runtime.symbol.sym_val_of(runtime.symbol.SYM_ERROR_CONDITIONS)
+    let conds = if sv == sql_sym {
+        cons2(mut vm, sv, cons2(mut vm, err_sym, runtime.value.V_NIL))
+    } else {
+        cons2(mut vm, sv, cons2(mut vm, sql_sym, cons2(mut vm, err_sym, runtime.value.V_NIL)))
+    }
+    let si64 = si.to_u64()
+    if si64 < vm.syms.len() && conds != runtime.value.V_NIL {
+        let p = cons2(mut vm, ec_key, cons2(mut vm, conds, vm.syms[si64].plist))
+        if p != runtime.value.V_NIL { vm.syms[si64].plist = p }
+    }
+    si
+}
+
+/// `xsignal1 (Qsqlite_error, build_string (MSG))` 1:1 with `emacs/src/sqlite.c`.
+priv fn sqlite_error(mut vm: runtime.gc.Vm, msg: str) -> runtime.control.Control {
+    let si = sqlite_cond(mut vm, "sqlite-error")
+    let data = match core.host.alloc_str_ctrl(mut vm, msg) {
+        .Ok(v) => v,
+        other => return other,
+    }
+    .Signal { sym: si, data: data }
+}
+
+/// Maps a bridge error onto `sqlite-error` / `sqlite-locked-error` / `wrong-type-argument`.
+priv fn sqlite_err_ctrl(mut vm: runtime.gc.Vm, err: libs.sqlite_bridge.SqliteError) -> runtime.control.Control {
+    match err {
+        .Error { detail } => sqlite_error(mut vm, detail),
+        .Locked { detail } => {
+            let si = sqlite_cond(mut vm, "sqlite-locked-error")
+            let data = match core.host.alloc_str_ctrl(mut vm, detail) {
+                .Ok(v) => v,
+                other => return other,
+            }
+            .Signal { sym: si, data: data }
+        },
+        .WrongTypeArgument { .. } => core.host.wrong_type(runtime.value.V_NIL),
+        .Heap(he) => runtime.control.sig_of_heap_err(he),
     }
 }
 
@@ -785,4 +866,257 @@ priv fn subr_condition_name(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> r
     let cv = vm.arg_stack[arg_base]
     if !is_condvar(vm, cv) { return core.host.wrong_type(cv) }
     .Ok(slot(vm, cv, CV_NAME))
+}
+
+// =========================================================================
+// 1594..=1599: SQLite Cursors (`sqlite.c`)
+// =========================================================================
+
+/// The `uid` of a `VecLikeData.Sqlite` value; any other value yields `.None`.
+priv fn sqlite_uid(vm: runtime.gc.Vm, v: u64) -> Option<u32> {
+    if !runtime.value.is_veclike(v) { return .None }
+    let vi = runtime.value.as_idx(v)
+    if vi >= vm.veclikes.len() { return .None }
+    match vm.veclikes[vi] {
+        .Sqlite(id) => .Some(id),
+        _ => .None,
+    }
+}
+
+/// `check_sqlite (db, false)`: a live, open database handle.
+priv fn resolve_db(mut vm: runtime.gc.Vm, v: u64) -> Result<libs.sqlite_bridge.SqliteDbHandle, runtime.control.Control> {
+    let uid = match sqlite_uid(vm, v) {
+        .Some(u) => u,
+        .None => return .Err(core.host.wrong_type(v)),
+    }
+    if uid >= SET_UID_BASE { return .Err(sqlite_error(mut vm, "Invalid database object")) }
+    core.host.ensure_host(mut vm)
+    let h = match vm.host[0].sqlite_handles.lookup(uid) {
+        .Some(h) => h,
+        .None => return .Err(sqlite_error(mut vm, "Database closed")),
+    }
+    if !vm.host[0].sqlite.is_open(h) { return .Err(sqlite_error(mut vm, "Database closed")) }
+    .Ok(h)
+}
+
+/// `check_sqlite (set, true)`: a live result-set cursor.
+priv fn resolve_set(mut vm: runtime.gc.Vm, v: u64) -> Result<libs.sqlite_bridge.SqliteSetHandle, runtime.control.Control> {
+    let uid = match sqlite_uid(vm, v) {
+        .Some(u) => u,
+        .None => return .Err(core.host.wrong_type(v)),
+    }
+    if uid < SET_UID_BASE { return .Err(sqlite_error(mut vm, "Invalid set object")) }
+    core.host.ensure_host(mut vm)
+    let h = match vm.host[0].sqlite_handles.lookup(uid) {
+        .Some(h) => h,
+        .None => return .Err(sqlite_error(mut vm, "Statement closed")),
+    }
+    let sh = libs.sqlite_bridge.SqliteSetHandle { id: h.id, gen: h.gen }
+    let si = h.id.to_u64()
+    if si >= vm.host[0].sqlite.sets.len() || !vm.host[0].sqlite.sets[si].alive || vm.host[0].sqlite.sets[si].gen != h.gen {
+        return .Err(sqlite_error(mut vm, "Statement closed"))
+    }
+    .Ok(sh)
+}
+
+/// Smallest unused result-set uid `>= SET_UID_BASE`.
+priv fn alloc_set_uid(mut vm: runtime.gc.Vm) -> u32 {
+    let cand: u32 = SET_UID_BASE
+    let keys = vm.host[0].sqlite_handles.keys_view()
+    for _ in 0..keys.len() + 1 {
+        let used: bool = false
+        for i in 0..keys.len() {
+            if keys[i] == cand { used = true }
+        }
+        if !used { return cand }
+        cand += 1
+    }
+    cand
+}
+
+priv fn ret_type_of(vm: runtime.gc.Vm, v: u64) -> libs.sqlite_bridge.SqliteReturnType {
+    if runtime.symbol.sym_id_of(v) is .Some(rsid) {
+        let ri = rsid.to_u64()
+        if ri < vm.syms.len() {
+            if vm.syms[ri].name == "set" { return .Set }
+            if vm.syms[ri].name == "full" { return .Full }
+        }
+    }
+    .Rows
+}
+
+/// Takes the pool out of `vm.host[0]` (BIR `BorrowedDef` guard for nested `mut vm` calls).
+priv fn take_pool(mut vm: runtime.gc.Vm) -> libs.sqlite_bridge.SqlitePool {
+    std.mem.replace(mut vm.host[0].sqlite, libs.sqlite_bridge.SqlitePool.new())
+}
+
+priv fn put_pool(mut vm: runtime.gc.Vm, move pool: libs.sqlite_bridge.SqlitePool) {
+    vm.host[0].sqlite = move pool
+}
+
+/// 1:1 with `(sqlite-select DB QUERY &optional VALUES RETURN-TYPE)` incl. `RETURN-TYPE = set`.
+priv fn subr_sqlite_select(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
+    if arg_len < 2 || arg_len > 4 { return core.host.wrong_arity() }
+    let db_v = vm.arg_stack[arg_base]
+    let h = match resolve_db(mut vm, db_v) {
+        .Ok(h) => h,
+        .Err(c) => return c,
+    }
+    let q_v = vm.arg_stack[arg_base + 1]
+    let .Some(sql) = core.host.extract_str(vm, q_v) else {
+        return core.host.wrong_type(q_v)
+    }
+    let params: Option<u64> = if arg_len >= 3 { .Some(vm.arg_stack[arg_base + 2]) } else { .None }
+    let ret_type: libs.sqlite_bridge.SqliteReturnType = if arg_len == 4 {
+        ret_type_of(vm, vm.arg_stack[arg_base + 3])
+    } else {
+        .Rows
+    }
+    let pool = take_pool(mut vm)
+    let res = pool.select(mut vm, h, sql, params, ret_type)
+    put_pool(mut vm, move pool)
+    match res {
+        .Ok(.Value(v)) => .Ok(v),
+        .Err(e) => sqlite_err_ctrl(mut vm, e),
+        .Ok(.Set(sh)) => {
+            let uid = alloc_set_uid(mut vm)
+            vm.host[0].sqlite_handles.insert(uid, libs.sqlite_bridge.SqliteDbHandle { id: sh.id, gen: sh.gen })
+            match vm.alloc_veclike(move runtime.pool.VecLikeData.Sqlite(uid)) {
+                .Ok(v) => .Ok(v),
+                .Err(he) => runtime.control.sig_of_heap_err(he),
+            }
+        },
+    }
+}
+
+/// 1:1 with `(sqlite-next SET)`: next row as a list, `nil` when the statement has finished.
+priv fn subr_sqlite_next(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let sh = match resolve_set(mut vm, vm.arg_stack[arg_base]) {
+        .Ok(s) => s,
+        .Err(c) => return c,
+    }
+    let pool = take_pool(mut vm)
+    let res = pool.next(mut vm, sh)
+    put_pool(mut vm, move pool)
+    match res {
+        .Ok(v) => .Ok(v),
+        .Err(e) => sqlite_err_ctrl(mut vm, e),
+    }
+}
+
+/// 1:1 with `(sqlite-columns SET)`: list of column name strings.
+priv fn subr_sqlite_columns(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let sh = match resolve_set(mut vm, vm.arg_stack[arg_base]) {
+        .Ok(s) => s,
+        .Err(c) => return c,
+    }
+    let pool = take_pool(mut vm)
+    let res = pool.columns(mut vm, sh)
+    put_pool(mut vm, move pool)
+    match res {
+        .Ok(v) => .Ok(v),
+        .Err(e) => sqlite_err_ctrl(mut vm, e),
+    }
+}
+
+/// 1:1 with `(sqlite-more-p SET)`.
+priv fn subr_sqlite_more_p(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let sh = match resolve_set(mut vm, vm.arg_stack[arg_base]) {
+        .Ok(s) => s,
+        .Err(c) => return c,
+    }
+    let pool = take_pool(mut vm)
+    let res = pool.more_p(sh)
+    put_pool(mut vm, move pool)
+    match res {
+        .Ok(b) => .Ok(core.host.bool_val(b)),
+        .Err(e) => sqlite_err_ctrl(mut vm, e),
+    }
+}
+
+/// 1:1 with `(sqlite-finalize SET)`: frees the cursor resources and returns `t`.
+priv fn subr_sqlite_finalize(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let sh = match resolve_set(mut vm, vm.arg_stack[arg_base]) {
+        .Ok(s) => s,
+        .Err(c) => return c,
+    }
+    let pool = take_pool(mut vm)
+    let res = pool.finalize(sh)
+    put_pool(mut vm, move pool)
+    match res {
+        .Ok(_) => .Ok(runtime.value.V_T),
+        .Err(e) => sqlite_err_ctrl(mut vm, e),
+    }
+}
+
+priv const SQLITE_EXT_ALLOWLIST: [str; 18] = [
+    "base64", "cksumvfs", "compress", "csv", "csvtable", "fts3", "icu", "pcre", "percentile",
+    "regexp", "rot13", "rtree", "sha1", "uuid", "vec0", "vector0", "vfslog", "vss0",
+]
+
+/// `strncmp (ALLOW, name, strlen (ALLOW))` followed by `.so` / `.dylib` / `.dll` (`sqlite.c` allowlist rule).
+priv fn ext_name_allowed(name: [u8], allow: str) -> bool {
+    let ab: [u8] = allow
+    let an = ab.len()
+    if !(an < name.len()) { return false }
+    for i in 0..an {
+        if name[i] != ab[i] { return false }
+    }
+    let rest = name[an..name.len()]
+    let so: [u8] = ".so"
+    let dylib: [u8] = ".dylib"
+    let dll: [u8] = ".dll"
+    let lower_a: u8 = 'a'
+    let lower_z: u8 = 'z'
+    if rest == so || rest == dylib { return true }
+    if rest.len() != dll.len() { return false }
+    for i in 0..dll.len() {
+        let c = rest[i]
+        let up = if c >= lower_a && c <= lower_z { c - 32 } else { c }
+        if up != dll[i] { return false }
+    }
+    true
+}
+
+/// 1:1 with `(sqlite-load-extension DB MODULE)`: `t` on load, `nil` when the module cannot be loaded.
+/// The native engine has no SQLite extension loader, so a loadable file yields `nil`.
+priv fn subr_sqlite_load_extension(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 2 { return core.host.wrong_arity() }
+    let h = match resolve_db(mut vm, vm.arg_stack[arg_base]) {
+        .Ok(h) => h,
+        .Err(c) => return c,
+    }
+    let _ = h
+    let m_v = vm.arg_stack[arg_base + 1]
+    let .Some(module) = core.host.extract_str(vm, m_v) else {
+        return core.host.wrong_type(m_v)
+    }
+    // `Ffile_name_nondirectory` + the Debian `libsqlite3_mod_` prefix.
+    let mb: [u8] = module
+    let slash: u8 = '/'
+    let start: u64 = 0
+    for i in 0..mb.len() {
+        if mb[i] == slash { start = i + 1 }
+    }
+    let prefix: [u8] = "libsqlite3_mod_"
+    let pl = prefix.len()
+    if mb.len() - start >= pl {
+        let is_prefixed: bool = true
+        for i in 0..pl {
+            if mb[start + i] != prefix[i] { is_prefixed = false }
+        }
+        if is_prefixed { start += pl }
+    }
+    let name = mb[start..mb.len()]
+    let allowed: bool = false
+    for i in 0..SQLITE_EXT_ALLOWLIST.len() {
+        if ext_name_allowed(name, SQLITE_EXT_ALLOWLIST[i]) { allowed = true }
+    }
+    if !allowed { return sqlite_error(mut vm, "Module name not on allowlist") }
+    // Loading is unsupported by the engine: report `nil` exactly like a failed `sqlite3_load_extension`.
+    .Ok(runtime.value.V_NIL)
 }
