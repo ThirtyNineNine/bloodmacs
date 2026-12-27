@@ -22,6 +22,7 @@ pub fn register(mut vm: runtime.gc.Vm) {
     runtime.obarray.register_subr(mut vm, "file-name-as-directory", 809)
     runtime.obarray.register_subr(mut vm, "directory-file-name", 810)
     runtime.obarray.register_subr(mut vm, "file-name-absolute-p", 811)
+    runtime.obarray.register_subr(mut vm, "directory-name-p", 999)
     runtime.obarray.register_subr(mut vm, "substitute-in-file-name", 812)
     runtime.obarray.register_subr(mut vm, "file-name-completion", 813)
     runtime.obarray.register_subr(mut vm, "file-name-all-completions", 814)
@@ -495,6 +496,7 @@ pub fn dispatch(
         996 => subr_self_insert_command(mut vm, arg_base, arg_len),
         997 => subr_delete_file_internal(mut vm, arg_base, arg_len),
         998 => subr_make_pipe_process(mut vm, arg_base, arg_len),
+        999 => subr_directory_name_p(vm, arg_base, arg_len),
         _ => .Signal { sym: runtime.symbol.SYM_VOID_FUNCTION, data: runtime.value.V_NIL },
     }
 }
@@ -861,7 +863,7 @@ priv fn subr_insert_file_contents(
         core.host.ensure_host(mut vm)
         let cur = vm.host[0].buffers.current_buffer()
         if cur != editor.buffer.BUF_NONE {
-            vm.host[0].buf_file_names.insert(cur, expanded.clone())
+            set_visited_file_name(mut vm, cur, expanded)
         }
     }
     let raw = match os_layer.fileio.read_file_raw(expanded) {
@@ -933,6 +935,42 @@ priv fn subr_insert_file_contents(
     match vm.alloc_cons(name_val, tail) {
         .Ok(c) => .Ok(c),
         .Err(he) => runtime.control.sig_of_heap_err(he),
+    }
+}
+
+/// 1:1 GNU Emacs `fileio.c`: `buffer-file-name` is a per-buffer variable, so a visited file is
+/// recorded BOTH in `HostState.buf_file_names` (used by the `buffer-file-name` subr) and as a
+/// buffer-local binding of the Lisp symbol (used by Elisp such as `(file-truename buffer-file-name)`).
+/// The symbol value is updated only when BID is the current buffer; `switch_locals` carries it
+/// over on buffer switches.
+priv fn set_visited_file_name(mut vm: runtime.gc.Vm, bid: u32, expanded: str) {
+    vm.host[0].buf_file_names.insert(bid, expanded.clone())
+    let bfn_sym = match runtime.obarray.intern_str(mut vm, "buffer-file-name") {
+        .Ok(s) => s,
+        .Err(_) => return,
+    }
+    let .Some(sid) = runtime.symbol.sym_id_of(bfn_sym) else { return }
+    let name_val = match alloc_str_res(mut vm, expanded) {
+        .Ok(v) => v,
+        .Err(_) => return,
+    }
+    let bi = bid.to_u64()
+    if bi >= vm.host[0].buffers.bufs.len() || !vm.host[0].buffers.bufs[bi].alive { return }
+    let nloc = vm.host[0].buffers.bufs[bi].locals.len()
+    for j in 0..nloc {
+        if vm.host[0].buffers.bufs[bi].locals[j].sym_id == sid {
+            vm.host[0].buffers.bufs[bi].locals[j].val = name_val
+        }
+    }
+    if nloc == vm.host[0].buffers.bufs[bi].locals.len() {
+        vm.host[0].buffers.bufs[bi].locals.push(editor.buffer.LocalBinding { sym_id: sid, val: name_val })
+    }
+    if bid == vm.host[0].buffers.current_buffer() {
+        let si = sid.to_u64()
+        if si < vm.syms.len() {
+            vm.syms[si].val = name_val
+            vm.syms[si].flags = vm.syms[si].flags | runtime.symbol.SYM_BOUND
+        }
     }
 }
 
@@ -1012,13 +1050,13 @@ priv fn subr_write_region(
     if visit_v == runtime.value.V_T {
         let cur = vm.host[0].buffers.current_buffer()
         if cur != editor.buffer.BUF_NONE {
-            vm.host[0].buf_file_names.insert(cur, expanded.clone())
+            set_visited_file_name(mut vm, cur, expanded)
             vm.host[0].buffers.set_modified(false)
         }
     } else if core.host.extract_str(vm, visit_v) is .Some(vname) {
         let cur = vm.host[0].buffers.current_buffer()
         if cur != editor.buffer.BUF_NONE {
-            vm.host[0].buf_file_names.insert(cur, expand_path(vm, vname))
+            set_visited_file_name(mut vm, cur, expand_path(vm, vname))
             vm.host[0].buffers.set_modified(false)
         }
     }
@@ -1334,6 +1372,18 @@ priv fn subr_file_name_absolute_p(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64
     let .Some(s) = core.host.extract_str(vm, v) else { return core.host.wrong_type(v) }
     let is_abs = s.len() > 0 && (s.byte(0) == '/' || s.byte(0) == '~')
     .Ok(core.host.bool_val(is_abs))
+}
+
+// 999: (directory-name-p FILENAME)
+priv fn subr_directory_name_p(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let v = vm.arg_stack[arg_base]
+    let .Some(s) = core.host.extract_str(vm, v) else { return core.host.wrong_type(v) }
+    let bs: [u8] = s
+    let n = bs.len()
+    // 1:1 GNU Emacs `fileio.c:Fdirectory_name_p`: NAME matches "[/\\]\\'".
+    let is_dir = n > 0 && (bs[n - 1] == '/' || bs[n - 1] == 92)
+    .Ok(core.host.bool_val(is_dir))
 }
 
 priv fn is_env_name_byte(b: u8) -> bool {

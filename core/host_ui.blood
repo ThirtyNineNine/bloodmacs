@@ -167,6 +167,45 @@ pub fn register(mut vm: runtime.gc.Vm) {
     runtime.obarray.register_subr(mut vm, "window-parameter", 1432)
     runtime.obarray.register_subr(mut vm, "set-window-parameter", 1433)
     runtime.obarray.register_subr(mut vm, "window-minibuffer-p", 1434)
+    runtime.obarray.register_subr(mut vm, "window-dedicated-p", 1437)
+    runtime.obarray.register_subr(mut vm, "set-window-dedicated-p", 1438)
+    runtime.obarray.register_subr(mut vm, "window-prev-buffers", 1439)
+    runtime.obarray.register_subr(mut vm, "set-window-prev-buffers", 1440)
+    runtime.obarray.register_subr(mut vm, "window-next-buffers", 1441)
+    runtime.obarray.register_subr(mut vm, "set-window-next-buffers", 1442)
+    runtime.obarray.register_subr(mut vm, "window-parent", 1650)
+    runtime.obarray.register_subr(mut vm, "window-left-child", 1651)
+    runtime.obarray.register_subr(mut vm, "window-top-child", 1652)
+    runtime.obarray.register_subr(mut vm, "window-next-sibling", 1653)
+    runtime.obarray.register_subr(mut vm, "window-prev-sibling", 1654)
+    runtime.obarray.register_subr(mut vm, "window-list", 1655)
+    runtime.obarray.register_subr(mut vm, "window-list-1", 1656)
+    runtime.obarray.register_subr(mut vm, "frame-first-window", 1657)
+    runtime.obarray.register_subr(mut vm, "window-normal-size", 1658)
+    runtime.obarray.register_subr(mut vm, "window-pixel-width", 1659)
+    runtime.obarray.register_subr(mut vm, "window-pixel-height", 1660)
+    runtime.obarray.register_subr(mut vm, "window-total-width", 1661)
+    runtime.obarray.register_subr(mut vm, "window-total-height", 1662)
+    runtime.obarray.register_subr(mut vm, "window-text-width", 1663)
+    runtime.obarray.register_subr(mut vm, "window-text-height", 1664)
+    runtime.obarray.register_subr(mut vm, "window-body-pixel-width", 1665)
+    runtime.obarray.register_subr(mut vm, "window-body-pixel-height", 1666)
+    runtime.obarray.register_subr(mut vm, "window-parameters", 1667)
+    runtime.obarray.register_subr(mut vm, "window-top-line", 1668)
+    runtime.obarray.register_subr(mut vm, "window-left-column", 1669)
+    runtime.obarray.register_subr(mut vm, "window-hscroll", 1670)
+    runtime.obarray.register_subr(mut vm, "window-vscroll", 1671)
+    runtime.obarray.register_subr(mut vm, "window-use-time", 1672)
+    runtime.obarray.register_subr(mut vm, "frame-selected-window", 1673)
+    runtime.obarray.register_subr(mut vm, "frame-old-selected-window", 1674)
+    runtime.obarray.register_subr(mut vm, "minibuffer-selected-window", 1675)
+    runtime.obarray.register_subr(mut vm, "window-old-buffer", 1676)
+    runtime.obarray.register_subr(mut vm, "window-at", 1677)
+    runtime.obarray.register_subr(mut vm, "window-combination-limit", 1678)
+    runtime.obarray.register_subr(mut vm, "set-window-combination-limit", 1679)
+    runtime.obarray.register_subr(mut vm, "window-new-normal", 1680)
+    runtime.obarray.register_subr(mut vm, "window-new-pixel", 1681)
+    runtime.obarray.register_subr(mut vm, "window-new-total", 1682)
     runtime.obarray.register_subr(mut vm, "command-remapping", 1435)
     runtime.obarray.register_subr(mut vm, "internal-merge-in-global-face", 1155)
     runtime.obarray.register_subr(mut vm, "face-font", 1156)
@@ -2284,19 +2323,36 @@ priv fn subr_window_parameter(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64
     }
     let param = vm.arg_stack[arg_base + 1]
     if runtime.symbol.sym_id_of(param) is .None { return core.host.wrong_type(param) }
+    .Ok(win_param_lookup(mut vm, w.id, param))
+}
+
+/// Returns the value of PARAM in the window-parameter plist of window `wid` (nil when absent).
+priv fn win_param_lookup(mut vm: runtime.gc.Vm, wid: u32, param: u64) -> u64 {
     core.host.ensure_host(mut vm)
-    let plist = if vm.host[0].win_params.lookup(w.id) is .Some(p) { p } else { runtime.value.V_NIL }
+    let plist = if vm.host[0].win_params.lookup(wid) is .Some(p) { p } else { runtime.value.V_NIL }
     let cur = plist
     let steps: u32 = 0
     while runtime.value.is_cons(cur) && steps < 512 {
         let k = vm.car_fast(cur)
         let rest = vm.cdr_fast(cur)
         if !runtime.value.is_cons(rest) { break }
-        if k == param { return .Ok(vm.car_fast(rest)) }
+        if k == param { return vm.car_fast(rest) }
         cur = vm.cdr_fast(rest)
         steps += 1
     }
-    .Ok(runtime.value.V_NIL)
+    runtime.value.V_NIL
+}
+
+/// Stores PARAM -> VAL in the window-parameter plist of window `wid` (rooted via `HostState.win_params`).
+priv fn win_param_store(mut vm: runtime.gc.Vm, wid: u32, param: u64, val: u64) -> runtime.control.Control {
+    core.host.ensure_host(mut vm)
+    let plist = if vm.host[0].win_params.lookup(wid) is .Some(p) { p } else { runtime.value.V_NIL }
+    let updated = match plist_put_val(mut vm, plist, param, val) {
+        .Ok(p) => p,
+        .Err(sig) => return sig,
+    }
+    vm.host[0].win_params.insert(wid, updated)
+    .Ok(val)
 }
 
 /// 1:1 GNU Emacs `window.c:Fset_window_parameter` (WINDOW PARAMETER VALUE) -> VALUE.
@@ -2310,14 +2366,7 @@ priv fn subr_set_window_parameter(mut vm: runtime.gc.Vm, arg_base: u64, arg_len:
     let param = vm.arg_stack[arg_base + 1]
     if runtime.symbol.sym_id_of(param) is .None { return core.host.wrong_type(param) }
     let val = vm.arg_stack[arg_base + 2]
-    core.host.ensure_host(mut vm)
-    let plist = if vm.host[0].win_params.lookup(w.id) is .Some(p) { p } else { runtime.value.V_NIL }
-    let updated = match plist_put_val(mut vm, plist, param, val) {
-        .Ok(p) => p,
-        .Err(sig) => return sig,
-    }
-    vm.host[0].win_params.insert(w.id, updated)
-    .Ok(val)
+    win_param_store(mut vm, w.id, param, val)
 }
 
 /// 1:1 GNU Emacs `window.c:Fwindow_minibuffer_p` (&optional WINDOW).
@@ -2329,6 +2378,341 @@ priv fn subr_window_minibuffer_p(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: 
     }
     let res = vm.host[0].frame.windows.get_window(wid) is .Some(w) && w.is_minibuf
     .Ok(core.host.bool_val(res))
+}
+
+// ---- `window.c` accessors (1650..=1682): window tree, sizes, parameters ----
+
+/// Resolves the optional WINDOW argument (defaults to the selected window) as a VALID window
+/// (live or internal combination node), 1:1 with GNU `decode_valid_window`.
+priv fn resolve_valid_win(mut vm: runtime.gc.Vm, v: u64) -> Result<ui.window.Window, runtime.control.Control> {
+    let .Some(wid) = resolve_win_id(mut vm, v) else {
+        return .Err(core.host.wrong_type(v))
+    }
+    let .Some(w) = vm.host[0].frame.windows.get_window(wid) else {
+        return .Err(core.host.wrong_type(v))
+    }
+    if !w.alive { return .Err(core.host.wrong_type(v)) }
+    .Ok(w)
+}
+
+/// Returns the handle of window node `nid`, or nil for `NO_NODE`.
+priv fn opt_window_handle(mut vm: runtime.gc.Vm, nid: u32) -> runtime.control.Control {
+    if nid == ui.window.NO_NODE { return .Ok(runtime.value.V_NIL) }
+    match get_or_alloc_window_handle(mut vm, nid) { .Ok(h) => .Ok(h), .Err(sig) => sig }
+}
+
+/// 1:1 GNU Emacs `window.c:Fwindow_parent` (&optional WINDOW): the parent combination node or nil.
+priv fn subr_window_parent(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len > 1 { return core.host.wrong_arity() }
+    let w_arg = if arg_len == 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
+    let w = match resolve_valid_win(mut vm, w_arg) {
+        .Ok(win) => win,
+        .Err(sig) => return sig,
+    }
+    opt_window_handle(mut vm, w.parent)
+}
+
+/// 1:1 GNU Emacs `Fwindow_left_child` (KIND 0: horizontal combination) / `Fwindow_top_child`
+/// (KIND 1: vertical combination): the first child of a matching combination, else nil.
+priv fn subr_window_combination_child(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+    kind: u8
+) -> runtime.control.Control {
+    if arg_len > 1 { return core.host.wrong_arity() }
+    let w_arg = if arg_len == 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
+    let w = match resolve_valid_win(mut vm, w_arg) {
+        .Ok(win) => win,
+        .Err(sig) => return sig,
+    }
+    let matches = if kind == 0 { w.kind == .Horizontal } else { w.kind == .Vertical }
+    if !matches { return .Ok(runtime.value.V_NIL) }
+    opt_window_handle(mut vm, w.first_child)
+}
+
+/// 1:1 GNU Emacs `Fwindow_next_sibling` / `Fwindow_prev_sibling` (&optional WINDOW).
+priv fn subr_window_sibling(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+    forward: bool
+) -> runtime.control.Control {
+    if arg_len > 1 { return core.host.wrong_arity() }
+    let w_arg = if arg_len == 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
+    let w = match resolve_valid_win(mut vm, w_arg) {
+        .Ok(win) => win,
+        .Err(sig) => return sig,
+    }
+    if w.parent == ui.window.NO_NODE { return .Ok(runtime.value.V_NIL) }
+    let .Some(p) = vm.host[0].frame.windows.get_window(w.parent) else { return .Ok(runtime.value.V_NIL) }
+    if p.kind == .Leaf { return .Ok(runtime.value.V_NIL) }
+    // The sibling is the OTHER child of the same combination (left/top child comes first).
+    let is_first = p.first_child == w.id
+    let sib = if forward == is_first { p.second_child } else { p.first_child }
+    opt_window_handle(mut vm, sib)
+}
+
+/// 1:1 GNU Emacs `window.c:Fwindow_list` (&optional FRAME MINIBUF WINDOW) / `Fwindow_list_1`: all live
+/// windows of the frame in cyclic order starting at the selected one (WINDOW ignored: one frame).
+priv fn subr_window_list(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64, inner: bool) -> runtime.control.Control {
+    let max_args: u64 = if inner { 3 } else { 3 }
+    if arg_len > max_args { return core.host.wrong_arity() }
+    if arg_len >= 1 && vm.arg_stack[arg_base] != runtime.value.V_NIL {
+        if validate_frame_opt(mut vm, vm.arg_stack[arg_base]) is .Err(sig) { return sig }
+    }
+    core.host.ensure_host(mut vm)
+    let ids = vm.host[0].frame.windows.live_leaf_ids()
+    let acc: u64 = runtime.value.V_NIL
+    let i = ids.len()
+    while i > 0 {
+        i -= 1
+        let h = match get_or_alloc_window_handle(mut vm, ids[i]) { .Ok(h) => h, .Err(sig) => return sig }
+        acc = match vm.alloc_cons(h, acc) { .Ok(c) => c, .Err(he) => return runtime.control.sig_of_heap_err(he) }
+    }
+    .Ok(acc)
+}
+
+/// 1:1 GNU Emacs `frame.c:Fframe_first_window` (&optional FRAME): the upper-leftmost live window.
+priv fn subr_frame_first_window(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len > 1 { return core.host.wrong_arity() }
+    if arg_len == 1 && vm.arg_stack[arg_base] != runtime.value.V_NIL {
+        if validate_frame_opt(mut vm, vm.arg_stack[arg_base]) is .Err(sig) { return sig }
+    }
+    core.host.ensure_host(mut vm)
+    let tree = vm.host[0].frame.windows
+    let cur = tree.root_id
+    // Descend to the upper-leftmost leaf (`window--first` = top/left-most).
+    let guard: u32 = 0
+    while guard < 64 {
+        guard += 1
+        let .Some(n) = tree.get_window(cur) else { break }
+        if n.kind == .Leaf || n.first_child == ui.window.NO_NODE { break }
+        cur = n.first_child
+    }
+    match get_or_alloc_window_handle(mut vm, cur) { .Ok(h) => .Ok(h), .Err(sig) => sig }
+}
+
+/// `window.c` size accessors of the selected or given live WINDOW, all measured in the frame's
+/// canonical character cells (a batch/TTY frame has 1 px == 1 cell):
+/// KIND 0 `window-normal-size` (HORIZONTAL arg), 1 `window-pixel-width`, 2 `window-pixel-height`,
+/// 3 `window-total-width`, 4 `window-total-height`, 5 `window-text-width`, 6 `window-text-height`,
+/// 7 `window-body-pixel-width`, 8 `window-body-pixel-height`, 9 `window-top-line`, 10 `window-left-column`,
+/// 11 `window-hscroll`, 12 `window-vscroll`, 13 `window-use-time`.
+priv fn subr_window_size(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+    kind: u8
+) -> runtime.control.Control {
+    if arg_len > 2 { return core.host.wrong_arity() }
+    let w_arg = if arg_len >= 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
+    let w = match resolve_live_win(mut vm, w_arg) {
+        .Ok(win) => win,
+        .Err(sig) => return sig,
+    }
+    // The body excludes the mode line of a non-minibuffer window.
+    let body_h: u16 = if !w.is_minibuf && w.height > 1 { w.height - 1 } else { w.height }
+    let v: i64 = match kind {
+        0 => {
+            let horiz = !(arg_len >= 2) || vm.arg_stack[arg_base + 1] != runtime.value.V_NIL
+            if horiz { w.width.to_i64() } else { body_h.to_i64() }
+        },
+        1 => w.width.to_i64(),
+        2 => w.height.to_i64(),
+        3 => w.width.to_i64(),
+        4 => w.height.to_i64(),
+        5 => w.width.to_i64(),
+        6 => body_h.to_i64(),
+        7 => w.width.to_i64(),
+        8 => body_h.to_i64(),
+        9 => w.top.to_i64(),
+        10 => w.left.to_i64(),
+        11 => w.hscroll.to_i64(),
+        12 => 0,
+        _ => 0,
+    }
+    .Ok(runtime.value.mk_fix(v))
+}
+
+/// 1:1 GNU Emacs `window.c:Fwindow_parameters` (&optional WINDOW): the parameter plist (a copy).
+priv fn subr_window_parameters(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len > 1 { return core.host.wrong_arity() }
+    let w_arg = if arg_len == 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
+    let w = match resolve_valid_win(mut vm, w_arg) {
+        .Ok(win) => win,
+        .Err(sig) => return sig,
+    }
+    core.host.ensure_host(mut vm)
+    .Ok(if vm.host[0].win_params.lookup(w.id) is .Some(p) { p } else { runtime.value.V_NIL })
+}
+
+/// 1:1 GNU Emacs `window.c:Fwindow_old_buffer` (&optional WINDOW): the buffer last shown.
+priv fn subr_window_old_buffer(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len > 1 { return core.host.wrong_arity() }
+    let w_arg = if arg_len == 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
+    let w = match resolve_valid_win(mut vm, w_arg) {
+        .Ok(win) => win,
+        .Err(sig) => return sig,
+    }
+    match core.host.get_or_alloc_buf_handle(mut vm, w.buf_id) {
+        .Ok(h) => .Ok(h),
+        .Err(sig) => return sig,
+    }
+}
+
+/// 1:1 GNU Emacs `window.c:Fwindow_at` (X Y &optional FRAME): the live window at cell (X, Y) or nil.
+priv fn subr_window_at(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len < 2 || arg_len > 3 { return core.host.wrong_arity() }
+    if !runtime.value.is_fix(vm.arg_stack[arg_base]) { return core.host.wrong_type(vm.arg_stack[arg_base]) }
+    if !runtime.value.is_fix(vm.arg_stack[arg_base + 1]) { return core.host.wrong_type(vm.arg_stack[arg_base + 1]) }
+    if arg_len == 3 && vm.arg_stack[arg_base + 2] != runtime.value.V_NIL {
+        if validate_frame_opt(mut vm, vm.arg_stack[arg_base + 2]) is .Err(sig) { return sig }
+    }
+    core.host.ensure_host(mut vm)
+    let x = runtime.value.as_fix(vm.arg_stack[arg_base])
+    let y = runtime.value.as_fix(vm.arg_stack[arg_base + 1])
+    let ids = vm.host[0].frame.windows.live_leaf_ids()
+    for i in 0..ids.len() {
+        let .Some(w) = vm.host[0].frame.windows.get_window(ids[i]) else { continue }
+        let left = w.left.to_i64()
+        let top = w.top.to_i64()
+        let right = left + w.width.to_i64()
+        let bottom = top + w.height.to_i64()
+        if x >= left && x < right && y >= top && y < bottom {
+            return match get_or_alloc_window_handle(mut vm, w.id) { .Ok(h) => .Ok(h), .Err(sig) => sig }
+        }
+    }
+    .Ok(runtime.value.V_NIL)
+}
+
+/// 1:1 GNU Emacs `window.c:Fwindow_combination_limit` (WINDOW) / `Fset_window_combination_limit` (WINDOW LIMIT).
+priv fn subr_window_combination_limit(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let w = match resolve_valid_win(mut vm, vm.arg_stack[arg_base]) {
+        .Ok(win) => win,
+        .Err(sig) => return sig,
+    }
+    if w.kind == .Leaf {
+        return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: vm.arg_stack[arg_base] }
+    }
+    let limit = match intern_sym(mut vm, "combination-limit") {
+        .Ok(s) => s,
+        .Err(sig) => return sig,
+    }
+    .Ok(win_param_lookup(mut vm, w.id, limit))
+}
+
+/// 1:1 GNU Emacs `window.c:Fwindow_new_normal` / `Fwindow_new_pixel` / `Fwindow_new_total` (WINDOW):
+/// nil unless a resize is pending; no resize is ever pending in a batch frame, so they stay nil.
+priv fn subr_window_new_size(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+    _kind: u8
+) -> runtime.control.Control {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    if resolve_valid_win(mut vm, vm.arg_stack[arg_base]) is .Err(sig) { return sig }
+    .Ok(runtime.value.V_NIL)
+}
+
+/// 1:1 GNU Emacs `window.c:Fset_window_combination_limit` (WINDOW LIMIT) -> LIMIT.
+priv fn subr_set_window_combination_limit(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 2 { return core.host.wrong_arity() }
+    let w = match resolve_valid_win(mut vm, vm.arg_stack[arg_base]) {
+        .Ok(win) => win,
+        .Err(sig) => return sig,
+    }
+    if w.kind == .Leaf {
+        return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: vm.arg_stack[arg_base] }
+    }
+    let limit = match intern_sym(mut vm, "combination-limit") {
+        .Ok(s) => s,
+        .Err(sig) => return sig,
+    }
+    win_param_store(mut vm, w.id, limit, vm.arg_stack[arg_base + 1])
+}
+
+/// 1:1 GNU Emacs `frame.c:Fframe_selected_window` / `Fframe_old_selected_window` (&optional FRAME).
+priv fn subr_frame_selected_window(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len > 1 { return core.host.wrong_arity() }
+    if arg_len == 1 && vm.arg_stack[arg_base] != runtime.value.V_NIL {
+        if validate_frame_opt(mut vm, vm.arg_stack[arg_base]) is .Err(sig) { return sig }
+    }
+    core.host.ensure_host(mut vm)
+    let sel = vm.host[0].frame.windows.selected_window
+    match get_or_alloc_window_handle(mut vm, sel) { .Ok(h) => .Ok(h), .Err(sig) => sig }
+}
+
+/// 1:1 GNU Emacs `window.c:Fwindow_dedicated_p` (&optional WINDOW): the `dedicated` window parameter.
+priv fn subr_window_dedicated_p(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len > 1 { return core.host.wrong_arity() }
+    let w_arg = if arg_len == 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
+    let w = match resolve_live_win(mut vm, w_arg) {
+        .Ok(win) => win,
+        .Err(sig) => return sig,
+    }
+    let dedicated = match intern_sym(mut vm, "dedicated") {
+        .Ok(s) => s,
+        .Err(sig) => return sig,
+    }
+    .Ok(win_param_lookup(mut vm, w.id, dedicated))
+}
+
+/// 1:1 GNU Emacs `window.c:Fset_window_dedicated_p` (WINDOW FLAG) -> FLAG.
+/// FLAG may be any value; a non-nil, non-`t` value makes `display-buffer` signal an error
+/// instead of reusing WINDOW (`window--display-buffer` checks it).
+priv fn subr_set_window_dedicated_p(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 2 { return core.host.wrong_arity() }
+    let w = match resolve_live_win(mut vm, vm.arg_stack[arg_base]) {
+        .Ok(win) => win,
+        .Err(sig) => return sig,
+    }
+    let dedicated = match intern_sym(mut vm, "dedicated") {
+        .Ok(s) => s,
+        .Err(sig) => return sig,
+    }
+    win_param_store(mut vm, w.id, dedicated, vm.arg_stack[arg_base + 1])
+}
+
+/// 1:1 GNU Emacs `window.c:Fwindow_prev_buffers` / `Fwindow_next_buffers` (&optional WINDOW).
+/// The lists live in the GC-rooted window-parameter plists of `HostState.win_params`.
+priv fn subr_window_buffers_list(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+    param_name: str
+) -> runtime.control.Control {
+    if arg_len > 1 { return core.host.wrong_arity() }
+    let w_arg = if arg_len == 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
+    let w = match resolve_live_win(mut vm, w_arg) {
+        .Ok(win) => win,
+        .Err(sig) => return sig,
+    }
+    let param = match intern_sym(mut vm, param_name) {
+        .Ok(s) => s,
+        .Err(sig) => return sig,
+    }
+    .Ok(win_param_lookup(mut vm, w.id, param))
+}
+
+/// 1:1 GNU Emacs `window.c:Fset_window_prev_buffers` / `Fset_window_next_buffers` (WINDOW LIST) -> LIST.
+priv fn subr_set_window_buffers_list(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+    param_name: str
+) -> runtime.control.Control {
+    if arg_len != 2 { return core.host.wrong_arity() }
+    let w = match resolve_live_win(mut vm, vm.arg_stack[arg_base]) {
+        .Ok(win) => win,
+        .Err(sig) => return sig,
+    }
+    let param = match intern_sym(mut vm, param_name) {
+        .Ok(s) => s,
+        .Err(sig) => return sig,
+    }
+    win_param_store(mut vm, w.id, param, vm.arg_stack[arg_base + 1])
 }
 
 /// 1:1 GNU Emacs `keymap.c:Fcommand_remapping` (COMMAND &optional POSITION KEYMAPS):
@@ -2491,6 +2875,45 @@ pub fn dispatch_ext(
         1433 => subr_set_window_parameter(mut vm, arg_base, arg_len),
         1434 => subr_window_minibuffer_p(mut vm, arg_base, arg_len),
         1435 => subr_command_remapping(mut vm, arg_base, arg_len),
+        1437 => subr_window_dedicated_p(mut vm, arg_base, arg_len),
+        1438 => subr_set_window_dedicated_p(mut vm, arg_base, arg_len),
+        1439 => subr_window_buffers_list(mut vm, arg_base, arg_len, "prev-buffers"),
+        1440 => subr_set_window_buffers_list(mut vm, arg_base, arg_len, "prev-buffers"),
+        1441 => subr_window_buffers_list(mut vm, arg_base, arg_len, "next-buffers"),
+        1442 => subr_set_window_buffers_list(mut vm, arg_base, arg_len, "next-buffers"),
+        1650 => subr_window_parent(mut vm, arg_base, arg_len),
+        1651 => subr_window_combination_child(mut vm, arg_base, arg_len, 0),
+        1652 => subr_window_combination_child(mut vm, arg_base, arg_len, 1),
+        1653 => subr_window_sibling(mut vm, arg_base, arg_len, true),
+        1654 => subr_window_sibling(mut vm, arg_base, arg_len, false),
+        1655 => subr_window_list(mut vm, arg_base, arg_len, false),
+        1656 => subr_window_list(mut vm, arg_base, arg_len, true),
+        1657 => subr_frame_first_window(mut vm, arg_base, arg_len),
+        1658 => subr_window_size(mut vm, arg_base, arg_len, 0),
+        1659 => subr_window_size(mut vm, arg_base, arg_len, 1),
+        1660 => subr_window_size(mut vm, arg_base, arg_len, 2),
+        1661 => subr_window_size(mut vm, arg_base, arg_len, 3),
+        1662 => subr_window_size(mut vm, arg_base, arg_len, 4),
+        1663 => subr_window_size(mut vm, arg_base, arg_len, 5),
+        1664 => subr_window_size(mut vm, arg_base, arg_len, 6),
+        1665 => subr_window_size(mut vm, arg_base, arg_len, 7),
+        1666 => subr_window_size(mut vm, arg_base, arg_len, 8),
+        1667 => subr_window_parameters(mut vm, arg_base, arg_len),
+        1668 => subr_window_size(mut vm, arg_base, arg_len, 9),
+        1669 => subr_window_size(mut vm, arg_base, arg_len, 10),
+        1670 => subr_window_size(mut vm, arg_base, arg_len, 11),
+        1671 => subr_window_size(mut vm, arg_base, arg_len, 12),
+        1672 => subr_window_size(mut vm, arg_base, arg_len, 13),
+        1673 => subr_frame_selected_window(mut vm, arg_base, arg_len),
+        1674 => subr_frame_selected_window(mut vm, arg_base, arg_len),
+        1675 => .Ok(runtime.value.V_NIL),
+        1676 => subr_window_old_buffer(mut vm, arg_base, arg_len),
+        1677 => subr_window_at(mut vm, arg_base, arg_len),
+        1678 => subr_window_combination_limit(mut vm, arg_base, arg_len),
+        1679 => subr_set_window_combination_limit(mut vm, arg_base, arg_len),
+        1680 => subr_window_new_size(mut vm, arg_base, arg_len, 0),
+        1681 => subr_window_new_size(mut vm, arg_base, arg_len, 1),
+        1682 => subr_window_new_size(mut vm, arg_base, arg_len, 2),
         _ => .Signal { sym: runtime.symbol.SYM_VOID_FUNCTION, data: runtime.symbol.sym_val_of(sid.to_u32()) },
     }
 }
