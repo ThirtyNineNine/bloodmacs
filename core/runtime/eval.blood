@@ -5415,6 +5415,26 @@ pub fn signal_skips_hmark(vm: runtime.gc.Vm, hmark: u32) -> bool {
     false
 }
 
+priv fn is_builtin_list_error_sym(sig_sym: u32) -> bool {
+    (sig_sym >= 20 && sig_sym <= 27)
+        || sig_sym == runtime.symbol.SYM_INVALID_FUNCTION
+        || sig_sym == runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS
+        || (sig_sym >= 45 && sig_sym <= 48)
+        || sig_sym == runtime.symbol.SYM_FILE_ERROR
+        || sig_sym == runtime.symbol.SYM_FILE_MISSING
+}
+
+priv fn normalize_signal_data(
+    mut vm: runtime.gc.Vm,
+    sig_sym: u32,
+    sig_data: u64
+) -> Result<u64, runtime.pool.HeapError> {
+    if sig_data != runtime.value.V_NIL && !runtime.value.is_cons(sig_data) && is_builtin_list_error_sym(sig_sym) {
+        return vm.alloc_cons(sig_data, runtime.value.V_NIL)
+    }
+    .Ok(sig_data)
+}
+
 pub fn take_or_alloc_error_cell(
     mut vm: runtime.gc.Vm,
     sig_sym: u32,
@@ -5424,11 +5444,12 @@ pub fn take_or_alloc_error_cell(
     if vm.signal_dirty {
         let saved = get_internal_sym_val(vm, "bloodmacs--active-error-cell")
         clear_signal_state(mut vm)
-        if runtime.value.is_cons(saved) && vm.car_fast(saved) == sym_v && vm.cdr_fast(saved) == sig_data {
+        if runtime.value.is_cons(saved) && vm.car_fast(saved) == sym_v {
             return .Ok(saved)
         }
     }
-    vm.alloc_cons(sym_v, sig_data)
+    let norm_data = normalize_signal_data(mut vm, sig_sym, sig_data)?
+    vm.alloc_cons(sym_v, norm_data)
 }
 
 priv fn cond_case_tag_matches(vm: runtime.gc.Vm, tag: u64, sig_sym: u32) -> bool {
@@ -5458,7 +5479,11 @@ pub fn maybe_run_handler_binds(
         return .Signal { sym: sig_sym, data: sig_data }
     }
 
-    let err_cell = match vm.alloc_cons(runtime.symbol.sym_val_of(sig_sym), sig_data) {
+    let norm_data = match normalize_signal_data(mut vm, sig_sym, sig_data) {
+        .Ok(d) => d,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let err_cell = match vm.alloc_cons(runtime.symbol.sym_val_of(sig_sym), norm_data) {
         .Ok(c) => c,
         .Err(he) => return runtime.control.sig_of_heap_err(he),
     }

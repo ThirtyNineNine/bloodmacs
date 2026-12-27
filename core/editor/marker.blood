@@ -13,6 +13,7 @@ pub struct Marker {
     pub buf_id: u32
     pub charpos: u64
     pub bytepos: u64
+    pub last_charpos: u64
     pub insertion_type: bool
     pub alive: bool
 }
@@ -94,6 +95,7 @@ pub fn MarkerPool.alloc(mut p: MarkerPool, buf_id: u32, charpos: u64, bytepos: u
         buf_id: buf_id,
         charpos: c,
         bytepos: b,
+        last_charpos: c,
         insertion_type: insertion_type,
         alive: true,
     }
@@ -131,6 +133,7 @@ pub fn MarkerPool.free(mut p: MarkerPool, id: u32) {
         buf_id: MARKER_NO_BUF,
         charpos: 0,
         bytepos: 0,
+        last_charpos: 0,
         insertion_type: false,
         alive: false,
     }
@@ -146,6 +149,7 @@ pub fn MarkerPool.get(p: MarkerPool, id: u32) -> Marker {
             buf_id: MARKER_NO_BUF,
             charpos: 0,
             bytepos: 0,
+            last_charpos: 0,
             insertion_type: false,
             alive: false,
         }
@@ -166,11 +170,13 @@ pub fn MarkerPool.set_pos(mut p: MarkerPool, id: u32, buf_id: u32, charpos: u64,
         }
     }
     if buf_id == MARKER_NO_BUF {
+        // Preserve `last_charpos` 1:1 with GNU Emacs `unchain_marker` / `marker-last-position`.
         p.markers[mi].charpos = 0
         p.markers[mi].bytepos = 0
     } else {
         p.markers[mi].charpos = charpos
         p.markers[mi].bytepos = bytepos
+        p.markers[mi].last_charpos = charpos
     }
 }
 
@@ -227,6 +233,60 @@ pub fn MarkerPool.bytepos(p: MarkerPool, id: u32) -> u64 {
     }
 }
 
+/// Returns last recorded character position of marker `id` (1:1 with GNU Emacs `marker-last-position`).
+@inline(always)
+pub fn MarkerPool.last_charpos(p: MarkerPool, id: u32) -> u64 {
+    let mi = id.to_u64()
+    if mi < p.markers.len() && p.markers[mi].alive {
+        p.markers[mi].last_charpos
+    } else {
+        0
+    }
+}
+
+/// Appends all live markers attached to `buf_id` with `beg <= charpos <= end` into `out`
+/// (1:1 with GNU Emacs `markers-in`).
+pub fn MarkerPool.markers_in(p: MarkerPool, buf_id: u32, beg: u64, end: u64, mut out: Vec<u32>) {
+    out.clear()
+    let bi = buf_id.to_u64()
+    if bi >= p.buf_head.len() { return }
+    let cur = p.buf_head[bi]
+    out.reserve(16)
+    while cur != MARKER_NONE {
+        let mi = cur.to_u64()
+        let cp = p.markers[mi].charpos
+        if cp >= beg && cp <= end {
+            out.push(cur)
+        }
+        cur = p.next[mi]
+    }
+}
+
+/// Swaps all attached markers between `buf_a` and `buf_b` (used by `buffer-swap-text`).
+pub fn MarkerPool.swap_buffers(mut p: MarkerPool, buf_a: u32, buf_b: u32) {
+    if buf_a == buf_b { return }
+    ensure_buf_head(mut p, buf_a)
+    ensure_buf_head(mut p, buf_b)
+    let ai = buf_a.to_u64()
+    let bi = buf_b.to_u64()
+    let head_a = p.buf_head[ai]
+    let head_b = p.buf_head[bi]
+    p.buf_head[ai] = head_b
+    p.buf_head[bi] = head_a
+    let cur = head_b
+    while cur != MARKER_NONE {
+        let mi = cur.to_u64()
+        p.markers[mi].buf_id = buf_a
+        cur = p.next[mi]
+    }
+    cur = head_a
+    while cur != MARKER_NONE {
+        let mi = cur.to_u64()
+        p.markers[mi].buf_id = buf_b
+        cur = p.next[mi]
+    }
+}
+
 /// 1:1 GNU Emacs `adjust_markers_for_insert` (see `emacs/src/insdel.c`).
 /// - Markers strictly after `byte_pos` always advance by `(n_bytes, n_chars)`.
 /// - Markers at exact `byte_pos` advance iff `insertion_type == true` or `before_markers == true`.
@@ -242,10 +302,12 @@ priv fn on_insert_impl(mut p: MarkerPool, buf_id: u32, byte_pos: u64, n_bytes: u
             if p.markers[mi].insertion_type || before_markers {
                 p.markers[mi].bytepos = mb + n_bytes
                 p.markers[mi].charpos += n_chars
+                p.markers[mi].last_charpos = p.markers[mi].charpos
             }
         } else if mb > byte_pos {
             p.markers[mi].bytepos = mb + n_bytes
             p.markers[mi].charpos += n_chars
+            p.markers[mi].last_charpos = p.markers[mi].charpos
         }
         cur = p.next[mi]
     }
@@ -280,9 +342,11 @@ pub fn MarkerPool.on_delete(mut p: MarkerPool, buf_id: u32, b_from: u64, b_to: u
         if mb > b_to {
             p.markers[mi].bytepos = mb - del_bytes
             p.markers[mi].charpos -= del_chars
+            p.markers[mi].last_charpos = p.markers[mi].charpos
         } else if mb > b_from {
             p.markers[mi].bytepos = b_from
             p.markers[mi].charpos = c_from
+            p.markers[mi].last_charpos = c_from
         }
         cur = p.next[mi]
     }
@@ -319,6 +383,7 @@ pub fn MarkerPool.resync_charpos(mut p: MarkerPool, buf_id: u32, gap: editor.gap
         let al = gap.advance_to_char_boundary(mb)
         p.markers[mi].charpos = al.0
         p.markers[mi].bytepos = al.1
+        p.markers[mi].last_charpos = al.0
         cur = p.next[mi]
     }
 }
@@ -345,6 +410,7 @@ pub fn MarkerPool.set_charpos(mut p: MarkerPool, id: u32, charpos: u64) {
     let mi = id.to_u64()
     if mi < p.markers.len() && p.markers[mi].alive {
         p.markers[mi].charpos = charpos
+        p.markers[mi].last_charpos = charpos
     }
 }
 
@@ -355,6 +421,7 @@ pub fn MarkerPool.set_char_and_byte(mut p: MarkerPool, id: u32, charpos: u64, by
     if mi < p.markers.len() && p.markers[mi].alive {
         p.markers[mi].charpos = charpos
         p.markers[mi].bytepos = bytepos
+        p.markers[mi].last_charpos = charpos
     }
 }
 

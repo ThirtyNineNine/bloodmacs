@@ -14,7 +14,7 @@ Every file, module, change, doc line, or status claim in this repository MUST sa
 
 Hard prohibitions (automatic reject):
 - **Zero Unwired "Library Graveyards":** every C-subsystem (`editor/`, `os/`, `text/`, `ui/`, `libs/`, `abi/`) MUST be wired into the live Elisp VM as real `subr` (`DEFUN`) primitives callable from `./artifacts/tools/bloodmacs --batch --eval '(...)'`. Module unit tests alone NEVER close a task.
-- **Zero Fake `compat/` Shims & Zero Rewriting `.el` in Blood:** NEVER create embedded-Elisp clones of `emacs/lisp/` (`subr`, `cl-lib`, `package.el`, `straight.el`) and NEVER rewrite standard `.el` libraries/modes in Blood. Blood implements GNU Emacs C-primitives (`emacs/src/*.c`: `937 Core + 372 TUI + 326 UI = 1,635` Linux `DEFUN`s); unmodified `emacs/lisp/` runs on top of it.
+- **Zero Fake `compat/` Shims & Zero Rewriting `.el` in Blood:** NEVER create embedded-Elisp clones of `emacs/lisp/` (`subr`, `cl-lib`, `ert`, `package.el`, `straight.el`) and NEVER rewrite standard `.el` libraries/modes in Blood. Blood implements GNU Emacs C-primitives (`emacs/src/*.c`: `927 Core + 369 TUI + 220 UI = 1,516` unique Linux `DEFUN`s across `73` active C-files); unmodified `emacs/lisp/` runs on top of it.
 - **Zero Toy Mocks & Honest End-to-End Benchmarks (`.agents/skills/bloodmacs-bench/SKILL.md`):** never benchmark an in-process Blood struct against Emacs executing Elisp or spawning an OS process; never mock `loadup.el`, `emacs/test/`, or Doom Emacs.
 - **Zero Hand-Written Parity / Zero Private Leaks in `README.md`:** `README.md` parity numbers MUST come from `./scripts/parity_report.sh`. The `Name` column in `README.md` contains ONLY clean module names (no parenthetical metadata). NEVER mention personal checkpoints (Doom Emacs) in public `README.md`.
 - **Single Source of Truth & Tracker Gate:** before closing any task, `python3 /home/veschin/.gemini/config/skills/rdd/scripts/todo.py --root /home/veschin/work/bloodmacs validate` MUST exit `0`.
@@ -39,9 +39,9 @@ No wave advances until its blocking `WAVE-EXIT` task passes and is demonstrated 
 
 | Wave | Scope (`emacs/src/*.c`) | Mandatory `WAVE-EXIT` Acceptance Criteria |
 |---|---|---|
-| **Core Checkpoint** | `937 DEFUN` | `emacs/lisp/loadup.el` loads **108/108** with 0 errors; `bloodmacs.bdmp <= 20 MiB` and cold start `<= 20 ms`; **100%** Core `emacs/test/src/*-tests.el` PASS; `emacs/test/lisp/emacs-lisp/*-tests.el` (1,161 ERT) PASS unmodified; honest `bench_gate < 1.0x`, `RSS <= C` |
-| **TUI Checkpoint** | `+372 DEFUN` (`1,309` total) | **100%** TUI `emacs/test/src/*-tests.el` PASS; autonomous `cli/tty_app.blood` stub removed and replaced by live `-nw` command-loop over `Vm`; unmodified `startup.el`, `package.el`, `use-package.el`, `straight.el` PASS; internal unmodified Doom `-nw` (`bin/doom sync/doctor/-nw`, subprocess `bench_gate < 1.0x`) PASS |
-| **UI Checkpoint** | `+326 DEFUN` (`1,635` total) | Real Linux `pgtk` (Wayland/X11) + `xfaces`/`font` + `image`; real `comp.c` + `treesit.c` + `--daemon`/`emacsclient`; full `emacs/test/` corpus (6,914 ERT) PASS; PGO/LTO budgets green |
+| **Core Checkpoint** | `927 DEFUN` (`45` C-files, `35` suites) | `emacs/lisp/loadup.el` loads **108/108** with 0 errors; `bloodmacs.bdmp <= 20 MiB` and cold start `<= 20 ms`; **100%** Core `emacs/test/src/*-tests.el` PASS; `emacs/test/lisp/emacs-lisp/*-tests.el` (1,161 ERT) PASS unmodified; honest `bench_gate < 1.0x`, `RSS <= C` |
+| **TUI Checkpoint** | `+369 DEFUN` (`1,296` total, `14` C-files, `8` suites) | **100%** TUI `emacs/test/src/*-tests.el` PASS; autonomous `cli/tty_app.blood` stub removed and replaced by live `-nw` command-loop over `Vm`; unmodified `startup.el`, `package.el`, `use-package.el`, `straight.el` PASS; internal unmodified Doom `-nw` (`bin/doom sync/doctor/-nw`, subprocess `bench_gate < 1.0x`) PASS |
+| **UI Checkpoint** | `+220 DEFUN` (`1,516` total, `14` C-files, `6` suites) | Real Linux `pgtk` (Wayland/X11) + `xfaces`/`font` + `image`; real `comp.c` + `treesit.c` + `--daemon`/`emacsclient`; full `emacs/test/` corpus (6,914 ERT) PASS; PGO/LTO budgets green |
 
 ---
 
@@ -67,7 +67,9 @@ No wave advances until its blocking `WAVE-EXIT` task passes and is demonstrated 
 3. **Avoid returning large non-`Copy` `Result<u64, HeapError>` in tight loops** (64B `sret`): return `@derive(Copy)` `Control` or sentinel `V_UNBOUND`; construct `HeapError` only in `@inline(never)` cold paths.
 4. **Tight VM dispatch loops:** minimal hot locals, `std.mem.take` for hot `Vec`s restored before cold/alloc/GC calls, end hot `match` arms with `continue`, offload cold pure ops to `@inline(never)`, guard `vm.mut_epoch` with 1-bit watch bitsets.
 5. **Bitwise NOT on integers:** use `x ^ std.u64.MAX` / `x ^ 0xFFFFFFFFu32` (Blood rejects `!u64`/`!u32`).
-6. **Syntax/lint rules:** no `let _ = (mut_param, ...)`; typed slot for char literals (`let c: u8 = 'A'`); `$` interpolates in `"..."` (use `$$` or `r"..."`); `@derive(Copy)` structs `<= 64` bytes; pre-`reserve` before `while ... { v.push(...) }`; guard div/mod-by-0 and shift `>= 64`; `view str` -> `.to_owned()`; `std.sys.Fs.stat` is `lstat` (follow symlinks explicitly via `std.sys.Fs.resolve` when POSIX `stat` is required).
+6. **Zero Rust-isms (Blood 0.0.22 syntax):** NO `let mut` (all locals are mutable by default); ALWAYS write `priv fn` / `pub fn` (never bare `fn`); NO `as` casts (use `.to_i64()`/`.to_u64()`/`.to_u32()`/`.to_u8()`, slice indices are `u64`); NO top-level `needs { ... }` (only on function signatures); NEVER index `str` directly (use `let bs: [u8] = s; bs[i]`); params are borrowed by default (`s: str`, not `view str`); ALWAYS write `mut` at call sites for `mut` params (`foo(mut vm, x)`, except method receiver `vm.foo(...)`); NEVER move `str`/`Vec` out of borrowed structs (call `.clone()` / `.to_owned()`); trailing `,` after every `match` arm; explicitly type-annotate leading-dot enums (`let opt: Option<T> = match ...`).
+7. **BIR `BorrowedDef` & `Vm.new(16)` invariants:** bind index variables before chained nested field reads (`let ci = cur.to_u64(); vm.host[0].buffers.bufs[ci].gap.multibyte`, NEVER `bufs[cur.to_u64()].gap.multibyte`); keep `register(mut vm)` 0-alloc (ONLY `register_subr`, put all variable/plist init in `core/host.blood:init_session_vars`).
+8. **Other syntax/lint rules:** no `let _ = (mut_param, ...)`; typed slot for char literals (`let c: u8 = 'A'`); `$` interpolates in `"..."` (use `$$` or `r"..."`); `@derive(Copy)` structs `<= 64` bytes; pre-`reserve` before `while ... { v.push(...) }`; guard div/mod-by-0 and shift `>= 64`; `std.sys.Fs.stat` is `lstat` (follow symlinks explicitly via `std.sys.Fs.resolve` when POSIX `stat` is required).
 
 ---
 
@@ -79,4 +81,4 @@ No wave advances until its blocking `WAVE-EXIT` task passes and is demonstrated 
   ```
 - **Subagent Authors:** NEVER run `blood build/check/test` in parallel authoring subagents. Only the coordinator builds/tests sequentially.
 - **Git Identity & Hygiene:** `Oleg Veschin <veschindev@gmail.com>`. Track new files immediately (`git add -N`/`git add`), merge `--no-ff` into `main` after closed gates, push `origin`.
-- **Project Skills:** Read `.agents/skills/bloodmacs-integrity/SKILL.md`, `.agents/skills/emacs-parity/SKILL.md`, and `.agents/skills/bloodmacs-bench/SKILL.md` before authoring or reviewing code.
+- **Project Skills:** Read `.agents/skills/bloodmacs-task-loop/SKILL.md`, `.agents/skills/bloodmacs-orchestrator/SKILL.md` (when orchestrating GLM-5.4 workers from Opus/Gemini), `.agents/skills/bloodmacs-glm-worker/SKILL.md` (when running as a GLM-5.4 worker), `.agents/skills/bloodmacs-integrity/SKILL.md`, `.agents/skills/emacs-parity/SKILL.md`, and `.agents/skills/bloodmacs-bench/SKILL.md` before authoring or reviewing code.

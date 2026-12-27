@@ -1,0 +1,388 @@
+namespace core.host_editor_search
+
+// Search, POSIX Regex & Syntax C-Primitives (`subr` IDs `1400..=1411`):
+//   - 1400..=1404 : Search / POSIX Regex (`posix-looking-at`, `posix-search-backward`,
+//                   `posix-search-forward`, `posix-string-match`, `re--describe-compiled`)
+//   - 1405..=1411 : Syntax (`forward-comment`, `forward-word`,
+//                   `internal-describe-syntax-value`, `matching-paren`, `scan-lists`,
+//                   `syntax-class-to-char`, `syntax-table-p`)
+
+/// Registers all 12 Search, POSIX Regex & Syntax C-primitives (IDs `1400..=1411`)
+/// with ZERO heap allocations (preserves `Vm.new(16)` 0-alloc invariant).
+pub fn register(mut vm: runtime.gc.Vm) {
+    // Search / POSIX Regex (1400..=1404)
+    runtime.obarray.register_subr(mut vm, "posix-looking-at", 1400)
+    runtime.obarray.register_subr(mut vm, "posix-search-backward", 1401)
+    runtime.obarray.register_subr(mut vm, "posix-search-forward", 1402)
+    runtime.obarray.register_subr(mut vm, "posix-string-match", 1403)
+    runtime.obarray.register_subr(mut vm, "re--describe-compiled", 1404)
+
+    // Syntax (1405..=1411)
+    runtime.obarray.register_subr(mut vm, "forward-comment", 1405)
+    runtime.obarray.register_subr(mut vm, "forward-word", 1406)
+    runtime.obarray.register_subr(mut vm, "internal-describe-syntax-value", 1407)
+    runtime.obarray.register_subr(mut vm, "matching-paren", 1408)
+    runtime.obarray.register_subr(mut vm, "scan-lists", 1409)
+    runtime.obarray.register_subr(mut vm, "syntax-class-to-char", 1410)
+    runtime.obarray.register_subr(mut vm, "syntax-table-p", 1411)
+}
+
+// =========================================================================
+// Search / POSIX Regex Subrs (1400..=1404)
+// =========================================================================
+
+priv fn subr_re_describe_compiled(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+) -> runtime.control.Control {
+    if arg_len < 1 || arg_len > 2 { return core.host.wrong_arity() }
+    let re_v = vm.arg_stack[arg_base]
+    if !core.host_editor.is_live_str(vm, re_v) { return core.host.wrong_type(re_v) }
+    let ri = runtime.value.as_idx(re_v)
+    let pat_mb = vm.strings[ri].multibyte
+    let pat = vm.strings[ri].bytes.clone()
+    let case_fold = core.host_editor.read_special_bool(vm, "case-fold-search", true)
+    let prog = match editor.regex.compile_regex_opts(pat.view_of(), case_fold, pat_mb) {
+        .Ok(p) => p,
+        .Err(msg) => return core.host_editor.signal_err_msg(mut vm, "invalid-regexp", msg),
+    }
+    let raw_flag = arg_len == 2 && vm.arg_stack[arg_base + 1] != runtime.value.V_NIL
+    if raw_flag {
+        let bytes = editor.regex.serialize_prog_bytes(prog)
+        return match vm.alloc_vec_bytes(move bytes, false) {
+            .Ok(v) => .Ok(v),
+            .Err(he) => runtime.control.sig_of_heap_err(he),
+        }
+    }
+    core.host_editor.signal_err_msg(mut vm, "error", "Not available: rebuild with --enable-checking")
+}
+
+// =========================================================================
+// Syntax Subrs (1405..=1411)
+// =========================================================================
+
+priv fn subr_forward_comment(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let cnt_v = vm.arg_stack[arg_base]
+
+    // Honor `forward-comment-function` if bound and non-nil (1:1 `syntax.c:2464`).
+    if runtime.obarray.intern_soft_str(vm, "forward-comment-function") is .Some(fsv) {
+        if runtime.symbol.sym_id_of(fsv) is .Some(fsid) {
+            let fsi = fsid.to_u64()
+            if fsi < vm.syms.len() && (vm.syms[fsi].flags & runtime.symbol.SYM_BOUND) != 0 {
+                let fcf = vm.syms[fsi].val
+                if fcf != runtime.value.V_NIL {
+                    let call_args: [u64; 1] = [cnt_v]
+                    return runtime.eval.funcall(mut vm, fcf, call_args)
+                }
+            }
+        }
+    }
+
+    if !runtime.value.is_fix(cnt_v) { return core.host.wrong_type(cnt_v) }
+    let count = runtime.value.as_fix(cnt_v)
+    let cur = core.host_editor.ensure_live_current_buf(mut vm)
+    let ci = cur.to_u64()
+    core.host_editor.sync_active_syntax_table(mut vm)
+    if count == 0 { return .Ok(runtime.value.V_T) }
+
+    let begv_b = vm.host[0].buffers.bufs[ci].begv_byte
+    let pt_b = vm.host[0].buffers.bufs[ci].pt_byte
+    let pt_rel = pt_b - begv_b
+    let esc_end = core.host_editor.read_special_bool(vm, "comment-end-can-be-escaped", false)
+    let acc = core.host_editor.copy_accessible_bytes(vm, ci)
+
+    let res = editor.syntax.forward_comment_opts(
+        acc.view_of(), pt_rel, count, vm.host[0].syntax_table, esc_end,
+    )
+    let new_c = vm.host[0].buffers.bufs[ci].gap.bytepos_to_charpos(begv_b + res.1)
+    let _ = vm.host[0].buffers.goto_char(new_c)
+    .Ok(core.host.bool_val(res.0))
+}
+
+priv fn subr_forward_word(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+) -> runtime.control.Control {
+    if arg_len > 1 { return core.host.wrong_arity() }
+    let count: i64 = if arg_len == 0 || vm.arg_stack[arg_base] == runtime.value.V_NIL {
+        1i64
+    } else {
+        let av = vm.arg_stack[arg_base]
+        if !runtime.value.is_fix(av) { return core.host.wrong_type(av) }
+        runtime.value.as_fix(av)
+    }
+    let cur = core.host_editor.ensure_live_current_buf(mut vm)
+    let ci = cur.to_u64()
+    core.host_editor.sync_active_syntax_table(mut vm)
+    if count == 0 { return .Ok(runtime.value.V_T) }
+
+    let begv_c = vm.host[0].buffers.bufs[ci].begv_char
+    let zv_c = vm.host[0].buffers.bufs[ci].zv_char
+    let begv_b = vm.host[0].buffers.bufs[ci].begv_byte
+    let pt_b = vm.host[0].buffers.bufs[ci].pt_byte
+    let pt_rel = pt_b - begv_b
+    let words_esc = core.host_editor.read_special_bool(vm, "words-include-escapes", false)
+    let acc = core.host_editor.copy_accessible_bytes(vm, ci)
+
+    match editor.syntax.scan_words(acc.view_of(), pt_rel, count, vm.host[0].syntax_table, words_esc) {
+        .Some(new_rel) => {
+            let new_c = vm.host[0].buffers.bufs[ci].gap.bytepos_to_charpos(begv_b + new_rel)
+            let _ = vm.host[0].buffers.goto_char(new_c)
+            .Ok(runtime.value.V_T)
+        },
+        .None => {
+            let edge = if count > 0 { zv_c } else { begv_c }
+            let _ = vm.host[0].buffers.goto_char(edge)
+            .Ok(runtime.value.V_NIL)
+        },
+    }
+}
+
+priv fn push_ascii_str(mut out: Vec<u8>, s: str) {
+    let bs: [u8] = s
+    out.reserve(bs.len())
+    for i in 0..bs.len() { out.push(bs[i]) }
+}
+
+priv fn subr_internal_describe_syntax_value(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+) -> runtime.control.Control {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let syntax = vm.arg_stack[arg_base]
+    let _ = core.host_editor.ensure_live_current_buf(mut vm)
+
+    if syntax == runtime.value.V_NIL {
+        match core.host_editor.do_buf_insert_bytes(mut vm, b"default", false, .None) {
+            .Ok(_) => return .Ok(syntax),
+            other => return other,
+        }
+    }
+    if core.host.is_vl_kind(vm, syntax, .CharTable) {
+        match core.host_editor.do_buf_insert_bytes(mut vm, b"deeper char-table ...", false, .None) {
+            .Ok(_) => return .Ok(syntax),
+            other => return other,
+        }
+    }
+    if !runtime.value.is_cons(syntax) {
+        match core.host_editor.do_buf_insert_bytes(mut vm, b"invalid", false, .None) {
+            .Ok(_) => return .Ok(syntax),
+            other => return other,
+        }
+    }
+    let first = vm.car_fast(syntax)
+    let match_lisp = vm.cdr_fast(syntax)
+    let match_ok = match_lisp == runtime.value.V_NIL
+        || (runtime.value.is_fix(match_lisp)
+            && runtime.value.as_fix(match_lisp) >= 0
+            && runtime.value.as_fix(match_lisp) <= runtime.tables.MAX_CHAR)
+    if !runtime.value.is_fix(first) || !match_ok {
+        match core.host_editor.do_buf_insert_bytes(mut vm, b"invalid", false, .None) {
+            .Ok(_) => return .Ok(syntax),
+            other => return other,
+        }
+    }
+    let syn_code = runtime.value.as_fix(first) & 0x7FFFFFFFi64
+    let code = (syn_code & 255).to_u8()
+    let desig = match editor.syntax.syntax_class_to_char(code) {
+        .Some(ch) => ch,
+        .None => {
+            match core.host_editor.do_buf_insert_bytes(mut vm, b"invalid", false, .None) {
+                .Ok(_) => return .Ok(syntax),
+                other => return other,
+            }
+        },
+    }
+    let start1 = ((syn_code >> 16) & 1) != 0
+    let start2 = ((syn_code >> 17) & 1) != 0
+    let end1 = ((syn_code >> 18) & 1) != 0
+    let end2 = ((syn_code >> 19) & 1) != 0
+    let prefix = ((syn_code >> 20) & 1) != 0
+    let comstyleb = ((syn_code >> 21) & 1) != 0
+    let comnested = ((syn_code >> 22) & 1) != 0
+    let comstylec = ((syn_code >> 23) & 1) != 0
+
+    let out: Vec<u8> = Vec.with_capacity(96)
+    out.push(desig)
+    if match_lisp == runtime.value.V_NIL {
+        let sp: u8 = ' '
+        out.push(sp)
+    } else {
+        core.host_editor.encode_emacs_char(runtime.value.as_fix(match_lisp).to_u32(), mut out)
+    }
+    if start1 { let b: u8 = '1'; out.push(b) }
+    if start2 { let b: u8 = '2'; out.push(b) }
+    if end1 { let b: u8 = '3'; out.push(b) }
+    if end2 { let b: u8 = '4'; out.push(b) }
+    if prefix { let b: u8 = 'p'; out.push(b) }
+    if comstyleb { let b: u8 = 'b'; out.push(b) }
+    if comstylec { let b: u8 = 'c'; out.push(b) }
+    if comnested { let b: u8 = 'n'; out.push(b) }
+
+    push_ascii_str(mut out, "\twhich means: ")
+    let cls_name: str = if code == 0 { "whitespace" }
+        else if code == 1 { "punctuation" }
+        else if code == 2 { "word" }
+        else if code == 3 { "symbol" }
+        else if code == 4 { "open" }
+        else if code == 5 { "close" }
+        else if code == 6 { "prefix" }
+        else if code == 7 { "string" }
+        else if code == 8 { "math" }
+        else if code == 9 { "escape" }
+        else if code == 10 { "charquote" }
+        else if code == 11 { "comment" }
+        else if code == 12 { "endcomment" }
+        else if code == 13 { "inherit" }
+        else if code == 14 { "comment fence" }
+        else { "string fence" }
+    push_ascii_str(mut out, cls_name)
+
+    if match_lisp != runtime.value.V_NIL {
+        push_ascii_str(mut out, ", matches ")
+        core.host_editor.encode_emacs_char(runtime.value.as_fix(match_lisp).to_u32(), mut out)
+    }
+    if start1 {
+        push_ascii_str(mut out, ",\n\t  is the first character of a comment-start sequence")
+    }
+    if start2 {
+        push_ascii_str(mut out, ",\n\t  is the second character of a comment-start sequence")
+    }
+    if end1 {
+        push_ascii_str(mut out, ",\n\t  is the first character of a comment-end sequence")
+    }
+    if end2 {
+        push_ascii_str(mut out, ",\n\t  is the second character of a comment-end sequence")
+    }
+    if comstyleb { push_ascii_str(mut out, " (comment style b)") }
+    if comstylec { push_ascii_str(mut out, " (comment style c)") }
+    if comnested { push_ascii_str(mut out, " (nestable)") }
+    if prefix {
+        push_ascii_str(mut out, ",\n\t  is a prefix character for `backward-prefix-chars'")
+    }
+
+    match core.host_editor.do_buf_insert_bytes(mut vm, out.view_of(), false, .None) {
+        .Ok(_) => .Ok(syntax),
+        other => other,
+    }
+}
+
+priv fn subr_matching_paren(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+) -> runtime.control.Control {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let ch_v = vm.arg_stack[arg_base]
+    if !runtime.value.is_fix(ch_v) { return core.host.wrong_type(ch_v) }
+    let c = runtime.value.as_fix(ch_v)
+    if c < 0 || c > runtime.tables.MAX_CHAR {
+        return .Signal { sym: runtime.symbol.SYM_ARGS_OUT_OF_RANGE, data: ch_v }
+    }
+    let _ = core.host_editor.ensure_live_current_buf(mut vm)
+    core.host_editor.sync_active_syntax_table(mut vm)
+    let entry = vm.host[0].syntax_table.lookup(c.to_u32())
+    let cls = editor.syntax.entry_class(entry)
+    if cls == editor.syntax.SYNTAX_OPEN || cls == editor.syntax.SYNTAX_CLOSE {
+        let m = editor.syntax.entry_matching(entry)
+        if m != 0 {
+            return .Ok(runtime.value.mk_fix(m.to_i64()))
+        }
+    }
+    .Ok(runtime.value.V_NIL)
+}
+
+priv fn subr_scan_lists(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+) -> runtime.control.Control {
+    if arg_len != 3 { return core.host.wrong_arity() }
+    let cur = core.host_editor.ensure_live_current_buf(mut vm)
+    let ci = cur.to_u64()
+    core.host_editor.sync_active_syntax_table(mut vm)
+    let from_i = match core.host_editor.extract_pos_i64(mut vm, vm.arg_stack[arg_base]) {
+        .Ok(v) => v,
+        .Err(c) => return c,
+    }
+    let cnt_v = vm.arg_stack[arg_base + 1]
+    let dep_v = vm.arg_stack[arg_base + 2]
+    if !runtime.value.is_fix(cnt_v) { return core.host.wrong_type(cnt_v) }
+    if !runtime.value.is_fix(dep_v) { return core.host.wrong_type(dep_v) }
+    let count = runtime.value.as_fix(cnt_v)
+    let depth = runtime.value.as_fix(dep_v)
+
+    let begv_c = vm.host[0].buffers.bufs[ci].begv_char
+    let zv_c = vm.host[0].buffers.bufs[ci].zv_char
+    let begv_b = vm.host[0].buffers.bufs[ci].begv_byte
+    let from_c = if from_i < begv_c.to_i64() { begv_c } else if from_i > zv_c.to_i64() { zv_c } else { from_i.to_u64() }
+    let from_rel = vm.host[0].buffers.bufs[ci].gap.charpos_to_bytepos(from_c) - begv_b
+    let ignore_comments = core.host_editor.read_special_bool(vm, "parse-sexp-ignore-comments", false)
+    let esc_end = core.host_editor.read_special_bool(vm, "comment-end-can-be-escaped", false)
+    let acc = core.host_editor.copy_accessible_bytes(vm, ci)
+
+    match editor.syntax.scan_lists_opts(
+        acc.view_of(), from_rel, count, depth, vm.host[0].syntax_table, false, ignore_comments, esc_end,
+    ) {
+        .Ok(.Some(res_rel)) => {
+            let res_c = vm.host[0].buffers.bufs[ci].gap.bytepos_to_charpos(begv_b + res_rel)
+            .Ok(runtime.value.mk_fix(res_c.to_i64()))
+        },
+        .Ok(.None) => .Ok(runtime.value.V_NIL),
+        .Err(msg) => core.host_editor.signal_err_msg(mut vm, "scan-error", msg),
+    }
+}
+
+priv fn subr_syntax_class_to_char(
+    vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+) -> runtime.control.Control {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let syn_v = vm.arg_stack[arg_base]
+    if !runtime.value.is_fix(syn_v) { return core.host.wrong_type(syn_v) }
+    let syn = runtime.value.as_fix(syn_v)
+    if syn < 0 || syn >= 16 {
+        return .Signal { sym: runtime.symbol.SYM_ARGS_OUT_OF_RANGE, data: syn_v }
+    }
+    let ch = editor.syntax.syntax_class_to_char(syn.to_u8()) ?? 32u8
+    .Ok(runtime.value.mk_fix(ch.to_i64()))
+}
+
+// =========================================================================
+// Flat u16 Subr Dispatcher (1400..=1411)
+// =========================================================================
+
+pub fn dispatch(
+    mut vm: runtime.gc.Vm,
+    sid: u16,
+    arg_base: u64,
+    arg_len: u64,
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+    match sid {
+        1400 => core.host_editor.subr_looking_at_impl(mut vm, arg_base, arg_len, false, true),
+        1401 => core.host_editor.subr_re_search_impl(mut vm, arg_base, arg_len, false, true),
+        1402 => core.host_editor.subr_re_search_impl(mut vm, arg_base, arg_len, true, true),
+        1403 => core.host_editor.subr_string_match_impl(mut vm, arg_base, arg_len, false, true),
+        1404 => subr_re_describe_compiled(mut vm, arg_base, arg_len),
+        1405 => subr_forward_comment(mut vm, arg_base, arg_len),
+        1406 => subr_forward_word(mut vm, arg_base, arg_len),
+        1407 => subr_internal_describe_syntax_value(mut vm, arg_base, arg_len),
+        1408 => subr_matching_paren(mut vm, arg_base, arg_len),
+        1409 => subr_scan_lists(mut vm, arg_base, arg_len),
+        1410 => subr_syntax_class_to_char(vm, arg_base, arg_len),
+        1411 => {
+            if arg_len != 1 { return core.host.wrong_arity() }
+            .Ok(core.host.bool_val(core.host_editor.is_syntax_table_val(vm, vm.arg_stack[arg_base])))
+        },
+        _ => .Signal { sym: runtime.symbol.SYM_VOID_FUNCTION, data: runtime.symbol.sym_val_of(sid.to_u32()) },
+    }
+}

@@ -907,3 +907,261 @@ pub fn verify_invariants(tree: OverlayTree) -> bool {
     let res = verify_subtree(tree, tree.root, NONE, 0)
     res.ok && res.count == tree.live_count
 }
+
+// =========================================================================
+// Overlay Boundary Scans, Lists, Clear, Clone, Remap & Tree Dump (Task 16)
+// =========================================================================
+
+@derive(Copy, Eq)
+priv struct ScanFrame {
+    node: u32
+    shift: i64
+}
+
+/// Returns the smallest overlay start or end position strictly greater than `pos` and `< zv`,
+/// or `zv` if none exists (1:1 with GNU Emacs 32.0.50 `next-overlay-change` / `buffer.c:3193`).
+pub fn next_overlay_change(tree: OverlayTree, pos: i64, zv: u64) -> u64 {
+    if tree.root == NONE || pos >= zv.to_i64() {
+        return zv
+    }
+    let best: u64 = zv
+    let nodes = tree.nodes.view_of()
+    if nodes[tree.root.to_u64()].max_end.to_i64() <= pos {
+        return zv
+    }
+
+    let stk: Vec<ScanFrame> = Vec.with_capacity(128)
+    stk.push(ScanFrame { node: tree.root, shift: 0 })
+    while !stk.is_empty() {
+        let f = stk.pop() ?? break
+        let nd = nodes[f.node.to_u64()]
+        let u_max = add_pos(nd.max_end, f.shift)
+        if u_max.to_i64() <= pos { continue }
+        let u_start = add_pos(nd.start, f.shift)
+        let u_end = add_pos(nd.end, f.shift)
+        let child_shift = f.shift + nd.lazy
+
+        if u_start.to_i64() > pos {
+            if u_start < best {
+                best = u_start
+            }
+            // Every node in `nd.right` has `start >= u_start >= best`, so prune `nd.right`.
+        } else {
+            if u_end.to_i64() > pos && u_end < best {
+                best = u_end
+            }
+            if nd.right != NONE && u_start < best {
+                let r_max = add_pos(nodes[nd.right.to_u64()].max_end, child_shift)
+                if r_max.to_i64() > pos {
+                    stk.push(ScanFrame { node: nd.right, shift: child_shift })
+                }
+            }
+        }
+        if nd.left != NONE {
+            let l_max = add_pos(nodes[nd.left.to_u64()].max_end, child_shift)
+            if l_max.to_i64() > pos {
+                stk.push(ScanFrame { node: nd.left, shift: child_shift })
+            }
+        }
+    }
+    best
+}
+
+/// Returns the largest overlay start or end position strictly less than `pos` and `> begv`,
+/// or `begv` if none exists (1:1 with GNU Emacs 32.0.50 `previous-overlay-change` / `buffer.c:3219`).
+pub fn previous_overlay_change(tree: OverlayTree, pos: i64, begv: u64) -> u64 {
+    if tree.root == NONE || pos <= begv.to_i64() {
+        return begv
+    }
+    let best: u64 = begv
+    let nodes = tree.nodes.view_of()
+    if nodes[tree.root.to_u64()].max_end <= best {
+        return begv
+    }
+
+    let stk: Vec<ScanFrame> = Vec.with_capacity(128)
+    stk.push(ScanFrame { node: tree.root, shift: 0 })
+    while !stk.is_empty() {
+        let f = stk.pop() ?? break
+        let nd = nodes[f.node.to_u64()]
+        let u_max = add_pos(nd.max_end, f.shift)
+        if u_max <= best { continue }
+        let u_start = add_pos(nd.start, f.shift)
+        let u_end = add_pos(nd.end, f.shift)
+        let child_shift = f.shift + nd.lazy
+
+        // Process current node before pushing children so `best` tightens early.
+        if u_end.to_i64() < pos {
+            if u_end > best {
+                best = u_end
+            }
+        } else if u_start.to_i64() < pos && u_start > best {
+            best = u_start
+        }
+
+        // Push left first, then right (LIFO -> visits right first to tighten `best`).
+        if nd.left != NONE {
+            let l_max = add_pos(nodes[nd.left.to_u64()].max_end, child_shift)
+            if l_max > best {
+                stk.push(ScanFrame { node: nd.left, shift: child_shift })
+            }
+        }
+        if nd.right != NONE && u_start.to_i64() < pos {
+            let r_max = add_pos(nodes[nd.right.to_u64()].max_end, child_shift)
+            if r_max > best {
+                stk.push(ScanFrame { node: nd.right, shift: child_shift })
+            }
+        }
+    }
+    best
+}
+
+/// Clears `out` and appends every live overlay ID in ascending `(start, id)` order.
+pub fn all_overlay_ids(tree: OverlayTree, mut out: Vec<u32>) {
+    out.clear()
+    if tree.root == NONE { return }
+    let nodes = tree.nodes.view_of()
+    out.reserve(tree.live_count)
+    let stk: Vec<QueryFrame> = Vec.with_capacity(128)
+    stk.push(QueryFrame { node: tree.root, shift: 0, emit: false })
+    while !stk.is_empty() {
+        let f = stk.pop() ?? break
+        if f.emit {
+            out.push(f.node)
+            continue
+        }
+        let nd = nodes[f.node.to_u64()]
+        if nd.right != NONE {
+            stk.push(QueryFrame { node: nd.right, shift: 0, emit: false })
+        }
+        if nd.left == NONE {
+            out.push(f.node)
+        } else {
+            stk.push(QueryFrame { node: f.node, shift: 0, emit: true })
+            stk.push(QueryFrame { node: nd.left, shift: 0, emit: false })
+        }
+    }
+}
+
+/// Deletes all overlays in `tree` in O(1) (`delete-all-overlays`).
+pub fn clear(mut tree: OverlayTree) {
+    tree.nodes.clear()
+    tree.free_list.clear()
+    tree.root = NONE
+    tree.live_count = 0
+}
+
+/// Compact `@derive(Copy)` snapshot of one live overlay for `make-indirect-buffer` (`clone = t`).
+@derive(Copy, Eq)
+pub struct OverlayCloneSpec {
+    pub start: u64
+    pub end: u64
+    pub props: u64
+    pub front_advance: bool
+    pub rear_advance: bool
+    pub evaporate: bool
+}
+
+/// Snapshots every live overlay with exact resolved coordinates into `out` in ascending order.
+pub fn snapshot_all(tree: OverlayTree, mut out: Vec<OverlayCloneSpec>) {
+    out.clear()
+    if tree.root == NONE { return }
+    let nodes = tree.nodes.view_of()
+    out.reserve(tree.live_count)
+    let stk: Vec<ScanFrame> = Vec.with_capacity(128)
+    stk.push(ScanFrame { node: tree.root, shift: 0 })
+    while !stk.is_empty() {
+        let f = stk.pop() ?? break
+        let nd = nodes[f.node.to_u64()]
+        let u_start = add_pos(nd.start, f.shift)
+        let u_end = add_pos(nd.end, f.shift)
+        let child_shift = f.shift + nd.lazy
+        out.push(OverlayCloneSpec {
+            start: u_start,
+            end: u_end,
+            props: nd.props,
+            front_advance: nd.front_advance,
+            rear_advance: nd.rear_advance,
+            evaporate: nd.evaporate,
+        })
+        if nd.right != NONE {
+            stk.push(ScanFrame { node: nd.right, shift: child_shift })
+        }
+        if nd.left != NONE {
+            stk.push(ScanFrame { node: nd.left, shift: child_shift })
+        }
+    }
+}
+
+/// Relocates live overlays `ids[k]` to `[new_starts[k], new_ends[k])`, preserving IDs, flags, and plists
+/// (used when `set-buffer-multibyte` converts overlay char positions across unibyte/multibyte transitions).
+pub fn remap_positions(mut tree: OverlayTree, ids: [u32], new_starts: [u64], new_ends: [u64]) {
+    let n = ids.len()
+    for k in 0..n {
+        let id = ids[k]
+        if !is_live_id(tree, id) { continue }
+        let s = if new_starts[k] <= new_ends[k] { new_starts[k] } else { new_ends[k] }
+        let e = if new_starts[k] <= new_ends[k] { new_ends[k] } else { new_starts[k] }
+        unlink_node(mut tree, id)
+        let ii = id.to_u64()
+        tree.nodes[ii].start = s
+        tree.nodes[ii].end = e
+        tree.nodes[ii].max_end = e
+        tree.nodes[ii].lazy = 0
+        insert_existing_node(mut tree, id)
+    }
+}
+
+priv fn build_tree_node_lisp(
+    mut vm: runtime.gc.Vm,
+    tree: OverlayTree,
+    u: u32,
+    acc_shift: i64,
+    k_beg: u64,
+    k_end: u64,
+    k_lim: u64,
+    k_off: u64,
+    k_ra: u64,
+    k_fa: u64,
+) -> Result<u64, runtime.pool.HeapError> {
+    if u == NONE { return .Ok(runtime.value.V_NIL) }
+    let nd = tree.nodes[u.to_u64()]
+    let s = add_pos(nd.start, acc_shift)
+    let e = add_pos(nd.end, acc_shift)
+    let lim = add_pos(nd.max_end, acc_shift)
+    let child_shift = acc_shift + nd.lazy
+
+    let l_val = build_tree_node_lisp(mut vm, tree, nd.left, child_shift, k_beg, k_end, k_lim, k_off, k_ra, k_fa)?
+    let r_val = build_tree_node_lisp(mut vm, tree, nd.right, child_shift, k_beg, k_end, k_lim, k_off, k_ra, k_fa)?
+
+    let fa_v = if nd.front_advance { runtime.value.V_T } else { runtime.value.V_NIL }
+    let ra_v = if nd.rear_advance { runtime.value.V_T } else { runtime.value.V_NIL }
+    let pl = vm.alloc_cons(fa_v, runtime.value.V_NIL)?
+    pl = vm.alloc_cons(k_fa, pl)?
+    pl = vm.alloc_cons(ra_v, pl)?
+    pl = vm.alloc_cons(k_ra, pl)?
+    pl = vm.alloc_cons(runtime.value.mk_fix(nd.lazy), pl)?
+    pl = vm.alloc_cons(k_off, pl)?
+    pl = vm.alloc_cons(runtime.value.mk_fix(lim.to_i64()), pl)?
+    pl = vm.alloc_cons(k_lim, pl)?
+    pl = vm.alloc_cons(runtime.value.mk_fix(e.to_i64()), pl)?
+    pl = vm.alloc_cons(k_end, pl)?
+    pl = vm.alloc_cons(runtime.value.mk_fix(s.to_i64()), pl)?
+    pl = vm.alloc_cons(k_beg, pl)?
+
+    let c_r = vm.alloc_cons(r_val, runtime.value.V_NIL)?
+    let c_l = vm.alloc_cons(l_val, c_r)?
+    vm.alloc_cons(pl, c_l)
+}
+
+/// Builds GNU Emacs `overlay-tree` nested Lisp representation (`buffer.c:5065-5108`).
+pub fn build_overlay_tree_lisp(mut vm: runtime.gc.Vm, tree: OverlayTree) -> Result<u64, runtime.pool.HeapError> {
+    if tree.root == NONE { return .Ok(runtime.value.V_NIL) }
+    let k_beg = runtime.obarray.intern_str(mut vm, ":begin")?
+    let k_end = runtime.obarray.intern_str(mut vm, ":end")?
+    let k_lim = runtime.obarray.intern_str(mut vm, ":limit")?
+    let k_off = runtime.obarray.intern_str(mut vm, ":offset")?
+    let k_ra = runtime.obarray.intern_str(mut vm, ":rear-advance")?
+    let k_fa = runtime.obarray.intern_str(mut vm, ":front-advance")?
+    build_tree_node_lisp(mut vm, tree, tree.root, 0, k_beg, k_end, k_lim, k_off, k_ra, k_fa)
+}

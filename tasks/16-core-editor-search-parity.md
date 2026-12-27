@@ -2,7 +2,7 @@
 id: "16"
 title: "Core Editor & Search 100%: `buffer`, `editfns`, `marker`, `intervals`, `undo`, `search`, `regex`, `syntax`"
 priority: P0
-status: pending
+status: active
 depends_on: ["G15"]
 gate_out: G16
 tz: ["FR-03", "FR-04", "NFR-01", "NFR-03", "NFR-05", "NFR-06", "NFR-10"]

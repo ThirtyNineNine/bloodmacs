@@ -263,10 +263,11 @@ pub fn downcase_char(cp: u32) -> u32 {
 /// Single-character titlecase matching GNU Emacs 32 (`(capitalize CH)`).
 pub fn titlecase_char(cp: u32) -> u32 {
     if cp == 305 { return 73 } // ı (U+0131) -> I under `(capitalize)` in GNU Emacs 32
-    if cp == 452 || cp == 453 || cp == 454 { return 453 } // Ǆ/ǅ/ǆ -> ǅ
-    if cp == 455 || cp == 456 || cp == 457 { return 456 } // Ǉ/ǈ/ǉ -> ǈ
-    if cp == 458 || cp == 459 || cp == 460 { return 459 } // Ǌ/ǋ/ǌ -> ǋ
-    if cp == 497 || cp == 498 || cp == 499 { return 498 } // Ǳ/ǲ/ǳ -> ǲ
+    if cp == 383 { return 83 }  // ſ (U+017F) -> S under `(capitalize)` in GNU Emacs 32
+    if cp >= 452 && cp <= 454 { return 453 } // Ǆ/ǅ/ǆ -> ǅ
+    if cp >= 455 && cp <= 457 { return 456 } // Ǉ/ǈ/ǉ -> ǈ
+    if cp >= 458 && cp <= 460 { return 459 } // Ǌ/ǋ/ǌ -> ǋ
+    if cp >= 497 && cp <= 499 { return 498 } // Ǳ/ǲ/ǳ -> ǲ
     upcase_char(cp)
 }
 
@@ -424,7 +425,7 @@ priv fn next_is_cased(src: [u8], next_pos: u64) -> bool {
 }
 
 /// Upcases UTF-8 bytes matching GNU Emacs `(upcase STR)`:
-/// expands special Unicode mappings (`ß` -> `SS`, `ﬁ` -> `FI`), preserves raw invalid bytes.
+/// expands special Unicode mappings (`ß` -> `SS`, `ﬁ` -> `FI`), preserves raw bytes (both 1-byte and Emacs 2-byte).
 pub fn upcase_bytes(src: [u8]) -> Vec<u8> {
     let out: Vec<u8> = Vec.with_capacity(src.len() + 8)
     let pos: u64 = 0
@@ -435,9 +436,10 @@ pub fn upcase_bytes(src: [u8]) -> Vec<u8> {
             pos += 1
         } else {
             let dec = decode_utf8(src, pos)
-            if dec.1 == 1 {
-                out.push(b0)
-                pos += 1
+            if dec.1 == 1 || dec.0 >= 4194176u32 {
+                let step = if dec.1 > 0 { dec.1 } else { 1 }
+                for k in pos..(pos + step) { out.push(src[k]) }
+                pos += step
             } else {
                 if !push_special_upcase(dec.0, mut out) {
                     encode_utf8(upcase_char(dec.0), mut out)
@@ -451,7 +453,7 @@ pub fn upcase_bytes(src: [u8]) -> Vec<u8> {
 
 /// Downcases UTF-8 bytes matching GNU Emacs `(downcase STR)`:
 /// expands `İ` (U+0130) -> `i` + U+0307, applies Greek contextual final sigma (`Σ` -> `ς` at word end),
-/// and preserves raw invalid bytes.
+/// and preserves raw bytes (both 1-byte and Emacs 2-byte).
 pub fn downcase_bytes(src: [u8]) -> Vec<u8> {
     let out: Vec<u8> = Vec.with_capacity(src.len() + 8)
     let pos: u64 = 0
@@ -465,10 +467,11 @@ pub fn downcase_bytes(src: [u8]) -> Vec<u8> {
             pos += 1
         } else {
             let dec = decode_utf8(src, pos)
-            if dec.1 == 1 {
-                out.push(b0)
+            if dec.1 == 1 || dec.0 >= 4194176u32 {
+                let step = if dec.1 > 0 { dec.1 } else { 1 }
+                for k in pos..(pos + step) { out.push(src[k]) }
                 prev_cased = false
-                pos += 1
+                pos += step
             } else {
                 let cp = dec.0
                 let next_pos = pos + dec.1
@@ -525,11 +528,12 @@ pub fn capitalize_bytes(src: [u8]) -> Vec<u8> {
             pos += 1
         } else {
             let dec = decode_utf8(src, pos)
-            if dec.1 == 1 {
-                out.push(b0)
+            if dec.1 == 1 || dec.0 >= 4194176u32 {
+                let step = if dec.1 > 0 { dec.1 } else { 1 }
+                for k in pos..(pos + step) { out.push(src[k]) }
                 in_word = false
                 prev_cased = false
-                pos += 1
+                pos += step
             } else {
                 let cp = dec.0
                 let next_pos = pos + dec.1
@@ -588,10 +592,11 @@ pub fn upcase_initials_bytes(src: [u8]) -> Vec<u8> {
             pos += 1
         } else {
             let dec = decode_utf8(src, pos)
-            if dec.1 == 1 {
-                out.push(b0)
+            if dec.1 == 1 || dec.0 >= 4194176u32 {
+                let step = if dec.1 > 0 { dec.1 } else { 1 }
+                for k in pos..(pos + step) { out.push(src[k]) }
                 in_word = false
-                pos += 1
+                pos += step
             } else {
                 let cp = dec.0
                 if is_word_char(cp) {
@@ -612,4 +617,455 @@ pub fn upcase_initials_bytes(src: [u8]) -> Vec<u8> {
         }
     }
     out
+}
+
+// =========================================================================
+// Full GNU Emacs 32.0.50 Context-Aware Case Engine (case-table + syntax +
+// case-symbols-as-words + modifier flags + raw byte-8 preservation)
+// =========================================================================
+
+pub const CHAR_MODIFIER_FLAGS: i64 = 264241152 // 0x0FC00000: ALT|SUPER|HYPER|SHIFT|CTL|META
+pub const MAX_CHAR_WITH_FLAGS: i64 = 268435455 // 0x0FFFFFFF: CHAR_MODIFIER_FLAGS + MAX_CHAR
+
+/// Returns the raw `cp -> mapping` entry of case-table `ct` or `V_NIL` when unset.
+pub fn case_table_entry(vm: runtime.gc.Vm, ct: u64, cp: u32) -> u64 {
+    if ct == runtime.value.V_NIL || !runtime.value.is_veclike(ct) { return runtime.value.V_NIL }
+    runtime.tables.char_table_ref_fast(vm, ct, cp.to_u64())
+}
+
+/// `downcase (c)` of `buffer.h`: the buffer's downcase table, falling back to the Unicode mapping
+/// only while no case table exists at all (an existing table maps unlisted characters to themselves).
+pub fn case_table_downcase(vm: runtime.gc.Vm, case_table: u64, cp: u32) -> u32 {
+    let v = case_table_entry(vm, case_table, cp)
+    if runtime.value.is_fix(v) {
+        let f = runtime.value.as_fix(v)
+        if f >= 0 && f <= runtime.tables.MAX_CHAR {
+            return f.to_u32()
+        }
+    }
+    if case_table == runtime.value.V_NIL { return downcase_char(cp) }
+    cp
+}
+
+/// Returns the upcase table (extra slot 0) of case-table `case_table` or `V_NIL`.
+pub fn case_table_up_table(vm: runtime.gc.Vm, case_table: u64) -> u64 {
+    if case_table == runtime.value.V_NIL || !runtime.value.is_veclike(case_table) { return runtime.value.V_NIL }
+    let vi = runtime.value.as_idx(case_table)
+    if vi >= vm.veclikes.len() { return runtime.value.V_NIL }
+    if vm.veclikes[vi] is .CharTable(cid) {
+        let ci = cid.to_u64()
+        if ci < vm.char_tables.len() && !vm.char_tables[ci].extras.is_empty() {
+            return vm.char_tables[ci].extras[0]
+        }
+    }
+    runtime.value.V_NIL
+}
+
+/// `upcase (c)` of `buffer.h`: the buffer's upcase table, falling back to the Unicode mapping
+/// only while no case table exists at all (an existing table maps unlisted characters to themselves).
+pub fn case_table_upcase(vm: runtime.gc.Vm, case_table: u64, cp: u32) -> u32 {
+    let up_ct = case_table_up_table(vm, case_table)
+    let v = case_table_entry(vm, up_ct, cp)
+    if runtime.value.is_fix(v) {
+        let f = runtime.value.as_fix(v)
+        if f >= 0 && f <= runtime.tables.MAX_CHAR {
+            return f.to_u32()
+        }
+    }
+    if case_table == runtime.value.V_NIL || up_ct == runtime.value.V_NIL { return upcase_char(cp) }
+    cp
+}
+
+/// True when `cp` carries the Unicode `titlecase` property distinct from its simple uppercase.
+pub fn has_unicode_titlecase(cp: u32) -> bool {
+    cp == 305 || cp == 383 || (cp >= 452 && cp <= 460) || (cp >= 497 && cp <= 499)
+}
+
+/// Looks up `cp` for titlecase: the Unicode `titlecase` property (digraphs, dotless i, long s) wins, then the upcase table.
+pub fn case_table_titlecase(vm: runtime.gc.Vm, case_table: u64, cp: u32) -> u32 {
+    if has_unicode_titlecase(cp) {
+        return titlecase_char(cp)
+    }
+    case_table_upcase(vm, case_table, cp)
+}
+
+/// Single character casing of `casefiddle.c:case_character_impl` without special (multi-char) rules.
+/// Returns `(cased character, whether the downcase table was consulted)`.
+pub fn case_single_character(vm: runtime.gc.Vm, case_table: u64, cp: u32, flag: u8) -> (u32, bool) {
+    if flag == 1 {
+        return (case_table_downcase(vm, case_table, cp), true)
+    }
+    if flag == 2 {
+        return (case_table_titlecase(vm, case_table, cp), false)
+    }
+    (case_table_upcase(vm, case_table, cp), false)
+}
+
+/// `casetab.c:case-table-p`: a `case-table` char-table whose non-nil extras are char-tables.
+pub fn is_case_table_val(vm: runtime.gc.Vm, v: u64) -> bool {
+    if !runtime.value.is_veclike(v) { return false }
+    let vi = runtime.value.as_idx(v)
+    if vi >= vm.veclikes.len() { return false }
+    if vm.veclikes[vi] is .CharTable(cid) {
+        let ci = cid.to_u64()
+        if ci >= vm.char_tables.len() { return false }
+        if runtime.symbol.sym_id_of(vm.char_tables[ci].purpose) is .Some(ps) {
+            if vm.syms[ps.to_u64()].name != "case-table" { return false }
+            for k in 0..vm.char_tables[ci].extras.len() {
+                let ex = vm.char_tables[ci].extras[k]
+                if ex != runtime.value.V_NIL && !runtime.value.is_veclike(ex) { return false }
+            }
+            return true
+        }
+    }
+    false
+}
+
+/// Single-character casing preserving Emacs modifier flag bits (`casefiddle-allflags`, `casefiddle.c:251-281`).
+/// `kind`: `0 = upcase`, `1 = downcase`, `2 = capitalize`, `3 = upcase-initials`.
+pub fn case_char_with_flags(
+    vm: runtime.gc.Vm,
+    ch_val: i64,
+    kind: u8,
+    case_table: u64,
+    multibyte: bool,
+) -> i64 {
+    if ch_val < 0 || ch_val > MAX_CHAR_WITH_FLAGS {
+        return ch_val
+    }
+    let flags = ch_val & CHAR_MODIFIER_FLAGS
+    let base = (ch_val & 0x3FFFFFi64).to_u32()
+    let eff_mb = base >= 256u32 || multibyte
+    let cp = if !eff_mb && base >= 128u32 {
+        4194048u32 + base
+    } else {
+        base
+    }
+    let cased = if kind == 0 {
+        case_table_upcase(vm, case_table, cp)
+    } else if kind == 1 {
+        case_table_downcase(vm, case_table, cp)
+    } else {
+        case_table_titlecase(vm, case_table, cp)
+    }
+    if cased == cp {
+        return ch_val
+    }
+    let out_base: u32 = if !eff_mb && cased >= 128u32 {
+        cased & 255u32
+    } else {
+        cased
+    }
+    out_base.to_i64() | flags
+}
+
+/// `casefiddle.c:case_ch_is_word (SYNTAX (ch))`.
+priv fn case_ch_is_word(tbl: editor.syntax.SyntaxTable, cp: u32, case_symbols_as_words: bool) -> bool {
+    let cls = editor.syntax.entry_class(tbl.lookup(cp))
+    cls == editor.syntax.SYNTAX_WORD || (case_symbols_as_words && cls == editor.syntax.SYNTAX_SYMBOL)
+}
+
+/// Encodes one character into `out` for multibyte output, preserving Emacs 2-byte raw-byte encoding
+/// for `0x3FFF80..0x3FFFFF` (`casefiddle-tests-casing-byte8`).
+@overflow(wrap)
+pub fn encode_emacs_multibyte(cp: u32, mut out: Vec<u8>) {
+    if cp >= 4194176u32 && cp <= 4194303u32 {
+        let b = cp & 255u32
+        out.push((192u32 | ((b >> 6) & 1u32)).to_u8())
+        out.push((128u32 | (b & 63u32)).to_u8())
+        return
+    }
+    encode_utf8(cp, mut out)
+}
+
+/// Full context-aware casing engine matching `emacs/src/casefiddle.c` for both strings and buffer regions:
+/// - `kind`: `0 = upcase`, `1 = downcase`, `2 = capitalize`, `3 = upcase-initials`.
+/// - Honors custom `case_table` (including raw byte-8 pairs like `0x3FFFEF <-> 0x3FFFFF`),
+///   `syntax_tbl` (`modify-syntax-entry`), `case_symbols_as_words`, `inbuffer` prefix-flag rule,
+///   unibyte vs multibyte mode, Unicode special casings (`ß`, `ﬁ`, `İ`, Greek final `Σ`), and raw bytes!
+pub fn casify_bytes_ctx(
+    vm: runtime.gc.Vm,
+    src: [u8],
+    multibyte: bool,
+    kind: u8,
+    case_table: u64,
+    syntax_tbl: editor.syntax.SyntaxTable,
+    case_symbols_as_words: bool,
+    inbuffer: bool,
+) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len() + 8)
+    let in_word: bool = false
+
+    // `do_casify_unibyte_string` / `do_casify_unibyte_region`: each byte is cased as its
+    // multibyte raw-byte character with the plain one-to-one rules and written back as a byte.
+    if !multibyte {
+        for i in 0..src.len() {
+            let ch = if src[i] < 128u8 { src[i].to_u32() } else { 4194048u32 + src[i].to_u32() }
+            let was_inword = in_word
+            let is_w = case_ch_is_word(syntax_tbl, ch, case_symbols_as_words)
+            in_word = is_w && (!inbuffer || was_inword || (syntax_tbl.lookup(ch) & editor.syntax.FLAG_PREFIX) == 0)
+            let flag: u8 = if kind == 2 {
+                if !was_inword { 2 } else { 1 }
+            } else if kind == 3 {
+                if !was_inword { 2 } else { 255 }
+            } else {
+                kind
+            }
+            if flag == 255 {
+                out.push(src[i])
+                continue
+            }
+            let single = case_single_character(vm, case_table, ch, flag)
+            let cased = single.0
+            if cased == ch {
+                out.push(src[i])
+                continue
+            }
+            // An ASCII character cased into a non-ASCII, non-raw-byte character falls back to
+            // the ASCII case rules (`ascii_casify_character`), keeping the string unibyte.
+            let is_byte = cased < 128u32 || cased >= 4194176u32
+            let out_cp = if ch < 128u32 && !is_byte {
+                if single.1 {
+                    if ch >= 65 && ch <= 90 { ch + 32 } else { ch }
+                } else {
+                    if ch >= 97 && ch <= 122 { ch - 32 } else { ch }
+                }
+            } else {
+                cased
+            }
+            out.push((out_cp & 255u32).to_u8())
+        }
+        return out
+    }
+
+    // `do_casify_multibyte_string` / `do_casify_multibyte_region`.
+    let pos: u64 = 0
+    while pos < src.len() {
+        let dec = decode_utf8(src, pos)
+        let cp = dec.0
+        let step = if dec.1 > 0 { dec.1 } else { 1 }
+        let next_pos = pos + step
+
+        let was_inword = in_word
+        let entry = syntax_tbl.lookup(cp)
+        let is_w = case_ch_is_word(syntax_tbl, cp, case_symbols_as_words)
+        let is_pref = (entry & editor.syntax.FLAG_PREFIX) != 0
+        in_word = is_w && (!inbuffer || was_inword || !is_pref)
+
+        let flag: u8 = if kind == 2 {
+            if !was_inword { 2 } else { 1 }
+        } else if kind == 3 {
+            if !was_inword { 2 } else { 255 }
+        } else {
+            kind
+        }
+        if flag == 255 {
+            for k in pos..next_pos { out.push(src[k]) }
+            pos = next_pos
+            continue
+        }
+
+        // Unconditional special casing (`special-upper/lower/titlecase` properties).
+        if (flag == 0 && push_special_upcase(cp, mut out)) || (flag == 2 && push_special_titlecase(cp, mut out)) {
+            pos = next_pos
+            continue
+        }
+        if flag == 1 && cp == 304u32 {
+            // İ (U+0130) -> 'i' + U+0307
+            out.push('i')
+            out.push(204u8)
+            out.push(135u8)
+            pos = next_pos
+            continue
+        }
+
+        let single = case_single_character(vm, case_table, cp, flag)
+        let cased = single.0
+        let changed = cased != cp
+        // Down-cased capital sigma at the end of a word becomes the final sigma `ς`.
+        let next_word = next_pos < src.len() && case_ch_is_word(syntax_tbl, decode_utf8(src, next_pos).0, case_symbols_as_words)
+        let out_cp = if was_inword && cp == 931u32 && changed && !next_word { 962u32 } else { cased }
+        if !changed {
+            for k in pos..next_pos { out.push(src[k]) }
+        } else if step == 1 && cp >= 4194176u32 && out_cp >= 4194176u32 {
+            out.push((out_cp & 255u32).to_u8())
+        } else {
+            encode_emacs_multibyte(out_cp, mut out)
+        }
+        pos = next_pos
+    }
+    out
+}
+
+/// Populates Unicode downcase and upcase mappings on a newly created `standard-case-table`
+/// exactly like `international/characters.el` derives them from the `uppercase` / `lowercase`
+/// properties: a character whose case maps to ASCII is left out, so `(aref down ?ς)` is `?ς`
+/// and `(downcase ?İ)` stays `İ` as in GNU Emacs 32.0.50.
+pub fn populate_unicode_case_table(mut vm: runtime.gc.Vm, down_ct: u64, up_ct: u64) {
+    // Latin-1 + Latin Ext-A + Latin Ext-B digraphs + Greek + Cyrillic
+    let ranges: [(u32, u32); 2] = [(128u32, 591u32), (900u32, 1279u32)]
+    // `uppercase` property: (aset down lc lc) (aset up uc uc)
+    for r in 0..ranges.len() {
+        let cp = ranges[r].0
+        while cp <= ranges[r].1 {
+            let u = upcase_char(cp)
+            if u != cp && u >= 128u32 {
+                let _ = runtime.tables.set_char_table_range(mut vm, down_ct, runtime.value.mk_fix(cp.to_i64()), runtime.value.mk_fix(cp.to_i64()))
+                let _ = runtime.tables.set_char_table_range(mut vm, up_ct, runtime.value.mk_fix(u.to_i64()), runtime.value.mk_fix(u.to_i64()))
+            }
+            cp += 1
+        }
+    }
+    // ẞ (uppercases to itself) and the Roman numerals Ⅰ..Ⅿ / ⅰ..ⅿ
+    let _ = runtime.tables.set_char_table_range(mut vm, up_ct, runtime.value.mk_fix(7838), runtime.value.mk_fix(7838))
+    for cp in 8544u32..8576u32 {
+        let u = upcase_char(cp)
+        let _ = runtime.tables.set_char_table_range(mut vm, down_ct, runtime.value.mk_fix(cp.to_i64()), runtime.value.mk_fix(cp.to_i64()))
+        let _ = runtime.tables.set_char_table_range(mut vm, up_ct, runtime.value.mk_fix(u.to_i64()), runtime.value.mk_fix(u.to_i64()))
+    }
+    // `lowercase` property: (aset down lc lc) (aset up uc uc)
+    for r in 0..ranges.len() {
+        let cp = ranges[r].0
+        while cp <= ranges[r].1 {
+            let d = downcase_char(cp)
+            if d != cp && d >= 128u32 {
+                let _ = runtime.tables.set_char_table_range(mut vm, down_ct, runtime.value.mk_fix(d.to_i64()), runtime.value.mk_fix(d.to_i64()))
+                let _ = runtime.tables.set_char_table_range(mut vm, up_ct, runtime.value.mk_fix(cp.to_i64()), runtime.value.mk_fix(cp.to_i64()))
+            }
+            cp += 1
+        }
+    }
+    let _ = runtime.tables.set_char_table_range(mut vm, down_ct, runtime.value.mk_fix(223), runtime.value.mk_fix(223))
+    // The mappings themselves
+    for r in 0..ranges.len() {
+        let cp = ranges[r].0
+        while cp <= ranges[r].1 {
+            let u = upcase_char(cp)
+            let d = downcase_char(cp)
+            if u != cp && u >= 128u32 {
+                let _ = runtime.tables.set_char_table_range(mut vm, up_ct, runtime.value.mk_fix(cp.to_i64()), runtime.value.mk_fix(u.to_i64()))
+            }
+            if d != cp && d >= 128u32 {
+                let _ = runtime.tables.set_char_table_range(mut vm, down_ct, runtime.value.mk_fix(cp.to_i64()), runtime.value.mk_fix(d.to_i64()))
+            }
+            cp += 1
+        }
+    }
+    let _ = runtime.tables.set_char_table_range(mut vm, up_ct, runtime.value.mk_fix(223), runtime.value.mk_fix(7838))
+    let _ = runtime.tables.set_char_table_range(mut vm, down_ct, runtime.value.mk_fix(7838), runtime.value.mk_fix(223))
+    let _ = runtime.tables.set_char_table_range(mut vm, up_ct, runtime.value.mk_fix(7838), runtime.value.mk_fix(7838))
+    for cp in 8544u32..8560u32 {
+        let _ = runtime.tables.set_char_table_range(mut vm, down_ct, runtime.value.mk_fix(cp.to_i64()), runtime.value.mk_fix((cp + 16).to_i64()))
+        let _ = runtime.tables.set_char_table_range(mut vm, up_ct, runtime.value.mk_fix((cp + 16).to_i64()), runtime.value.mk_fix(cp.to_i64()))
+    }
+}
+
+/// Entries of case-table `src` as ascending `(from, to, value)` runs, ASCII included.
+/// (`map_char_table_entries` walks the trie only, while ASCII set through the fast array stays invisible to it.)
+pub fn case_table_entries(vm: runtime.gc.Vm, src: u64) -> Result<Vec<(i64, i64, u64)>, runtime.pool.HeapError> {
+    let trie: Vec<(i64, i64, u64)> = runtime.tables.map_char_table_entries(vm, src)?
+    let runs: Vec<(i64, i64, u64)> = Vec.new()
+    let ascii: Vec<(i64, i64, u64)> = Vec.new()
+    for c in 0..128u64 {
+        let v = runtime.tables.char_table_ref_fast(vm, src, c)
+        if v == runtime.value.V_NIL { continue }
+        let n = ascii.len()
+        if n > 0 && ascii[n - 1].2 == v && ascii[n - 1].1 + 1 == c.to_i64() {
+            ascii[n - 1] = (ascii[n - 1].0, c.to_i64(), v)
+        } else {
+            ascii.push((c.to_i64(), c.to_i64(), v))
+        }
+    }
+    for i in 0..trie.len() {
+        if trie[i].0 >= 128 { ascii.push(trie[i]) }
+    }
+    for i in 0..ascii.len() {
+        let a = ascii[i]
+        if runs.len() > 0 {
+            let last = runs.len() - 1
+            if runs[last].2 == a.2 && runs[last].1 + 1 == a.0 {
+                runs[last] = (runs[last].0, a.1, a.2)
+                continue
+            }
+        }
+        runs.push(a)
+    }
+    .Ok(runs)
+}
+
+/// `set_identity` + `shuffle` of `casetab.c`: turns the fresh table `dst` into the cyclic
+/// permutation of the equivalence classes induced by `src`.
+pub fn case_table_derive_permutation(mut vm: runtime.gc.Vm, src: u64, dst: u64) -> Result<(), runtime.pool.HeapError> {
+    let runs = case_table_entries(vm, src)?
+    // `set_identity`
+    for i in 0..runs.len() {
+        if !runtime.value.is_fix(runs[i].2) { continue }
+        let c = runs[i].0
+        while c <= runs[i].1 {
+            let cv = runtime.value.mk_fix(c)
+            runtime.tables.set_char_table_range(mut vm, dst, cv, cv)?
+            c += 1
+        }
+    }
+    // `shuffle`
+    for i in 0..runs.len() {
+        let elt = runs[i].2
+        if !runtime.value.is_fix(elt) { continue }
+        let from = runs[i].0
+        let to = runs[i].1
+        while from <= to {
+            let tem = runtime.tables.char_table_ref_fast(vm, dst, runtime.value.as_fix(elt).to_u64())
+            let from_v = runtime.value.mk_fix(from)
+            runtime.tables.set_char_table_range(mut vm, dst, elt, from_v)?
+            runtime.tables.set_char_table_range(mut vm, dst, from_v, tem)?
+            from += 1
+        }
+    }
+    .Ok(())
+}
+
+/// Completes the missing `up`, `canon` and `eqv` extra slots of case-table `ct`
+/// exactly like `casetab.c:set_case_table` (the tables are only computed when nil).
+pub fn ensure_case_table_extras(mut vm: runtime.gc.Vm, ct: u64, purpose: u64) -> Result<(), runtime.pool.HeapError> {
+    let vi = runtime.value.as_idx(ct)
+    if vi >= vm.veclikes.len() { return .Ok(()) }
+    if vm.veclikes[vi] is .CharTable(cid) {
+        let ci = cid.to_u64()
+        if ci >= vm.char_tables.len() || vm.char_tables[ci].extras.len() < 3 { return .Ok(()) }
+        if vm.char_tables[ci].extras[0] == runtime.value.V_NIL {
+            let up = runtime.tables.make_char_table(mut vm, purpose, runtime.value.V_NIL, 0)?
+            case_table_derive_permutation(mut vm, ct, up)?
+            runtime.tables.set_char_table_extra_slot(mut vm, ct, 0, up)?;
+        }
+        if vm.char_tables[ci].extras[1] == runtime.value.V_NIL {
+            let canon = runtime.tables.make_char_table(mut vm, purpose, runtime.value.V_NIL, 3)?
+            runtime.tables.set_char_table_extra_slot(mut vm, ct, 1, canon)?;
+            let up = vm.char_tables[ci].extras[0]
+            let runs = case_table_entries(vm, ct)?
+            for i in 0..runs.len() {
+                let elt = runs[i].2
+                if !runtime.value.is_fix(elt) { continue }
+                // `set_canon`: canonical = downcase (upcase (elt))
+                let mapped = runtime.tables.char_table_ref_fast(vm, up, runtime.value.as_fix(elt).to_u64())
+                let up_v = if runtime.value.is_fix(mapped) { mapped } else { elt }
+                let down_v = runtime.tables.char_table_ref_fast(vm, ct, runtime.value.as_fix(up_v).to_u64())
+                let canon_v = if runtime.value.is_fix(down_v) { down_v } else { up_v }
+                let range = if runs[i].0 == runs[i].1 {
+                    runtime.value.mk_fix(runs[i].0)
+                } else {
+                    vm.alloc_cons(runtime.value.mk_fix(runs[i].0), runtime.value.mk_fix(runs[i].1))?
+                }
+                runtime.tables.set_char_table_range(mut vm, canon, range, canon_v)?;
+            }
+        }
+        if vm.char_tables[ci].extras[2] == runtime.value.V_NIL {
+            let eqv = runtime.tables.make_char_table(mut vm, purpose, runtime.value.V_NIL, 0)?
+            case_table_derive_permutation(mut vm, vm.char_tables[ci].extras[1], eqv)?
+            runtime.tables.set_char_table_extra_slot(mut vm, ct, 2, eqv)?;
+            // So `regex-emacs.c` can find the equivalence table from the canonical one.
+            let canon = vm.char_tables[ci].extras[1]
+            runtime.tables.set_char_table_extra_slot(mut vm, canon, 2, eqv)?;
+        }
+    }
+    .Ok(())
 }

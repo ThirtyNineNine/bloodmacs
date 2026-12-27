@@ -1390,3 +1390,397 @@ pub fn verify_invariants(vm: runtime.gc.Vm, tree: IntervalTree) -> bool {
     }
     visited == tree.live_count && sum_len == tree.total_len()
 }
+
+// =========================================================================
+// Interval Immutability, Property Merging, Stickiness & Range Extraction
+// =========================================================================
+
+@derive(Copy, Eq, Show)
+pub enum ModCheckResult {
+    Ok
+    BufferReadOnly
+    TextReadOnly(u64)
+}
+
+/// Exact GNU Emacs 32.0.50 `verify_interval_modification` (`emacs/src/textprop.c:2208-2399`):
+/// verifies whether modifying `[start, end)` (`start == end` for insert, `start < end` for delete/replace)
+/// is permitted under `buf_read_only`, `inhibit_read_only_val` (`nil`, non-cons truthy, or list of values),
+/// and interval `read-only` / `inhibit-read-only` / `front-sticky` / `rear-nonsticky` properties.
+pub fn check_interval_writable(
+    vm: runtime.gc.Vm,
+    tree: IntervalTree,
+    start: u64,
+    end: u64,
+    begv: u64,
+    zv: u64,
+    buf_read_only: bool,
+    inhibit_read_only_val: u64,
+    sym_read_only: u64,
+    sym_inhibit_read_only: u64,
+    sym_front_sticky: u64,
+    sym_rear_nonsticky: u64,
+) -> ModCheckResult {
+    // Non-nil non-cons `inhibit-read-only` (e.g. `t`) overrides all read-only checks.
+    if inhibit_read_only_val != runtime.value.V_NIL && !valid_cons(vm, inhibit_read_only_val) {
+        return .Ok
+    }
+    let eff_buf_ro = buf_read_only && inhibit_read_only_val == runtime.value.V_NIL
+    let s = if start <= end { start } else { end }
+    let e = if start <= end { end } else { start }
+
+    if s == e {
+        // Insert at `s`: check buffer-read-only (unless inhibited at `s`) and sticky read-only on neighbors.
+        let cur_props = if s < zv { text_properties_at(tree, s) } else { runtime.value.V_NIL }
+        let prev_props = if s > begv { text_properties_at(tree, s - 1) } else { runtime.value.V_NIL }
+        if eff_buf_ro {
+            let inh_here = if cur_props != runtime.value.V_NIL {
+                plist_get(vm, cur_props, sym_inhibit_read_only)
+            } else {
+                runtime.value.V_NIL
+            }
+            if inh_here == runtime.value.V_NIL {
+                return .BufferReadOnly
+            }
+        }
+        if cur_props != runtime.value.V_NIL {
+            let after_ro = plist_get(vm, cur_props, sym_read_only)
+            if after_ro != runtime.value.V_NIL && !sticky_member(vm, inhibit_read_only_val, after_ro) {
+                let fs = plist_get(vm, cur_props, sym_front_sticky)
+                if sticky_member(vm, fs, sym_read_only) {
+                    return .TextReadOnly(after_ro)
+                }
+            }
+        }
+        if prev_props != runtime.value.V_NIL {
+            let before_ro = plist_get(vm, prev_props, sym_read_only)
+            if before_ro != runtime.value.V_NIL && !sticky_member(vm, inhibit_read_only_val, before_ro) {
+                let rn = plist_get(vm, prev_props, sym_rear_nonsticky)
+                if !sticky_member(vm, rn, sym_read_only) {
+                    return .TextReadOnly(before_ro)
+                }
+            }
+        }
+        return .Ok
+    }
+
+    // Delete/replace range `[s, e)`.
+    if tree.root == NONE {
+        return if eff_buf_ro { .BufferReadOnly } else { .Ok }
+    }
+    let loc = find_pos(tree, s)
+    if loc.node == NONE {
+        return if eff_buf_ro { .BufferReadOnly } else { .Ok }
+    }
+    let cur = loc.node
+    let cur_start = loc.start
+    let covered_end: u64 = 0
+    while cur != NONE && cur_start < e {
+        let props = tree.nodes[cur.to_u64()].props
+        let ro = if props != runtime.value.V_NIL { plist_get(vm, props, sym_read_only) } else { runtime.value.V_NIL }
+        let inh_prop = if props != runtime.value.V_NIL { plist_get(vm, props, sym_inhibit_read_only) } else { runtime.value.V_NIL }
+        let implied = ro == runtime.value.V_NIL
+            || (inhibit_read_only_val != runtime.value.V_NIL && !valid_cons(vm, inhibit_read_only_val))
+        let express = inh_prop != runtime.value.V_NIL
+            || (ro != runtime.value.V_NIL && valid_cons(vm, inhibit_read_only_val) && sticky_member(vm, inhibit_read_only_val, ro))
+        if !implied && !express {
+            return .TextReadOnly(ro)
+        }
+        if !express && eff_buf_ro {
+            return .BufferReadOnly
+        }
+        let clen = tree.nodes[cur.to_u64()].len
+        cur_start += clen
+        covered_end = cur_start
+        cur = next_node(tree, cur)
+    }
+    if covered_end < e && eff_buf_ro {
+        return .BufferReadOnly
+    }
+    .Ok
+}
+
+priv fn is_keyword_val(vm: runtime.gc.Vm, v: u64) -> bool {
+    if runtime.symbol.sym_id_of(v) is .Some(sid) {
+        let si = sid.to_u64()
+        if si < vm.syms.len() {
+            return (vm.syms[si].flags & runtime.symbol.SYM_KEYWORD) != 0
+        }
+    }
+    false
+}
+
+priv fn append_elem_non_destructive(mut vm: runtime.gc.Vm, list_v: u64, elem: u64) -> Result<u64, runtime.pool.HeapError> {
+    let items: Vec<u64> = Vec.with_capacity(8)
+    let cur = list_v
+    let steps: u64 = 0
+    while valid_cons(vm, cur) && steps < 4096 {
+        let cell = vm.cons_cell_fast(cur)
+        items.push(cell.car)
+        cur = cell.cdr
+        steps += 1
+    }
+    let acc = vm.alloc_cons(elem, runtime.value.V_NIL)?
+    let i = items.len()
+    while i > 0 {
+        i -= 1
+        acc = vm.alloc_cons(items[i], acc)?
+    }
+    .Ok(acc)
+}
+
+/// Exact GNU Emacs 32.0.50 `add-face-text-property` (`emacs/src/textprop.c:371-459, 1365-1394`):
+/// prepends (or appends when `append == true`) `face_val` to the `face` property on `[start, end)`,
+/// treating keyword-headed plists `(:foreground ...)` as single anonymous faces rather than face lists.
+pub fn add_face_text_property(
+    mut vm: runtime.gc.Vm,
+    mut tree: IntervalTree,
+    start: u64,
+    end: u64,
+    face_sym: u64,
+    face_val: u64,
+    append: bool,
+) -> Result<bool, runtime.pool.HeapError> {
+    if tree.root == NONE { return .Ok(false) }
+    let tot = tree.total_len()
+    let lo = if start <= end { start } else { end }
+    let hi = if start <= end { end } else { start }
+    let s = if lo < 1 { 1 } else { lo }
+    let e = if hi > tot + 1 { tot + 1 } else { hi }
+    if s >= e { return .Ok(false) }
+
+    let first = split_at(mut tree, s)
+    if first == NONE { return .Ok(false) }
+    let after = split_at(mut tree, e)
+
+    let changed = false
+    let prev: u32 = NONE
+    let cur: u32 = first
+
+    while cur != after && cur != NONE {
+        let old_p = tree.nodes[cur.to_u64()].props
+        let new_p: u64 = match plist_lookup(vm, old_p, face_sym) {
+            .None => {
+                changed = true
+                match plist_put_cow(mut vm, old_p, face_sym, face_val) {
+                    .Ok(np) => np,
+                    .Err(err) => {
+                        coalesce_boundaries(vm, mut tree, first, prev, after)
+                        return .Err(err)
+                    },
+                }
+            },
+            .Some(existing) => {
+                if existing == face_val {
+                    old_p
+                } else {
+                    let merged_res: Result<u64, runtime.pool.HeapError> = if valid_cons(vm, existing) && !is_keyword_val(vm, vm.cons_cell_fast(existing).car) {
+                        if append {
+                            append_elem_non_destructive(mut vm, existing, face_val)
+                        } else {
+                            vm.alloc_cons(face_val, existing)
+                        }
+                    } else {
+                        let first_el = if append { existing } else { face_val }
+                        let second_el = if append { face_val } else { existing }
+                        match vm.alloc_cons(second_el, runtime.value.V_NIL) {
+                            .Ok(c2) => vm.alloc_cons(first_el, c2),
+                            .Err(err) => .Err(err),
+                        }
+                    }
+                    let merged = match merged_res {
+                        .Ok(m) => m,
+                        .Err(err) => {
+                            coalesce_boundaries(vm, mut tree, first, prev, after)
+                            return .Err(err)
+                        },
+                    }
+                    changed = true
+                    match plist_put_cow(mut vm, old_p, face_sym, merged) {
+                        .Ok(np) => np,
+                        .Err(err) => {
+                            coalesce_boundaries(vm, mut tree, first, prev, after)
+                            return .Err(err)
+                        },
+                    }
+                }
+            },
+        }
+        tree.nodes[cur.to_u64()].props = new_p
+        if prev != NONE && plists_eq(vm, tree.nodes[prev.to_u64()].props, new_p) {
+            let nxt = next_node(tree, cur)
+            tree.nodes[prev.to_u64()].len += tree.nodes[cur.to_u64()].len
+            update_ancestors_len(mut tree, prev)
+            delete_node(mut tree, cur)
+            cur = nxt
+        } else {
+            prev = cur
+            cur = next_node(tree, cur)
+        }
+    }
+
+    coalesce_boundaries(vm, mut tree, first, prev, after)
+    .Ok(changed)
+}
+
+/// Removes all properties listed in `props_list` from `[start, end)`, returning `true` iff any
+/// property was actually present and removed (1:1 `textprop.c:Fremove_list_of_text_properties`).
+pub fn remove_list_of_text_properties(
+    mut vm: runtime.gc.Vm,
+    mut tree: IntervalTree,
+    start: u64,
+    end: u64,
+    props_list: [u64],
+) -> Result<bool, runtime.pool.HeapError> {
+    if tree.root == NONE || props_list.is_empty() { return .Ok(false) }
+    let tot = tree.total_len()
+    let lo = if start <= end { start } else { end }
+    let hi = if start <= end { end } else { start }
+    let s = if lo < 1 { 1 } else { lo }
+    let e = if hi > tot + 1 { tot + 1 } else { hi }
+    if s >= e { return .Ok(false) }
+
+    // Pre-scan to see whether any property in `props_list` exists in `[s, e)`.
+    let loc = find_pos(tree, s)
+    if loc.node == NONE { return .Ok(false) }
+    let scan = loc.node
+    let scan_pos = loc.start
+    let any_found = false
+    while scan != NONE && scan_pos < e {
+        let p = tree.nodes[scan.to_u64()].props
+        if p != runtime.value.V_NIL {
+            for k in 0..props_list.len() {
+                if plist_lookup(vm, p, props_list[k]) is .Some(_) {
+                    any_found = true
+                    break
+                }
+            }
+            if any_found { break }
+        }
+        scan_pos += tree.nodes[scan.to_u64()].len
+        scan = next_node(tree, scan)
+    }
+    if !any_found { return .Ok(false) }
+
+    for k in 0..props_list.len() {
+        remove_text_property(mut vm, mut tree, s, e, props_list[k])?
+    }
+    .Ok(true)
+}
+
+priv fn assq_cdr(vm: runtime.gc.Vm, alist: u64, key: u64) -> u64 {
+    let cur = alist
+    let steps: u64 = 0
+    while valid_cons(vm, cur) && steps < 4096 {
+        let cell = vm.cons_cell_fast(cur)
+        if valid_cons(vm, cell.car) {
+            let entry = vm.cons_cell_fast(cell.car)
+            if entry.car == key {
+                return entry.cdr
+            }
+        }
+        cur = cell.cdr
+        steps += 1
+    }
+    runtime.value.V_NIL
+}
+
+/// Exact GNU Emacs 32.0.50 `text_property_stickiness` (`emacs/src/textprop.c:1923-1978`):
+/// returns `-1` (inherit from `pos - 1`), `1` (inherit from `pos`), or `0` (neither).
+pub fn text_property_stickiness(
+    vm: runtime.gc.Vm,
+    tree: IntervalTree,
+    pos: u64,
+    begv: u64,
+    prop: u64,
+    sym_front_sticky: u64,
+    sym_rear_nonsticky: u64,
+    default_nonsticky_alist: u64,
+) -> i32 {
+    let ignore_prev = pos <= begv
+    let def_nonsticky = assq_cdr(vm, default_nonsticky_alist, prop) != runtime.value.V_NIL
+    let is_rear_sticky = if ignore_prev || def_nonsticky {
+        false
+    } else {
+        let rn = get_text_property(vm, tree, pos - 1, sym_rear_nonsticky)
+        !sticky_member(vm, rn, prop)
+    }
+
+    let fs = get_text_property(vm, tree, pos, sym_front_sticky)
+    let is_front_sticky = fs == runtime.value.V_T || (valid_cons(vm, fs) && sticky_member(vm, fs, prop))
+
+    if is_rear_sticky && !is_front_sticky { return -1 }
+    if !is_rear_sticky && is_front_sticky { return 1 }
+    if !is_rear_sticky && !is_front_sticky { return 0 }
+
+    if ignore_prev || get_text_property(vm, tree, pos - 1, prop) == runtime.value.V_NIL {
+        1
+    } else {
+        -1
+    }
+}
+
+/// Extracts non-nil text-property runs in `[start, end)` as 0-based relative `StrPropRun` entries.
+pub fn extract_runs(vm: runtime.gc.Vm, tree: IntervalTree, start: u64, end: u64) -> Vec<runtime.pool.StrPropRun> {
+    let runs: Vec<runtime.pool.StrPropRun> = Vec.with_capacity(4)
+    if tree.root == NONE || start >= end { return runs }
+    let pos = start
+    while pos < end {
+        let pl = text_properties_at(tree, pos)
+        let nxt = next_property_change(vm, tree, pos, end) ?? end
+        let seg_end = if nxt <= pos { pos + 1 } else if nxt > end { end } else { nxt }
+        if pl != runtime.value.V_NIL {
+            runs.push(runtime.pool.StrPropRun { beg: pos - start, end: seg_end - start, plist: pl })
+        }
+        pos = seg_end
+    }
+    runs
+}
+
+/// Grafts 0-based relative `StrPropRun` entries onto `tree` starting at 1-indexed `dest_start`.
+pub fn graft_runs(vm: runtime.gc.Vm, mut tree: IntervalTree, dest_start: u64, runs: [runtime.pool.StrPropRun]) {
+    for i in 0..runs.len() {
+        let r = runs[i]
+        if r.beg < r.end {
+            set_text_properties(vm, mut tree, dest_start + r.beg, dest_start + r.end, r.plist)
+        }
+    }
+}
+
+/// Adjusts `tree` for GNU Emacs `replace_range` (`insdel.c:1668`):
+/// stretches/shrinks existing interval at `from` by `ins_chars - del_chars` when `inherit == true`,
+/// or deletes `[from, from + del_chars)` and inserts `ins_chars` blank chars when `inherit == false`.
+pub fn on_replace_range(
+    vm: runtime.gc.Vm,
+    mut tree: IntervalTree,
+    from: u64,
+    del_chars: u64,
+    ins_chars: u64,
+    inherit: bool,
+) {
+    if !inherit {
+        if del_chars > 0 {
+            on_delete(vm, mut tree, from, from + del_chars)
+        }
+        if ins_chars > 0 {
+            on_insert_props(vm, mut tree, from, ins_chars, runtime.value.V_NIL)
+        }
+        return
+    }
+    if ins_chars == del_chars {
+        return
+    }
+    if ins_chars > del_chars {
+        let extra = ins_chars - del_chars
+        let ref_props = if del_chars > 0 {
+            text_properties_at(tree, from)
+        } else if from > 1 {
+            text_properties_at(tree, from - 1)
+        } else {
+            runtime.value.V_NIL
+        }
+        on_insert_props(vm, mut tree, from, extra, ref_props)
+    } else {
+        let shrink = del_chars - ins_chars
+        on_delete(vm, mut tree, from, from + shrink)
+    }
+}
