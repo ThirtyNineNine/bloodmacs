@@ -441,6 +441,13 @@ pub fn register_core_host_subrs(mut vm: runtime.gc.Vm) {
     core.host_os.register(mut vm)
     core.host_ui.register(mut vm)
     core.host_libs.register(mut vm)
+    // Task 17 ext modules (registered after base modules so intentional rebinds win, e.g. sqlite-select 1222 -> 1594).
+    core.host_os_ext.register(mut vm)
+    core.host_os_fileio_ext.register(mut vm)
+    core.host_os_proc_ext.register(mut vm)
+    core.host_os_coding_ext.register(mut vm)
+    core.host_libs_ext.register(mut vm)
+    core.host_libs_ext.register_gnutls(mut vm)
 
     // Standard GNU Emacs 32.0.50 core C variables (ZERO heap allocs!)
     if runtime.obarray.intern_str(mut vm, "gnu/linux") is .Ok(st) {
@@ -470,6 +477,30 @@ pub fn register_core_host_subrs(mut vm: runtime.gc.Vm) {
     bind_special(mut vm, "case-symbols-as-words", runtime.value.V_NIL)
     bind_special(mut vm, "region-extract-function", runtime.value.V_NIL)
     bind_special(mut vm, "comment-end-can-be-escaped", runtime.value.V_NIL)
+    // C-level per-buffer DEFVARs (buffer.c DEFVAR_PER_BUFFER + Fmake_variable_buffer_local in
+    // syntax.c/xdisp.c/eval.c/...) that were unbound; defaults are the oracle `default-value`s.
+    // `ensure_builtin_per_buffer_vars` (core/host_editor.blood) makes the whole set auto-local.
+    let pb_nil: [str; 23] = [
+        "bidi-paragraph-separate-re", "bidi-paragraph-start-re", "buffer-auto-save-file-name",
+        "buffer-backed-up", "buffer-display-time", "buffer-file-format", "buffer-file-truename",
+        "expose-hidden-buffer", "fontification-functions", "fringe-cursor-alist",
+        "fringe-indicator-alist", "left-fringe-width", "line-prefix", "local-minor-modes",
+        "make-window-start-visible", "mode-name", "point-before-scroll", "right-fringe-width",
+        "scroll-bar-height", "scroll-bar-width", "text-conversion-style",
+        "treesit-language-remap-alist", "wrap-prefix",
+    ]
+    for i in 0..23u64 { bind_special(mut vm, pb_nil[i], runtime.value.V_NIL) }
+    let pb_t: [str; 5] = [
+        "bidi-display-reordering", "buffer-auto-save-file-format", "buffer-invisibility-spec",
+        "cache-long-scans", "horizontal-scroll-bar",
+    ]
+    for i in 0..5u64 { bind_special(mut vm, pb_t[i], runtime.value.V_T) }
+    let pb_zero: [str; 5] = [
+        "buffer-display-count", "buffer-saved-size", "display-line-numbers-offset",
+        "left-margin-width", "right-margin-width",
+    ]
+    for i in 0..5u64 { bind_special(mut vm, pb_zero[i], runtime.value.mk_fix(0)) }
+    bind_special(mut vm, "syntax-propertize--done", runtime.value.mk_fix(-1))
     bind_special(mut vm, "forward-comment-function", runtime.value.V_NIL)
     bind_special(mut vm, "inhibit-changing-match-data", runtime.value.V_NIL)
     bind_special(mut vm, "clone-indirect-buffer-hook", runtime.value.V_NIL)
@@ -1076,6 +1107,24 @@ pub fn dispatch_host_subr(
     }
     if sid < 1450 {
         return core.host_editor_search.dispatch(mut vm, sid, arg_base, arg_len)
+    }
+    if sid < 1470 {
+        return core.host_os_ext.dispatch(mut vm, sid, arg_base, arg_len)
+    }
+    if sid < 1500 {
+        return core.host_os_fileio_ext.dispatch(mut vm, sid, arg_base, arg_len)
+    }
+    if sid < 1540 {
+        return core.host_os_proc_ext.dispatch(mut vm, sid, arg_base, arg_len)
+    }
+    if sid < 1570 {
+        return core.host_os_coding_ext.dispatch(mut vm, sid, arg_base, arg_len)
+    }
+    if sid < 1600 {
+        return core.host_libs_ext.dispatch(mut vm, sid, arg_base, arg_len)
+    }
+    if sid < 1650 {
+        return core.host_libs_ext.dispatch_gnutls(mut vm, sid, arg_base, arg_len)
     }
     .Signal { sym: runtime.symbol.SYM_VOID_FUNCTION, data: runtime.symbol.sym_val_of(sid.to_u32()) }
 }
