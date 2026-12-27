@@ -22,6 +22,7 @@ pub fn register(mut vm: runtime.gc.Vm) {
     runtime.obarray.register_subr(mut vm, "file-name-as-directory", 809)
     runtime.obarray.register_subr(mut vm, "directory-file-name", 810)
     runtime.obarray.register_subr(mut vm, "file-name-absolute-p", 811)
+    runtime.obarray.register_subr(mut vm, "directory-name-p", 999)
     runtime.obarray.register_subr(mut vm, "substitute-in-file-name", 812)
     runtime.obarray.register_subr(mut vm, "file-name-completion", 813)
     runtime.obarray.register_subr(mut vm, "file-name-all-completions", 814)
@@ -158,6 +159,7 @@ pub fn register(mut vm: runtime.gc.Vm) {
     runtime.obarray.register_subr(mut vm, "char-code-property-description", 969)
     runtime.obarray.register_subr(mut vm, "get-char-code-property", 970)
     runtime.obarray.register_subr(mut vm, "put-char-code-property", 971)
+    runtime.obarray.register_subr(mut vm, "recent-auto-save-p", 1436)
     runtime.obarray.register_subr(mut vm, "set-terminal-coding-system-internal", 972)
     runtime.obarray.register_subr(mut vm, "set-keyboard-coding-system-internal", 973)
     runtime.obarray.register_subr(mut vm, "unicode-property-table-internal", 974)
@@ -340,28 +342,21 @@ pub fn dispatch(
         960 => subr_timerp(vm, arg_base, arg_len),
         961 => .Ok(runtime.value.mk_fix(0)), // signal-process
         962 => subr_delete_process(mut vm, arg_base, arg_len),
-        963 => .Ok(runtime.value.V_NIL), // define-char-code-property
+        963 => subr_define_char_code_property(mut vm, arg_base, arg_len),
         964 => .Ok(runtime.value.V_NIL), // map-charset-chars
         965 => .Ok(runtime.value.V_NIL), // clear-composition-cache
         966 => .Ok(runtime.value.V_NIL), // compose-region-internal
         967 => .Ok(runtime.value.V_NIL), // compose-string-internal
         968 => .Ok(runtime.value.V_NIL), // clear-charset-maps
         969 => .Ok(runtime.value.V_NIL), // char-code-property-description
-        970 => .Ok(runtime.value.V_NIL), // get-char-code-property
-        971 => .Ok(runtime.value.V_NIL), // put-char-code-property
+        970 => subr_get_char_code_property(mut vm, arg_base, arg_len),
+        971 => subr_put_char_code_property(mut vm, arg_base, arg_len),
         972 => .Ok(runtime.value.V_NIL), // set-terminal-coding-system-internal
         973 => .Ok(runtime.value.V_NIL), // set-keyboard-coding-system-internal
         974 => {
             // (unicode-property-table-internal PROP) -> char-table
             if arg_len != 1 { return core.host.wrong_arity() }
-            let purp = match runtime.obarray.intern_str(mut vm, "char-code-property-table") {
-                .Ok(s) => s,
-                .Err(he) => return runtime.control.sig_of_heap_err(he),
-            }
-            match runtime.tables.make_char_table(mut vm, purp, runtime.value.V_NIL, 0) {
-                .Ok(v) => .Ok(v),
-                .Err(he) => runtime.control.sig_of_heap_err(he),
-            }
+            subr_unicode_property_table_internal(mut vm, arg_base)
         },
         975 => {
             // (optimize-char-table CHAR-TABLE &optional TEST)
@@ -501,6 +496,7 @@ pub fn dispatch(
         996 => subr_self_insert_command(mut vm, arg_base, arg_len),
         997 => subr_delete_file_internal(mut vm, arg_base, arg_len),
         998 => subr_make_pipe_process(mut vm, arg_base, arg_len),
+        999 => subr_directory_name_p(vm, arg_base, arg_len),
         _ => .Signal { sym: runtime.symbol.SYM_VOID_FUNCTION, data: runtime.value.V_NIL },
     }
 }
@@ -860,6 +856,16 @@ priv fn subr_insert_file_contents(
     }
 
     let expanded = expand_path(vm, fname)
+    // 1:1 GNU Emacs `fileio.c`: with VISIT non-nil, `buffer-file-name` of the current
+    // buffer is set BEFORE the file is opened, so it is already set when `file-missing`
+    // is signaled (`files.el` `find-file-noselect-1` calls `file-truename` on it).
+    if visit {
+        core.host.ensure_host(mut vm)
+        let cur = vm.host[0].buffers.current_buffer()
+        if cur != editor.buffer.BUF_NONE {
+            set_visited_file_name(mut vm, cur, expanded)
+        }
+    }
     let raw = match os_layer.fileio.read_file_raw(expanded) {
         .Ok(bs) => bs,
         .Err(e) => return sig_io_err(mut vm, "Opening input file", expanded, e),
@@ -911,11 +917,7 @@ priv fn subr_insert_file_contents(
     }
 
     if visit {
-        let cur = vm.host[0].buffers.current_buffer()
-        if cur != editor.buffer.BUF_NONE {
-            vm.host[0].buf_file_names.insert(cur, expanded.clone())
-            vm.host[0].buffers.set_modified(false)
-        }
+        vm.host[0].buffers.set_modified(false)
     }
 
     let name_val = match alloc_str_res(mut vm, expanded) {
@@ -933,6 +935,42 @@ priv fn subr_insert_file_contents(
     match vm.alloc_cons(name_val, tail) {
         .Ok(c) => .Ok(c),
         .Err(he) => runtime.control.sig_of_heap_err(he),
+    }
+}
+
+/// 1:1 GNU Emacs `fileio.c`: `buffer-file-name` is a per-buffer variable, so a visited file is
+/// recorded BOTH in `HostState.buf_file_names` (used by the `buffer-file-name` subr) and as a
+/// buffer-local binding of the Lisp symbol (used by Elisp such as `(file-truename buffer-file-name)`).
+/// The symbol value is updated only when BID is the current buffer; `switch_locals` carries it
+/// over on buffer switches.
+priv fn set_visited_file_name(mut vm: runtime.gc.Vm, bid: u32, expanded: str) {
+    vm.host[0].buf_file_names.insert(bid, expanded.clone())
+    let bfn_sym = match runtime.obarray.intern_str(mut vm, "buffer-file-name") {
+        .Ok(s) => s,
+        .Err(_) => return,
+    }
+    let .Some(sid) = runtime.symbol.sym_id_of(bfn_sym) else { return }
+    let name_val = match alloc_str_res(mut vm, expanded) {
+        .Ok(v) => v,
+        .Err(_) => return,
+    }
+    let bi = bid.to_u64()
+    if bi >= vm.host[0].buffers.bufs.len() || !vm.host[0].buffers.bufs[bi].alive { return }
+    let nloc = vm.host[0].buffers.bufs[bi].locals.len()
+    for j in 0..nloc {
+        if vm.host[0].buffers.bufs[bi].locals[j].sym_id == sid {
+            vm.host[0].buffers.bufs[bi].locals[j].val = name_val
+        }
+    }
+    if nloc == vm.host[0].buffers.bufs[bi].locals.len() {
+        vm.host[0].buffers.bufs[bi].locals.push(editor.buffer.LocalBinding { sym_id: sid, val: name_val })
+    }
+    if bid == vm.host[0].buffers.current_buffer() {
+        let si = sid.to_u64()
+        if si < vm.syms.len() {
+            vm.syms[si].val = name_val
+            vm.syms[si].flags = vm.syms[si].flags | runtime.symbol.SYM_BOUND
+        }
     }
 }
 
@@ -1012,13 +1050,13 @@ priv fn subr_write_region(
     if visit_v == runtime.value.V_T {
         let cur = vm.host[0].buffers.current_buffer()
         if cur != editor.buffer.BUF_NONE {
-            vm.host[0].buf_file_names.insert(cur, expanded.clone())
+            set_visited_file_name(mut vm, cur, expanded)
             vm.host[0].buffers.set_modified(false)
         }
     } else if core.host.extract_str(vm, visit_v) is .Some(vname) {
         let cur = vm.host[0].buffers.current_buffer()
         if cur != editor.buffer.BUF_NONE {
-            vm.host[0].buf_file_names.insert(cur, expand_path(vm, vname))
+            set_visited_file_name(mut vm, cur, expand_path(vm, vname))
             vm.host[0].buffers.set_modified(false)
         }
     }
@@ -1334,6 +1372,18 @@ priv fn subr_file_name_absolute_p(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64
     let .Some(s) = core.host.extract_str(vm, v) else { return core.host.wrong_type(v) }
     let is_abs = s.len() > 0 && (s.byte(0) == '/' || s.byte(0) == '~')
     .Ok(core.host.bool_val(is_abs))
+}
+
+// 999: (directory-name-p FILENAME)
+priv fn subr_directory_name_p(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let v = vm.arg_stack[arg_base]
+    let .Some(s) = core.host.extract_str(vm, v) else { return core.host.wrong_type(v) }
+    let bs: [u8] = s
+    let n = bs.len()
+    // 1:1 GNU Emacs `fileio.c:Fdirectory_name_p`: NAME matches "[/\\]\\'".
+    let is_dir = n > 0 && (bs[n - 1] == '/' || bs[n - 1] == 92)
+    .Ok(core.host.bool_val(is_dir))
 }
 
 priv fn is_env_name_byte(b: u8) -> bool {
@@ -2074,6 +2124,30 @@ priv fn extract_int_i64(vm: runtime.gc.Vm, v: u64) -> Option<i64> {
     .None
 }
 
+/// Wall-clock time in whole nanoseconds since the epoch, via `std.sys.Fs` only (`std.sys.Clock` is
+/// not held by `runtime.eval`, so it cannot be used here): the `ctime` of a private scratch file
+/// rewritten on every call carries full kernel nanosecond resolution, unlike `/proc/uptime` (10 ms).
+/// Returns `.None` when the scratch file cannot be written or carries no timestamp.
+@inline(never)
+priv fn wall_time_ns_f64() -> Option<f64> needs { std.sys.Fs, std.sys.Process } {
+    let pid = std.sys.Process.pid().to_u64()
+    let path = "/tmp/.bloodmacs-float-time-$pid"
+    let ns = scratch_file_time_ns(path).unwrap_or(0)
+    if ns <= 0 { return .None }
+    .Some(ns.to_f64() * 1e-9)
+}
+
+/// Rewrites `path` (empty content) and returns its change time in nanoseconds; `.None` on any I/O error.
+priv fn scratch_file_time_ns(path: str) -> Option<i64> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write(path, [])?
+        let st = std.sys.Fs.lstat(path)?
+        .Some(st.changed.ns)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
 /// Wall-clock time via `/proc/stat` (`btime`) + `/proc/uptime` (strictly `std.sys.Fs` only!),
 /// falling back cleanly to `std.perf.now_ns()` on virtual filesystems.
 priv fn now_wall_time() -> EmacsTime needs { std.sys.Fs, std.sys.Process } {
@@ -2256,7 +2330,16 @@ priv fn subr_float_time(
     if arg_len > 1 { return core.host.wrong_arity() }
     let tv = if arg_len == 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
     let .Some(t) = parse_time_val(vm, tv) else { return core.host.wrong_type(tv) }
-    let f = t.sec.to_f64() + t.psec.to_f64() * 1e-12
+    let f = if tv == runtime.value.V_NIL {
+        // 1:1 `timefns.c` `Ffloat_time`: wall clock with sub-microsecond resolution
+        // (`/proc/uptime` alone is only 10 ms granular).
+        match wall_time_ns_f64() {
+            .Some(ns) => ns,
+            .None => t.sec.to_f64() + t.psec.to_f64() * 1e-12,
+        }
+    } else {
+        t.sec.to_f64() + t.psec.to_f64() * 1e-12
+    }
     match vm.alloc_float(f) {
         .Ok(fv) => .Ok(fv),
         .Err(he) => runtime.control.sig_of_heap_err(he),
@@ -4896,4 +4979,427 @@ priv fn subr_make_pipe_process(
     }
     vm.host[0].processes.push(entry)
     .Ok(handle)
+}
+
+
+// =========================================================================
+// Unicode Character Property Tables (`chartab.c`: `uniprop_table`; `UnicodeData.txt` + `SpecialCasing.txt`)
+// =========================================================================
+
+/// Unwraps `.Ok(v)`; any non-local exit is handed back to the caller verbatim.
+priv fn ctrl_ok(c: runtime.control.Control) -> Result<u64, runtime.control.Control> {
+    match c {
+        .Ok(v) => .Ok(v),
+        other => .Err(other),
+    }
+}
+
+/// Returns `v` when it is a live char-table, else `V_NIL`.
+priv fn as_char_table(vm: runtime.gc.Vm, v: u64) -> u64 {
+    if !runtime.value.is_veclike(v) { return runtime.value.V_NIL }
+    let vi = runtime.value.as_idx(v)
+    if vi >= vm.veclikes.len() { return runtime.value.V_NIL }
+    match vm.veclikes[vi] {
+        .CharTable(_) => v,
+        _ => runtime.value.V_NIL,
+    }
+}
+
+/// Normalizes a symbol that may carry a read position (`#<sym@pos>`) to its bare symbol value,
+/// so `eq` against symbols stored by `load` does not depend on `symbols-with-pos-enabled`.
+priv fn bare_sym(vm: runtime.gc.Vm, v: u64) -> u64 {
+    if !runtime.value.is_veclike(v) { return v }
+    let vi = runtime.value.as_idx(v)
+    if vi >= vm.veclikes.len() { return v }
+    match vm.veclikes[vi] {
+        .SymWithPos { sym, .. } => sym,
+        _ => v,
+    }
+}
+
+/// Returns the cons `(PROP . TABLE)` inside `char-code-property-alist`, else `V_NIL`.
+priv fn uniprop_alist_entry(vm: runtime.gc.Vm, prop: u64) -> u64 {
+    let .Some(asym) = runtime.obarray.intern_soft_str(vm, "char-code-property-alist") else { return runtime.value.V_NIL }
+    let alist = match runtime.obarray.symbol_value(vm, asym) {
+        .Ok(v) => v,
+        .Err(_) => return runtime.value.V_NIL,
+    }
+    let cur = alist
+    let steps: u32 = 0
+    while runtime.value.is_cons(cur) && steps < 4096 {
+        let cell = vm.car_fast(cur)
+        if bare_sym(vm, vm.car_fast(cell)) == prop { return cell }
+        cur = vm.cdr_fast(cur)
+        steps += 1
+    }
+    runtime.value.V_NIL
+}
+
+/// Casing property kind of `uni-*` tables: `0` uppercase, `1` lowercase, `2` titlecase,
+/// `3` special-uppercase, `4` special-lowercase, `5` special-titlecase; `255` for any other property.
+priv fn uniprop_case_kind(vm: runtime.gc.Vm, prop: u64) -> u8 {
+    if !runtime.value.is_sym(prop) { return 255 }
+    let .Some(sid) = runtime.symbol.sym_id_of(prop) else { return 255 }
+    let si = sid.to_u64()
+    if si >= vm.syms.len() { return 255 }
+    if vm.syms[si].name == "uppercase" { return 0 }
+    if vm.syms[si].name == "lowercase" { return 1 }
+    if vm.syms[si].name == "titlecase" { return 2 }
+    if vm.syms[si].name == "special-uppercase" { return 3 }
+    if vm.syms[si].name == "special-lowercase" { return 4 }
+    if vm.syms[si].name == "special-titlecase" { return 5 }
+    255
+}
+
+/// Unicode simple uppercase mapping: `ı` -> `I` (`UnicodeData.txt`); `ß` has none (only the special one).
+/// The case engine keeps `ı` unchanged because the standard case table does.
+priv fn uniprop_upcase_char(cp: u32) -> u32 {
+    if cp == 223 { return cp }
+    if cp == 305 { return 73 }
+    editor.casefiddle.upcase_char(cp)
+}
+
+/// Unicode simple titlecase mapping: the `ǅ` `ǈ` `ǋ` `ǲ` digraphs and `ı` -> `I`, otherwise the uppercase mapping.
+priv fn uniprop_titlecase_char(cp: u32) -> u32 {
+    if cp == 305 { return 73 }
+    if cp == 452 || cp == 453 || cp == 454 { return 453 }
+    if cp == 455 || cp == 456 || cp == 457 { return 456 }
+    if cp == 458 || cp == 459 || cp == 460 { return 459 }
+    if cp == 497 || cp == 498 || cp == 499 { return 498 }
+    uniprop_upcase_char(cp)
+}
+
+/// Value of casing property `kind` for `cp` exactly as `uni-*.el` records it: `nil` when the
+/// character maps to itself (titlecase also when it equals the uppercase mapping); `special` is the
+/// `i\u0307` string of `special-lowercase`. Kinds: `0` uppercase, `1` lowercase, `2` titlecase, `4` special-lowercase.
+priv fn uniprop_case_value(cp: u32, kind: u8, special: u64) -> u64 {
+    if kind == 4 {
+        // `İ` (U+0130) -> "i\u0307"
+        if cp == 304 { return special }
+        return runtime.value.V_NIL
+    }
+    let up = uniprop_upcase_char(cp)
+    let mapped: u32 = if kind == 1 {
+        editor.casefiddle.downcase_char(cp)
+    } else if kind == 2 {
+        uniprop_titlecase_char(cp)
+    } else {
+        up
+    }
+    if mapped == cp {
+        // `ǅ` keeps its titlecase although it maps to itself: it differs from its uppercase `Ǆ`.
+        if kind == 2 && up != cp { return runtime.value.mk_fix(mapped.to_i64()) }
+        return runtime.value.V_NIL
+    }
+    runtime.value.mk_fix(mapped.to_i64())
+}
+
+/// Unconditional special casing of `cp` (`SpecialCasing.txt`): `ß` and `ﬀ ﬁ ﬂ ﬃ ﬄ ﬅ ﬆ`;
+/// kind `3` yields the uppercase string (`"SS"`, `"FI"`), kind `5` the titlecase one (`"Ss"`, `"Fi"`).
+/// Empty for every other character.
+priv fn special_casing_bytes(cp: u32, kind: u8) -> Vec<u8> {
+    let letters: Vec<u8> = Vec.with_capacity(3)
+    if cp == 223 {
+        letters.push(83)
+        letters.push(83)
+    } else if cp >= 64256 && cp <= 64262 {
+        if cp <= 64260 {
+            letters.push(70)
+        } else {
+            letters.push(83)
+        }
+        if cp == 64256 || cp == 64259 || cp == 64260 { letters.push(70) }
+        if cp == 64257 || cp == 64259 { letters.push(73) }
+        if cp == 64258 || cp == 64260 { letters.push(76) }
+        if cp >= 64261 { letters.push(84) }
+    }
+    let out: Vec<u8> = Vec.with_capacity(3)
+    let n = letters.len()
+    for i in 0..n {
+        if kind == 5 && i > 0 {
+            out.push(letters[i] + 32)
+        } else {
+            out.push(letters[i])
+        }
+    }
+    out
+}
+
+/// Writes `[from..=to]` into char-table `ct` through a `(FROM . TO)` range; false on allocation failure.
+priv fn uniprop_fill_range(mut vm: runtime.gc.Vm, ct: u64, from: u32, to: u32, val: u64) -> bool {
+    let range = match vm.alloc_cons(runtime.value.mk_fix(from.to_i64()), runtime.value.mk_fix(to.to_i64())) {
+        .Ok(r) => r,
+        .Err(_) => return false,
+    }
+    runtime.tables.set_char_table_range(mut vm, ct, range, val) is .Ok(())
+}
+
+/// Property value of one character: `Result` carries `false` when a string allocation failed.
+priv fn uniprop_char_value(mut vm: runtime.gc.Vm, cp: u32, kind: u8, special: u64) -> Result<u64, bool> {
+    if kind == 3 || kind == 5 {
+        let bytes = special_casing_bytes(cp, kind)
+        if bytes.is_empty() { return .Ok(runtime.value.V_NIL) }
+        return match vm.alloc_bytes(bytes.view_of(), true) {
+            .Ok(v) => .Ok(v),
+            .Err(_) => .Err(false),
+        }
+    }
+    .Ok(uniprop_case_value(cp, kind, special))
+}
+
+/// Fills the casing char-table `ct` (extra slot 0 = `prop`) with every mapping of the case engine,
+/// merging neighbours into ranges; false when the table cannot be written. `val` roots the value
+/// being written across the range cons allocation.
+priv fn uniprop_fill_case_table(mut vm: runtime.gc.Vm, ct: u64, kind: u8, prop: u64, special: u64) -> bool {
+    if runtime.tables.set_char_table_extra_slot(mut vm, ct, 0, prop) is .Err(_) { return false }
+    // The case engine covers `0..=0x217F` (Roman numerals `ⅰ..ⅿ`) plus the scattered
+    // `ẞ` (U+1E9E), `K` (U+212A) and `ﬀ..ﬆ` (U+FB00..U+FB06).
+    let scan: Vec<u32> = Vec.with_capacity(8585)
+    let cp: u32 = 0
+    while cp <= 8575 {
+        scan.push(cp)
+        cp += 1
+    }
+    let specials: [u32; 9] = [7838, 8490, 64256, 64257, 64258, 64259, 64260, 64261, 64262]
+    for i in 0..specials.len() {
+        scan.push(specials[i])
+    }
+    let n = scan.len()
+    let roots = vm.roots_stack.len()
+    let run_from: u32 = 0
+    let run_val: u64 = runtime.value.V_NIL
+    let run_open = false
+    let ok = true
+    let i: u64 = 0
+    while i < n {
+        let v = match uniprop_char_value(mut vm, scan[i], kind, special) {
+            .Ok(v) => v,
+            .Err(_) => {
+                ok = false
+                break
+            },
+        }
+        // A special-casing string must survive the range cons allocation that follows.
+        if runtime.value.is_str(v) { vm.roots_stack.push(v) }
+        if !run_open {
+            run_from = scan[i]
+            run_val = v
+            run_open = true
+        } else if v != run_val {
+            if run_val != runtime.value.V_NIL && !uniprop_fill_range(mut vm, ct, run_from, scan[i - 1], run_val) {
+                ok = false
+                break
+            }
+            run_from = scan[i]
+            run_val = v
+        }
+        i += 1
+    }
+    if ok && run_open && run_val != runtime.value.V_NIL {
+        let last = scan[n - 1]
+        if !uniprop_fill_range(mut vm, ct, run_from, last, run_val) { ok = false }
+    }
+    vm.roots_stack.truncate(roots)
+    ok
+}
+
+/// `unicode-property-table-internal` (`chartab.c:1303`): `(cdr (assq PROP char-code-property-alist))`.
+/// The `uni-*` casing files are materialized as `char-code-property-table` char-tables (5 extra
+/// slots, slot 0 = `PROP`, decoder nil) on first use and cached by replacing the entry's cdr,
+/// exactly as `uniprop_table` does after loading the file.
+priv fn subr_unicode_property_table_internal(mut vm: runtime.gc.Vm, arg_base: u64) -> runtime.control.Control {
+    // Literals read from source may carry a read position (`#<sym@pos>`).
+    let prop = bare_sym(vm, vm.arg_stack[arg_base])
+    let entry = uniprop_alist_entry(vm, prop)
+    if entry == runtime.value.V_NIL {
+        // Not a `charprop.el` property: GNU returns nil.
+        return .Ok(runtime.value.V_NIL)
+    }
+    let cached = as_char_table(vm, vm.cdr_fast(entry))
+    if cached != runtime.value.V_NIL { return .Ok(cached) }
+    let kind = uniprop_case_kind(vm, prop)
+    if kind == 255 {
+        // Not materialized natively: GNU returns nil when loading the `uni-*` file yields no table.
+        return .Ok(runtime.value.V_NIL)
+    }
+    build_uniprop_case_table(mut vm, entry, prop, kind)
+}
+
+/// Materializes the casing char-table for alist entry `entry` (`(PROP . FILE-NAME)`) and stores it
+/// in the entry's cdr. The fresh table and its value string are rooted on `vm.roots_stack` because
+/// every range written allocates a cons and may run GC.
+priv fn build_uniprop_case_table(
+    mut vm: runtime.gc.Vm,
+    entry: u64,
+    prop: u64,
+    kind: u8,
+) -> runtime.control.Control {
+    let purp = match runtime.obarray.intern_str(mut vm, "char-code-property-table") {
+        .Ok(s) => s,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let ct = match runtime.tables.make_char_table(mut vm, purp, runtime.value.V_NIL, 5) {
+        .Ok(v) => v,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    // "i\u0307": the `İ` mapping, the only multi-character lowercase special casing.
+    let special: Vec<u8> = Vec.with_capacity(3)
+    special.push(105)
+    special.push(204)
+    special.push(135)
+    let special_val = match vm.alloc_bytes(special.view_of(), true) {
+        .Ok(v) => v,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let roots = vm.roots_stack.len()
+    vm.roots_stack.push(ct)
+    vm.roots_stack.push(special_val)
+    vm.roots_stack.push(entry)
+    let filled = uniprop_fill_case_table(mut vm, ct, kind, prop, special_val)
+    let result = if !filled {
+        sig_err_msg(mut vm, "Cannot materialize Unicode property table")
+    } else {
+        match vm.setcdr(entry, ct) {
+            .Ok(()) => .Ok(ct),
+            .Err(he) => runtime.control.sig_of_heap_err(he),
+        }
+    }
+    vm.roots_stack.truncate(roots)
+    result
+}
+
+/// `get-char-code-property` (`mule-cmds.el:2976`): the char-table value of a known property,
+/// else the `char-code-property-table` plist (empty unless `put-char-code-property` stored something).
+priv fn subr_get_char_code_property(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 2 { return core.host.wrong_arity() }
+    let cv = vm.arg_stack[arg_base]
+    if !runtime.value.is_fix(cv) { return core.host.wrong_type(cv) }
+    let c = runtime.value.as_fix(cv)
+    if c < 0 || c > runtime.tables.MAX_CHAR {
+        return .Signal { sym: runtime.symbol.SYM_ARGS_OUT_OF_RANGE, data: cv }
+    }
+    let table = match ctrl_ok(subr_unicode_property_table_internal(mut vm, arg_base + 1)) {
+        .Ok(t) => as_char_table(vm, t),
+        .Err(sig) => return sig,
+    }
+    if table == runtime.value.V_NIL { return .Ok(runtime.value.V_NIL) }
+    .Ok(runtime.tables.char_table_ref_fast(vm, table, c.to_u64()))
+}
+
+/// `put-char-code-property` (`mule-cmds.el:2986`): stores `VALUE` in the property's char-table, returns it.
+priv fn subr_put_char_code_property(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 3 { return core.host.wrong_arity() }
+    let cv = vm.arg_stack[arg_base]
+    let val = vm.arg_stack[arg_base + 2]
+    if !runtime.value.is_fix(cv) { return core.host.wrong_type(cv) }
+    let c = runtime.value.as_fix(cv)
+    if c < 0 || c > runtime.tables.MAX_CHAR {
+        return .Signal { sym: runtime.symbol.SYM_ARGS_OUT_OF_RANGE, data: cv }
+    }
+    let table = match ctrl_ok(subr_unicode_property_table_internal(mut vm, arg_base + 1)) {
+        .Ok(t) => as_char_table(vm, t),
+        .Err(sig) => return sig,
+    }
+    if table == runtime.value.V_NIL { return .Ok(val) }
+    match runtime.tables.set_char_table_range(mut vm, table, cv, val) {
+        .Ok(()) => .Ok(val),
+        .Err(he) => runtime.control.sig_of_heap_err(he),
+    }
+}
+
+/// `(put NAME PROP VALUE)` on a symbol's plist.
+priv fn uniprop_sym_plist_put(mut vm: runtime.gc.Vm, name: u64, key: u64, val: u64) -> Result<(), runtime.pool.HeapError> {
+    let .Some(sid) = runtime.symbol.sym_id_of(name) else { return .Ok(()) }
+    let si = sid.to_u64()
+    if si >= vm.syms.len() { return .Ok(()) }
+    let cur = vm.syms[si].plist
+    let steps: u32 = 0
+    while runtime.value.is_cons(cur) && steps < 4096 {
+        let rest = vm.cdr_fast(cur)
+        if !runtime.value.is_cons(rest) { break }
+        if bare_sym(vm, vm.car_fast(cur)) == key {
+            let ri = runtime.value.as_cons_idx(rest)
+            vm.cons[ri].car = val
+            return .Ok(())
+        }
+        cur = vm.cdr_fast(rest)
+        steps += 1
+    }
+    let c2 = vm.alloc_cons(val, vm.syms[si].plist)?
+    let c1 = vm.alloc_cons(key, c2)?
+    vm.syms[si].plist = c1
+    .Ok(())
+}
+
+/// `define-char-code-property` (`mule-cmds.el:2927`): binds `NAME` to `TABLE` (a char-table of
+/// purpose `char-code-property-table` named `NAME`, or a `uni-*` file name) in `char-code-property-alist`
+/// and records `DOCSTRING` under the `char-code-property-documentation` property.
+priv fn subr_define_char_code_property(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len < 2 || arg_len > 3 { return core.host.wrong_arity() }
+    let name = bare_sym(vm, vm.arg_stack[arg_base])
+    let table = vm.arg_stack[arg_base + 1]
+    if name != runtime.value.V_NIL && !runtime.value.is_sym(name) {
+        return sig_err_msg(mut vm, "Not a symbol")
+    }
+    let ct = as_char_table(vm, table)
+    if ct != runtime.value.V_NIL {
+        // (and (eq (char-table-subtype table) 'char-code-property-table)
+        //      (eq (char-table-extra-slot table 0) name)) else "Invalid char-table"
+        let valid = match runtime.tables.char_table_extra_slot(vm, ct, 0) {
+            .Ok(slot0) => bare_sym(vm, slot0) == name && runtime.value.is_sym(name),
+            .Err(_) => false,
+        }
+        if !valid { return sig_err_msg(mut vm, "Invalid char-table") }
+    } else if !runtime.value.is_str(table) && table != runtime.value.V_NIL {
+        return sig_err_msg(mut vm, "Not a char-table nor a file name")
+    }
+    let entry = uniprop_alist_entry(vm, name)
+    // A file name must not undo an already built table (recursive load of `charprop.el`, bug#52945).
+    let skip = ct == runtime.value.V_NIL && as_char_table(vm, vm.cdr_fast(entry)) != runtime.value.V_NIL
+    if !skip {
+        if entry != runtime.value.V_NIL {
+            if vm.setcdr(entry, table) is .Err(he) { return runtime.control.sig_of_heap_err(he) }
+        } else {
+            let asym = match runtime.obarray.intern_str(mut vm, "char-code-property-alist") {
+                .Ok(s) => s,
+                .Err(he) => return runtime.control.sig_of_heap_err(he),
+            }
+            let old = match runtime.obarray.symbol_value(vm, asym) {
+                .Ok(v) => v,
+                .Err(_) => runtime.value.V_NIL,
+            }
+            let cell = match vm.alloc_cons(name, table) {
+                .Ok(c) => c,
+                .Err(he) => return runtime.control.sig_of_heap_err(he),
+            }
+            let fresh = match vm.alloc_cons(cell, old) {
+                .Ok(c) => c,
+                .Err(he) => return runtime.control.sig_of_heap_err(he),
+            }
+            match runtime.obarray.set_sym(mut vm, asym, fresh) {
+                .Ok(_) => (),
+                .Err(he) => return runtime.control.sig_of_heap_err(he),
+            }
+        }
+    }
+    if arg_len == 3 {
+        if runtime.obarray.intern_str(mut vm, "char-code-property-documentation") is .Ok(dkey) {
+            if uniprop_sym_plist_put(mut vm, name, dkey, vm.arg_stack[arg_base + 2]) is .Err(he) {
+                return runtime.control.sig_of_heap_err(he)
+            }
+        }
+    }
+    .Ok(runtime.value.V_NIL)
+}
+
+/// `recent-auto-save-p` (`fileio.c:6563`): `t` iff the current buffer was auto-saved since it was
+/// last read from or saved in the visited file (`SAVE_MODIFF < BUF_AUTOSAVE_MODIFF`).
+pub fn subr_recent_auto_save_p(vm: runtime.gc.Vm, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 0 { return core.host.wrong_arity() }
+    let ci = vm.host[0].buffers.current_buffer().to_u64()
+    if ci >= vm.host[0].buffers.bufs.len() { return .Ok(runtime.value.V_NIL) }
+    let ci_buf = ci
+    .Ok(core.host.bool_val(
+        vm.host[0].buffers.bufs[ci_buf].save_modiff < vm.host[0].buffers.bufs[ci_buf].autosave_modiff,
+    ))
 }
