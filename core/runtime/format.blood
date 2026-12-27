@@ -67,6 +67,22 @@ priv fn push_u64_hex(mut out: std.bytes.Bytes, n: u64, upper: bool) {
 }
 
 @overflow(wrap)
+priv fn push_u64_bin(mut out: std.bytes.Bytes, n: u64) {
+    if n == 0 {
+        out.push_byte('0')
+        return
+    }
+    let z: u8 = '0'
+    let bits = 64 - std.u64.leading_zeros(n)
+    let shift = bits - 1
+    while true {
+        out.push_byte(z + ((n >> shift) & 1).to_u8())
+        if shift == 0 { break }
+        shift -= 1
+    }
+}
+
+@overflow(wrap)
 priv fn push_u64_oct(mut out: std.bytes.Bytes, n: u64) {
     if n == 0 {
         out.push_byte('0')
@@ -133,6 +149,27 @@ priv fn push_big_mag_hex(b: runtime.value.BigInt, upper: bool, mut out: std.byte
             out.push_byte(if d < 10 { z + d } else { a + (d - 10) })
             if shift == 0 { break }
             shift -= 4
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn push_big_mag_bin(b: runtime.value.BigInt, mut out: std.bytes.Bytes) {
+    if b.limbs.is_empty() {
+        out.push_byte('0')
+        return
+    }
+    let z: u8 = '0'
+    let i = b.limbs.len() - 1
+    push_u64_bin(mut out, b.limbs[i].to_u64())
+    while i > 0 {
+        i -= 1
+        let w = b.limbs[i].to_u64()
+        let shift: u64 = 31
+        while true {
+            out.push_byte(z + ((w >> shift) & 1).to_u8())
+            if shift == 0 { break }
+            shift -= 1
         }
     }
 }
@@ -743,7 +780,19 @@ priv fn format_integer(
             ""
         }
         let alt_s = if flag_alt && !is_zero {
-            if conv == 'x' { "0x" } else if conv == 'X' { "0X" } else if conv == 'o' { "0" } else { "" }
+            if conv == 'x' {
+                "0x"
+            } else if conv == 'X' {
+                "0X"
+            } else if conv == 'o' {
+                "0"
+            } else if conv == 'b' {
+                "0b"
+            } else if conv == 'B' {
+                "0B"
+            } else {
+                ""
+            }
         } else {
             ""
         }
@@ -769,6 +818,8 @@ priv fn format_integer(
                         push_u64_hex(mut tmp, mag, false)
                     } else if conv == 'X' {
                         push_u64_hex(mut tmp, mag, true)
+                    } else if conv == 'b' || conv == 'B' {
+                        push_u64_bin(mut tmp, mag)
                     } else {
                         push_u64_oct(mut tmp, mag)
                     }
@@ -781,6 +832,8 @@ priv fn format_integer(
                     push_big_mag_hex(b, false, mut tmp)
                 } else if conv == 'X' {
                     push_big_mag_hex(b, true, mut tmp)
+                } else if conv == 'b' || conv == 'B' {
+                    push_big_mag_bin(b, mut tmp)
                 } else {
                     push_big_mag_oct(b, mut tmp)
                 }
@@ -792,7 +845,13 @@ priv fn format_integer(
     }
 
     let dlen = tmp.len()
+    // `editfns.c`: the bignum digit string carries its own `-`, so an explicit precision counts the sign.
+    let sign_in_prec = has_prec && is_neg && !is_unsigned && match iv {
+        .Big(_) => true,
+        .Fix(_) => false,
+    }
     let prec_zeros: u64 = if has_prec && prec > dlen { prec - dlen } else { 0 }
+    let prec_zeros = if sign_in_prec && prec_zeros > 0 { prec_zeros - 1 } else { prec_zeros }
     // For %#o, if precision already added a leading zero, suppress redundant "0" prefix
     let eff_prefix = if conv == 'o' && prec_zeros > 0 {
         if prefix == "0" { "" } else if prefix == "-0" { "-" } else if prefix == "+0" { "+" } else if prefix == " 0" { " " } else { prefix }
@@ -806,7 +865,7 @@ priv fn format_integer(
 
 priv fn is_valid_conv(c: u8) -> bool {
     c == 's' || c == 'S' || c == 'd' || c == 'i' || c == 'u'
-        || c == 'x' || c == 'X' || c == 'o' || c == 'c'
+        || c == 'x' || c == 'X' || c == 'o' || c == 'b' || c == 'B' || c == 'c'
         || c == 'f' || c == 'e' || c == 'E' || c == 'g' || c == 'G'
 }
 
@@ -814,12 +873,60 @@ priv fn is_valid_conv(c: u8) -> bool {
 // Public API
 // =========================================================================
 
-pub fn format_bytes(vm: runtime.gc.Vm, fmt: [u8], args: [u64]) -> Result<Vec<u8>, runtime.pool.HeapError> {
+/// One `%`-spec of the format string as laid out in the output
+/// (GNU Emacs `editfns.c:styled_format` `struct info`).
+@derive(Copy)
+priv struct FormatSpec {
+    /// `[fbeg, fend)` byte range of the spec inside the format string (for `%%` only the first `%`).
+    fbeg: u64
+    fend: u64
+    /// `[start, end)` char range of the spec output inside the result string.
+    start: u64
+    end: u64
+    /// Left padding of a `%s` output in chars (format-string properties cover it, argument ones do not).
+    lead_pad: u64
+    /// The substituted argument (`V_NIL` for `%%`).
+    arg: u64
+    /// `%%`: a literal percent, not a field.
+    literal_pct: bool
+}
+
+/// Number of characters in a UTF-8 / raw-byte run (a lone byte counts as one char).
+@inline(never)
+priv fn count_chars(bs: [u8]) -> u64 {
+    let n = bs.len()
+    let cnt: u64 = 0
+    for i in 0..n {
+        if (bs[i] & 192) != 128 { cnt += 1 }
+    }
+    cnt
+}
+
+/// `(bytes counted so far, char position)` after counting the output emitted since `counted`.
+@inline(always)
+priv fn sync_nchars(out: std.bytes.Bytes, counted: u64, nchars: u64) -> (u64, u64) {
+    let ov = out.view_of()
+    let add = count_chars(ov[counted..ov.len()])
+    (ov.len(), nchars + add)
+}
+
+/// `format_bytes` engine. With `track` the layout of every spec is recorded in `specs`
+/// for `attach_format_props`; otherwise tracking costs nothing.
+priv fn format_core(
+    vm: runtime.gc.Vm,
+    fmt: [u8],
+    args: [u64],
+    mut specs: Vec<FormatSpec>,
+    track: bool,
+    mut out: std.bytes.Bytes
+) -> Result<(), runtime.pool.HeapError> {
     let n = fmt.len()
-    let out = std.bytes.Bytes.with_capacity(n + 32)
     let tmp = std.bytes.Bytes.with_capacity(64)
     let i: u64 = 0
     let next_arg: u64 = 0
+    // Output char position bookkeeping (text-property pass only).
+    let counted: u64 = 0
+    let nchars: u64 = 0
 
     while i < n {
         let pct = std.bytes.find_byte(fmt, i, n, '%')
@@ -836,6 +943,20 @@ pub fn format_bytes(vm: runtime.gc.Vm, fmt: [u8], args: [u64]) -> Result<Vec<u8>
         if fmt[i] == '%' {
             out.push_byte('%')
             i += 1
+            if track {
+                let sc = sync_nchars(out, counted, nchars)
+                counted = sc.0
+                nchars = sc.1
+                specs.push(FormatSpec {
+                    fbeg: pct,
+                    fend: pct + 1,
+                    start: nchars - 1,
+                    end: nchars - 1,
+                    lead_pad: 0,
+                    arg: runtime.value.V_NIL,
+                    literal_pct: true,
+                })
+            }
             continue
         }
 
@@ -942,6 +1063,16 @@ pub fn format_bytes(vm: runtime.gc.Vm, fmt: [u8], args: [u64]) -> Result<Vec<u8>
         }
         let arg = args[arg_idx]
 
+        // Output char position of the spec (before any padding), for text-property translation.
+        let spec_start: u64 = 0
+        let lead_pad: u64 = 0
+        if track {
+            let sc = sync_nchars(out, counted, nchars)
+            counted = sc.0
+            nchars = sc.1
+            spec_start = nchars
+        }
+
         if conv == 's' || conv == 'S' {
             tmp.clear()
             let opts = if conv == 's' { runtime.printer.opts_princ() } else { runtime.printer.opts_prin1() }
@@ -956,6 +1087,7 @@ pub fn format_bytes(vm: runtime.gc.Vm, fmt: [u8], args: [u64]) -> Result<Vec<u8>
                 push_repeat_byte(mut out, ' ', pad)
             } else {
                 push_repeat_byte(mut out, ' ', pad)
+                lead_pad = pad
                 out.push_bytes(tv[0..byte_end])
             }
         } else if conv == 'c' {
@@ -994,6 +1126,13 @@ pub fn format_bytes(vm: runtime.gc.Vm, fmt: [u8], args: [u64]) -> Result<Vec<u8>
                 mut out
             )
         } else {
+            // `%b'/`%B' reject non-finite floats (GNU Emacs `editfns.c`: overflow-error)
+            if (conv == 'b' || conv == 'B') && runtime.value.is_float(arg) {
+                let fbits = std.f64.to_bits(extract_f64_val(vm, arg)?)
+                if ((fbits >> 52) & 2047) == 2047 {
+                    return .Err(.ArithError { condition: "overflow-error" })
+                }
+            }
             let iv = extract_int_val(vm, arg)?
             format_integer(
                 iv,
@@ -1010,9 +1149,400 @@ pub fn format_bytes(vm: runtime.gc.Vm, fmt: [u8], args: [u64]) -> Result<Vec<u8>
                 mut out
             )
         }
+        if track {
+            let sc = sync_nchars(out, counted, nchars)
+            counted = sc.0
+            nchars = sc.1
+            specs.push(FormatSpec {
+                fbeg: pct,
+                fend: i,
+                start: spec_start,
+                end: nchars,
+                lead_pad: lead_pad,
+                arg: arg,
+                literal_pct: false,
+            })
+        }
     }
 
+    .Ok(())
+}
+
+pub fn format_bytes(vm: runtime.gc.Vm, fmt: [u8], args: [u64]) -> Result<Vec<u8>, runtime.pool.HeapError> {
+    let out = std.bytes.Bytes.with_capacity(fmt.len() + 32)
+    let nospecs: Vec<FormatSpec> = Vec.new()
+    format_core(vm, fmt, args, mut nospecs, false, mut out)?
     .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+// =========================================================================
+// Text-property preservation (GNU Emacs `editfns.c:styled_format`)
+// =========================================================================
+
+priv fn str_runs_len(vm: runtime.gc.Vm, si: u32) -> u64 {
+    match vm.str_props.get_view(si) {
+        .Some(rs) => rs.len(),
+        .None => 0,
+    }
+}
+
+/// Non-empty property runs of string `si`, copied out so later allocations cannot alias `vm`.
+priv fn snapshot_runs(vm: runtime.gc.Vm, si: u32) -> Vec<runtime.pool.StrPropRun> {
+    let dst: Vec<runtime.pool.StrPropRun> = Vec.new()
+    if vm.str_props.get_view(si) is .Some(rs) {
+        let out: Vec<runtime.pool.StrPropRun> = Vec.with_capacity(rs.len())
+        for j in 0..rs.len() {
+            if rs[j].beg < rs[j].end && rs[j].plist != runtime.value.V_NIL {
+                out.push(rs[j])
+            }
+        }
+        return out
+    }
+    dst
+}
+
+/// Value of `key` in plist `pl`, or `V_UNBOUND` when absent (bounded walk, never hangs on a cycle).
+priv fn plist_get(vm: runtime.gc.Vm, pl: u64, key: u64) -> u64 {
+    let cur = pl
+    let steps: u64 = 0
+    while runtime.value.is_cons(cur) && steps < 65536 {
+        let rest = vm.cdr_fast(cur)
+        if !runtime.value.is_cons(rest) { return runtime.value.V_UNBOUND }
+        if vm.car_fast(cur) == key { return vm.car_fast(rest) }
+        cur = vm.cdr_fast(rest)
+        steps += 1
+    }
+    runtime.value.V_UNBOUND
+}
+
+/// Fresh plist built from the `(key value)` pairs of `pl` in order.
+priv fn plist_from_pairs(mut vm: runtime.gc.Vm, pairs: Vec<u64>) -> Result<u64, runtime.pool.HeapError> {
+    let res = runtime.value.V_NIL
+    let i = pairs.len()
+    while i > 0 {
+        i -= 1
+        let v = pairs[i]
+        i -= 1
+        let k = pairs[i]
+        let tail = vm.alloc_cons(v, res)?
+        res = vm.alloc_cons(k, tail)?
+    }
+    .Ok(res)
+}
+
+/// `copy-tree` of a composition property value: every cons cell and vector is fresh, so two
+/// occurrences in the result are never `eq` (`make_composition_value_copy`).
+priv fn deep_copy_tree(mut vm: runtime.gc.Vm, v: u64, depth: u64) -> Result<u64, runtime.pool.HeapError> {
+    if depth > 64 { return .Ok(v) }
+    if runtime.value.is_cons(v) {
+        let a = deep_copy_tree(mut vm, vm.car_fast(v), depth + 1)?
+        let d = deep_copy_tree(mut vm, vm.cdr_fast(v), depth + 1)?
+        return vm.alloc_cons(a, d)
+    }
+    if runtime.value.is_veclike(v) {
+        let vi = runtime.value.as_idx(v)
+        if vi < vm.veclikes.len() {
+            let vlen: u64 = match vm.veclikes[vi] {
+                .Vector(elems) => elems.len(),
+                _ => return .Ok(v),
+            }
+            let dst: Vec<u64> = Vec.with_capacity(vlen)
+            for j in 0..vlen {
+                let e: u64 = match vm.veclikes[vi] {
+                    .Vector(elems) => elems[j],
+                    _ => runtime.value.V_NIL,
+                }
+                dst.push(deep_copy_tree(mut vm, e, depth + 1)?)
+            }
+            return vm.alloc_vector(move dst)
+        }
+    }
+    .Ok(v)
+}
+
+/// `apl` with its `composition` value replaced by a fresh deep copy.
+priv fn copy_composition(mut vm: runtime.gc.Vm, apl: u64, comp_sym: u64) -> Result<u64, runtime.pool.HeapError> {
+    let comp_v = plist_get(vm, apl, comp_sym)
+    if comp_v == runtime.value.V_UNBOUND { return .Ok(apl) }
+    let cp = deep_copy_tree(mut vm, comp_v, 0)?
+    let pairs: Vec<u64> = Vec.with_capacity(8)
+    let cur = apl
+    let steps: u64 = 0
+    while runtime.value.is_cons(cur) && steps < 65536 {
+        let rest = vm.cdr_fast(cur)
+        if !runtime.value.is_cons(rest) { break }
+        let k = vm.car_fast(cur)
+        pairs.push(k)
+        pairs.push(if k == comp_sym { cp } else { vm.car_fast(rest) })
+        cur = vm.cdr_fast(rest)
+        steps += 1
+    }
+    plist_from_pairs(mut vm, pairs)
+}
+
+/// Argument properties `apl` overlaid on `base`: `apl` wins per key, `base` keeps the rest.
+priv fn merge_plists(mut vm: runtime.gc.Vm, base: u64, apl: u64, comp_sym: u64) -> u64 {
+    let src = match copy_composition(mut vm, apl, comp_sym) {
+        .Ok(p) => p,
+        .Err(_) => return base,
+    }
+    if base == runtime.value.V_NIL { return src }
+    let pairs: Vec<u64> = Vec.with_capacity(8)
+    let cur = base
+    let steps: u64 = 0
+    while runtime.value.is_cons(cur) && steps < 65536 {
+        let rest = vm.cdr_fast(cur)
+        if !runtime.value.is_cons(rest) { break }
+        let k = vm.car_fast(cur)
+        let av = plist_get(vm, src, k)
+        pairs.push(k)
+        pairs.push(if av != runtime.value.V_UNBOUND { av } else { vm.car_fast(rest) })
+        cur = vm.cdr_fast(rest)
+        steps += 1
+    }
+    if steps >= 65536 { return base }
+    let cur2 = src
+    let steps2: u64 = 0
+    while runtime.value.is_cons(cur2) && steps2 < 65536 {
+        let rest = vm.cdr_fast(cur2)
+        if !runtime.value.is_cons(rest) { break }
+        let k = vm.car_fast(cur2)
+        if plist_get(vm, base, k) == runtime.value.V_UNBOUND {
+            pairs.push(k)
+            pairs.push(vm.car_fast(rest))
+        }
+        cur2 = vm.cdr_fast(rest)
+        steps2 += 1
+    }
+    match plist_from_pairs(mut vm, pairs) {
+        .Ok(p) => p,
+        .Err(_) => base,
+    }
+}
+
+/// `runs` (sorted, non-overlapping) with `[nb, ne)` overlaid by argument plist `apl`
+/// (every uncovered piece of the range gets `apl` on its own).
+priv fn overlay_run(
+    mut vm: runtime.gc.Vm,
+    move runs: Vec<runtime.pool.StrPropRun>,
+    nb: u64,
+    ne: u64,
+    apl: u64,
+    comp_sym: u64
+) -> Vec<runtime.pool.StrPropRun> {
+    if ne <= nb { return runs }
+    // Split the runs crossing the borders of the range.
+    let split: Vec<runtime.pool.StrPropRun> = Vec.with_capacity(runs.len() + 3)
+    for j in 0..runs.len() {
+        let r = runs[j]
+        if r.end <= nb || r.beg >= ne {
+            split.push(r)
+            continue
+        }
+        if r.beg < nb {
+            split.push(runtime.pool.StrPropRun { beg: r.beg, end: nb, plist: r.plist })
+        }
+        let mb = if r.beg > nb { r.beg } else { nb }
+        let me = if r.end < ne { r.end } else { ne }
+        split.push(runtime.pool.StrPropRun {
+            beg: mb,
+            end: me,
+            plist: merge_plists(mut vm, r.plist, apl, comp_sym),
+        })
+        if r.end > ne {
+            split.push(runtime.pool.StrPropRun { beg: ne, end: r.end, plist: r.plist })
+        }
+    }
+    // Fill the uncovered gaps of [nb, ne).
+    let out: Vec<runtime.pool.StrPropRun> = Vec.with_capacity(split.len() + 2)
+    let cur = nb
+    for j in 0..split.len() {
+        let r = split[j]
+        if r.beg >= nb && r.beg < ne {
+            if r.beg > cur {
+                out.push(runtime.pool.StrPropRun { beg: cur, end: r.beg, plist: apl })
+            }
+            if r.end > cur { cur = r.end }
+        }
+        out.push(r)
+    }
+    if cur < ne {
+        out.push(runtime.pool.StrPropRun { beg: cur, end: ne, plist: apl })
+    }
+    out
+}
+
+/// Char position in the result of char position `pos` of the format string: the bytes of a
+/// spec are replaced by the output of that spec. `disc[b] == 1` marks spec bytes; the
+/// continuation bytes of a multibyte format string are not positions of their own.
+priv fn translate_fmt_pos(fmt_bs: [u8], fmt_mb: bool, disc: [u8], specs: [FormatSpec], pos: u64) -> u64 {
+    let n = fmt_bs.len()
+    let bytepos: u64 = 0
+    let position: u64 = 0
+    let translated: u64 = 0
+    let fieldn: u64 = 0
+    while position < pos && bytepos < n {
+        let b = fmt_bs[bytepos]
+        if disc[bytepos] == 1 {
+            position += 1
+            if fieldn < specs.len() && specs[fieldn].literal_pct {
+                fieldn += 1
+            } else if fieldn < specs.len() && bytepos >= specs[fieldn].fbeg && translated == specs[fieldn].start {
+                translated += specs[fieldn].end - specs[fieldn].start
+                fieldn += 1
+            }
+        } else if fmt_mb && (b & 192) == 128 {
+            position += 0
+        } else {
+            position += 1
+            translated += 1
+        }
+        bytepos += 1
+    }
+    translated
+}
+
+/// GNU Emacs `styled_format` (`editfns.c`): copy the text properties of the format string
+/// (the properties of a spec extend over its output) and of `%s` string arguments onto the
+/// freshly formatted result string `res_val`. A `composition` value taken from an argument is
+/// deep-copied, so successive occurrences are not `eq`. No-op unless a text property is involved.
+///
+/// `vm.arg_stack[arg_base]` is the format string; its arguments follow at `arg_base + 1`.
+pub fn attach_format_props(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64, res_val: u64) {
+    if arg_len < 1 || vm.str_props.is_empty() { return }
+    if !runtime.value.is_str(res_val) { return }
+    let ri = runtime.value.as_idx(res_val)
+    if ri >= vm.strings.len() || !vm.strings[ri].alive { return }
+    let fmt_v = vm.arg_stack[arg_base]
+    if !runtime.value.is_str(fmt_v) { return }
+    let fi = runtime.value.as_idx(fmt_v)
+    if fi >= vm.strings.len() || !vm.strings[fi].alive { return }
+    let fmt_n = str_runs_len(vm, fi.to_u32())
+    let any_arg = false
+    for k in 1..arg_len {
+        let a = vm.arg_stack[arg_base + k]
+        if runtime.value.is_str(a) && str_runs_len(vm, runtime.value.as_idx(a).to_u32()) > 0 {
+            any_arg = true
+            break
+        }
+    }
+    if fmt_n == 0 && !any_arg { return }
+
+    // Re-run the engine with tracking to get the layout of every spec in the output.
+    let fmt_bs: Vec<u8> = vm.strings[fi].bytes.clone()
+    let fmt_mb = vm.strings[fi].multibyte
+    let res_len = vm.strings[ri].bytes.len()
+    let argv = vm.arg_stack.view_of()
+    let specs: Vec<FormatSpec> = Vec.with_capacity(8)
+    let scratch = std.bytes.Bytes.with_capacity(res_len + 32)
+    let tracked = format_core(
+        vm,
+        fmt_bs.view_of(),
+        argv[arg_base + 1..arg_base + arg_len],
+        mut specs,
+        true,
+        mut scratch
+    )
+    let _ = std.bytes.Bytes.into_vec(move scratch)
+    match tracked {
+        .Ok(_) => (),
+        .Err(_) => return,
+    }
+
+    // Property runs of the format string and of every string argument, detached from `vm`.
+    let fmt_runs = snapshot_runs(vm, fi.to_u32())
+    let arg_runs: Vec<Vec<runtime.pool.StrPropRun>> = Vec.with_capacity(specs.len())
+    let arg_clens: Vec<u64> = Vec.with_capacity(specs.len())
+    for s in 0..specs.len() {
+        let sp = specs[s]
+        let attached = !sp.literal_pct && runtime.value.is_str(sp.arg)
+        if attached {
+            let ai = runtime.value.as_idx(sp.arg)
+            if ai < vm.strings.len() && vm.strings[ai].alive {
+                let raw = vm.strings[ai].bytes.view_of()
+                arg_clens.push(if !vm.strings[ai].multibyte { raw.len() } else { count_chars(raw) })
+                arg_runs.push(snapshot_runs(vm, ai.to_u32()))
+                continue
+            }
+        }
+        arg_clens.push(0)
+        arg_runs.push(Vec.new())
+    }
+    let comp_sym = match runtime.obarray.intern_str(mut vm, "composition") {
+        .Ok(s) => s,
+        .Err(_) => return,
+    }
+
+    // 1. Text properties of the format string, translated onto the result.
+    let nfmt = fmt_bs.len()
+    let disc: Vec<u8> = Vec.filled(nfmt, 0u8)
+    for s in 0..specs.len() {
+        let sp = specs[s]
+        let b = sp.fbeg
+        while b < sp.fend && b < nfmt {
+            disc[b] = 1
+            b += 1
+        }
+    }
+    let runs: Vec<runtime.pool.StrPropRun> = Vec.with_capacity(fmt_runs.len() + 4)
+    for j in 0..fmt_runs.len() {
+        let r = fmt_runs[j]
+        let nb = translate_fmt_pos(fmt_bs.view_of(), fmt_mb, disc.view_of(), specs.view_of(), r.beg)
+        let ne = translate_fmt_pos(fmt_bs.view_of(), fmt_mb, disc.view_of(), specs.view_of(), r.end)
+        if ne > nb {
+            runs.push(runtime.pool.StrPropRun { beg: nb, end: ne, plist: r.plist })
+        }
+    }
+
+    // 2. Text properties of `%s` string arguments over their own output (right padding included).
+    for s in 0..specs.len() {
+        let sp = specs[s]
+        if sp.literal_pct || arg_runs[s].is_empty() { continue }
+        let astart = sp.start + sp.lead_pad
+        let alen = arg_clens[s]
+        for j in 0..arg_runs[s].len() {
+            let ar = arg_runs[s][j]
+            if ar.beg >= sp.end - astart { continue }
+            let nb = astart + ar.beg
+            // `extend_property_ranges`: a range ending at the argument's end covers the padding too.
+            let ne = if ar.end >= alen { sp.end } else { astart + (if ar.end > sp.end - astart { sp.end - astart } else { ar.end }) }
+            runs = overlay_run(mut vm, move runs, nb, ne, ar.plist, comp_sym)
+        }
+    }
+
+    if !runs.is_empty() {
+        vm.str_props.insert(ri.to_u32(), move runs)
+    }
+}
+
+/// Exact GNU Emacs signal for a `format_bytes` failure. Keeps the error text that the generic
+/// `sig_of_heap_err` drops: `(error "Not enough arguments for format string")`.
+pub fn format_err_ctrl(mut vm: runtime.gc.Vm, e: runtime.pool.HeapError) -> runtime.control.Control {
+    match e {
+        .InvalidArgument { what } => {
+            let bs: [u8] = what
+            match vm.alloc_bytes(bs, false) {
+                .Ok(sv) => match vm.alloc_cons(sv, runtime.value.V_NIL) {
+                    .Ok(data) => .Signal { sym: runtime.symbol.SYM_ERROR, data: data },
+                    .Err(he) => runtime.control.sig_of_heap_err(he),
+                },
+                .Err(he) => runtime.control.sig_of_heap_err(he),
+            }
+        },
+        other => runtime.control.sig_of_heap_err(other),
+    }
+}
+
+/// `format_bytes` + `format_err_ctrl` in one step (exact GNU Emacs `(error TEXT)` signals).
+pub fn format_bytes_or_signal(
+    mut vm: runtime.gc.Vm,
+    fmt: [u8],
+    args: [u64]
+) -> Result<Vec<u8>, runtime.control.Control> {
+    match format_bytes(vm, fmt, args) {
+        .Ok(bs) => .Ok(bs),
+        .Err(he) => .Err(format_err_ctrl(mut vm, he)),
+    }
 }
 
 pub fn format_str(vm: runtime.gc.Vm, fmt: str, args: [u64]) -> Result<str, runtime.pool.HeapError> {
