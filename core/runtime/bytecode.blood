@@ -1252,6 +1252,9 @@ priv enum BcUnwindKind {
     VarBind
     UnwindProtect
     NoOpSave
+    SaveExcursion
+    SaveCurrentBuffer
+    SaveRestriction
 }
 
 @derive(Copy)
@@ -1260,6 +1263,7 @@ priv struct BcUnwind {
     spec_idx: u32
     handler_mark: u32
     cleanup_val: u64
+    extra: u64
 }
 
 @derive(Copy)
@@ -2864,6 +2868,43 @@ priv fn run_one_bc_unwind(
             other => .Some(other),
         }
     }
+    if u.kind == .SaveExcursion {
+        if !vm.host.is_empty() {
+            let old_buf = vm.host[0].buffers.current_buffer()
+            let st = editor.buffer.SaveExcursionState {
+                marker_id: u.spec_idx,
+                saved_buf: u.handler_mark,
+            }
+            vm.host[0].buffers.save_excursion_restore(st)
+            let new_buf = vm.host[0].buffers.current_buffer()
+            core.host_editor.switch_buffer_locals(mut vm, old_buf, new_buf)
+        }
+        return .None
+    }
+    if u.kind == .SaveCurrentBuffer {
+        if !vm.host.is_empty() {
+            let saved_buf = u.handler_mark
+            if saved_buf != editor.buffer.BUF_NONE && vm.host[0].buffers.is_alive(saved_buf) {
+                let old_buf = vm.host[0].buffers.current_buffer()
+                let _ = vm.host[0].buffers.set_buffer(saved_buf)
+                core.host_editor.switch_buffer_locals(mut vm, old_buf, saved_buf)
+            }
+        }
+        return .None
+    }
+    if u.kind == .SaveRestriction {
+        if !vm.host.is_empty() {
+            let st = editor.buffer.SaveRestrictionState {
+                buf_id: u.spec_idx,
+                was_widened: (u.cleanup_val & 1) != 0,
+                beg_marker: u.handler_mark,
+                end_marker: (u.cleanup_val >> 1).to_u32(),
+                labeled_stamp: u.extra,
+            }
+            vm.host[0].buffers.save_restriction_restore(st)
+        }
+        return .None
+    }
     .None
 }
 
@@ -3283,14 +3324,14 @@ priv fn exec_cold_op(
                         if (fl & runtime.symbol.SYM_KEYWORD) != 0 && val == sym {
                             let spec_idx = vm.specpdl.len().to_u32()
                             runtime.eval.spec_bind_dyn(mut vm, sid, val)
-                            push_bc_unwind(mut bc_unwinds, BcUnwind { kind: .VarBind, spec_idx: spec_idx, handler_mark: 0, cleanup_val: 0 })
+                            push_bc_unwind(mut bc_unwinds, BcUnwind { kind: .VarBind, spec_idx: spec_idx, handler_mark: 0, cleanup_val: 0, extra: 0 })
                         } else {
                             return .Some(.Signal { sym: runtime.symbol.SYM_SETTING_CONSTANT, data: sym })
                         }
                     } else {
                         let spec_idx = vm.specpdl.len().to_u32()
                         runtime.eval.spec_bind_dyn(mut vm, sid, val)
-                        push_bc_unwind(mut bc_unwinds, BcUnwind { kind: .VarBind, spec_idx: spec_idx, handler_mark: 0, cleanup_val: 0 })
+                        push_bc_unwind(mut bc_unwinds, BcUnwind { kind: .VarBind, spec_idx: spec_idx, handler_mark: 0, cleanup_val: 0, extra: 0 })
                     }
                 } else {
                     return .Some(.Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: sym })
@@ -3379,6 +3420,7 @@ priv fn exec_cold_op(
                 spec_idx: vm.specpdl.len().to_u32(),
                 handler_mark: hmark,
                 cleanup_val: cleanup,
+                extra: 0,
             })
         },
         111 => {
@@ -3921,13 +3963,44 @@ priv fn exec_cold_op(
             vm.bc_stack[sp - 1] = if is_integer_val(vm, vm.bc_stack[sp - 1]) { runtime.value.V_T } else { runtime.value.V_NIL }
         },
         98 => {
-            // QOP_SAVE_NOOP
-            push_bc_unwind(mut bc_unwinds, BcUnwind {
-                kind: .NoOpSave,
-                spec_idx: vm.specpdl.len().to_u32(),
-                handler_mark: vm.handlers.len().to_u32(),
-                cleanup_val: runtime.value.V_NIL,
-            })
+            // QOP_SAVE_NOOP: real save-excursion / save-current-buffer / save-restriction unwinds!
+            if !vm.host.is_empty() && arg == OP_SAVE_EXCURSION.to_u32() {
+                let st = vm.host[0].buffers.save_excursion_save()
+                push_bc_unwind(mut bc_unwinds, BcUnwind {
+                    kind: .SaveExcursion,
+                    spec_idx: st.marker_id,
+                    handler_mark: st.saved_buf,
+                    cleanup_val: 0,
+                    extra: 0,
+                })
+            } else if !vm.host.is_empty() && (arg == OP_SAVE_CURRENT_BUFFER.to_u32() || arg == OP_SAVE_CURRENT_BUFFER_OBSOLETE.to_u32()) {
+                let saved_buf = vm.host[0].buffers.current_buffer()
+                push_bc_unwind(mut bc_unwinds, BcUnwind {
+                    kind: .SaveCurrentBuffer,
+                    spec_idx: 0,
+                    handler_mark: saved_buf,
+                    cleanup_val: 0,
+                    extra: 0,
+                })
+            } else if !vm.host.is_empty() && arg == OP_SAVE_RESTRICTION.to_u32() {
+                let st = vm.host[0].buffers.save_restriction_save()
+                let packed = (st.end_marker.to_u64() << 1) | (if st.was_widened { 1u64 } else { 0u64 })
+                push_bc_unwind(mut bc_unwinds, BcUnwind {
+                    kind: .SaveRestriction,
+                    spec_idx: st.buf_id,
+                    handler_mark: st.beg_marker,
+                    cleanup_val: packed,
+                    extra: st.labeled_stamp,
+                })
+            } else {
+                push_bc_unwind(mut bc_unwinds, BcUnwind {
+                    kind: .NoOpSave,
+                    spec_idx: vm.specpdl.len().to_u32(),
+                    handler_mark: vm.handlers.len().to_u32(),
+                    cleanup_val: runtime.value.V_NIL,
+                    extra: 0,
+                })
+            }
         },
         99 => {
             // QOP_TEMP_OUT_SETUP
@@ -3936,6 +4009,7 @@ priv fn exec_cold_op(
                 spec_idx: vm.specpdl.len().to_u32(),
                 handler_mark: vm.handlers.len().to_u32(),
                 cleanup_val: runtime.value.V_NIL,
+                extra: 0,
             })
         },
         100 => {
@@ -4406,7 +4480,7 @@ priv fn handle_non_local(
             let top_h_idx = st.bc_handlers.len() - 1
             let top_h = st.bc_handlers[top_h_idx]
             if st.bc_unwinds.len() > top_h.unwind_top {
-                let u = st.bc_unwinds.pop() ?? BcUnwind { kind: .NoOpSave, spec_idx: 0, handler_mark: 0, cleanup_val: 0 }
+                let u = st.bc_unwinds.pop() ?? BcUnwind { kind: .NoOpSave, spec_idx: 0, handler_mark: 0, cleanup_val: 0, extra: 0 }
                 if run_one_bc_unwind(mut vm, mut cache, u, st.init_depth + st.fp.to_u32()) is .Some(override_c) {
                     active_ctrl = override_c
                 }
@@ -4456,7 +4530,7 @@ priv fn handle_non_local(
         }
 
         if st.bc_unwinds.len() > st.cur_unwind_base {
-            let u = st.bc_unwinds.pop() ?? BcUnwind { kind: .NoOpSave, spec_idx: 0, handler_mark: 0, cleanup_val: 0 }
+            let u = st.bc_unwinds.pop() ?? BcUnwind { kind: .NoOpSave, spec_idx: 0, handler_mark: 0, cleanup_val: 0, extra: 0 }
             if run_one_bc_unwind(mut vm, mut cache, u, st.init_depth + st.fp.to_u32()) is .Some(override_c) {
                 active_ctrl = override_c
             }

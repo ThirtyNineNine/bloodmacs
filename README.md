@@ -41,9 +41,9 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 ## Modules
 
 > [!NOTE]
-> Measured live via [`./scripts/parity_report.sh`](scripts/parity_report.sh) and [`./scripts/defun_diff.py`](scripts/defun_diff.py):
-> **809 live `subr` post-`.bdmp` (921 pre-dump; 801 / 1,516 Linux C `DEFUN`s = 52%)** · **`loadup.el` 108 / 108 (17.3 MiB `.bdmp`)** · **`emacs/test/src/*-tests.el`: 12 / 49 PASS + 4 skip-only (508 expected / 417 unexpected / 68 skipped ERT)**.
-> Uniform `Parity, %` rule: `expected / (expected + unexpected)` from `./scripts/parity_report.sh` for every module with an `emacs/test/src/*-tests.el` suite (`0%` on load/read/timeout error or skip-only); exact `DEFUN` coverage from `scripts/defun_diff.py` for blind-spot C modules without a dedicated `src/*-tests.el`; `0%` for future-wave / unmeasured rows.
+> Measured live via [`./scripts/parity_report.sh`](scripts/parity_report.sh) and [`./scripts/defun_diff.py`](scripts/defun_diff.py) on unmodified `emacs/lisp/emacs-lisp/ert.el` (no ERT shims):
+> **937 / 1,516 Linux C `DEFUN`s live (61%; Core 787 / 927 = 85%, TUI 133 / 369 = 36%)** · **`loadup.el` 108 / 108 (18.0 MiB `.bdmp`)** · **`emacs/test/src/*-tests.el`: 11 / 49 PASS + 9 skip-only**.
+> Uniform `Parity, %` rule: `expected / (expected + unexpected)` from live ERT runs on unmodified `emacs/test/src/*-tests.el` (`0%` on load/read/timeout error or skip-only); `0%` for future-wave / unmeasured rows.
 
 ### Core Checkpoint
 
@@ -57,20 +57,20 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 | `lread.c` | 100% | 100% |
 | `print.c` | 100% | 100% |
 | `eval.c` | 100% | 100% |
-| `data.c` | 100% | 100% |
+| `data.c` | 100% | 97% |
 | `fns.c` | 100% | 100% |
 | `doc.c` | 100% | 100% |
 | `profiler.c` | 100% | 100% |
 | `bytecode.c` | 100% | 100% |
 | `bytecomp.el` / `byte-opt.el` | 100% | 0% |
-| `editfns.c` | 100% | 19% |
-| `buffer.c` | 100% | 0% |
-| `marker.c` | 100% | 0% |
-| `intervals.c` / `itree.c` | 90% | 25% |
+| `editfns.c` | 100% | 60% |
+| `buffer.c` | 100% | 98% |
+| `marker.c` | 100% | 33% |
+| `intervals.c` / `itree.c` | 90% | 75% |
 | `undo.c` | 90% | 0% |
-| `search.c` | 100% | 0% |
-| `regex-emacs.c` | 100% | 51% |
-| `syntax.c` | 90% | 1% |
+| `search.c` | 100% | 100% |
+| `regex-emacs.c` | 100% | 100% |
+| `syntax.c` | 90% | 52% |
 | `fileio.c` / `filelock.c` | 100% | 0% |
 | `process.c` / `callproc.c` | 90% | 0% |
 | `coding.c` / `charset.c` | 85% | 27% |
@@ -78,26 +78,26 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 | `json.c` | 100% | 0% |
 | `xml.c` | 100% | 100% |
 | `decompress.c` | 100% | 0% |
-| `sqlite.c` | 100% | 67% |
+| `sqlite.c` | 100% | 50% |
 | `emacs-module.c` | 90% | 0% |
 | `pdumper.c` | 100% | 100% |
 | `loadup.el` | 100% | 100% |
-| **Core Checkpoint** | **97%** | **54%** |
+| **Core Checkpoint** | **97%** | **66%** |
 
 ### TUI Checkpoint
 
 | Name | Min, % | Parity, % |
 |---|---:|---:|
 | `keymap.c` | 100% | 0% |
-| `keyboard.c` | 95% | 4% |
-| `minibuf.c` | 100% | 55% |
-| `window.c` | 95% | 19% |
+| `keyboard.c` | 95% | 0% |
+| `minibuf.c` | 100% | 0% |
+| `window.c` | 95% | 0% |
 | `xdisp.c` | 85% | 0% |
-| `term.c` | 95% | 10% |
+| `term.c` | 95% | 0% |
 | `bidi.c` | 80% | 0% |
 | `startup.el` | 100% | 0% |
 | `package.el` / `use-package.el` | 95% | 0% |
-| **TUI Checkpoint** | **94%** | **10%** |
+| **TUI Checkpoint** | **94%** | **0%** |
 
 ### UI Checkpoint
 
@@ -106,9 +106,9 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 | `pgtk` | 95% | 0% |
 | `xfaces.c` / `font.c` | 90% | 0% |
 | `image.c` | 85% | 0% |
-| `comp.c` | 90% | 45% |
-| `treesit.c` | 95% | 13% |
-| **UI Checkpoint** | **91%** | **12%** |
+| `comp.c` | 90% | 66% |
+| `treesit.c` | 95% | 0% |
+| **UI Checkpoint** | **91%** | **13%** |
 
 ---
 
