@@ -514,7 +514,10 @@ priv fn subr_all_threads(mut vm: runtime.gc.Vm, arg_len: u64) -> runtime.control
 
 priv fn subr_current_thread(mut vm: runtime.gc.Vm, arg_len: u64) -> runtime.control.Control {
     if arg_len != 0 { return core.host.wrong_arity() }
-    .Ok(ensure_main(mut vm))
+    // 1:1 with `Fcurrent_thread`: the running thread, i.e. the main thread unless a non-main
+    // thread is executing (`(thread-join (make-thread #'current-thread))` -> that thread).
+    ensure_main(mut vm)
+    .Ok(current_thread_val(vm))
 }
 
 priv fn subr_make_thread(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
@@ -710,8 +713,10 @@ priv fn subr_thread_set_buffer_disposition(mut vm: runtime.gc.Vm, arg_base: u64,
     let th = vm.arg_stack[arg_base]
     let val = vm.arg_stack[arg_base + 1]
     if !is_thread(vm, th) { return core.host.wrong_type(th) }
-    if slot(vm, th, THR_MAIN) == runtime.value.V_T || state_of(vm, th) == ST_DONE {
-        return core.host.wrong_type(th)
+    // `main_thread_p` -> `CHECK_TYPE (NILP (value), Qnull, value)`: `nil` is accepted, anything else is not.
+    if slot(vm, th, THR_MAIN) == runtime.value.V_T {
+        if val != runtime.value.V_NIL { return core.host.wrong_type(val) }
+        return .Ok(val)
     }
     set_slot(mut vm, th, THR_DISPO, val)
     .Ok(val)
@@ -768,9 +773,10 @@ priv fn subr_mutex_unlock(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) ->
     if arg_len != 1 { return core.host.wrong_arity() }
     let mx = vm.arg_stack[arg_base]
     if !is_mutex(vm, mx) { return core.host.wrong_type(mx) }
-    if !mutex_held(vm, mx) { return ctrl_error(mut vm, "Mutex is not locked") }
-    if slot(vm, mx, MTX_OWNER) != current_thread_val(vm) {
-        return ctrl_error(mut vm, "Cannot unlock a mutex owned by another thread")
+    // 1:1 with `lisp_mutex_unlock`: any mutex not owned by the caller (unlocked or foreign)
+    // signals `error ("Cannot unlock mutex owned by another thread")`.
+    if !mutex_held(vm, mx) || slot(vm, mx, MTX_OWNER) != current_thread_val(vm) {
+        return ctrl_error(mut vm, "Cannot unlock mutex owned by another thread")
     }
     let n = runtime.value.as_fix(slot(vm, mx, MTX_COUNT))
     if n <= 1 {
@@ -817,7 +823,7 @@ priv fn subr_condition_wait(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) 
     let me = current_thread_val(vm)
     let mx = slot(vm, cv, CV_MUTEX)
     if slot(vm, mx, MTX_OWNER) != me || !mutex_held(vm, mx) {
-        return ctrl_error(mut vm, "Condition variable's mutex is not held by the current thread")
+        return ctrl_error(mut vm, "Condition variable's mutex is not held by current thread")
     }
     let n = slot(vm, cv, CV_NOTIFY)
     if runtime.value.is_fix(n) {
@@ -848,6 +854,10 @@ priv fn subr_condition_notify(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64
     if arg_len < 1 || arg_len > 2 { return core.host.wrong_arity() }
     let cv = vm.arg_stack[arg_base]
     if !is_condvar(vm, cv) { return core.host.wrong_type(cv) }
+    // 1:1 with `Fcondition_notify`: the condition variable's mutex must be held by the caller.
+    if !mutex_held(vm, slot(vm, cv, CV_MUTEX)) || slot(vm, slot(vm, cv, CV_MUTEX), MTX_OWNER) != current_thread_val(vm) {
+        return ctrl_error(mut vm, "Condition variable's mutex is not held by current thread")
+    }
     let all = arg_len == 2 && vm.arg_stack[arg_base + 1] != runtime.value.V_NIL
     let n = slot(vm, cv, CV_NOTIFY)
     if all {
