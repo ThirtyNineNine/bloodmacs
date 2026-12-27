@@ -1,0 +1,3962 @@
+namespace core.host_libs_ext
+
+// Host C-Primitives extension (IDs 1570..=1590): `thread.c` (threads, mutexes, condition variables).
+//
+// Execution model: the VM is single-threaded, so Lisp threads are cooperative. `make-thread`
+// creates a live thread record whose function has not run yet. A thread runs to completion
+// (or until it parks on a condition variable) from `thread-yield`, `thread-join`, or when
+// another thread must wait for it (`mutex-lock`). A parked thread is restarted from the
+// beginning of its function once its condition variable is notified.
+//
+// Objects are `Record` Lisp values (GC-traced, `type-of` returns slot 0):
+//   thread:  [thread NAME STATE ERROR DISPOSITION BUFFER BLOCKER RESULT FUNCTION MAIN]
+//     STATE: 0 pending, 1 running, 2 parked, 3 done
+//   mutex:   [mutex NAME LOCKED OWNER COUNT]
+//   condvar: [condition-variable MUTEX NAME NOTIFY]   NOTIFY: nil | fixnum count | t
+//
+// SQLite cursors (`sqlite.c` IDs 1594..=1599). A result set is a `VecLikeData.Sqlite(uid)` value with
+// `uid >= SET_UID_BASE`, so `(sqlitep set)` is true and the printer shows `#<sqlite>`. The handle is kept in
+// `vm.host[0].sqlite_handles` (never removed, so a stale set value never aliases a reused cursor slot).
+// `sqlite-select` is re-registered under 1594 with `set` support, replacing the 1222 binding.
+//
+// GnuTLS (`gnutls.c` IDs 1600..=1618, "Part 3" below): digests, MACs, symmetric ciphers, error
+// predicates, certificate printing and the process-bound TLS primitives; registered by `register_gnutls`
+// and dispatched by `dispatch_gnutls` (the integrator routes both from `core.host`).
+
+priv const THR_NAME: u64 = 1
+priv const THR_STATE: u64 = 2
+priv const THR_ERROR: u64 = 3
+priv const THR_DISPO: u64 = 4
+priv const THR_BUFFER: u64 = 5
+priv const THR_BLOCKER: u64 = 6
+priv const THR_RESULT: u64 = 7
+priv const THR_FUNCTION: u64 = 8
+priv const THR_MAIN: u64 = 9
+
+priv const MTX_NAME: u64 = 1
+priv const MTX_LOCKED: u64 = 2
+priv const MTX_OWNER: u64 = 3
+priv const MTX_COUNT: u64 = 4
+
+priv const CV_MUTEX: u64 = 1
+priv const CV_NAME: u64 = 2
+priv const CV_NOTIFY: u64 = 3
+
+// 1594: `sqlite-select` with `set` return type (rebinds the symbol from `core.host_libs` ID 1222).
+pub const SUBR_SQLITE_SELECT: u16 = 1594
+pub const SUBR_SQLITE_COLUMNS: u16 = 1595
+pub const SUBR_SQLITE_FINALIZE: u16 = 1596
+pub const SUBR_SQLITE_LOAD_EXTENSION: u16 = 1597
+pub const SUBR_SQLITE_MORE_P: u16 = 1598
+pub const SUBR_SQLITE_NEXT: u16 = 1599
+
+/// Lowest Lisp-visible uid reserved for SQLite result sets (database uids count up from 1).
+pub const SET_UID_BASE: u32 = 0x80000000
+
+priv const ST_PENDING: u64 = 0
+priv const ST_RUNNING: u64 = 1
+priv const ST_PARKED: u64 = 2
+priv const ST_DONE: u64 = 3
+
+/// Registers the 21 `thread.c` C-primitives (`1570..=1590`) with ZERO VM heap allocations.
+pub fn register(mut vm: runtime.gc.Vm) {
+    runtime.obarray.register_subr(mut vm, "all-threads", 1570)
+    runtime.obarray.register_subr(mut vm, "current-thread", 1571)
+    runtime.obarray.register_subr(mut vm, "make-thread", 1572)
+    runtime.obarray.register_subr(mut vm, "thread-join", 1573)
+    runtime.obarray.register_subr(mut vm, "thread-live-p", 1574)
+    runtime.obarray.register_subr(mut vm, "thread-name", 1575)
+    runtime.obarray.register_subr(mut vm, "thread-signal", 1576)
+    runtime.obarray.register_subr(mut vm, "thread-yield", 1577)
+    runtime.obarray.register_subr(mut vm, "thread-last-error", 1578)
+    runtime.obarray.register_subr(mut vm, "thread--blocker", 1579)
+    runtime.obarray.register_subr(mut vm, "thread-buffer-disposition", 1580)
+    runtime.obarray.register_subr(mut vm, "thread-set-buffer-disposition", 1581)
+    runtime.obarray.register_subr(mut vm, "make-mutex", 1582)
+    runtime.obarray.register_subr(mut vm, "mutex-lock", 1583)
+    runtime.obarray.register_subr(mut vm, "mutex-unlock", 1584)
+    runtime.obarray.register_subr(mut vm, "mutex-name", 1585)
+    runtime.obarray.register_subr(mut vm, "make-condition-variable", 1586)
+    runtime.obarray.register_subr(mut vm, "condition-wait", 1587)
+    runtime.obarray.register_subr(mut vm, "condition-notify", 1588)
+    runtime.obarray.register_subr(mut vm, "condition-mutex", 1589)
+    runtime.obarray.register_subr(mut vm, "condition-name", 1590)
+    runtime.obarray.register_subr(mut vm, "sqlite-select", SUBR_SQLITE_SELECT)
+    runtime.obarray.register_subr(mut vm, "sqlite-columns", SUBR_SQLITE_COLUMNS)
+    runtime.obarray.register_subr(mut vm, "sqlite-finalize", SUBR_SQLITE_FINALIZE)
+    runtime.obarray.register_subr(mut vm, "sqlite-load-extension", SUBR_SQLITE_LOAD_EXTENSION)
+    runtime.obarray.register_subr(mut vm, "sqlite-more-p", SUBR_SQLITE_MORE_P)
+    runtime.obarray.register_subr(mut vm, "sqlite-next", SUBR_SQLITE_NEXT)
+}
+
+pub fn dispatch(
+    mut vm: runtime.gc.Vm,
+    sid: u16,
+    arg_base: u64,
+    arg_len: u64
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+    match sid {
+        1570 => subr_all_threads(mut vm, arg_len),
+        1571 => subr_current_thread(mut vm, arg_len),
+        1572 => subr_make_thread(mut vm, arg_base, arg_len),
+        1573 => subr_thread_join(mut vm, arg_base, arg_len),
+        1574 => subr_thread_live_p(vm, arg_base, arg_len),
+        1575 => subr_thread_name(vm, arg_base, arg_len),
+        1576 => subr_thread_signal(mut vm, arg_base, arg_len),
+        1577 => subr_thread_yield(mut vm, arg_len),
+        1578 => subr_thread_last_error(mut vm, arg_base, arg_len),
+        1579 => subr_thread_blocker(vm, arg_base, arg_len),
+        1580 => subr_thread_buffer_disposition(vm, arg_base, arg_len),
+        1581 => subr_thread_set_buffer_disposition(mut vm, arg_base, arg_len),
+        1582 => subr_make_mutex(mut vm, arg_base, arg_len),
+        1583 => subr_mutex_lock(mut vm, arg_base, arg_len),
+        1584 => subr_mutex_unlock(mut vm, arg_base, arg_len),
+        1585 => subr_mutex_name(vm, arg_base, arg_len),
+        1586 => subr_make_condition_variable(mut vm, arg_base, arg_len),
+        1587 => subr_condition_wait(mut vm, arg_base, arg_len),
+        1588 => subr_condition_notify(mut vm, arg_base, arg_len),
+        1589 => subr_condition_mutex(vm, arg_base, arg_len),
+        1590 => subr_condition_name(vm, arg_base, arg_len),
+        1594 => subr_sqlite_select(mut vm, arg_base, arg_len),
+        1595 => subr_sqlite_columns(mut vm, arg_base, arg_len),
+        1596 => subr_sqlite_finalize(mut vm, arg_base, arg_len),
+        1597 => subr_sqlite_load_extension(mut vm, arg_base, arg_len),
+        1598 => subr_sqlite_more_p(mut vm, arg_base, arg_len),
+        1599 => subr_sqlite_next(mut vm, arg_base, arg_len),
+        _ => .Signal { sym: runtime.symbol.SYM_VOID_FUNCTION, data: runtime.symbol.sym_val_of(sid.to_u32()) },
+    }
+}
+
+// =========================================================================
+// Record, Symbol & Error Helpers
+// =========================================================================
+
+/// Returns slot `k` of a record value, or `nil` for non-records / out-of-range slots.
+pub fn slot(vm: runtime.gc.Vm, v: u64, k: u64) -> u64 {
+    if !runtime.value.is_veclike(v) { return runtime.value.V_NIL }
+    let i = runtime.value.as_idx(v)
+    if i >= vm.veclikes.len() { return runtime.value.V_NIL }
+    match vm.veclikes[i] {
+        .Record(e) => if k < e.len() { e[k] } else { runtime.value.V_NIL },
+        _ => runtime.value.V_NIL,
+    }
+}
+
+/// Overwrites slot `k` of a record value in place (no allocation).
+pub fn set_slot(mut vm: runtime.gc.Vm, v: u64, k: u64, x: u64) {
+    if !runtime.value.is_veclike(v) { return }
+    let i = runtime.value.as_idx(v)
+    if i >= vm.veclikes.len() { return }
+    // Take the record out, mutate the slot, put it back (`gc.blood:aset` idiom).
+    let old = std.Vec.replace(mut vm.veclikes, i, move runtime.pool.VecLikeData.Free) ?? runtime.pool.VecLikeData.Free
+    match move old {
+        .Record(elems) => {
+            if k < elems.len() { elems[k] = x }
+            let _ = std.Vec.replace(mut vm.veclikes, i, move runtime.pool.VecLikeData.Record(elems)) ?? runtime.pool.VecLikeData.Free
+        },
+        other => {
+            let _ = std.Vec.replace(mut vm.veclikes, i, move other) ?? runtime.pool.VecLikeData.Free
+        },
+    }
+}
+
+/// True when `v` is a record whose slot 0 is the symbol named `name`.
+pub fn is_kind(vm: runtime.gc.Vm, v: u64, name: str) -> bool {
+    let t = slot(vm, v, 0)
+    if !runtime.value.is_sym(t) { return false }
+    let .Some(sid) = runtime.symbol.sym_id_of(t) else { return false }
+    let si = sid.to_u64()
+    si < vm.syms.len() && vm.syms[si].name == name
+}
+
+pub fn is_thread(vm: runtime.gc.Vm, v: u64) -> bool { is_kind(vm, v, "thread") }
+pub fn is_mutex(vm: runtime.gc.Vm, v: u64) -> bool { is_kind(vm, v, "mutex") }
+pub fn is_condvar(vm: runtime.gc.Vm, v: u64) -> bool { is_kind(vm, v, "condition-variable") }
+
+priv fn state_of(vm: runtime.gc.Vm, th: u64) -> u64 {
+    let s = slot(vm, th, THR_STATE)
+    if runtime.value.is_fix(s) { runtime.value.as_fix(s).to_u64() } else { ST_DONE }
+}
+
+priv fn mk_state(st: u64) -> u64 { runtime.value.mk_fix(st.to_i64()) }
+
+priv fn var_val(vm: runtime.gc.Vm, name: str) -> u64 {
+    if runtime.obarray.intern_soft_str(vm, name) is .Some(sv) {
+        if runtime.obarray.symbol_value(vm, sv) is .Ok(v) { return v }
+    }
+    runtime.value.V_NIL
+}
+
+priv fn var_set(mut vm: runtime.gc.Vm, name: str, v: u64) -> bool {
+    let sv = match runtime.obarray.intern_str(mut vm, name) {
+        .Ok(s) => s,
+        .Err(_) => return false,
+    }
+    match runtime.obarray.set_sym(mut vm, sv, v) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn intern_val(mut vm: runtime.gc.Vm, name: str) -> u64 {
+    match runtime.obarray.intern_str(mut vm, name) {
+        .Ok(sv) => sv,
+        .Err(_) => runtime.value.V_NIL,
+    }
+}
+
+priv fn alloc_record(mut vm: runtime.gc.Vm, move v: Vec<u64>) -> runtime.control.Control {
+    match vm.alloc_veclike(move runtime.pool.VecLikeData.Record(move v)) {
+        .Ok(r) => .Ok(r),
+        .Err(he) => runtime.control.sig_of_heap_err(he),
+    }
+}
+
+/// Interns the error condition `name` (parents `sqlite-error` -> `error`) and returns its `SymId`.
+priv fn sqlite_cond(mut vm: runtime.gc.Vm, name: str) -> u32 {
+    let sql_sym = match runtime.obarray.intern_str(mut vm, "sqlite-error") {
+        .Ok(v) => v,
+        .Err(_) => return runtime.symbol.SYM_ERROR,
+    }
+    let sv = match runtime.obarray.intern_str(mut vm, name) {
+        .Ok(v) => v,
+        .Err(_) => return runtime.symbol.SYM_ERROR,
+    }
+    let .Some(si) = runtime.symbol.sym_id_of(sv) else { return runtime.symbol.SYM_ERROR }
+    let err_sym = runtime.symbol.sym_val_of(runtime.symbol.SYM_ERROR)
+    let ec_key = runtime.symbol.sym_val_of(runtime.symbol.SYM_ERROR_CONDITIONS)
+    let conds = if sv == sql_sym {
+        cons2(mut vm, sv, cons2(mut vm, err_sym, runtime.value.V_NIL))
+    } else {
+        cons2(mut vm, sv, cons2(mut vm, sql_sym, cons2(mut vm, err_sym, runtime.value.V_NIL)))
+    }
+    let si64 = si.to_u64()
+    if si64 < vm.syms.len() && conds != runtime.value.V_NIL {
+        let p = cons2(mut vm, ec_key, cons2(mut vm, conds, vm.syms[si64].plist))
+        if p != runtime.value.V_NIL { vm.syms[si64].plist = p }
+    }
+    si
+}
+
+/// `xsignal1 (Qsqlite_error, build_string (MSG))` 1:1 with `emacs/src/sqlite.c`.
+priv fn sqlite_error(mut vm: runtime.gc.Vm, msg: str) -> runtime.control.Control {
+    let si = sqlite_cond(mut vm, "sqlite-error")
+    let data = match core.host.alloc_str_ctrl(mut vm, msg) {
+        .Ok(v) => v,
+        other => return other,
+    }
+    .Signal { sym: si, data: data }
+}
+
+/// Maps a bridge error onto `sqlite-error` / `sqlite-locked-error` / `wrong-type-argument`.
+priv fn sqlite_err_ctrl(mut vm: runtime.gc.Vm, err: libs.sqlite_bridge.SqliteError) -> runtime.control.Control {
+    match err {
+        .Error { detail } => sqlite_error(mut vm, detail),
+        .Locked { detail } => {
+            let si = sqlite_cond(mut vm, "sqlite-locked-error")
+            let data = match core.host.alloc_str_ctrl(mut vm, detail) {
+                .Ok(v) => v,
+                other => return other,
+            }
+            .Signal { sym: si, data: data }
+        },
+        .WrongTypeArgument { .. } => core.host.wrong_type(runtime.value.V_NIL),
+        .Heap(he) => runtime.control.sig_of_heap_err(he),
+    }
+}
+
+/// Two-argument `cons` that degrades to `nil` on allocation failure.
+priv fn cons2(mut vm: runtime.gc.Vm, a: u64, b: u64) -> u64 {
+    match vm.alloc_cons(a, b) {
+        .Ok(c) => c,
+        .Err(_) => runtime.value.V_NIL,
+    }
+}
+
+/// Builds `(a b)`; degrades to `nil` on allocation failure.
+priv fn list2(mut vm: runtime.gc.Vm, a: u64, b: u64) -> u64 {
+    cons2(mut vm, a, cons2(mut vm, b, runtime.value.V_NIL))
+}
+
+/// Signals `(error MESSAGE)` as an `error` condition.
+priv fn ctrl_error(mut vm: runtime.gc.Vm, msg: str) -> runtime.control.Control {
+    let s = match core.host.alloc_str_ctrl(mut vm, msg) {
+        .Ok(v) => v,
+        other => return other,
+    }
+    .Signal { sym: runtime.symbol.SYM_ERROR, data: cons2(mut vm, s, runtime.value.V_NIL) }
+}
+
+/// Signals the error condition named `name` with no data.
+priv fn ctrl_named_error(mut vm: runtime.gc.Vm, name: str) -> runtime.control.Control {
+    let sv = match runtime.obarray.intern_str(mut vm, name) {
+        .Ok(v) => v,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let .Some(sid) = runtime.symbol.sym_id_of(sv) else { return ctrl_error(mut vm, name) }
+    // Attach `error` as the parent condition once, so `condition-case` handlers for `error` match.
+    let si = sid.to_u64()
+    if si < vm.syms.len() {
+        let ec_key = runtime.symbol.sym_val_of(runtime.symbol.SYM_ERROR_CONDITIONS)
+        let err_sym = runtime.symbol.sym_val_of(runtime.symbol.SYM_ERROR)
+        let has: bool = false
+        let cur = vm.syms[si].plist
+        let steps: u32 = 0
+        while runtime.value.is_cons(cur) && steps < 256 {
+            if vm.car_fast(cur) == ec_key { has = true }
+            let rest = vm.cdr_fast(cur)
+            if !runtime.value.is_cons(rest) { break }
+            cur = vm.cdr_fast(rest)
+            steps += 1
+        }
+        if !has {
+            let conds = cons2(mut vm, sv, cons2(mut vm, err_sym, runtime.value.V_NIL))
+            let p = cons2(mut vm, ec_key, cons2(mut vm, conds, vm.syms[si].plist))
+            if p != runtime.value.V_NIL { vm.syms[si].plist = p }
+        }
+        .Signal { sym: sid, data: runtime.value.V_NIL }
+    } else {
+        ctrl_error(mut vm, name)
+    }
+}
+
+// =========================================================================
+// Main Thread & Thread List
+// =========================================================================
+
+/// Creates the main thread object (and the `threads` feature) on first use.
+priv fn ensure_main(mut vm: runtime.gc.Vm) -> u64 {
+    let mt = var_val(vm, "main-thread")
+    if is_thread(vm, mt) { return mt }
+    let tsym = intern_val(mut vm, "thread")
+    if tsym == runtime.value.V_NIL { return runtime.value.V_NIL }
+    let v: Vec<u64> = Vec.with_capacity(10)
+    v.push(tsym)
+    v.push(runtime.value.V_NIL)
+    v.push(mk_state(ST_RUNNING))
+    v.push(runtime.value.V_NIL)
+    v.push(runtime.value.V_NIL)
+    v.push(runtime.value.V_NIL)
+    v.push(runtime.value.V_NIL)
+    v.push(runtime.value.V_NIL)
+    v.push(runtime.value.V_NIL)
+    v.push(runtime.value.V_T)
+    let th = match alloc_record(mut vm, move v) {
+        .Ok(r) => r,
+        _ => return runtime.value.V_NIL,
+    }
+    var_set(mut vm, "main-thread", th)
+    var_set(mut vm, "thread--all-threads", cons2(mut vm, th, runtime.value.V_NIL))
+    // `(provide 'threads)`
+    let fsym = intern_val(mut vm, "threads")
+    let feats = var_val(vm, "features")
+    var_set(mut vm, "features", cons2(mut vm, fsym, feats))
+    th
+}
+
+/// Rebuilds the thread list (main thread first) dropping finished non-main threads.
+priv fn compact_threads(mut vm: runtime.gc.Vm) {
+    let all = var_val(vm, "thread--all-threads")
+    let items: Vec<u64> = Vec.with_capacity(8)
+    let walk = all
+    let steps: u32 = 0
+    while runtime.value.is_cons(walk) && steps < 65536 {
+        let th = vm.car_fast(walk)
+        if slot(vm, th, THR_MAIN) == runtime.value.V_T || state_of(vm, th) != ST_DONE {
+            items.push(th)
+        }
+        walk = vm.cdr_fast(walk)
+        steps += 1
+    }
+    let list = runtime.value.V_NIL
+    let i = items.len()
+    while i > 0 {
+        i -= 1
+        list = cons2(mut vm, items[i], list)
+    }
+    if !var_set(mut vm, "thread--all-threads", list) { return }
+}
+
+priv fn current_thread_val(vm: runtime.gc.Vm) -> u64 {
+    let cur = var_val(vm, "thread--current-thread")
+    if is_thread(vm, cur) { return cur }
+    var_val(vm, "main-thread")
+}
+
+// =========================================================================
+// Cooperative Scheduler
+// =========================================================================
+
+/// Marks `th` finished with `err` (`nil` for a normal exit) and records the last thread error.
+priv fn finish_thread(mut vm: runtime.gc.Vm, th: u64, err: u64) {
+    set_slot(mut vm, th, THR_STATE, mk_state(ST_DONE))
+    set_slot(mut vm, th, THR_ERROR, err)
+    set_slot(mut vm, th, THR_BLOCKER, runtime.value.V_NIL)
+    if err != runtime.value.V_NIL { var_set(mut vm, "thread--last-error", err) }
+    if current_thread_val(vm) == th { var_set(mut vm, "thread--current-thread", runtime.value.V_NIL) }
+    compact_threads(mut vm)
+}
+
+/// Consumes a pending signal sent to the main thread; returns `V_UNBOUND` when there is none.
+priv fn take_main_signal(mut vm: runtime.gc.Vm) -> runtime.control.Control {
+    let pend = var_val(vm, "thread--pending-main-signal")
+    if !runtime.value.is_cons(pend) { return .Ok(runtime.value.V_UNBOUND) }
+    var_set(mut vm, "thread--pending-main-signal", runtime.value.V_NIL)
+    let esym = vm.car_fast(pend)
+    let data = vm.cdr_fast(pend)
+    let .Some(sid) = runtime.symbol.sym_id_of(esym) else { return .Ok(runtime.value.V_UNBOUND) }
+    if sid == runtime.symbol.SYM_QUIT { return .Quit }
+    .Signal { sym: sid, data: data }
+}
+
+/// True when the parked thread `th` has a pending notification on its condition variable.
+priv fn parked_runnable(vm: runtime.gc.Vm, th: u64) -> bool {
+    let n = slot(vm, slot(vm, th, THR_BLOCKER), CV_NOTIFY)
+    n == runtime.value.V_T || runtime.value.is_fix(n)
+}
+
+/// Runs thread `th` until it finishes or parks. Propagates `.Exit` untouched.
+priv fn run_thread(mut vm: runtime.gc.Vm, th: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+    let st = state_of(vm, th)
+    if st == ST_DONE || st == ST_RUNNING { return .Ok(th) }
+    if st == ST_PARKED {
+        let cv = slot(vm, th, THR_BLOCKER)
+        if !is_condvar(vm, cv) || !parked_runnable(vm, th) { return .Ok(th) }
+        // Consume one notification (a `t` notification stays for every waiter).
+        let n = slot(vm, cv, CV_NOTIFY)
+        if n != runtime.value.V_T { set_slot(mut vm, cv, CV_NOTIFY, runtime.value.mk_fix(runtime.value.as_fix(n) - 1)) }
+        set_slot(mut vm, th, THR_STATE, mk_state(ST_PENDING))
+    }
+
+    let fun = slot(vm, th, THR_FUNCTION)
+    let prev_cur = var_val(vm, "thread--current-thread")
+    set_slot(mut vm, th, THR_STATE, mk_state(ST_RUNNING))
+    set_slot(mut vm, th, THR_BLOCKER, runtime.value.V_NIL)
+    var_set(mut vm, "thread--current-thread", th)
+
+    // `condition-wait` parks the thread by throwing to its own object as the catch tag.
+    let hmark = runtime.control.handler_push(mut vm, .Catch, th, 0)
+    let empty: Vec<u64> = Vec.new()
+    let res = runtime.eval.funcall(mut vm, fun, empty.view_of())
+    runtime.control.handler_pop_to(mut vm, hmark)
+    var_set(mut vm, "thread--current-thread", prev_cur)
+
+    if res is .Exit(_) { return res }
+    let parked: bool = match res {
+        .Throw { tag, .. } => tag == th,
+        _ => false,
+    }
+    if parked {
+        set_slot(mut vm, th, THR_STATE, mk_state(ST_PARKED))
+        return .Ok(th)
+    }
+    match res {
+        .Ok(v) => {
+            set_slot(mut vm, th, THR_RESULT, v)
+            finish_thread(mut vm, th, runtime.value.V_NIL)
+        },
+        .Quit => finish_thread(mut vm, th, list2(mut vm, runtime.symbol.sym_val_of(runtime.symbol.SYM_QUIT), runtime.value.V_NIL)),
+        .Signal { sym, data } => finish_thread(mut vm, th, cons2(mut vm, runtime.symbol.sym_val_of(sym), data)),
+        .Throw { tag, val } => return .Signal {
+            sym: runtime.symbol.SYM_NO_CATCH,
+            data: cons2(mut vm, tag, cons2(mut vm, val, runtime.value.V_NIL)),
+        },
+        .Exit(_) => (),
+    }
+    .Ok(th)
+}
+
+/// Runs every other runnable thread (pending, or parked with a notification). True if any ran.
+priv fn run_others(mut vm: runtime.gc.Vm) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let cur = current_thread_val(vm)
+    let todo: Vec<u64> = Vec.with_capacity(8)
+    let walk = var_val(vm, "thread--all-threads")
+    let steps: u32 = 0
+    while runtime.value.is_cons(walk) && steps < 65536 {
+        let th = vm.car_fast(walk)
+        let st = state_of(vm, th)
+        if th != cur && (st == ST_PENDING || (st == ST_PARKED && parked_runnable(vm, th))) {
+            todo.push(th)
+        }
+        walk = vm.cdr_fast(walk)
+        steps += 1
+    }
+    for i in 0..todo.len() {
+        run_thread(mut vm, todo[i])
+    }
+    todo.len() > 0
+}
+
+/// Runs `th` until it finishes; signals an error if it can never finish.
+priv fn join_thread(mut vm: runtime.gc.Vm, th: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+    let steps: u32 = 0
+    while state_of(vm, th) != ST_DONE && steps < 1_000_000 {
+        let r = run_thread(mut vm, th)
+        if r is .Exit(_) { return r }
+        if state_of(vm, th) == ST_DONE { break }
+        // Still parked: let the other threads notify it.
+        if !run_others(mut vm) { return ctrl_error(mut vm, "Deadlock detected in thread-join") }
+        steps += 1
+    }
+    .Ok(th)
+}
+
+// =========================================================================
+// 1570..=1581: Threads
+// =========================================================================
+
+priv fn subr_all_threads(mut vm: runtime.gc.Vm, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 0 { return core.host.wrong_arity() }
+    ensure_main(mut vm)
+    compact_threads(mut vm)
+    .Ok(var_val(vm, "thread--all-threads"))
+}
+
+priv fn subr_current_thread(mut vm: runtime.gc.Vm, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 0 { return core.host.wrong_arity() }
+    // 1:1 with `Fcurrent_thread`: the running thread, i.e. the main thread unless a non-main
+    // thread is executing (`(thread-join (make-thread #'current-thread))` -> that thread).
+    ensure_main(mut vm)
+    .Ok(current_thread_val(vm))
+}
+
+priv fn subr_make_thread(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len < 1 || arg_len > 3 { return core.host.wrong_arity() }
+    let fun = vm.arg_stack[arg_base]
+    let name = if arg_len >= 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
+    if name != runtime.value.V_NIL && !runtime.value.is_str(name) { return core.host.wrong_type(name) }
+    let dispo = if arg_len >= 3 { vm.arg_stack[arg_base + 2] } else { runtime.value.V_NIL }
+    if ensure_main(mut vm) == runtime.value.V_NIL { return ctrl_error(mut vm, "Cannot make thread") }
+    compact_threads(mut vm)
+
+    // Buffer of the thread at creation time (`buffer-disposition`).
+    core.host.ensure_host(mut vm)
+    let cb = vm.host[0].buffers.current_buf
+    let buf = if cb == editor.buffer.BUF_NONE {
+        runtime.value.V_NIL
+    } else {
+        match core.host.get_or_alloc_buf_handle(mut vm, cb) {
+            .Ok(h) => h,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+    }
+
+    let v: Vec<u64> = Vec.with_capacity(10)
+    v.push(intern_val(mut vm, "thread"))
+    v.push(name)
+    v.push(mk_state(ST_PENDING))
+    v.push(runtime.value.V_NIL)
+    v.push(dispo)
+    v.push(buf)
+    v.push(runtime.value.V_NIL)
+    v.push(runtime.value.V_NIL)
+    v.push(fun)
+    v.push(runtime.value.V_NIL)
+    let th = match alloc_record(mut vm, move v) {
+        .Ok(r) => r,
+        other => return other,
+    }
+    // Append after the live threads (main thread stays first).
+    let items: Vec<u64> = Vec.with_capacity(8)
+    let walk = var_val(vm, "thread--all-threads")
+    while runtime.value.is_cons(walk) {
+        items.push(vm.car_fast(walk))
+        walk = vm.cdr_fast(walk)
+    }
+    let list = cons2(mut vm, th, runtime.value.V_NIL)
+    let i = items.len()
+    while i > 0 {
+        i -= 1
+        list = cons2(mut vm, items[i], list)
+    }
+    var_set(mut vm, "thread--all-threads", list)
+    .Ok(th)
+}
+
+/// True when the buffer a thread was created in has been killed.
+priv fn thread_buffer_dead(vm: runtime.gc.Vm, th: u64) -> bool {
+    let buf = slot(vm, th, THR_BUFFER)
+    if !runtime.value.is_veclike(buf) { return false }
+    let i = runtime.value.as_idx(buf)
+    if i >= vm.veclikes.len() { return true }
+    if vm.veclikes[i] is .Buffer(bid) {
+        let bi = bid.to_u64()
+        if vm.host.is_empty() || bi >= vm.host[0].buffers.bufs.len() { return true }
+        return !vm.host[0].buffers.bufs[bi].alive
+    }
+    true
+}
+
+priv fn subr_thread_join(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let th = vm.arg_stack[arg_base]
+    if !is_thread(vm, th) { return core.host.wrong_type(th) }
+    if th == current_thread_val(vm) { return ctrl_error(mut vm, "Cannot join current thread") }
+    if state_of(vm, th) != ST_DONE && thread_buffer_dead(vm, th) {
+        let dispo = slot(vm, th, THR_DISPO)
+        let silently: bool = match runtime.obarray.symbol_name(vm, dispo) {
+            .Ok(s) => s == "silently",
+            .Err(_) => false,
+        }
+        finish_thread(mut vm, th, runtime.value.V_NIL)
+        if dispo != runtime.value.V_T && !silently { return ctrl_named_error(mut vm, "thread-buffer-killed") }
+        return .Ok(runtime.value.V_NIL)
+    }
+    match join_thread(mut vm, th) {
+        .Ok(_) => (),
+        other => return other,
+    }
+    let err = slot(vm, th, THR_ERROR)
+    if err != runtime.value.V_NIL {
+        let esym = vm.car_fast(err)
+        if esym == runtime.symbol.sym_val_of(runtime.symbol.SYM_QUIT) { return .Quit }
+        let data = vm.cdr_fast(err)
+        match runtime.symbol.sym_id_of(esym) {
+            .Some(sid) => return .Signal { sym: sid, data: data },
+            .None => return .Signal { sym: runtime.symbol.SYM_ERROR, data: data },
+        }
+    }
+    .Ok(slot(vm, th, THR_RESULT))
+}
+
+priv fn subr_thread_live_p(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let th = vm.arg_stack[arg_base]
+    if !is_thread(vm, th) { return core.host.wrong_type(th) }
+    .Ok(core.host.bool_val(state_of(vm, th) != ST_DONE))
+}
+
+priv fn subr_thread_name(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let th = vm.arg_stack[arg_base]
+    if !is_thread(vm, th) { return core.host.wrong_type(th) }
+    .Ok(slot(vm, th, THR_NAME))
+}
+
+priv fn subr_thread_signal(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 3 { return core.host.wrong_arity() }
+    let th = vm.arg_stack[arg_base]
+    let esym = vm.arg_stack[arg_base + 1]
+    let data = vm.arg_stack[arg_base + 2]
+    if !is_thread(vm, th) { return core.host.wrong_type(th) }
+    if !runtime.value.is_sym(esym) { return core.host.wrong_type(esym) }
+    if state_of(vm, th) == ST_DONE { return .Ok(th) }
+    if slot(vm, th, THR_MAIN) == runtime.value.V_T {
+        // The main thread receives the signal at its next yield point.
+        if current_thread_val(vm) != th { var_set(mut vm, "thread--pending-main-signal", cons2(mut vm, esym, data)) }
+        return .Ok(th)
+    }
+    if th == current_thread_val(vm) {
+        // Signalling oneself raises the error right here.
+        let .Some(sid) = runtime.symbol.sym_id_of(esym) else { return core.host.wrong_type(esym) }
+        if sid == runtime.symbol.SYM_QUIT { return .Quit }
+        return .Signal { sym: sid, data: data }
+    }
+    finish_thread(mut vm, th, cons2(mut vm, esym, data))
+    .Ok(th)
+}
+
+priv fn subr_thread_yield(mut vm: runtime.gc.Vm, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+    if arg_len != 0 { return core.host.wrong_arity() }
+    let me = ensure_main(mut vm)
+    if slot(vm, me, THR_MAIN) == runtime.value.V_T {
+        // Deliver a signal sent to the main thread before running anybody else.
+        let pend = take_main_signal(mut vm)
+        if pend is .Ok(u) {
+            if u != runtime.value.V_UNBOUND { return pend }
+        } else {
+            return pend
+        }
+        // Run one other live thread.
+        let walk = var_val(vm, "thread--all-threads")
+        let steps: u32 = 0
+        while runtime.value.is_cons(walk) && steps < 65536 {
+            let th = vm.car_fast(walk)
+            if th != me && state_of(vm, th) != ST_DONE {
+                return run_thread(mut vm, th)
+            }
+            walk = vm.cdr_fast(walk)
+            steps += 1
+        }
+        return .Ok(runtime.value.V_NIL)
+    }
+    // Inside a non-main thread: run the other runnable threads; none means a deadlock.
+    if !run_others(mut vm) { return ctrl_error(mut vm, "Deadlock detected in thread-yield") }
+    .Ok(runtime.value.V_NIL)
+}
+
+priv fn subr_thread_last_error(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len > 1 { return core.host.wrong_arity() }
+    let err = var_val(vm, "thread--last-error")
+    if arg_len == 1 && vm.arg_stack[arg_base] != runtime.value.V_NIL {
+        var_set(mut vm, "thread--last-error", runtime.value.V_NIL)
+    }
+    .Ok(err)
+}
+
+priv fn subr_thread_blocker(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let th = vm.arg_stack[arg_base]
+    if !is_thread(vm, th) { return core.host.wrong_type(th) }
+    .Ok(slot(vm, th, THR_BLOCKER))
+}
+
+priv fn subr_thread_buffer_disposition(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let th = vm.arg_stack[arg_base]
+    if !is_thread(vm, th) { return core.host.wrong_type(th) }
+    .Ok(slot(vm, th, THR_DISPO))
+}
+
+priv fn subr_thread_set_buffer_disposition(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 2 { return core.host.wrong_arity() }
+    let th = vm.arg_stack[arg_base]
+    let val = vm.arg_stack[arg_base + 1]
+    if !is_thread(vm, th) { return core.host.wrong_type(th) }
+    // `main_thread_p` -> `CHECK_TYPE (NILP (value), Qnull, value)`: `nil` is accepted, anything else is not.
+    if slot(vm, th, THR_MAIN) == runtime.value.V_T {
+        if val != runtime.value.V_NIL { return core.host.wrong_type(val) }
+        return .Ok(val)
+    }
+    set_slot(mut vm, th, THR_DISPO, val)
+    .Ok(val)
+}
+
+// =========================================================================
+// 1582..=1585: Mutexes
+// =========================================================================
+
+priv fn subr_make_mutex(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len > 1 { return core.host.wrong_arity() }
+    let name = if arg_len == 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
+    if name != runtime.value.V_NIL && !runtime.value.is_str(name) { return core.host.wrong_type(name) }
+    let msym = intern_val(mut vm, "mutex")
+    if msym == runtime.value.V_NIL { return ctrl_error(mut vm, "Cannot make mutex") }
+    let v: Vec<u64> = Vec.with_capacity(5)
+    v.push(msym)
+    v.push(name)
+    v.push(runtime.value.V_NIL)
+    v.push(runtime.value.V_NIL)
+    v.push(runtime.value.mk_fix(0))
+    alloc_record(mut vm, move v)
+}
+
+/// True when the mutex is held by a thread that is still alive (a dead owner releases it).
+priv fn mutex_held(vm: runtime.gc.Vm, mx: u64) -> bool {
+    let owner = slot(vm, mx, MTX_OWNER)
+    slot(vm, mx, MTX_LOCKED) == runtime.value.V_T && owner != runtime.value.V_NIL && state_of(vm, owner) != ST_DONE
+}
+
+priv fn subr_mutex_lock(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let mx = vm.arg_stack[arg_base]
+    if !is_mutex(vm, mx) { return core.host.wrong_type(mx) }
+    let me = current_thread_val(vm)
+    let steps: u32 = 0
+    while mutex_held(vm, mx) && slot(vm, mx, MTX_OWNER) != me && steps < 1_000_000 {
+        // Held by somebody else: run the other threads until it is released.
+        if !run_others(mut vm) { return ctrl_error(mut vm, "Deadlock detected in mutex-lock") }
+        steps += 1
+    }
+    if mutex_held(vm, mx) && slot(vm, mx, MTX_OWNER) == me {
+        // Recursive lock by the owner.
+        set_slot(mut vm, mx, MTX_COUNT, runtime.value.mk_fix(runtime.value.as_fix(slot(vm, mx, MTX_COUNT)) + 1))
+    } else {
+        set_slot(mut vm, mx, MTX_LOCKED, runtime.value.V_T)
+        set_slot(mut vm, mx, MTX_OWNER, me)
+        set_slot(mut vm, mx, MTX_COUNT, runtime.value.mk_fix(1))
+    }
+    .Ok(mx)
+}
+
+priv fn subr_mutex_unlock(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let mx = vm.arg_stack[arg_base]
+    if !is_mutex(vm, mx) { return core.host.wrong_type(mx) }
+    // 1:1 with `lisp_mutex_unlock`: any mutex not owned by the caller (unlocked or foreign)
+    // signals `error ("Cannot unlock mutex owned by another thread")`.
+    if !mutex_held(vm, mx) || slot(vm, mx, MTX_OWNER) != current_thread_val(vm) {
+        return ctrl_error(mut vm, "Cannot unlock mutex owned by another thread")
+    }
+    let n = runtime.value.as_fix(slot(vm, mx, MTX_COUNT))
+    if n <= 1 {
+        set_slot(mut vm, mx, MTX_LOCKED, runtime.value.V_NIL)
+        set_slot(mut vm, mx, MTX_OWNER, runtime.value.V_NIL)
+        set_slot(mut vm, mx, MTX_COUNT, runtime.value.mk_fix(0))
+    } else {
+        set_slot(mut vm, mx, MTX_COUNT, runtime.value.mk_fix(n - 1))
+    }
+    .Ok(mx)
+}
+
+priv fn subr_mutex_name(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let mx = vm.arg_stack[arg_base]
+    if !is_mutex(vm, mx) { return core.host.wrong_type(mx) }
+    .Ok(slot(vm, mx, MTX_NAME))
+}
+
+// =========================================================================
+// 1586..=1590: Condition Variables
+// =========================================================================
+
+priv fn subr_make_condition_variable(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len < 1 || arg_len > 2 { return core.host.wrong_arity() }
+    let mx = vm.arg_stack[arg_base]
+    let name = if arg_len == 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
+    if !is_mutex(vm, mx) { return core.host.wrong_type(mx) }
+    if name != runtime.value.V_NIL && !runtime.value.is_str(name) { return core.host.wrong_type(name) }
+    let csym = intern_val(mut vm, "condition-variable")
+    if csym == runtime.value.V_NIL { return ctrl_error(mut vm, "Cannot make condition variable") }
+    let v: Vec<u64> = Vec.with_capacity(4)
+    v.push(csym)
+    v.push(mx)
+    v.push(name)
+    v.push(runtime.value.V_NIL)
+    alloc_record(mut vm, move v)
+}
+
+priv fn subr_condition_wait(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let cv = vm.arg_stack[arg_base]
+    if !is_condvar(vm, cv) { return core.host.wrong_type(cv) }
+    let me = current_thread_val(vm)
+    let mx = slot(vm, cv, CV_MUTEX)
+    if slot(vm, mx, MTX_OWNER) != me || !mutex_held(vm, mx) {
+        return ctrl_error(mut vm, "Condition variable's mutex is not held by current thread")
+    }
+    let n = slot(vm, cv, CV_NOTIFY)
+    if runtime.value.is_fix(n) {
+        // Consume one pending notification.
+        set_slot(mut vm, cv, CV_NOTIFY, runtime.value.mk_fix(runtime.value.as_fix(n) - 1))
+        return .Ok(cv)
+    }
+    if n == runtime.value.V_T { return .Ok(cv) }
+    if slot(vm, me, THR_MAIN) == runtime.value.V_T {
+        // The main thread cannot park: wait for another thread to notify.
+        let steps: u32 = 0
+        while slot(vm, cv, CV_NOTIFY) == runtime.value.V_NIL && steps < 1_000_000 {
+            if !run_others(mut vm) { return ctrl_error(mut vm, "Deadlock detected in condition-wait") }
+            steps += 1
+        }
+        let n2 = slot(vm, cv, CV_NOTIFY)
+        if runtime.value.is_fix(n2) { set_slot(mut vm, cv, CV_NOTIFY, runtime.value.mk_fix(runtime.value.as_fix(n2) - 1)) }
+        return .Ok(cv)
+    }
+    // Park: unwind the thread (its `unwind-protect` forms release the mutex) and restart it
+    // from the beginning once notified.
+    set_slot(mut vm, me, THR_STATE, mk_state(ST_PARKED))
+    set_slot(mut vm, me, THR_BLOCKER, cv)
+    .Throw { tag: me, val: runtime.value.V_NIL }
+}
+
+priv fn subr_condition_notify(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len < 1 || arg_len > 2 { return core.host.wrong_arity() }
+    let cv = vm.arg_stack[arg_base]
+    if !is_condvar(vm, cv) { return core.host.wrong_type(cv) }
+    // 1:1 with `Fcondition_notify`: the condition variable's mutex must be held by the caller.
+    if !mutex_held(vm, slot(vm, cv, CV_MUTEX)) || slot(vm, slot(vm, cv, CV_MUTEX), MTX_OWNER) != current_thread_val(vm) {
+        return ctrl_error(mut vm, "Condition variable's mutex is not held by current thread")
+    }
+    let all = arg_len == 2 && vm.arg_stack[arg_base + 1] != runtime.value.V_NIL
+    let n = slot(vm, cv, CV_NOTIFY)
+    if all {
+        set_slot(mut vm, cv, CV_NOTIFY, runtime.value.V_T)
+    } else if n != runtime.value.V_T {
+        set_slot(mut vm, cv, CV_NOTIFY, runtime.value.mk_fix(runtime.value.as_fix(n) + 1))
+    }
+    .Ok(cv)
+}
+
+priv fn subr_condition_mutex(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let cv = vm.arg_stack[arg_base]
+    if !is_condvar(vm, cv) { return core.host.wrong_type(cv) }
+    .Ok(slot(vm, cv, CV_MUTEX))
+}
+
+priv fn subr_condition_name(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let cv = vm.arg_stack[arg_base]
+    if !is_condvar(vm, cv) { return core.host.wrong_type(cv) }
+    .Ok(slot(vm, cv, CV_NAME))
+}
+
+// =========================================================================
+// 1594..=1599: SQLite Cursors (`sqlite.c`)
+// =========================================================================
+
+/// The `uid` of a `VecLikeData.Sqlite` value; any other value yields `.None`.
+priv fn sqlite_uid(vm: runtime.gc.Vm, v: u64) -> Option<u32> {
+    if !runtime.value.is_veclike(v) { return .None }
+    let vi = runtime.value.as_idx(v)
+    if vi >= vm.veclikes.len() { return .None }
+    match vm.veclikes[vi] {
+        .Sqlite(id) => .Some(id),
+        _ => .None,
+    }
+}
+
+/// `check_sqlite (db, false)`: a live, open database handle.
+priv fn resolve_db(mut vm: runtime.gc.Vm, v: u64) -> Result<libs.sqlite_bridge.SqliteDbHandle, runtime.control.Control> {
+    let uid = match sqlite_uid(vm, v) {
+        .Some(u) => u,
+        .None => return .Err(core.host.wrong_type(v)),
+    }
+    if uid >= SET_UID_BASE { return .Err(sqlite_error(mut vm, "Invalid database object")) }
+    core.host.ensure_host(mut vm)
+    let h = match vm.host[0].sqlite_handles.lookup(uid) {
+        .Some(h) => h,
+        .None => return .Err(sqlite_error(mut vm, "Database closed")),
+    }
+    if !vm.host[0].sqlite.is_open(h) { return .Err(sqlite_error(mut vm, "Database closed")) }
+    .Ok(h)
+}
+
+/// `check_sqlite (set, true)`: a live result-set cursor.
+priv fn resolve_set(mut vm: runtime.gc.Vm, v: u64) -> Result<libs.sqlite_bridge.SqliteSetHandle, runtime.control.Control> {
+    let uid = match sqlite_uid(vm, v) {
+        .Some(u) => u,
+        .None => return .Err(core.host.wrong_type(v)),
+    }
+    if uid < SET_UID_BASE { return .Err(sqlite_error(mut vm, "Invalid set object")) }
+    core.host.ensure_host(mut vm)
+    let h = match vm.host[0].sqlite_handles.lookup(uid) {
+        .Some(h) => h,
+        .None => return .Err(sqlite_error(mut vm, "Statement closed")),
+    }
+    let sh = libs.sqlite_bridge.SqliteSetHandle { id: h.id, gen: h.gen }
+    let si = h.id.to_u64()
+    if si >= vm.host[0].sqlite.sets.len() || !vm.host[0].sqlite.sets[si].alive || vm.host[0].sqlite.sets[si].gen != h.gen {
+        return .Err(sqlite_error(mut vm, "Statement closed"))
+    }
+    .Ok(sh)
+}
+
+/// Smallest unused result-set uid `>= SET_UID_BASE`.
+priv fn alloc_set_uid(mut vm: runtime.gc.Vm) -> u32 {
+    let cand: u32 = SET_UID_BASE
+    let keys = vm.host[0].sqlite_handles.keys_view()
+    for _ in 0..keys.len() + 1 {
+        let used: bool = false
+        for i in 0..keys.len() {
+            if keys[i] == cand { used = true }
+        }
+        if !used { return cand }
+        cand += 1
+    }
+    cand
+}
+
+priv fn ret_type_of(vm: runtime.gc.Vm, v: u64) -> libs.sqlite_bridge.SqliteReturnType {
+    if runtime.symbol.sym_id_of(v) is .Some(rsid) {
+        let ri = rsid.to_u64()
+        if ri < vm.syms.len() {
+            if vm.syms[ri].name == "set" { return .Set }
+            if vm.syms[ri].name == "full" { return .Full }
+        }
+    }
+    .Rows
+}
+
+/// Takes the pool out of `vm.host[0]` (BIR `BorrowedDef` guard for nested `mut vm` calls).
+priv fn take_pool(mut vm: runtime.gc.Vm) -> libs.sqlite_bridge.SqlitePool {
+    std.mem.replace(mut vm.host[0].sqlite, libs.sqlite_bridge.SqlitePool.new())
+}
+
+priv fn put_pool(mut vm: runtime.gc.Vm, move pool: libs.sqlite_bridge.SqlitePool) {
+    vm.host[0].sqlite = move pool
+}
+
+/// 1:1 with `(sqlite-select DB QUERY &optional VALUES RETURN-TYPE)` incl. `RETURN-TYPE = set`.
+priv fn subr_sqlite_select(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
+    if arg_len < 2 || arg_len > 4 { return core.host.wrong_arity() }
+    let db_v = vm.arg_stack[arg_base]
+    let h = match resolve_db(mut vm, db_v) {
+        .Ok(h) => h,
+        .Err(c) => return c,
+    }
+    let q_v = vm.arg_stack[arg_base + 1]
+    let .Some(sql) = core.host.extract_str(vm, q_v) else {
+        return core.host.wrong_type(q_v)
+    }
+    let params: Option<u64> = if arg_len >= 3 { .Some(vm.arg_stack[arg_base + 2]) } else { .None }
+    let ret_type: libs.sqlite_bridge.SqliteReturnType = if arg_len == 4 {
+        ret_type_of(vm, vm.arg_stack[arg_base + 3])
+    } else {
+        .Rows
+    }
+    let pool = take_pool(mut vm)
+    let res = pool.select(mut vm, h, sql, params, ret_type)
+    put_pool(mut vm, move pool)
+    match res {
+        .Ok(.Value(v)) => .Ok(v),
+        .Err(e) => sqlite_err_ctrl(mut vm, e),
+        .Ok(.Set(sh)) => {
+            let uid = alloc_set_uid(mut vm)
+            vm.host[0].sqlite_handles.insert(uid, libs.sqlite_bridge.SqliteDbHandle { id: sh.id, gen: sh.gen })
+            match vm.alloc_veclike(move runtime.pool.VecLikeData.Sqlite(uid)) {
+                .Ok(v) => .Ok(v),
+                .Err(he) => runtime.control.sig_of_heap_err(he),
+            }
+        },
+    }
+}
+
+/// 1:1 with `(sqlite-next SET)`: next row as a list, `nil` when the statement has finished.
+priv fn subr_sqlite_next(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let sh = match resolve_set(mut vm, vm.arg_stack[arg_base]) {
+        .Ok(s) => s,
+        .Err(c) => return c,
+    }
+    let pool = take_pool(mut vm)
+    let res = pool.next(mut vm, sh)
+    put_pool(mut vm, move pool)
+    match res {
+        .Ok(v) => .Ok(v),
+        .Err(e) => sqlite_err_ctrl(mut vm, e),
+    }
+}
+
+/// 1:1 with `(sqlite-columns SET)`: list of column name strings.
+priv fn subr_sqlite_columns(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let sh = match resolve_set(mut vm, vm.arg_stack[arg_base]) {
+        .Ok(s) => s,
+        .Err(c) => return c,
+    }
+    let pool = take_pool(mut vm)
+    let res = pool.columns(mut vm, sh)
+    put_pool(mut vm, move pool)
+    match res {
+        .Ok(v) => .Ok(v),
+        .Err(e) => sqlite_err_ctrl(mut vm, e),
+    }
+}
+
+/// 1:1 with `(sqlite-more-p SET)`.
+priv fn subr_sqlite_more_p(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let sh = match resolve_set(mut vm, vm.arg_stack[arg_base]) {
+        .Ok(s) => s,
+        .Err(c) => return c,
+    }
+    let pool = take_pool(mut vm)
+    let res = pool.more_p(sh)
+    put_pool(mut vm, move pool)
+    match res {
+        .Ok(b) => .Ok(core.host.bool_val(b)),
+        .Err(e) => sqlite_err_ctrl(mut vm, e),
+    }
+}
+
+/// 1:1 with `(sqlite-finalize SET)`: frees the cursor resources and returns `t`.
+priv fn subr_sqlite_finalize(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let sh = match resolve_set(mut vm, vm.arg_stack[arg_base]) {
+        .Ok(s) => s,
+        .Err(c) => return c,
+    }
+    let pool = take_pool(mut vm)
+    let res = pool.finalize(sh)
+    put_pool(mut vm, move pool)
+    match res {
+        .Ok(_) => .Ok(runtime.value.V_T),
+        .Err(e) => sqlite_err_ctrl(mut vm, e),
+    }
+}
+
+priv const SQLITE_EXT_ALLOWLIST: [str; 18] = [
+    "base64", "cksumvfs", "compress", "csv", "csvtable", "fts3", "icu", "pcre", "percentile",
+    "regexp", "rot13", "rtree", "sha1", "uuid", "vec0", "vector0", "vfslog", "vss0",
+]
+
+/// `strncmp (ALLOW, name, strlen (ALLOW))` followed by `.so` / `.dylib` / `.dll` (`sqlite.c` allowlist rule).
+priv fn ext_name_allowed(name: [u8], allow: str) -> bool {
+    let ab: [u8] = allow
+    let an = ab.len()
+    if !(an < name.len()) { return false }
+    for i in 0..an {
+        if name[i] != ab[i] { return false }
+    }
+    let rest = name[an..name.len()]
+    let so: [u8] = ".so"
+    let dylib: [u8] = ".dylib"
+    let dll: [u8] = ".dll"
+    let lower_a: u8 = 'a'
+    let lower_z: u8 = 'z'
+    if rest == so || rest == dylib { return true }
+    if rest.len() != dll.len() { return false }
+    for i in 0..dll.len() {
+        let c = rest[i]
+        let up = if c >= lower_a && c <= lower_z { c - 32 } else { c }
+        if up != dll[i] { return false }
+    }
+    true
+}
+
+/// 1:1 with `(sqlite-load-extension DB MODULE)`: `t` on load, `nil` when the module cannot be loaded.
+/// The native engine has no SQLite extension loader, so a loadable file yields `nil`.
+priv fn subr_sqlite_load_extension(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 2 { return core.host.wrong_arity() }
+    let h = match resolve_db(mut vm, vm.arg_stack[arg_base]) {
+        .Ok(h) => h,
+        .Err(c) => return c,
+    }
+    let _ = h
+    let m_v = vm.arg_stack[arg_base + 1]
+    let .Some(module) = core.host.extract_str(vm, m_v) else {
+        return core.host.wrong_type(m_v)
+    }
+    // `Ffile_name_nondirectory` + the Debian `libsqlite3_mod_` prefix.
+    let mb: [u8] = module
+    let slash: u8 = '/'
+    let start: u64 = 0
+    for i in 0..mb.len() {
+        if mb[i] == slash { start = i + 1 }
+    }
+    let prefix: [u8] = "libsqlite3_mod_"
+    let pl = prefix.len()
+    if mb.len() - start >= pl {
+        let is_prefixed: bool = true
+        for i in 0..pl {
+            if mb[start + i] != prefix[i] { is_prefixed = false }
+        }
+        if is_prefixed { start += pl }
+    }
+    let name = mb[start..mb.len()]
+    let allowed: bool = false
+    for i in 0..SQLITE_EXT_ALLOWLIST.len() {
+        if ext_name_allowed(name, SQLITE_EXT_ALLOWLIST[i]) { allowed = true }
+    }
+    if !allowed { return sqlite_error(mut vm, "Module name not on allowlist") }
+    // Loading is unsupported by the engine: report `nil` exactly like a failed `sqlite3_load_extension`.
+    .Ok(runtime.value.V_NIL)
+}
+
+// =========================================================================
+// Part 3: `gnutls.c` (IDs 1600..=1618)
+// =========================================================================
+// Digests and MACs (MD5, SHA-1, SHA-224/256/384/512) are computed by the live `secure-hash`
+// primitive (`core.host_libs` ID 1290) and a generic HMAC over it. Symmetric ciphers are
+// implemented here: AES-128/192/256 in CBC, CFB, CFB8 and GCM modes, ChaCha20, Salsa20 and
+// ChaCha20-Poly1305. `gnutls-ciphers`, `gnutls-digests` and `gnutls-macs` list exactly the
+// algorithms this module computes (a subset of the GnuTLS catalogue, same IDs and sizes).
+// No TLS transport exists in this build: `gnutls-boot` validates its arguments 1:1 and then
+// signals `gnutls-error`.
+
+pub const SUBR_GNUTLS_AVAILABLE_P: u16 = 1600
+pub const SUBR_GNUTLS_BOOT: u16 = 1601
+pub const SUBR_GNUTLS_BYE: u16 = 1602
+pub const SUBR_GNUTLS_DEINIT: u16 = 1603
+pub const SUBR_GNUTLS_CIPHERS: u16 = 1604
+pub const SUBR_GNUTLS_DIGESTS: u16 = 1605
+pub const SUBR_GNUTLS_MACS: u16 = 1606
+pub const SUBR_GNUTLS_ERROR_FATALP: u16 = 1607
+pub const SUBR_GNUTLS_ERROR_STRING: u16 = 1608
+pub const SUBR_GNUTLS_ERRORP: u16 = 1609
+pub const SUBR_GNUTLS_FORMAT_CERTIFICATE: u16 = 1610
+pub const SUBR_GNUTLS_GET_INITSTAGE: u16 = 1611
+pub const SUBR_GNUTLS_HASH_DIGEST: u16 = 1612
+pub const SUBR_GNUTLS_HASH_MAC: u16 = 1613
+pub const SUBR_GNUTLS_PEER_STATUS: u16 = 1614
+pub const SUBR_GNUTLS_PEER_STATUS_WARNING_DESCRIBE: u16 = 1615
+pub const SUBR_GNUTLS_SYMMETRIC_DECRYPT: u16 = 1616
+pub const SUBR_GNUTLS_SYMMETRIC_ENCRYPT: u16 = 1617
+pub const SUBR_GNUTLS_ASYNCHRONOUS_PARAMETERS: u16 = 1618
+
+/// Live `secure-hash` primitive (`core.host_libs`).
+priv const SUBR_SECURE_HASH: u16 = 1290
+
+// Cipher modes.
+priv const CM_CBC: u64 = 1
+priv const CM_CFB: u64 = 2
+priv const CM_CFB8: u64 = 3
+priv const CM_GCM: u64 = 4
+priv const CM_CHACHA32: u64 = 5
+priv const CM_SALSA: u64 = 7
+priv const CM_CHACHA_POLY: u64 = 8
+
+// Digest / MAC catalogue indices.
+priv const D_MD5: u64 = 0
+priv const D_SHA1: u64 = 1
+priv const D_SHA224: u64 = 2
+priv const D_SHA256: u64 = 3
+priv const D_SHA384: u64 = 4
+priv const D_SHA512: u64 = 5
+
+priv const DIGEST_NAMES: [str; 6] = ["MD5", "SHA1", "SHA224", "SHA256", "SHA384", "SHA512"]
+priv const HASH_NAMES: [str; 6] = ["md5", "sha1", "sha224", "sha256", "sha384", "sha512"]
+priv const DIGEST_IDS: [u64; 6] = [2, 3, 9, 6, 7, 8]
+priv const DIGEST_LENS: [u64; 6] = [16, 20, 28, 32, 48, 64]
+// `gnutls-digests` / `gnutls-macs` catalogue order (oracle-verified GNU Emacs 32 list order).
+priv const DIGEST_ORDER: [u64; 6] = [D_MD5, D_SHA224, D_SHA512, D_SHA384, D_SHA256, D_SHA1]
+priv const MAC_ORDER: [u64; 6] = [D_MD5, D_SHA224, D_SHA512, D_SHA384, D_SHA256, D_SHA1]
+
+priv const CIPHER_NAMES: [str; 17] = [
+    "CHACHA20-POLY1305", "AES-256-CFB", "AES-192-CFB", "AES-128-CFB",
+    "AES-256-CFB8", "AES-192-CFB8", "AES-128-CFB8",
+    "CHACHA20-64", "CHACHA20-32", "SALSA20-256", "ESTREAM-SALSA20-256",
+    "AES-256-GCM", "AES-192-GCM", "AES-128-GCM",
+    "AES-128-CBC", "AES-192-CBC", "AES-256-CBC",
+]
+
+@derive(Copy)
+priv struct CipherInfo {
+    id: u64,
+    mode: u64,
+    tag: u64,
+    blk: u64,
+    key: u64,
+    iv: u64,
+}
+
+/// Returns the GnuTLS description of cipher catalogue entry `idx`.
+priv fn cipher_info(idx: u64) -> CipherInfo {
+    match idx {
+        0 => CipherInfo { id: 23, mode: CM_CHACHA_POLY, tag: 16, blk: 64, key: 32, iv: 12 },
+        1 => CipherInfo { id: 46, mode: CM_CFB, tag: 0, blk: 16, key: 32, iv: 16 },
+        2 => CipherInfo { id: 45, mode: CM_CFB, tag: 0, blk: 16, key: 24, iv: 16 },
+        3 => CipherInfo { id: 44, mode: CM_CFB, tag: 0, blk: 16, key: 16, iv: 16 },
+        4 => CipherInfo { id: 31, mode: CM_CFB8, tag: 0, blk: 16, key: 32, iv: 16 },
+        5 => CipherInfo { id: 30, mode: CM_CFB8, tag: 0, blk: 16, key: 24, iv: 16 },
+        6 => CipherInfo { id: 29, mode: CM_CFB8, tag: 0, blk: 16, key: 16, iv: 16 },
+        7 => CipherInfo { id: 35, mode: CM_CHACHA32, tag: 0, blk: 64, key: 32, iv: 16 },
+        8 => CipherInfo { id: 36, mode: CM_CHACHA32, tag: 0, blk: 64, key: 32, iv: 16 },
+        9 => CipherInfo { id: 13, mode: CM_SALSA, tag: 0, blk: 64, key: 32, iv: 8 },
+        10 => CipherInfo { id: 14, mode: CM_SALSA, tag: 0, blk: 64, key: 32, iv: 8 },
+        11 => CipherInfo { id: 11, mode: CM_GCM, tag: 16, blk: 16, key: 32, iv: 12 },
+        12 => CipherInfo { id: 39, mode: CM_GCM, tag: 16, blk: 16, key: 24, iv: 12 },
+        13 => CipherInfo { id: 10, mode: CM_GCM, tag: 16, blk: 16, key: 16, iv: 12 },
+        14 => CipherInfo { id: 4, mode: CM_CBC, tag: 0, blk: 16, key: 16, iv: 16 },
+        15 => CipherInfo { id: 9, mode: CM_CBC, tag: 0, blk: 16, key: 24, iv: 16 },
+        _ => CipherInfo { id: 5, mode: CM_CBC, tag: 0, blk: 16, key: 32, iv: 16 },
+    }
+}
+
+/// Returns the catalogue index of the cipher named `name`, or `65536` when unknown.
+priv fn cipher_index(name: str) -> u64 {
+    let r: u64 = 65536
+    for i in 0..17u64 {
+        if CIPHER_NAMES[i] == name { r = i }
+    }
+    r
+}
+
+/// Registers the 19 `gnutls.c` C-primitives (`1600..=1618`) with ZERO VM heap allocations.
+pub fn register_gnutls(mut vm: runtime.gc.Vm) {
+    runtime.obarray.register_subr(mut vm, "gnutls-available-p", SUBR_GNUTLS_AVAILABLE_P)
+    runtime.obarray.register_subr(mut vm, "gnutls-boot", SUBR_GNUTLS_BOOT)
+    runtime.obarray.register_subr(mut vm, "gnutls-bye", SUBR_GNUTLS_BYE)
+    runtime.obarray.register_subr(mut vm, "gnutls-deinit", SUBR_GNUTLS_DEINIT)
+    runtime.obarray.register_subr(mut vm, "gnutls-ciphers", SUBR_GNUTLS_CIPHERS)
+    runtime.obarray.register_subr(mut vm, "gnutls-digests", SUBR_GNUTLS_DIGESTS)
+    runtime.obarray.register_subr(mut vm, "gnutls-macs", SUBR_GNUTLS_MACS)
+    runtime.obarray.register_subr(mut vm, "gnutls-error-fatalp", SUBR_GNUTLS_ERROR_FATALP)
+    runtime.obarray.register_subr(mut vm, "gnutls-error-string", SUBR_GNUTLS_ERROR_STRING)
+    runtime.obarray.register_subr(mut vm, "gnutls-errorp", SUBR_GNUTLS_ERRORP)
+    runtime.obarray.register_subr(mut vm, "gnutls-format-certificate", SUBR_GNUTLS_FORMAT_CERTIFICATE)
+    runtime.obarray.register_subr(mut vm, "gnutls-get-initstage", SUBR_GNUTLS_GET_INITSTAGE)
+    runtime.obarray.register_subr(mut vm, "gnutls-hash-digest", SUBR_GNUTLS_HASH_DIGEST)
+    runtime.obarray.register_subr(mut vm, "gnutls-hash-mac", SUBR_GNUTLS_HASH_MAC)
+    runtime.obarray.register_subr(mut vm, "gnutls-peer-status", SUBR_GNUTLS_PEER_STATUS)
+    runtime.obarray.register_subr(mut vm, "gnutls-peer-status-warning-describe", SUBR_GNUTLS_PEER_STATUS_WARNING_DESCRIBE)
+    runtime.obarray.register_subr(mut vm, "gnutls-symmetric-decrypt", SUBR_GNUTLS_SYMMETRIC_DECRYPT)
+    runtime.obarray.register_subr(mut vm, "gnutls-symmetric-encrypt", SUBR_GNUTLS_SYMMETRIC_ENCRYPT)
+    runtime.obarray.register_subr(mut vm, "gnutls-asynchronous-parameters", SUBR_GNUTLS_ASYNCHRONOUS_PARAMETERS)
+}
+
+/// Dispatches `sid` in `1600..=1618` (the integrator routes this block from `core.host`).
+pub fn dispatch_gnutls(
+    mut vm: runtime.gc.Vm,
+    sid: u16,
+    arg_base: u64,
+    arg_len: u64
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+    match sid {
+        1600 => subr_gnutls_available_p(mut vm, arg_len),
+        1601 => subr_gnutls_boot(mut vm, arg_base, arg_len),
+        1602 => subr_gnutls_bye(mut vm, arg_base, arg_len),
+        1603 => subr_gnutls_deinit(mut vm, arg_base, arg_len),
+        1604 => subr_gnutls_ciphers(mut vm, arg_len),
+        1605 => subr_gnutls_digests(mut vm, arg_len),
+        1606 => subr_gnutls_macs(mut vm, arg_len),
+        1607 => subr_gnutls_error_fatalp(mut vm, arg_base, arg_len),
+        1608 => subr_gnutls_error_string(mut vm, arg_base, arg_len),
+        1609 => subr_gnutls_errorp(mut vm, arg_base, arg_len),
+        1610 => subr_gnutls_format_certificate(mut vm, arg_base, arg_len),
+        1611 => subr_gnutls_get_initstage(mut vm, arg_base, arg_len),
+        1612 => subr_gnutls_hash_digest(mut vm, arg_base, arg_len),
+        1613 => subr_gnutls_hash_mac(mut vm, arg_base, arg_len),
+        1614 => subr_gnutls_peer_status(mut vm, arg_base, arg_len),
+        1615 => subr_gnutls_peer_status_warning_describe(mut vm, arg_base, arg_len),
+        1616 => subr_gnutls_symmetric(mut vm, arg_base, arg_len, false),
+        1617 => subr_gnutls_symmetric(mut vm, arg_base, arg_len, true),
+        1618 => subr_gnutls_asynchronous_parameters(mut vm, arg_base, arg_len),
+        _ => .Signal { sym: runtime.symbol.SYM_VOID_FUNCTION, data: runtime.symbol.sym_val_of(sid.to_u32()) },
+    }
+}
+
+// -------------------------------------------------------------------------
+// Lisp helpers
+// -------------------------------------------------------------------------
+
+priv fn gn_fix(n: u64) -> u64 { runtime.value.mk_fix(n.to_i64()) }
+
+/// Interns the keyword `name` (`":cipher-id"` and alike).
+priv fn keyword(mut vm: runtime.gc.Vm, name: str) -> u64 { intern_val(mut vm, name) }
+
+/// `GNUTLS_STAGE_EMPTY`: no process of this build ever leaves it.
+priv const STAGE_EMPTY: u64 = 0
+
+/// Signals `(error MESSAGE ARG)` 1:1 with `xsignal2 (Qerror, build_string (MESSAGE), ARG)`.
+priv fn ctrl_error2(mut vm: runtime.gc.Vm, msg: str, arg: u64) -> runtime.control.Control {
+    let s = match core.host.alloc_str_ctrl(mut vm, msg) {
+        .Ok(v) => v,
+        other => return other,
+    }
+    .Signal { sym: runtime.symbol.SYM_ERROR, data: cons2(mut vm, s, cons2(mut vm, arg, runtime.value.V_NIL)) }
+}
+
+/// `(wrong-type-argument PRED V)`.
+priv fn ctrl_wrong_type(mut vm: runtime.gc.Vm, pred: str, v: u64) -> runtime.control.Control {
+    let p = intern_val(mut vm, pred)
+    .Signal {
+        sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT,
+        data: cons2(mut vm, p, cons2(mut vm, v, runtime.value.V_NIL)),
+    }
+}
+
+/// `(args-out-of-range STRING BEG END)` of `extract_data_from_object` for string specifications.
+priv fn ctrl_args_out_of_range_spec(mut vm: runtime.gc.Vm, obj: u64, start_v: u64, end_v: u64) -> runtime.control.Control {
+    let tail = if end_v == runtime.value.V_NIL {
+        cons2(mut vm, start_v, runtime.value.V_NIL)
+    } else {
+        cons2(mut vm, start_v, cons2(mut vm, end_v, runtime.value.V_NIL))
+    }
+    .Signal { sym: runtime.symbol.SYM_ARGS_OUT_OF_RANGE, data: cons2(mut vm, obj, tail) }
+}
+
+priv fn ctrl_args_out_of_range(mut vm: runtime.gc.Vm, a: u64, b: u64) -> runtime.control.Control {
+    .Signal { sym: runtime.symbol.SYM_ARGS_OUT_OF_RANGE, data: cons2(mut vm, a, cons2(mut vm, b, runtime.value.V_NIL)) }
+}
+
+/// Folds `items` (in `key value key value ...` order) into a list.
+priv fn list_of(mut vm: runtime.gc.Vm, move items: Vec<u64>) -> u64 {
+    let acc = runtime.value.V_NIL
+    let i = items.len()
+    while i > 0 {
+        i -= 1
+        acc = cons2(mut vm, items[i], acc)
+    }
+    acc
+}
+
+/// Allocates a unibyte string from `bs`.
+priv fn alloc_unibyte(mut vm: runtime.gc.Vm, move bs: Vec<u8>) -> runtime.control.Control {
+    match vm.alloc_vec_bytes(move bs, false) {
+        .Ok(v) => .Ok(v),
+        .Err(he) => runtime.control.sig_of_heap_err(he),
+    }
+}
+
+/// Copies the bytes of live string `v`; `.None` for any other value.
+priv fn string_bytes(vm: runtime.gc.Vm, v: u64) -> Option<Vec<u8>> {
+    if !runtime.value.is_str(v) { return .None }
+    let si = runtime.value.as_idx(v)
+    if si >= vm.strings.len() || !vm.strings[si].alive { return .None }
+    let bs = vm.strings[si].bytes.view_of()
+    let n = bs.len()
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n {
+        out.push(bs[i])
+    }
+    .Some(out)
+}
+
+/// Returns the text of string `v`, or the empty string.
+priv fn cipher_name(vm: runtime.gc.Vm, v: u64) -> str {
+    match core.host.extract_str(vm, v) {
+        .Some(t) => t,
+        .None => "",
+    }
+}
+
+/// Returns the name of symbol `v`, or the empty string.
+priv fn sym_name(vm: runtime.gc.Vm, v: u64) -> str {
+    let .Some(sid) = runtime.symbol.sym_id_of(v) else { return "" }
+    let si = sid.to_u64()
+    if si >= vm.syms.len() { return "" }
+    vm.syms[si].name.clone()
+}
+
+/// `Fget (SYM, PROP)`: the value of property `key` on the symbol plist of `sym`.
+priv fn symbol_prop(vm: runtime.gc.Vm, sym: u64, key: u64) -> u64 {
+    let pl = match runtime.obarray.symbol_plist(vm, sym) {
+        .Ok(p) => p,
+        .Err(_) => return runtime.value.V_NIL,
+    }
+    plist_get(vm, pl, key)
+}
+
+/// `plist_get (PL, KEY)` with cycle protection.
+priv fn plist_get(vm: runtime.gc.Vm, pl: u64, key: u64) -> u64 {
+    let cur = pl
+    let steps: u32 = 0
+    while runtime.value.is_cons(cur) && steps < 65536 {
+        if vm.car_fast(cur) == key {
+            let rest = vm.cdr_fast(cur)
+            if runtime.value.is_cons(rest) { return vm.car_fast(rest) }
+            return runtime.value.V_NIL
+        }
+        let rest = vm.cdr_fast(cur)
+        if !runtime.value.is_cons(rest) { return runtime.value.V_NIL }
+        cur = vm.cdr_fast(rest)
+        steps += 1
+    }
+    runtime.value.V_NIL
+}
+
+/// True when `v` is a live process object.
+priv fn is_process(vm: runtime.gc.Vm, v: u64) -> bool { core.host.is_vl_kind(vm, v, .Process) }
+
+/// `CHECK_PROCESS (PROC)`.
+priv fn check_process(mut vm: runtime.gc.Vm, v: u64) -> Result<(), runtime.control.Control> {
+    if is_process(vm, v) { return .Ok(()) }
+    .Err(ctrl_wrong_type(mut vm, "processp", v))
+}
+
+/// Number of characters in the bytes of a multibyte string (every byte that is not a
+/// UTF-8 continuation byte starts one character).
+priv fn str_chars(bs: [u8]) -> i64 {
+    let n: i64 = 0
+    for i in 0..bs.len() {
+        if bs[i] & 0xC0u8 != 0x80u8 { n += 1 }
+    }
+    n
+}
+
+/// Byte offset of character `cidx` in multibyte string bytes `bs`.
+priv fn str_char_to_byte(bs: [u8], cidx: i64) -> i64 {
+    let i: i64 = 0
+    let c: i64 = 0
+    while i.to_u64() < bs.len() && c < cidx {
+        if bs[i.to_u64()] & 0xC0u8 != 0x80u8 { c += 1 }
+        i += 1
+    }
+    i
+}
+
+/// Resolves an optional string index (`nil` -> `dflt`; negative counts from the end).
+/// Anything but a fixnum signals `(wrong-type-argument integerp V)` (`validate_subarray`).
+priv fn str_index(mut vm: runtime.gc.Vm, v: u64, size: i64, dflt: i64) -> Result<i64, runtime.control.Control> {
+    if v == runtime.value.V_NIL { return .Ok(dflt) }
+    if runtime.value.is_fix(v) {
+        let n = runtime.value.as_fix(v)
+        if n < 0 { return .Ok(n + size) }
+        return .Ok(n)
+    }
+    .Err(ctrl_wrong_type(mut vm, "integerp", v))
+}
+
+/// Resolves an optional buffer position (`nil` -> `dflt`); fixnums and markers are accepted
+/// (`fix_position`). The range check is left to the caller, which reports the raw arguments.
+priv fn buffer_pos(mut vm: runtime.gc.Vm, v: u64, dflt: u64) -> Result<i64, runtime.control.Control> {
+    if v == runtime.value.V_NIL { return .Ok(dflt.to_i64()) }
+    if runtime.value.is_fix(v) { return .Ok(runtime.value.as_fix(v)) }
+    if runtime.value.is_veclike(v) {
+        let mi = runtime.value.as_idx(v)
+        if mi < vm.veclikes.len() {
+            if vm.veclikes[mi] is .Marker(mid) {
+                core.host.ensure_host(mut vm)
+                return .Ok(vm.host[0].buffers.markers.charpos(mid).to_i64())
+            }
+        }
+    }
+    .Err(ctrl_wrong_type(mut vm, "integer-or-marker-p", v))
+}
+
+/// Copies the bytes of buffer `buf` between optional positions `start_v` / `end_v` (`nil` =
+/// BEGV / ZV). A reversed range is swapped; one outside BEGV..ZV signals
+/// `(args-out-of-range START END)` with the raw arguments (`extract_data_from_object`).
+priv fn extract_buffer_bytes(
+    mut vm: runtime.gc.Vm,
+    buf: u64,
+    start_v: u64,
+    end_v: u64
+) -> Result<Vec<u8>, runtime.control.Control> {
+    core.host.ensure_host(mut vm)
+    let bid = match vm.veclikes[runtime.value.as_idx(buf)] {
+        .Buffer(b) => b,
+        _ => return .Err(core.host.wrong_type(buf)),
+    }
+    if !vm.host[0].buffers.is_alive(bid) {
+        return .Err(.Signal { sym: runtime.symbol.SYM_ERROR, data: buf })
+    }
+    let bi = bid.to_u64()
+    let pmin = vm.host[0].buffers.bufs[bi].begv_char.to_i64()
+    let pmax = vm.host[0].buffers.bufs[bi].zv_char.to_i64()
+    let s_pos = match buffer_pos(mut vm, start_v, pmin.to_u64()) {
+        .Ok(p) => p,
+        .Err(c) => return .Err(c),
+    }
+    let e_pos = match buffer_pos(mut vm, end_v, pmax.to_u64()) {
+        .Ok(p) => p,
+        .Err(c) => return .Err(c),
+    }
+    let lo = if s_pos > e_pos { e_pos } else { s_pos }
+    let hi = if s_pos > e_pos { s_pos } else { e_pos }
+    if lo < pmin || hi > pmax { return .Err(ctrl_args_out_of_range(mut vm, start_v, end_v)) }
+    let lo_b = vm.host[0].buffers.bufs[bi].gap.charpos_to_bytepos(lo.to_u64())
+    let hi_b = vm.host[0].buffers.bufs[bi].gap.charpos_to_bytepos(hi.to_u64())
+    let out: Vec<u8> = Vec.with_capacity(hi_b - lo_b)
+    let p = lo_b
+    while p < hi_b {
+        out.push(vm.host[0].buffers.bufs[bi].gap.byte_at(p))
+        p += 1
+    }
+    .Ok(out)
+}
+
+/// Extracts bytes from a GnuTLS "format of cryptography inputs" specification
+/// (`extract_data_from_object`): a string, a buffer, `(STRING BEG END)` (character indices,
+/// negative from the end) or `(BUFFER BEG END)` (buffer positions). Any other object signals
+/// `(error "Invalid object argument" OBJ)`.
+priv fn extract_data(
+    mut vm: runtime.gc.Vm,
+    spec: u64
+) -> Result<Vec<u8>, runtime.control.Control> {
+    if runtime.value.is_str(spec) {
+        match string_bytes(vm, spec) {
+            .Some(bs) => return .Ok(bs),
+            .None => return .Err(core.host.wrong_type(spec)),
+        }
+    }
+    if core.host.is_vl_kind(vm, spec, .Buffer) {
+        return extract_buffer_bytes(mut vm, spec, runtime.value.V_NIL, runtime.value.V_NIL)
+    }
+    if !runtime.value.is_cons(spec) { return .Err(ctrl_wrong_type(mut vm, "consp", spec)) }
+    let obj = vm.car_fast(spec)
+    let rest = vm.cdr_fast(spec)
+    let has_start = runtime.value.is_cons(rest)
+    let start_v = if has_start { vm.car_fast(rest) } else { runtime.value.V_NIL }
+    let rest2 = if has_start { vm.cdr_fast(rest) } else { runtime.value.V_NIL }
+    let end_v = if runtime.value.is_cons(rest2) { vm.car_fast(rest2) } else { runtime.value.V_NIL }
+    if runtime.value.is_str(obj) {
+        let bs = match string_bytes(vm, obj) {
+            .Some(b) => b,
+            .None => return .Err(core.host.wrong_type(obj)),
+        }
+        let mb = vm.strings[runtime.value.as_idx(obj)].multibyte
+        let size = if mb { str_chars(bs.view_of()) } else { bs.len().to_i64() }
+        let s = match str_index(mut vm, start_v, size, 0) {
+            .Ok(v) => v,
+            .Err(c) => return .Err(c),
+        }
+        let e = match str_index(mut vm, end_v, size, size) {
+            .Ok(v) => v,
+            .Err(c) => return .Err(c),
+        }
+        if s < 0 || e < s || e > size {
+            return .Err(ctrl_args_out_of_range_spec(mut vm, obj, start_v, end_v))
+        }
+        let (sb, eb) = if mb { (str_char_to_byte(bs.view_of(), s), str_char_to_byte(bs.view_of(), e)) } else { (s, e) }
+        let out: Vec<u8> = Vec.with_capacity((eb - sb).to_u64())
+        let i = sb
+        while i < eb {
+            out.push(bs[i.to_u64()])
+            i += 1
+        }
+        return .Ok(out)
+    }
+    if core.host.is_vl_kind(vm, obj, .Buffer) {
+        return extract_buffer_bytes(mut vm, obj, start_v, end_v)
+    }
+    .Err(ctrl_error2(mut vm, "Invalid object argument", obj))
+}
+
+/// The string object of a key specification (`nil` when the data comes from a buffer).
+priv fn wipe_target(vm: runtime.gc.Vm, spec: u64) -> u64 {
+    if runtime.value.is_str(spec) { return spec }
+    if runtime.value.is_cons(spec) {
+        let obj = vm.car_fast(spec)
+        if runtime.value.is_str(obj) { return obj }
+    }
+    runtime.value.V_NIL
+}
+
+/// Zeroes the bytes of string `v` in place (`Fclear_string`).
+priv fn wipe_string(mut vm: runtime.gc.Vm, v: u64) {
+    if !runtime.value.is_str(v) { return }
+    let si = runtime.value.as_idx(v)
+    if si >= vm.strings.len() || !vm.strings[si].alive { return }
+    vm.strings[si].bytes.clear()
+    vm.strings[si].multibyte = false
+    vm.note_str_mut(si)
+}
+
+/// Appends `v` to `buf` little-endian.
+priv fn push_u64_le(mut buf: Vec<u8>, v: u64) {
+    for i in 0..8u64 {
+        buf.push(((v >> (8 * i)) & 0xFFu64).to_u8())
+    }
+}
+
+/// Returns `n` fresh bytes: SHA-256 over monotonic clock readings mixed with VM counters
+/// (the entropy model of the live `iv-auto` support of `secure-hash`).
+priv fn random_bytes(mut vm: runtime.gc.Vm, n: u64) -> Vec<u8> needs { std.sys.Fs, std.sys.Process } {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let seed: Vec<u8> = Vec.with_capacity(48)
+    push_u64_le(mut seed, std.perf.now_ns())
+    push_u64_le(mut seed, vm.gc_epoch)
+    push_u64_le(mut seed, vm.cons.len())
+    push_u64_le(mut seed, vm.strings.len())
+    push_u64_le(mut seed, n)
+    push_u64_le(mut seed, std.perf.now_ns() ^ 0x9E3779B97F4A7C15u64)
+    let d = match digest_bytes(mut vm, D_SHA256, seed.view_of()) {
+        .Ok(d) => d,
+        .Err(_) => return out,
+    }
+    let i: u64 = 0
+    while i < n {
+        let b = if i < 32 { d[i] } else { d[i % 32] ^ ((i / 32) & 0xFFu64).to_u8() }
+        out.push(b)
+        i += 1
+    }
+    out
+}
+
+/// Digests `data` with catalogue algorithm `dig` through the live `secure-hash` primitive.
+priv fn digest_bytes(
+    mut vm: runtime.gc.Vm,
+    dig: u64,
+    data: [u8]
+) -> Result<Vec<u8>, runtime.control.Control> needs { std.sys.Fs, std.sys.Process } {
+    let len = data.len()
+    let bs: Vec<u8> = Vec.with_capacity(len)
+    for i in 0..len {
+        bs.push(data[i])
+    }
+    let text = match alloc_unibyte(mut vm, move bs) {
+        .Ok(v) => v,
+        other => return .Err(other),
+    }
+    let alg = intern_val(mut vm, HASH_NAMES[dig])
+    if alg == runtime.value.V_NIL { return .Err(core.host.wrong_type(runtime.value.V_NIL)) }
+    let args: Vec<u64> = Vec.with_capacity(5)
+    args.push(alg)
+    args.push(text)
+    args.push(runtime.value.V_NIL)
+    args.push(runtime.value.V_NIL)
+    args.push(runtime.value.V_T)
+    let res = runtime.eval.funcall(mut vm, runtime.value.mk_subr(SUBR_SECURE_HASH), args.view_of())
+    match res {
+        .Ok(v) => match string_bytes(vm, v) {
+            .Some(d) => .Ok(d),
+            .None => .Err(core.host.wrong_type(v)),
+        },
+        .Signal { sym, data } => .Err(.Signal { sym: sym, data: data }),
+        .Throw { tag, val } => .Err(.Throw { tag: tag, val: val }),
+        .Quit => .Err(.Quit),
+        .Exit(c) => .Err(.Exit(c)),
+    }
+}
+
+/// Looks up the catalogue index of GnuTLS digest / MAC algorithm id `id` (`6` when unknown).
+priv fn digest_index_by_id(id: u64) -> u64 {
+    let r: u64 = 6
+    for i in 0..6u64 {
+        if DIGEST_IDS[i] == id { r = i }
+    }
+    r
+}
+
+/// Looks up the catalogue index by uppercase algorithm name (`6` when unknown).
+priv fn digest_index_by_name(name: str) -> u64 {
+    let r: u64 = 6
+    for i in 0..6u64 {
+        if DIGEST_NAMES[i] == name { r = i }
+    }
+    r
+}
+
+/// Resolves a `gnutls-hash-digest` / `gnutls-hash-mac` method argument (string or symbol
+/// naming the catalogue entry, a plist with the numeric id, or the number itself).
+priv fn resolve_method(mut vm: runtime.gc.Vm, method: u64, is_mac: bool) -> Result<u64, runtime.control.Control> {
+    let kind = if is_mac { "MAC" } else { "digest" }
+    let what = if is_mac { ":mac-algorithm-id" } else { ":digest-algorithm-id" }
+    let bad = "GnuTLS ${kind}-method is invalid or not found"
+    let idx: u64 = 6
+    if runtime.value.is_str(method) {
+        let .Some(name) = core.host.extract_str(vm, method) else { return .Err(core.host.wrong_type(method)) }
+        idx = digest_index_by_name(name)
+    } else if runtime.value.is_sym(method) {
+        idx = digest_index_by_name(sym_name(vm, method))
+    } else if runtime.value.is_fix(method) {
+        idx = digest_index_by_id(runtime.value.as_fix(method).to_u64())
+    } else if runtime.value.is_cons(method) {
+        let v = plist_get(vm, method, keyword(mut vm, what))
+        if runtime.value.is_fix(v) {
+            idx = digest_index_by_id(runtime.value.as_fix(v).to_u64())
+        } else {
+            idx = 6
+        }
+    } else {
+        idx = 6
+    }
+    if idx >= 6 {
+        let shown = if runtime.value.is_str(method) { intern_val(mut vm, cipher_name(vm, method)) } else { method }
+        return .Err(ctrl_error2(mut vm, bad, shown))
+    }
+    .Ok(idx)
+}
+
+// -------------------------------------------------------------------------
+// 1600, 1604..=1606: capabilities and catalogues
+// -------------------------------------------------------------------------
+
+/// Builds `(NAME :key V ...)` for one catalogue entry.
+priv fn entry(mut vm: runtime.gc.Vm, name: str, props: Vec<u64>) -> Result<u64, runtime.control.Control> {
+    let items: Vec<u64> = Vec.with_capacity(1 + props.len())
+    let sym = match runtime.obarray.intern_str(mut vm, name) {
+        .Ok(s) => s,
+        .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
+    }
+    items.push(sym)
+    for i in 0..props.len() {
+        items.push(props[i])
+    }
+    let l = list_of(mut vm, move items)
+    if l == runtime.value.V_NIL { return .Err(.Signal { sym: runtime.symbol.SYM_MEMORY_FULL, data: runtime.value.V_NIL }) }
+    .Ok(l)
+}
+
+/// `Fgnutls_available_p`: the capabilities this build computes.
+priv fn subr_gnutls_available_p(mut vm: runtime.gc.Vm, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 0 { return core.host.wrong_arity() }
+    let names: [str; 7] = ["gnutls", "ClientHello Padding", "gnutls3", "digests", "ciphers", "macs", "AEAD-ciphers"]
+    let items: Vec<u64> = Vec.with_capacity(7)
+    for i in 0..7u64 {
+        // The capability symbol is `ClientHello\ Padding` (with the backslash) in GNU Emacs.
+        let nm = if i == 1 { r"ClientHello\ Padding" } else { names[i] }
+        let sv = match runtime.obarray.intern_str(mut vm, nm) {
+            .Ok(s) => s,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+        items.push(sv)
+    }
+    .Ok(list_of(mut vm, move items))
+}
+
+/// `Fgnutls_ciphers`: alist keyed by cipher symbol, values are description plists.
+priv fn subr_gnutls_ciphers(mut vm: runtime.gc.Vm, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 0 { return core.host.wrong_arity() }
+    let acc = runtime.value.V_NIL
+    let i: u64 = 17
+    while i > 0 {
+        i -= 1
+        let ci = cipher_info(i)
+        let aead = ci.tag != 0
+        let props: Vec<u64> = Vec.with_capacity(16)
+        props.push(keyword(mut vm, ":cipher-id"))
+        props.push(gn_fix(ci.id))
+        props.push(keyword(mut vm, ":type"))
+        props.push(intern_val(mut vm, "gnutls-symmetric-cipher"))
+        props.push(keyword(mut vm, ":cipher-aead-capable"))
+        props.push(if aead { runtime.value.V_T } else { runtime.value.V_NIL })
+        props.push(keyword(mut vm, ":cipher-tagsize"))
+        props.push(gn_fix(ci.tag))
+        props.push(keyword(mut vm, ":cipher-blocksize"))
+        props.push(gn_fix(ci.blk))
+        props.push(keyword(mut vm, ":cipher-keysize"))
+        props.push(gn_fix(ci.key))
+        props.push(keyword(mut vm, ":cipher-ivsize"))
+        props.push(gn_fix(ci.iv))
+        let e = match entry(mut vm, CIPHER_NAMES[i], props) {
+            .Ok(v) => v,
+            .Err(c) => return c,
+        }
+        acc = cons2(mut vm, e, acc)
+        if acc == runtime.value.V_NIL { return .Signal { sym: runtime.symbol.SYM_MEMORY_FULL, data: runtime.value.V_NIL } }
+    }
+    .Ok(acc)
+}
+
+/// `Fgnutls_digests`: alist keyed by digest symbol, values are description plists.
+priv fn subr_gnutls_digests(mut vm: runtime.gc.Vm, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 0 { return core.host.wrong_arity() }
+    let acc = runtime.value.V_NIL
+    let k: u64 = 6
+    while k > 0 {
+        k -= 1
+        let d = DIGEST_ORDER[k]
+        let props: Vec<u64> = Vec.with_capacity(6)
+        props.push(keyword(mut vm, ":digest-algorithm-id"))
+        props.push(gn_fix(DIGEST_IDS[d]))
+        props.push(keyword(mut vm, ":type"))
+        props.push(intern_val(mut vm, "gnutls-digest-algorithm"))
+        props.push(keyword(mut vm, ":digest-algorithm-length"))
+        props.push(gn_fix(DIGEST_LENS[d]))
+        let e = match entry(mut vm, DIGEST_NAMES[d], props) {
+            .Ok(v) => v,
+            .Err(c) => return c,
+        }
+        acc = cons2(mut vm, e, acc)
+        if acc == runtime.value.V_NIL { return .Signal { sym: runtime.symbol.SYM_MEMORY_FULL, data: runtime.value.V_NIL } }
+    }
+    .Ok(acc)
+}
+
+/// `Fgnutls_macs`: alist keyed by MAC symbol, values are description plists.
+priv fn subr_gnutls_macs(mut vm: runtime.gc.Vm, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 0 { return core.host.wrong_arity() }
+    let acc = runtime.value.V_NIL
+    let k: u64 = 6
+    while k > 0 {
+        k -= 1
+        let d = MAC_ORDER[k]
+        let props: Vec<u64> = Vec.with_capacity(10)
+        props.push(keyword(mut vm, ":mac-algorithm-id"))
+        props.push(gn_fix(DIGEST_IDS[d]))
+        props.push(keyword(mut vm, ":type"))
+        props.push(intern_val(mut vm, "gnutls-mac-algorithm"))
+        props.push(keyword(mut vm, ":mac-algorithm-length"))
+        props.push(gn_fix(DIGEST_LENS[d]))
+        props.push(keyword(mut vm, ":mac-algorithm-keysize"))
+        props.push(gn_fix(DIGEST_LENS[d]))
+        props.push(keyword(mut vm, ":mac-algorithm-noncesize"))
+        props.push(gn_fix(0))
+        let e = match entry(mut vm, DIGEST_NAMES[d], props) {
+            .Ok(v) => v,
+            .Err(c) => return c,
+        }
+        acc = cons2(mut vm, e, acc)
+        if acc == runtime.value.V_NIL { return .Signal { sym: runtime.symbol.SYM_MEMORY_FULL, data: runtime.value.V_NIL } }
+    }
+    .Ok(acc)
+}
+
+// -------------------------------------------------------------------------
+// 1607..=1609: error predicates and descriptions
+// -------------------------------------------------------------------------
+
+/// `Fgnutls_errorp`: `nil` only for `t` and the symbol `gnutls-e-again`.
+priv fn subr_gnutls_errorp(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let err = vm.arg_stack[arg_base]
+    if err == runtime.value.V_T { return .Ok(runtime.value.V_NIL) }
+    let again = match runtime.obarray.intern_str(mut vm, "gnutls-e-again") {
+        .Ok(s) => s,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    if err == again { return .Ok(runtime.value.V_NIL) }
+    .Ok(runtime.value.V_T)
+}
+
+/// Resolves an error argument to a GnuTLS code: an integer, or a symbol with an integer
+/// `gnutls-code` property. `.None` mirrors the C error paths.
+priv fn error_code(mut vm: runtime.gc.Vm, err: u64) -> Result<Option<i64>, runtime.control.Control> {
+    if err == runtime.value.V_T { return .Ok(.None) }
+    let v = err
+    if runtime.value.is_sym(v) {
+        let code = symbol_prop(vm, v, keyword(mut vm, "gnutls-code"))
+        if !runtime.value.is_fix(code) {
+            let s = match core.host.alloc_str_ctrl(mut vm, "Symbol has no numeric gnutls-code property") {
+                .Ok(x) => x,
+                other => return .Err(other),
+            }
+            return .Err(.Signal { sym: runtime.symbol.SYM_ERROR, data: cons2(mut vm, s, runtime.value.V_NIL) })
+        }
+        return .Ok(.Some(runtime.value.as_fix(code)))
+    }
+    if runtime.value.is_fix(v) { return .Ok(.Some(runtime.value.as_fix(v))) }
+    .Ok(.None)
+}
+
+/// `Fgnutls_error_fatalp`: fatal unless the code is a warning (`>= 0`) or a non-fatal error.
+priv fn subr_gnutls_error_fatalp(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let err = vm.arg_stack[arg_base]
+    if err == runtime.value.V_T { return .Ok(runtime.value.V_NIL) }
+    let code = match error_code(mut vm, err) {
+        .Ok(.Some(c)) => c,
+        .Ok(.None) => return cipher_error(mut vm, "Not an error symbol or code"),
+        .Err(c) => return c,
+    }
+    .Ok(core.host.bool_val(gnutls_error_is_fatal(code)))
+}
+
+/// `gnutls_error_is_fatal`: warnings and the non-fatal errors of `errors.c` are not fatal.
+priv fn gnutls_error_is_fatal(code: i64) -> bool {
+    if code >= 0 { return false }
+    match code {
+        -7 => false,
+        -16 => false,
+        -28 => false,
+        -37 => false,
+        -52 => false,
+        -292 => false,
+        -293 => false,
+        _ => true,
+    }
+}
+
+/// `Fgnutls_error_string`.
+priv fn subr_gnutls_error_string(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let err = vm.arg_stack[arg_base]
+    if err == runtime.value.V_T { return core.host.alloc_str_ctrl(mut vm, "Not an error") }
+    if runtime.value.is_sym(err) && !runtime.value.is_fix(symbol_prop(vm, err, keyword(mut vm, "gnutls-code"))) {
+        return core.host.alloc_str_ctrl(mut vm, "Symbol has no numeric gnutls-code property")
+    }
+    let code = match error_code(mut vm, err) {
+        .Ok(.Some(c)) => c,
+        .Ok(.None) => return core.host.alloc_str_ctrl(mut vm, "Not an error symbol or code"),
+        .Err(c) => return c,
+    }
+    core.host.alloc_str_ctrl(mut vm, gnutls_strerror(code))
+}
+
+/// `emacs_gnutls_strerror` table (GnuTLS 3.8 messages, oracle-verified).
+priv fn gnutls_strerror(code: i64) -> str {
+    match code {
+        0 => r"Success.",
+        -3 => r"Could not negotiate a supported compression method.",
+        -6 => r"The cipher type is unsupported.",
+        -7 => r"The transmitted packet is too large (EMSGSIZE).",
+        -8 => r"A packet with illegal or unsupported version was received.",
+        -9 => r"Error decoding the received TLS packet.",
+        -10 => r"The specified session has been invalidated for some reason.",
+        -12 => r"A TLS fatal alert has been received.",
+        -15 => r"An unexpected TLS packet was received.",
+        -16 => r"A TLS warning alert has been received.",
+        -18 => r"An error was encountered at the TLS Finished packet calculation.",
+        -19 => r"An unexpected TLS handshake packet was received.",
+        -21 => r"Could not negotiate a supported cipher suite.",
+        -22 => r"An algorithm that is not enabled was negotiated.",
+        -23 => r"The scanning of a large integer has failed.",
+        -24 => r"Decryption has failed.",
+        -25 => r"Internal error in memory allocation.",
+        -26 => r"Decompression of the TLS record packet has failed.",
+        -27 => r"Compression of the TLS record packet has failed.",
+        -28 => r"Resource temporarily unavailable, try again.",
+        -29 => r"The session or certificate has expired.",
+        -30 => r"Error in Database backend.",
+        -31 => r"Error in password/key file.",
+        -32 => r"Insufficient credentials for that request.",
+        -33 => r"Hashing has failed.",
+        -34 => r"Base64 decoding error.",
+        -35 => r"Could not export a large integer.",
+        -37 => r"Rehandshake was requested by the peer.",
+        -38 => r"TLS Application data were received, while expecting handshake data.",
+        -39 => r"The upper limit of record packet sequence numbers has been reached. Wow!",
+        -40 => r"Encryption has failed.",
+        -43 => r"Error in the certificate.",
+        -44 => r"Public key encryption has failed.",
+        -45 => r"Public key decryption has failed.",
+        -46 => r"Public key signing has failed.",
+        -47 => r"Unsupported critical extension in X.509 certificate.",
+        -48 => r"Key usage violation in certificate has been detected.",
+        -49 => r"No certificate was found.",
+        -50 => r"The request is invalid.",
+        -51 => r"The given memory buffer is too short to hold parameters.",
+        -52 => r"Function was interrupted.",
+        -53 => r"Error in the push function.",
+        -54 => r"Error in the pull function.",
+        -55 => r"An illegal parameter has been received.",
+        -56 => r"The requested data were not available.",
+        -57 => r"Wrong padding in PKCS1 packet.",
+        -58 => r"An illegal TLS extension was received.",
+        -59 => r"GnuTLS internal error.",
+        -60 => r"The certificate and the given key do not match.",
+        -61 => r"The certificate type is not supported.",
+        -62 => r"Unknown Subject Alternative name in X.509 certificate.",
+        -63 => r"The Diffie-Hellman prime sent by the server is not acceptable (not long enough).",
+        -64 => r"Error while reading file.",
+        -67 => r"ASN1 parser: Element was not found.",
+        -68 => r"ASN1 parser: Identifier was not found",
+        -69 => r"ASN1 parser: Error in DER parsing.",
+        -70 => r"ASN1 parser: Value was not found.",
+        -71 => r"ASN1 parser: Generic parsing error.",
+        -72 => r"ASN1 parser: Value is not valid.",
+        -73 => r"ASN1 parser: Error in TAG.",
+        -74 => r"ASN1 parser: error in implicit tag",
+        -75 => r"ASN1 parser: Error in type 'ANY'.",
+        -76 => r"ASN1 parser: Syntax error.",
+        -77 => r"ASN1 parser: Overflow in DER parsing.",
+        -78 => r"Too many empty record packets have been received.",
+        -79 => r"The OpenPGP User ID is revoked.",
+        -80 => r"An unknown public key algorithm was encountered.",
+        -81 => r"Too many handshake packets have been received.",
+        -82 => r"A disallowed SNI server name has been received.",
+        -84 => r"No temporary RSA parameters were found.",
+        -86 => r"No supported compression algorithms have been found.",
+        -87 => r"No supported cipher suites have been found.",
+        -88 => r"Could not get OpenPGP key.",
+        -89 => r"Public key signature verification has failed.",
+        -90 => r"The SRP username supplied is illegal.",
+        -91 => r"Parsing error in password/key file.",
+        -93 => r"No temporary DH parameters were found.",
+        -94 => r"The OpenPGP fingerprint is not supported.",
+        -95 => r"The certificate has unsupported attributes.",
+        -96 => r"The hash algorithm is unknown.",
+        -97 => r"The PKCS structure's content type is unknown.",
+        -98 => r"The PKCS structure's bag type is unknown.",
+        -99 => r"The given password contains invalid characters.",
+        -100 => r"The Message Authentication Code verification failed.",
+        -101 => r"Some constraint limits were reached.",
+        -104 => r"Verifying TLS/IA phase checksum failed",
+        -105 => r"The specified algorithm or protocol is unknown.",
+        -106 => r"The signature algorithm is not supported.",
+        -107 => r"Safe renegotiation failed.",
+        -108 => r"Unsafe renegotiation denied.",
+        -109 => r"The username supplied is unknown.",
+        -110 => r"The TLS connection was non-properly terminated.",
+        -111 => r"CIDR name constraint is malformed in size or structure.",
+        -112 => r"Certificate is required.",
+        -113 => r"The encryption algorithm is not supported.",
+        -201 => r"Base64 encoding error.",
+        -202 => r"The crypto library version is too old.",
+        -203 => r"The tasn1 library version is too old.",
+        -204 => r"Error loading the keyring.",
+        -205 => r"The OID is not supported.",
+        -206 => r"Failed to acquire random data.",
+        -207 => r"Base64 unexpected header error.",
+        -208 => r"Could not find OpenPGP subkey.",
+        -209 => r"There is already a crypto algorithm with lower priority.",
+        -210 => r"The handshake data size is too large.",
+        -211 => r"Error interfacing with /dev/crypto",
+        -212 => r"Error opening /dev/crypto",
+        -213 => r"Channel binding data not available",
+        -214 => r"The cookie was bad.",
+        -215 => r"The OpenPGP key has not a preferred key set.",
+        -216 => r"The given DSA key is incompatible with the selected TLS protocol.",
+        -217 => r"One of the involved algorithms has insufficient security level.",
+        -292 => r"A heartbeat pong message was received.",
+        -293 => r"A heartbeat ping message was received.",
+        -294 => r"The SNI host name not recognised.",
+        -300 => r"PKCS #11 error.",
+        -301 => r"PKCS #11 initialization error.",
+        -302 => r"Error in parsing.",
+        -303 => r"Error in provided PIN.",
+        -305 => r"PKCS #11 error in slot",
+        -306 => r"Thread locking error",
+        -307 => r"PKCS #11 error in attribute",
+        -308 => r"PKCS #11 error in device",
+        -309 => r"PKCS #11 error in data",
+        -310 => r"PKCS #11 unsupported feature",
+        -311 => r"PKCS #11 error in key",
+        -312 => r"PKCS #11 PIN expired",
+        -313 => r"PKCS #11 PIN locked",
+        -314 => r"PKCS #11 error in session",
+        -315 => r"PKCS #11 error in signature",
+        -316 => r"PKCS #11 error in token",
+        -317 => r"PKCS #11 user error",
+        -318 => r"The initialization of crypto backend has failed.",
+        -319 => r"The operation timed out",
+        -320 => r"The operation was cancelled due to user error",
+        -321 => r"No supported ECC curves were found",
+        -322 => r"The curve is unsupported",
+        -323 => r"The requested PKCS #11 object is not available",
+        -324 => r"The provided X.509 certificate list is not sorted (in subject to issuer order)",
+        -325 => r"An illegal parameter was found.",
+        -326 => r"No or insufficient priorities were set.",
+        -327 => r"Unsupported extension in X.509 certificate.",
+        -328 => r"Peer has terminated the connection",
+        -329 => r"TPM error.",
+        -330 => r"Error in provided password for key to be loaded in TPM.",
+        -331 => r"Error in provided SRK password for TPM.",
+        -332 => r"Cannot initialize a session with the TPM.",
+        -333 => r"TPM key was not found in persistent storage.",
+        -334 => r"TPM is not initialized.",
+        -335 => r"The TPM library (trousers) cannot be found.",
+        -340 => r"There is no certificate status (OCSP).",
+        -341 => r"The OCSP response is invalid",
+        -342 => r"Error in the system's randomness device.",
+        -343 => r"Could not authenticate peer.",
+        -344 => r"No common application protocol could be negotiated.",
+        -345 => r"Error in sockets initialization.",
+        -346 => r"Failed to import the key into store.",
+        -347 => r"A connection with inappropriate fallback was attempted.",
+        -348 => r"Error in the certificate verification.",
+        -349 => r"Error in the private key verification; seed doesn't match.",
+        -350 => r"Invalid TLS extensions length field.",
+        -351 => r"The provided string has an embedded null.",
+        -400 => r"Error while performing self checks.",
+        -401 => r"There is no self test for this algorithm.",
+        -402 => r"An error has been detected in the library and cannot continue operations.",
+        -403 => r"Error in public key generation.",
+        -404 => r"There was an issue converting to or from UTF8.",
+        -406 => r"Peer's certificate or username has changed during a rehandshake.",
+        -407 => r"Attempted handshake during false start.",
+        -408 => r"Cannot perform this action while handshake is in progress.",
+        -409 => r"The public key is invalid.",
+        -410 => r"The private key is invalid.",
+        -411 => r"The certificate is not yet activated.",
+        -412 => r"The given string contains invalid UTF-8 characters.",
+        -413 => r"There are no embedded data in the structure.",
+        -414 => r"The given email string contains non-ASCII characters before '@'.",
+        -415 => r"The given password contains invalid characters.",
+        -416 => r"Error in the time fields of certificate.",
+        -417 => r"A TLS record packet with invalid length was received.",
+        -418 => r"The DER time encoding is invalid.",
+        -419 => r"The signature is incompatible with the public key.",
+        -420 => r"The public key parameters are invalid.",
+        _ => r"(unknown error code)",
+    }
+}
+
+// -------------------------------------------------------------------------
+// 1612, 1613: digests and MACs
+// -------------------------------------------------------------------------
+
+/// `Fgnutls_hash_digest`.
+priv fn subr_gnutls_hash_digest(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+    if arg_len != 2 { return core.host.wrong_arity() }
+    let method = vm.arg_stack[arg_base]
+    let input = wrap_object(mut vm, vm.arg_stack[arg_base + 1])
+    if !runtime.value.is_cons(input) { return ctrl_wrong_type(mut vm, "consp", input) }
+    let dig = match resolve_method(mut vm, method, false) {
+        .Ok(d) => d,
+        .Err(c) => return c,
+    }
+    let data = match extract_data(mut vm, input) {
+        .Ok(bs) => bs,
+        .Err(c) => return c,
+    }
+    match digest_bytes(mut vm, dig, data.view_of()) {
+        .Ok(d) => alloc_unibyte(mut vm, move d),
+        .Err(c) => c,
+    }
+}
+
+/// Wraps a bare string / buffer into `(OBJ)` (`list1` + `CHECK_CONS` of `gnutls_symmetric`).
+priv fn wrap_object(mut vm: runtime.gc.Vm, v: u64) -> u64 {
+    if runtime.value.is_str(v) || core.host.is_vl_kind(vm, v, .Buffer) {
+        return cons2(mut vm, v, runtime.value.V_NIL)
+    }
+    v
+}
+
+/// Generic HMAC (RFC 2104) over `dig` with block size `blk`.
+priv fn hmac(
+    mut vm: runtime.gc.Vm,
+    dig: u64,
+    blk: u64,
+    key: [u8],
+    msg: [u8]
+) -> Result<Vec<u8>, runtime.control.Control> needs { std.sys.Fs, std.sys.Process } {
+    let klen = key.len()
+    let inner: Vec<u8> = Vec.with_capacity(blk + msg.len())
+    let outer: Vec<u8> = Vec.with_capacity(blk + 64)
+    // Long keys are hashed first.
+    let key_hash: Vec<u8> = Vec.with_capacity(klen)
+    if klen > blk {
+        let h = match digest_bytes(mut vm, dig, key) {
+            .Ok(d) => d,
+            .Err(c) => return .Err(c),
+        }
+        for i in 0..h.len() { key_hash.push(h[i]) }
+    } else {
+        for i in 0..klen { key_hash.push(key[i]) }
+    }
+    let i: u64 = 0
+    while i < blk {
+        let kb = if i < key_hash.len() { key_hash[i] } else { 0u8 }
+        inner.push(kb ^ 0x36u8)
+        outer.push(kb ^ 0x5Cu8)
+        i += 1
+    }
+    for i in 0..msg.len() { inner.push(msg[i]) }
+    let ih = match digest_bytes(mut vm, dig, inner.view_of()) {
+        .Ok(d) => d,
+        .Err(c) => return .Err(c),
+    }
+    for i in 0..ih.len() { outer.push(ih[i]) }
+    digest_bytes(mut vm, dig, outer.view_of())
+}
+
+/// `Fgnutls_hash_mac`.
+priv fn subr_gnutls_hash_mac(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+    if arg_len != 3 { return core.host.wrong_arity() }
+    let method = vm.arg_stack[arg_base]
+    let input = wrap_object(mut vm, vm.arg_stack[arg_base + 2])
+    if !runtime.value.is_cons(input) { return ctrl_wrong_type(mut vm, "consp", input) }
+    let key = wrap_object(mut vm, vm.arg_stack[arg_base + 1])
+    if !runtime.value.is_cons(key) { return ctrl_wrong_type(mut vm, "consp", key) }
+    let dig = match resolve_method(mut vm, method, true) {
+        .Ok(d) => d,
+        .Err(c) => return c,
+    }
+    let kdata = match extract_data(mut vm, key) {
+        .Ok(bs) => bs,
+        .Err(c) => return c,
+    }
+    let idata = match extract_data(mut vm, input) {
+        .Ok(bs) => bs,
+        .Err(c) => return c,
+    }
+    let blk = if dig >= D_SHA384 { 128 } else { 64 }
+    let mac = match hmac(mut vm, dig, blk, kdata.view_of(), idata.view_of()) {
+        .Ok(m) => m,
+        .Err(c) => return c,
+    }
+    wipe_string(mut vm, wipe_target(vm, key))
+    alloc_unibyte(mut vm, move mac)
+}
+
+// -------------------------------------------------------------------------
+// 1601..=1603, 1611, 1614, 1618: process-bound primitives
+// -------------------------------------------------------------------------
+
+/// `Fgnutls_boot`: argument validation 1:1 with `gnutls.c`; there is no TLS transport in
+/// this build, so the handshake itself signals `gnutls-error`.
+priv fn subr_gnutls_boot(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 3 { return core.host.wrong_arity() }
+    let proc = vm.arg_stack[arg_base]
+    let type_v = vm.arg_stack[arg_base + 1]
+    let proplist = vm.arg_stack[arg_base + 2]
+    if !is_process(vm, proc) { return ctrl_wrong_type(mut vm, "processp", proc) }
+    if !runtime.value.is_sym(type_v) { return ctrl_wrong_type(mut vm, "symbolp", type_v) }
+    if !runtime.value.is_cons(proplist) && proplist != runtime.value.V_NIL {
+        return ctrl_wrong_type(mut vm, "listp", proplist)
+    }
+    let x509 = intern_val(mut vm, "gnutls-x509pki")
+    let anon = intern_val(mut vm, "gnutls-anon")
+    if type_v != x509 && type_v != anon {
+        return cipher_error(mut vm, "Invalid GnuTLS credential type")
+    }
+    let hostname = plist_get(vm, proplist, keyword(mut vm, ":hostname"))
+    if hostname != runtime.value.V_NIL && !runtime.value.is_str(hostname) {
+        return ctrl_error2(mut vm, "gnutls-boot: invalid :hostname parameter (not a string)", runtime.value.V_NIL)
+    }
+    let e = intern_val(mut vm, "gnutls-error")
+    let msg = match core.host.alloc_str_ctrl(mut vm, "gnutls-boot: TLS transport is not available in this build") {
+        .Ok(v) => v,
+        other => return other,
+    }
+    .Signal { sym: sym_id_or_error(mut vm, e), data: msg }
+}
+
+/// `SymId` of `s`, or `SYM_ERROR` (the `gnutls-error` condition carries parent `error`).
+priv fn sym_id_or_error(mut vm: runtime.gc.Vm, s: u64) -> u32 {
+    attach_error_parent(mut vm, s)
+    let .Some(sid) = runtime.symbol.sym_id_of(s) else { return runtime.symbol.SYM_ERROR }
+    sid
+}
+
+/// Adds `error` to the `error-conditions` of symbol `s` once.
+priv fn attach_error_parent(mut vm: runtime.gc.Vm, s: u64) {
+    let .Some(sid) = runtime.symbol.sym_id_of(s) else { return }
+    let si = sid.to_u64()
+    if si >= vm.syms.len() { return }
+    let ec_key = runtime.symbol.sym_val_of(runtime.symbol.SYM_ERROR_CONDITIONS)
+    if plist_get(vm, vm.syms[si].plist, ec_key) != runtime.value.V_NIL { return }
+    let err_sym = runtime.symbol.sym_val_of(runtime.symbol.SYM_ERROR)
+    let conds = cons2(mut vm, s, cons2(mut vm, err_sym, runtime.value.V_NIL))
+    let p = cons2(mut vm, ec_key, cons2(mut vm, conds, vm.syms[si].plist))
+    if p != runtime.value.V_NIL { vm.syms[si].plist = p }
+}
+
+/// `Fgnutls_bye`: no process carries a TLS session in this build.
+priv fn subr_gnutls_bye(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 2 { return core.host.wrong_arity() }
+    match check_process(mut vm, vm.arg_stack[arg_base]) {
+        .Ok(_) => (),
+        .Err(c) => return c,
+    }
+    .Ok(intern_val(mut vm, "gnutls-e-invalid-session"))
+}
+
+/// `Fgnutls_deinit`.
+priv fn subr_gnutls_deinit(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    match check_process(mut vm, vm.arg_stack[arg_base]) {
+        .Ok(_) => (),
+        .Err(c) => return c,
+    }
+    .Ok(runtime.value.V_NIL)
+}
+
+/// `Fgnutls_get_initstage`: no process is ever past `GNUTLS_STAGE_EMPTY`.
+priv fn subr_gnutls_get_initstage(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    match check_process(mut vm, vm.arg_stack[arg_base]) {
+        .Ok(_) => (),
+        .Err(c) => return c,
+    }
+    .Ok(gn_fix(STAGE_EMPTY))
+}
+
+/// `Fgnutls_peer_status`: `nil` unless the handshake completed (`GNUTLS_STAGE_READY`).
+priv fn subr_gnutls_peer_status(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    match check_process(mut vm, vm.arg_stack[arg_base]) {
+        .Ok(_) => (),
+        .Err(c) => return c,
+    }
+    .Ok(runtime.value.V_NIL)
+}
+
+/// `Fgnutls_peer_status_warning_describe`.
+priv fn subr_gnutls_peer_status_warning_describe(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let w = vm.arg_stack[arg_base]
+    if !runtime.value.is_sym(w) { return ctrl_wrong_type(mut vm, "symbolp", w) }
+    let name = sym_name(vm, w)
+    let desc: Option<str> = match name {
+        ":invalid" => .Some("certificate could not be verified"),
+        ":revoked" => .Some("certificate was revoked (CRL)"),
+        ":self-signed" => .Some("certificate signer was not found (self-signed)"),
+        ":unknown-ca" => .Some("the certificate was signed by an unknown and therefore untrusted authority"),
+        ":not-ca" => .Some("certificate signer is not a CA"),
+        ":insecure" => .Some("certificate was signed with an insecure algorithm"),
+        ":not-activated" => .Some("certificate is not yet activated"),
+        ":expired" => .Some("certificate has expired"),
+        ":no-host-match" => .Some("certificate host does not match hostname"),
+        ":signature-failure" => .Some("certificate signature could not be verified"),
+        ":revocation-data-superseded" => .Some("certificate revocation data are old and have been superseded"),
+        ":revocation-data-issued-in-future" => .Some("certificate revocation data have a future issue date"),
+        ":signer-constraints-failure" => .Some("certificate signer constraints were violated"),
+        ":purpose-mismatch" => .Some("certificate does not match the intended purpose"),
+        ":missing-ocsp-status" => .Some("certificate requires the server to send a OCSP certificate status, but no status was received"),
+        ":invalid-ocsp-status" => .Some("the received OCSP certificate status is invalid"),
+        _ => .None,
+    }
+    match desc {
+        .Some(d) => core.host.alloc_str_ctrl(mut vm, d),
+        .None => .Ok(runtime.value.V_NIL),
+    }
+}
+
+/// `Fgnutls_asynchronous_parameters`: no process is a pre-init GnuTLS process in this
+/// build, so the deferred boot parameters are validated and dropped.
+priv fn subr_gnutls_asynchronous_parameters(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 2 { return core.host.wrong_arity() }
+    match check_process(mut vm, vm.arg_stack[arg_base]) {
+        .Ok(_) => (),
+        .Err(c) => return c,
+    }
+    .Ok(runtime.value.V_NIL)
+}
+
+// -------------------------------------------------------------------------
+// 1616, 1617: symmetric ciphers
+// -------------------------------------------------------------------------
+
+/// Resolves the `CIPHER` argument of `gnutls_symmetric` to a catalogue index (`17` = unknown).
+priv fn resolve_cipher(mut vm: runtime.gc.Vm, cipher: u64) -> u64 {
+    let idx: u64 = 17
+    if runtime.value.is_str(cipher) {
+        match core.host.extract_str(vm, cipher) {
+            .Some(name) => idx = cipher_index(name),
+            .None => idx = 17,
+        }
+    } else if runtime.value.is_sym(cipher) {
+        idx = cipher_index(sym_name(vm, cipher))
+    } else if runtime.value.is_fix(cipher) {
+        let want = runtime.value.as_fix(cipher).to_u64()
+        for i in 0..17u64 {
+            let c = cipher_info(i)
+            if c.id == want { idx = i }
+        }
+    } else if runtime.value.is_cons(cipher) {
+        let v = plist_get(vm, cipher, keyword(mut vm, ":cipher-id"))
+        if runtime.value.is_fix(v) {
+            let want = runtime.value.as_fix(v).to_u64()
+            for i in 0..17u64 {
+                let c = cipher_info(i)
+                if c.id == want { idx = i }
+            }
+        }
+    }
+    idx
+}
+
+/// Fails with `(error MESSAGE)` (`error ()` of the C cipher paths).
+priv fn cipher_error(mut vm: runtime.gc.Vm, msg: str) -> runtime.control.Control {
+    let s = match core.host.alloc_str_ctrl(mut vm, msg) {
+        .Ok(v) => v,
+        other => return other,
+    }
+    .Signal { sym: runtime.symbol.SYM_ERROR, data: cons2(mut vm, s, runtime.value.V_NIL) }
+}
+
+/// `gnutls_symmetric`: encrypts or decrypts `input` with the catalogue cipher `ci`.
+priv fn subr_gnutls_symmetric(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+    encrypting: bool
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+    if arg_len < 4 || arg_len > 5 { return core.host.wrong_arity() }
+    let cipher = vm.arg_stack[arg_base]
+    let key = wrap_object(mut vm, vm.arg_stack[arg_base + 1])
+    let iv = wrap_object(mut vm, vm.arg_stack[arg_base + 2])
+    let input = wrap_object(mut vm, vm.arg_stack[arg_base + 3])
+    let auth = if arg_len >= 5 { vm.arg_stack[arg_base + 4] } else { runtime.value.V_NIL }
+    if !runtime.value.is_cons(key) { return ctrl_wrong_type(mut vm, "consp", key) }
+    if !runtime.value.is_cons(input) { return ctrl_wrong_type(mut vm, "consp", input) }
+    if !runtime.value.is_cons(iv) { return ctrl_wrong_type(mut vm, "consp", iv) }
+
+    let idx = resolve_cipher(mut vm, cipher)
+    if idx >= 17 {
+        // GnuTLS interns a string cipher name before reporting it.
+        let shown = if runtime.value.is_str(cipher) { intern_val(mut vm, cipher_name(vm, cipher)) } else { cipher }
+        return ctrl_error2(mut vm, "GnuTLS cipher is invalid or not found", shown)
+    }
+    let ci = cipher_info(idx)
+    let name = CIPHER_NAMES[idx]
+    let desc = if encrypting { "encrypt" } else { "decrypt" }
+    let ion = if encrypting { "encryption" } else { "decryption" }
+
+    let kdata = match extract_data(mut vm, key) {
+        .Ok(bs) => bs,
+        .Err(c) => return c,
+    }
+    let klen = kdata.len()
+    if klen != ci.key {
+        return cipher_error(mut vm, "GnuTLS cipher ${name}/${desc} key length ${klen} is not equal to the required ${ci.key}")
+    }
+
+    // `(iv-auto N)`: a fresh nonce of the requested length, which must then match the IV
+    // size like any other IV (`extract_data_from_object`).
+    let iv_auto = runtime.value.is_cons(iv) && runtime.value.is_sym(vm.car_fast(iv))
+        && sym_name(vm, vm.car_fast(iv)) == "iv-auto"
+    let ivdata: Vec<u8> = Vec.with_capacity(ci.iv)
+    if iv_auto {
+        let rest = vm.cdr_fast(iv)
+        let want_v = if runtime.value.is_cons(rest) { vm.car_fast(rest) } else { runtime.value.V_NIL }
+        if !runtime.value.is_fix(want_v) || runtime.value.as_fix(want_v) < 0 {
+            return cipher_error(mut vm, "Without a length, ‘iv-auto’ can’t be used; see Elisp manual")
+        }
+        ivdata = random_bytes(mut vm, runtime.value.as_fix(want_v).to_u64())
+    } else {
+        ivdata = match extract_data(mut vm, iv) {
+            .Ok(bs) => bs,
+            .Err(c) => return c,
+        }
+    }
+    let vlen = ivdata.len()
+    if vlen != ci.iv {
+        return cipher_error(mut vm, "GnuTLS cipher ${name}/${desc} IV length ${vlen} is not equal to the required ${ci.iv}")
+    }
+
+    let idata = match extract_data(mut vm, input) {
+        .Ok(bs) => bs,
+        .Err(c) => return c,
+    }
+    let ilen = idata.len()
+    // Only non-AEAD ciphers require whole blocks (gnutls_symmetric in gnutls.c).
+    if ci.tag == 0 && ilen % ci.blk != 0 {
+        return cipher_error(mut vm, "GnuTLS cipher ${name}/${desc} input block length ${ilen} is not a multiple of the required ${ci.blk}")
+    }
+
+    // AEAD additional authentication data.
+    let aead = ci.tag != 0
+    let adata: Vec<u8> = Vec.with_capacity(0)
+    if aead && auth != runtime.value.V_NIL {
+        let aspec = wrap_object(mut vm, auth)
+        if !runtime.value.is_cons(aspec) { return ctrl_wrong_type(mut vm, "consp", aspec) }
+        adata = match extract_data(mut vm, aspec) {
+            .Ok(bs) => bs,
+            .Err(_) => return cipher_error(mut vm, "GnuTLS AEAD cipher auth extraction failed"),
+        }
+    }
+
+    let out = match cipher_run(mut vm, ci, kdata.view_of(), ivdata.view_of(), idata.view_of(), adata.view_of(), encrypting) {
+        .Ok(o) => o,
+        .Err(msg) => {
+            // The C AEAD path signals before the key wipe; the block path wipes first.
+            if aead {
+                return cipher_error(mut vm, "GnuTLS AEAD cipher ${name} ${ion} failed: ${msg}")
+            }
+            wipe_string(mut vm, wipe_target(vm, key))
+            return cipher_error(mut vm, "GnuTLS cipher ${name} ${ion} failed: ${msg}")
+        },
+    }
+    wipe_string(mut vm, wipe_target(vm, key))
+
+    // Root every allocated value across the following allocations (GC may run in any of them).
+    let data_v = match alloc_unibyte(mut vm, move out) {
+        .Ok(v) => v,
+        other => return other,
+    }
+    vm.root_push(.Stack, data_v)
+    let iv_v = match alloc_unibyte(mut vm, move ivdata) {
+        .Ok(v) => v,
+        other => {
+            let _ = vm.root_pop(.Stack)
+            return other
+        },
+    }
+    vm.root_push(.Stack, iv_v)
+    let d2 = root_at(vm, 1)
+    let i2 = root_at(vm, 0)
+    let tail = cons2(mut vm, i2, runtime.value.V_NIL)
+    if tail == runtime.value.V_NIL {
+        for _ in 0..2 { let _ = vm.root_pop(.Stack) }
+        return .Signal { sym: runtime.symbol.SYM_MEMORY_FULL, data: runtime.value.V_NIL }
+    }
+    vm.root_push(.Stack, tail)
+    let d3 = root_at(vm, 2)
+    let t3 = root_at(vm, 0)
+    let head = cons2(mut vm, d3, t3)
+    for _ in 0..3 { let _ = vm.root_pop(.Stack) }
+    .Ok(head)
+}
+
+/// Re-reads the root pushed `n` slots below the top of the root stack (GC remaps roots).
+priv fn root_at(vm: runtime.gc.Vm, n: u64) -> u64 {
+    let l = vm.roots_stack.len()
+    if n < l { vm.roots_stack[l - 1 - n] } else { runtime.value.V_NIL }
+}
+
+/// Runs the catalogue cipher `ci` over `input`. `Err` carries the GnuTLS message.
+priv fn cipher_run(
+    mut vm: runtime.gc.Vm,
+    ci: CipherInfo,
+    key: [u8],
+    iv: [u8],
+    input: [u8],
+    aad: [u8],
+    encrypting: bool
+) -> Result<Vec<u8>, str> needs { std.sys.Fs, std.sys.Process } {
+    match ci.mode {
+        CM_CBC => {
+            let (rk, nr) = aes_expand(key)
+            if encrypting { .Ok(aes_cbc_encrypt(rk.view_of(), nr, iv, input)) }
+            else { .Ok(aes_cbc_decrypt(rk.view_of(), nr, iv, input)) }
+        },
+        CM_CFB => {
+            let (rk, nr) = aes_expand(key)
+            .Ok(aes_cfb(rk.view_of(), nr, iv, input, encrypting))
+        },
+        CM_CFB8 => {
+            let (rk, nr) = aes_expand(key)
+            .Ok(aes_cfb8(rk.view_of(), nr, iv, input, encrypting))
+        },
+        CM_GCM => {
+            let (rk, nr) = aes_expand(key)
+            if encrypting { aes_gcm_encrypt(rk.view_of(), nr, iv, input, aad, ci.tag) }
+            else { aes_gcm_decrypt(rk.view_of(), nr, iv, input, aad, ci.tag) }
+        },
+        // Both GnuTLS variants use `chacha_set_nonce96`: counter first, then the 96-bit nonce.
+        CM_CHACHA32 => .Ok(chacha_keystream(key, iv, read_le32(iv, 0).to_u64(), input)),
+        CM_SALSA => .Ok(salsa_stream(key, iv, input)),
+        CM_CHACHA_POLY => chacha_poly1305(key, iv, input, aad, encrypting, ci.tag),
+        _ => .Err("The cipher type is unsupported."),
+    }
+}
+
+// -------------------------------------------------------------------------
+// AES (FIPS-197)
+// -------------------------------------------------------------------------
+
+/// AES forward S-box (FIPS-197).
+priv const AES_SBOX: [u8; 256] = [
+    0x63, 0x7C, 0x77, 0x7B, 0xF2, 0x6B, 0x6F, 0xC5, 0x30, 0x01, 0x67, 0x2B, 0xFE, 0xD7, 0xAB, 0x76,
+    0xCA, 0x82, 0xC9, 0x7D, 0xFA, 0x59, 0x47, 0xF0, 0xAD, 0xD4, 0xA2, 0xAF, 0x9C, 0xA4, 0x72, 0xC0,
+    0xB7, 0xFD, 0x93, 0x26, 0x36, 0x3F, 0xF7, 0xCC, 0x34, 0xA5, 0xE5, 0xF1, 0x71, 0xD8, 0x31, 0x15,
+    0x04, 0xC7, 0x23, 0xC3, 0x18, 0x96, 0x05, 0x9A, 0x07, 0x12, 0x80, 0xE2, 0xEB, 0x27, 0xB2, 0x75,
+    0x09, 0x83, 0x2C, 0x1A, 0x1B, 0x6E, 0x5A, 0xA0, 0x52, 0x3B, 0xD6, 0xB3, 0x29, 0xE3, 0x2F, 0x84,
+    0x53, 0xD1, 0x00, 0xED, 0x20, 0xFC, 0xB1, 0x5B, 0x6A, 0xCB, 0xBE, 0x39, 0x4A, 0x4C, 0x58, 0xCF,
+    0xD0, 0xEF, 0xAA, 0xFB, 0x43, 0x4D, 0x33, 0x85, 0x45, 0xF9, 0x02, 0x7F, 0x50, 0x3C, 0x9F, 0xA8,
+    0x51, 0xA3, 0x40, 0x8F, 0x92, 0x9D, 0x38, 0xF5, 0xBC, 0xB6, 0xDA, 0x21, 0x10, 0xFF, 0xF3, 0xD2,
+    0xCD, 0x0C, 0x13, 0xEC, 0x5F, 0x97, 0x44, 0x17, 0xC4, 0xA7, 0x7E, 0x3D, 0x64, 0x5D, 0x19, 0x73,
+    0x60, 0x81, 0x4F, 0xDC, 0x22, 0x2A, 0x90, 0x88, 0x46, 0xEE, 0xB8, 0x14, 0xDE, 0x5E, 0x0B, 0xDB,
+    0xE0, 0x32, 0x3A, 0x0A, 0x49, 0x06, 0x24, 0x5C, 0xC2, 0xD3, 0xAC, 0x62, 0x91, 0x95, 0xE4, 0x79,
+    0xE7, 0xC8, 0x37, 0x6D, 0x8D, 0xD5, 0x4E, 0xA9, 0x6C, 0x56, 0xF4, 0xEA, 0x65, 0x7A, 0xAE, 0x08,
+    0xBA, 0x78, 0x25, 0x2E, 0x1C, 0xA6, 0xB4, 0xC6, 0xE8, 0xDD, 0x74, 0x1F, 0x4B, 0xBD, 0x8B, 0x8A,
+    0x70, 0x3E, 0xB5, 0x66, 0x48, 0x03, 0xF6, 0x0E, 0x61, 0x35, 0x57, 0xB9, 0x86, 0xC1, 0x1D, 0x9E,
+    0xE1, 0xF8, 0x98, 0x11, 0x69, 0xD9, 0x8E, 0x94, 0x9B, 0x1E, 0x87, 0xE9, 0xCE, 0x55, 0x28, 0xDF,
+    0x8C, 0xA1, 0x89, 0x0D, 0xBF, 0xE6, 0x42, 0x68, 0x41, 0x99, 0x2D, 0x0F, 0xB0, 0x54, 0xBB, 0x16,
+]
+
+/// AES inverse S-box.
+priv const AES_INV_SBOX: [u8; 256] = [
+    0x52, 0x09, 0x6A, 0xD5, 0x30, 0x36, 0xA5, 0x38, 0xBF, 0x40, 0xA3, 0x9E, 0x81, 0xF3, 0xD7, 0xFB,
+    0x7C, 0xE3, 0x39, 0x82, 0x9B, 0x2F, 0xFF, 0x87, 0x34, 0x8E, 0x43, 0x44, 0xC4, 0xDE, 0xE9, 0xCB,
+    0x54, 0x7B, 0x94, 0x32, 0xA6, 0xC2, 0x23, 0x3D, 0xEE, 0x4C, 0x95, 0x0B, 0x42, 0xFA, 0xC3, 0x4E,
+    0x08, 0x2E, 0xA1, 0x66, 0x28, 0xD9, 0x24, 0xB2, 0x76, 0x5B, 0xA2, 0x49, 0x6D, 0x8B, 0xD1, 0x25,
+    0x72, 0xF8, 0xF6, 0x64, 0x86, 0x68, 0x98, 0x16, 0xD4, 0xA4, 0x5C, 0xCC, 0x5D, 0x65, 0xB6, 0x92,
+    0x6C, 0x70, 0x48, 0x50, 0xFD, 0xED, 0xB9, 0xDA, 0x5E, 0x15, 0x46, 0x57, 0xA7, 0x8D, 0x9D, 0x84,
+    0x90, 0xD8, 0xAB, 0x00, 0x8C, 0xBC, 0xD3, 0x0A, 0xF7, 0xE4, 0x58, 0x05, 0xB8, 0xB3, 0x45, 0x06,
+    0xD0, 0x2C, 0x1E, 0x8F, 0xCA, 0x3F, 0x0F, 0x02, 0xC1, 0xAF, 0xBD, 0x03, 0x01, 0x13, 0x8A, 0x6B,
+    0x3A, 0x91, 0x11, 0x41, 0x4F, 0x67, 0xDC, 0xEA, 0x97, 0xF2, 0xCF, 0xCE, 0xF0, 0xB4, 0xE6, 0x73,
+    0x96, 0xAC, 0x74, 0x22, 0xE7, 0xAD, 0x35, 0x85, 0xE2, 0xF9, 0x37, 0xE8, 0x1C, 0x75, 0xDF, 0x6E,
+    0x47, 0xF1, 0x1A, 0x71, 0x1D, 0x29, 0xC5, 0x89, 0x6F, 0xB7, 0x62, 0x0E, 0xAA, 0x18, 0xBE, 0x1B,
+    0xFC, 0x56, 0x3E, 0x4B, 0xC6, 0xD2, 0x79, 0x20, 0x9A, 0xDB, 0xC0, 0xFE, 0x78, 0xCD, 0x5A, 0xF4,
+    0x1F, 0xDD, 0xA8, 0x33, 0x88, 0x07, 0xC7, 0x31, 0xB1, 0x12, 0x10, 0x59, 0x27, 0x80, 0xEC, 0x5F,
+    0x60, 0x51, 0x7F, 0xA9, 0x19, 0xB5, 0x4A, 0x0D, 0x2D, 0xE5, 0x7A, 0x9F, 0x93, 0xC9, 0x9C, 0xEF,
+    0xA0, 0xE0, 0x3B, 0x4D, 0xAE, 0x2A, 0xF5, 0xB0, 0xC8, 0xEB, 0xBB, 0x3C, 0x83, 0x53, 0x99, 0x61,
+    0x17, 0x2B, 0x04, 0x7E, 0xBA, 0x77, 0xD6, 0x26, 0xE1, 0x69, 0x14, 0x63, 0x55, 0x21, 0x0C, 0x7D,
+]
+
+/// AES key-schedule round constants.
+priv const AES_RCON: [u8; 10] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1B, 0x36]
+
+@overflow(wrap)
+priv fn rotl8(x: u32, n: u32) -> u32 { ((x << n) | (x >> (8u32 - n))) & 0xFFu32 }
+
+/// `xtime` of `x` in GF(2^8).
+priv fn xtime(x: u32) -> u32 {
+    let h = (x >> 7) & 1u32
+    let r = (x << 1) & 0xFFu32
+    if h == 1u32 { r ^ 0x1Bu32 } else { r }
+}
+
+/// Multiplies `x` by the small constant `m` (`2`, `3`, `9`, `11`, `13`, `14`) in GF(2^8).
+priv fn gf_mul(x: u32, m: u32) -> u32 {
+    let x = x & 0xFFu32
+    let x2 = xtime(x)
+    let x4 = xtime(x2)
+    let x8 = xtime(x4)
+    match m {
+        2 => x2,
+        3 => x2 ^ x,
+        9 => x8 ^ x,
+        11 => x8 ^ x2 ^ x,
+        13 => x8 ^ x4 ^ x,
+        _ => x8 ^ x4 ^ x2,
+    }
+}
+
+priv fn sub_word(t: u32) -> u32 {
+    let b0 = (t >> 24) & 0xFFu32
+    let b1 = (t >> 16) & 0xFFu32
+    let b2 = (t >> 8) & 0xFFu32
+    let b3 = t & 0xFFu32
+    (AES_SBOX[b0.to_u64()].to_u32() << 24)
+        | (AES_SBOX[b1.to_u64()].to_u32() << 16)
+        | (AES_SBOX[b2.to_u64()].to_u32() << 8)
+        | AES_SBOX[b3.to_u64()].to_u32()
+}
+
+/// Reads the big-endian word at byte offset `p`.
+priv fn read_word(b: [u8], p: u64) -> u32 {
+    (b[p].to_u32() << 24) | (b[p + 1].to_u32() << 16) | (b[p + 2].to_u32() << 8) | b[p + 3].to_u32()
+}
+
+/// Appends `w` big-endian to `out`.
+priv fn push_word(mut out: Vec<u8>, w: u32) {
+    out.push(((w >> 24) & 0xFFu32).to_u8())
+    out.push(((w >> 16) & 0xFFu32).to_u8())
+    out.push(((w >> 8) & 0xFFu32).to_u8())
+    out.push((w & 0xFFu32).to_u8())
+}
+
+/// AES key expansion: returns the round keys and the round count.
+@overflow(wrap)
+priv fn aes_expand(key: [u8]) -> (Vec<u32>, u64) {
+    let nk = key.len() / 4
+    let nr = nk + 6
+    let total = 4 * (nr + 1)
+    let w: Vec<u32> = Vec.with_capacity(total)
+    for i in 0..nk {
+        let p = 4 * i
+        w.push(read_word(key, p))
+    }
+    let i = nk
+    while i < total {
+        let prev = w[i - 1]
+        let t = if i % nk == 0 {
+            let r = sub_word((prev << 8) | (prev >> 24))
+            r ^ (AES_RCON[(i / nk) - 1].to_u32() << 24)
+        } else if nk > 6 && i % nk == 4 {
+            sub_word(prev)
+        } else {
+            prev
+        }
+        w.push(w[i - nk] ^ t)
+        i += 1
+    }
+    (w, nr)
+}
+
+/// AES forward round on one column word (`MixColumns`).
+priv fn mix_col(w: u32) -> u32 {
+    let a0 = (w >> 24) & 0xFFu32
+    let a1 = (w >> 16) & 0xFFu32
+    let a2 = (w >> 8) & 0xFFu32
+    let a3 = w & 0xFFu32
+    (gf_mul(a0, 2) ^ gf_mul(a1, 3) ^ a2 ^ a3) << 24
+        | ((a0 ^ gf_mul(a1, 2) ^ gf_mul(a2, 3) ^ a3) << 16)
+        | ((a0 ^ a1 ^ gf_mul(a2, 2) ^ gf_mul(a3, 3)) << 8)
+        | (gf_mul(a3, 2) ^ gf_mul(a0, 3) ^ a1 ^ a2)
+}
+
+/// AES inverse round on one column word (`InvMixColumns`).
+priv fn inv_mix_col(w: u32) -> u32 {
+    let a0 = (w >> 24) & 0xFFu32
+    let a1 = (w >> 16) & 0xFFu32
+    let a2 = (w >> 8) & 0xFFu32
+    let a3 = w & 0xFFu32
+    (gf_mul(a0, 14) ^ gf_mul(a1, 11) ^ gf_mul(a2, 13) ^ gf_mul(a3, 9)) << 24
+        | ((gf_mul(a0, 9) ^ gf_mul(a1, 14) ^ gf_mul(a2, 11) ^ gf_mul(a3, 13)) << 16)
+        | ((gf_mul(a0, 13) ^ gf_mul(a1, 9) ^ gf_mul(a2, 14) ^ gf_mul(a3, 11)) << 8)
+        | (gf_mul(a0, 11) ^ gf_mul(a1, 13) ^ gf_mul(a2, 9) ^ gf_mul(a3, 14))
+}
+
+/// `SubBytes` + `ShiftRows`.
+priv fn shift_sub(s0: u32, s1: u32, s2: u32, s3: u32, inv: bool) -> (u32, u32, u32, u32) {
+    let t0 = if inv { inv_sub_word(s0) } else { sub_word(s0) }
+    let t1 = if inv { inv_sub_word(s1) } else { sub_word(s1) }
+    let t2 = if inv { inv_sub_word(s2) } else { sub_word(s2) }
+    let t3 = if inv { inv_sub_word(s3) } else { sub_word(s3) }
+    if inv {
+        // `InvShiftRows`: rows rotate right.
+        let r0 = (t0 & 0xFF000000u32) | (t3 & 0x00FF0000u32) | (t2 & 0x0000FF00u32) | (t1 & 0x000000FFu32)
+        let r1 = (t1 & 0xFF000000u32) | (t0 & 0x00FF0000u32) | (t3 & 0x0000FF00u32) | (t2 & 0x000000FFu32)
+        let r2 = (t2 & 0xFF000000u32) | (t1 & 0x00FF0000u32) | (t0 & 0x0000FF00u32) | (t3 & 0x000000FFu32)
+        let r3 = (t3 & 0xFF000000u32) | (t2 & 0x00FF0000u32) | (t1 & 0x0000FF00u32) | (t0 & 0x000000FFu32)
+        return (r0, r1, r2, r3)
+    }
+    let n0 = (t0 & 0xFF000000u32) | (t1 & 0x00FF0000u32) | (t2 & 0x0000FF00u32) | (t3 & 0x000000FFu32)
+    let n1 = (t1 & 0xFF000000u32) | (t2 & 0x00FF0000u32) | (t3 & 0x0000FF00u32) | (t0 & 0x000000FFu32)
+    let n2 = (t2 & 0xFF000000u32) | (t3 & 0x00FF0000u32) | (t0 & 0x0000FF00u32) | (t1 & 0x000000FFu32)
+    let n3 = (t3 & 0xFF000000u32) | (t0 & 0x00FF0000u32) | (t1 & 0x0000FF00u32) | (t2 & 0x000000FFu32)
+    (n0, n1, n2, n3)
+}
+
+/// `InvSubWord` through the inverse S-box.
+priv fn inv_sub_word(t: u32) -> u32 {
+    let b0 = (t >> 24) & 0xFFu32
+    let b1 = (t >> 16) & 0xFFu32
+    let b2 = (t >> 8) & 0xFFu32
+    let b3 = t & 0xFFu32
+    (AES_INV_SBOX[b0.to_u64()].to_u32() << 24)
+        | (AES_INV_SBOX[b1.to_u64()].to_u32() << 16)
+        | (AES_INV_SBOX[b2.to_u64()].to_u32() << 8)
+        | AES_INV_SBOX[b3.to_u64()].to_u32()
+}
+
+/// Encrypts one 16-byte block with the expanded key (`rk`) and round count (`nr`).
+priv fn aes_block_encrypt(rk: [u32], nr: u64, input: [u8]) -> Vec<u8> {
+    let s0 = read_word(input, 0) ^ rk[0]
+    let s1 = read_word(input, 4) ^ rk[1]
+    let s2 = read_word(input, 8) ^ rk[2]
+    let s3 = read_word(input, 12) ^ rk[3]
+    let r: u64 = 1
+    while r < nr {
+        let (t0, t1, t2, t3) = shift_sub(s0, s1, s2, s3, false)
+        let b = 4 * r
+        s0 = mix_col(t0) ^ rk[b]
+        s1 = mix_col(t1) ^ rk[b + 1]
+        s2 = mix_col(t2) ^ rk[b + 2]
+        s3 = mix_col(t3) ^ rk[b + 3]
+        r += 1
+    }
+    let (f0, f1, f2, f3) = shift_sub(s0, s1, s2, s3, false)
+    let bf = 4 * nr
+    let out: Vec<u8> = Vec.with_capacity(16)
+    push_word(mut out, f0 ^ rk[bf])
+    push_word(mut out, f1 ^ rk[bf + 1])
+    push_word(mut out, f2 ^ rk[bf + 2])
+    push_word(mut out, f3 ^ rk[bf + 3])
+    out
+}
+
+/// Decrypts one 16-byte block.
+priv fn aes_block_decrypt(rk: [u32], nr: u64, input: [u8]) -> Vec<u8> {
+    let b0 = 4 * nr
+    let s0 = read_word(input, 0) ^ rk[b0]
+    let s1 = read_word(input, 4) ^ rk[b0 + 1]
+    let s2 = read_word(input, 8) ^ rk[b0 + 2]
+    let s3 = read_word(input, 12) ^ rk[b0 + 3]
+    let r: u64 = nr - 1
+    while r >= 1 {
+        let (t0, t1, t2, t3) = shift_sub(s0, s1, s2, s3, true)
+        let b = 4 * r
+        let u0 = t0 ^ rk[b]
+        let u1 = t1 ^ rk[b + 1]
+        let u2 = t2 ^ rk[b + 2]
+        let u3 = t3 ^ rk[b + 3]
+        s0 = inv_mix_col(u0)
+        s1 = inv_mix_col(u1)
+        s2 = inv_mix_col(u2)
+        s3 = inv_mix_col(u3)
+        if r == 1 { break }
+        r -= 1
+    }
+    let (f0, f1, f2, f3) = shift_sub(s0, s1, s2, s3, true)
+    let out: Vec<u8> = Vec.with_capacity(16)
+    push_word(mut out, f0 ^ rk[0])
+    push_word(mut out, f1 ^ rk[1])
+    push_word(mut out, f2 ^ rk[2])
+    push_word(mut out, f3 ^ rk[3])
+    out
+}
+
+/// CBC mode (no padding; the caller checked the block length).
+priv fn aes_cbc_encrypt(rk: [u32], nr: u64, iv: [u8], input: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(input.len())
+    let p: u64 = 0
+    let pr: Vec<u8> = Vec.with_capacity(16)
+    for i in 0..16u64 { pr.push(iv[i]) }
+    while p + 16 <= input.len() {
+        let blk: Vec<u8> = Vec.with_capacity(16)
+        for i in 0..16u64 { blk.push(input[p + i] ^ pr[i]) }
+        pr = aes_block_encrypt(rk, nr, blk.view_of())
+        for i in 0..16u64 { out.push(pr[i]) }
+        p += 16
+    }
+    out
+}
+
+/// CBC decryption.
+priv fn aes_cbc_decrypt(rk: [u32], nr: u64, iv: [u8], input: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(input.len())
+    let p: u64 = 0
+    let pr: Vec<u8> = Vec.with_capacity(16)
+    for i in 0..16u64 { pr.push(iv[i]) }
+    while p + 16 <= input.len() {
+        let blk: Vec<u8> = Vec.with_capacity(16)
+        for i in 0..16u64 { blk.push(input[p + i]) }
+        let d = aes_block_decrypt(rk, nr, blk.view_of())
+        for i in 0..16u64 { out.push(d[i] ^ pr[i]) }
+        pr = blk
+        p += 16
+    }
+    out
+}
+
+/// Copies `src` into a fresh `Vec`.
+priv fn bytes_copy(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for i in 0..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
+/// CFB (128-bit) mode.
+priv fn aes_cfb(rk: [u32], nr: u64, iv: [u8], input: [u8], encrypting: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(input.len())
+    let p: u64 = 0
+    let pr = bytes_copy(iv)
+    while p + 16 <= input.len() {
+        let o = aes_block_encrypt(rk, nr, pr.view_of())
+        for i in 0..16u64 {
+            out.push(input[p + i] ^ o[i])
+        }
+        // The shift register takes the ciphertext: the output when encrypting, the input
+        // when decrypting.
+        if encrypting {
+            for i in 0..16u64 {
+                pr[i] = out[p + i]
+            }
+        } else {
+            for i in 0..16u64 {
+                pr[i] = input[p + i]
+            }
+        }
+        p += 16
+    }
+    out
+}
+
+/// CFB (8-bit) mode: the shift register takes the ciphertext byte in both directions.
+priv fn aes_cfb8(rk: [u32], nr: u64, iv: [u8], input: [u8], encrypting: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(input.len())
+    let sr = bytes_copy(iv)
+    for i in 0..input.len() {
+        let o = aes_block_encrypt(rk, nr, sr.view_of())
+        out.push(input[i] ^ o[0])
+        // The shift register takes the ciphertext byte.
+        let c = if encrypting { input[i] ^ o[0] } else { input[i] }
+        for k in 0..15u64 {
+            sr[k] = sr[k + 1]
+        }
+        sr[15] = c
+    }
+    out
+}
+
+/// Reads a little-endian `u32` at byte offset `p`.
+priv fn read_le32(b: [u8], p: u64) -> u32 {
+    b[p].to_u32() | (b[p + 1].to_u32() << 8) | (b[p + 2].to_u32() << 16) | (b[p + 3].to_u32() << 24)
+}
+
+/// Increments the last 4 bytes of `ctr` (big-endian, `inc32`).
+priv fn inc32(mut ctr: Vec<u8>) {
+    let i: u64 = 15
+    while i >= 12 {
+        let v = ctr[i]
+        ctr[i] = (v + 1u8) & 0xFFu8
+        if v != 0xFFu8 { return }
+        if i == 12 { return }
+        i -= 1
+    }
+}
+
+/// Reads a big-endian `u64` at byte offset `p`.
+priv fn read_u64_be(b: [u8], p: u64) -> u64 {
+    let r: u64 = 0
+    for i in 0..8u64 {
+        r = (r << 8) | b[p + i].to_u64()
+    }
+    r
+}
+
+/// Appends `v` to `buf` big-endian.
+priv fn push_u64_be(mut buf: Vec<u8>, v: u64) {
+    for i in 0..8u64 {
+        buf.push(((v >> (56 - 8 * i)) & 0xFFu64).to_u8())
+    }
+}
+
+/// GHASH: `Y = (Y ^ X) . H` over GF(2^128) for `AAD pad16 || CT pad16 || len64(A) || len64(C)`.
+priv fn ghash(h: [u8], aad: [u8], ct: [u8]) -> Vec<u8> {
+    let alen = aad.len()
+    let clen = ct.len()
+    let npad_a = (16 - (alen % 16)) % 16
+    let npad_c = (16 - (clen % 16)) % 16
+    let buf: Vec<u8> = Vec.with_capacity(alen + npad_a + clen + npad_c + 16)
+    for i in 0..alen { buf.push(aad[i]) }
+    for _ in 0..npad_a { buf.push(0u8) }
+    for i in 0..clen { buf.push(ct[i]) }
+    for _ in 0..npad_c { buf.push(0u8) }
+    push_u64_be(mut buf, alen * 8)
+    push_u64_be(mut buf, clen * 8)
+    let yh: u64 = 0
+    let yl: u64 = 0
+    let nblk = buf.len() / 16
+    for b in 0..nblk {
+        let p = b * 16
+        yh = yh ^ read_u64_be(buf.view_of(), p)
+        yl = yl ^ read_u64_be(buf.view_of(), p + 8)
+        let zh = read_u64_be(h, 0)
+        let zl = read_u64_be(h, 8)
+        let vh: u64 = 0
+        let vl: u64 = 0
+        for i in 0..128u64 {
+            let bit = if i < 64 { (yh >> (63 - i)) & 1u64 } else { (yl >> (127 - i)) & 1u64 }
+            if bit == 1u64 {
+                vh = vh ^ zh
+                vl = vl ^ zl
+            }
+            let lsb = zl & 1u64
+            zl = (zl >> 1) | (zh << 63)
+            zh = zh >> 1
+            if lsb == 1u64 { zh = zh ^ 0xE100000000000000u64 }
+        }
+        yh = vh
+        yl = vl
+    }
+    let out: Vec<u8> = Vec.with_capacity(16)
+    push_u64_be(mut out, yh)
+    push_u64_be(mut out, yl)
+    out
+}
+
+/// GCTR: CTR mode over `input` starting at `inc32 (CTR)`.
+priv fn gctr(rk: [u32], nr: u64, mut ctr: Vec<u8>, input: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(input.len())
+    let p: u64 = 0
+    while p < input.len() {
+        inc32(mut ctr)
+        let o = aes_block_encrypt(rk, nr, ctr.view_of())
+        let n = if input.len() - p < 16 { input.len() - p } else { 16 }
+        for i in 0..n {
+            out.push(input[p + i] ^ o[i])
+        }
+        p += 16
+    }
+    out
+}
+
+/// Builds `J0 = IV || 0x00000001` (12-byte IVs only, as GnuTLS uses for GCM).
+priv fn gcm_j0(iv: [u8]) -> Vec<u8> {
+    let j0 = bytes_copy(iv)
+    for _ in 0..4u64 {
+        j0.push(0u8)
+    }
+    j0[15] = 1u8
+    j0
+}
+
+/// `GHASH (H, A, C) xor E (K, J0)`: the full 16-byte authentication tag.
+priv fn gcm_tag(rk: [u32], nr: u64, iv: [u8], aad: [u8], ct: [u8]) -> Vec<u8> {
+    let zero: Vec<u8> = Vec.filled(16, 0u8)
+    let h = aes_block_encrypt(rk, nr, zero.view_of())
+    let s = ghash(h.view_of(), aad, ct)
+    let ek = aes_block_encrypt(rk, nr, gcm_j0(iv).view_of())
+    let tag: Vec<u8> = Vec.with_capacity(16)
+    for i in 0..16u64 {
+        tag.push(ek[i] ^ s[i])
+    }
+    tag
+}
+
+/// GCM encryption: returns `C || tag`.
+priv fn aes_gcm_encrypt(
+    rk: [u32],
+    nr: u64,
+    iv: [u8],
+    input: [u8],
+    aad: [u8],
+    tag_len: u64
+) -> Result<Vec<u8>, str> {
+    let j0 = gcm_j0(iv)
+    let ct = gctr(rk, nr, mut j0, input)
+    let tag = gcm_tag(rk, nr, iv, aad, ct.view_of())
+    let out = ct
+    for i in 0..tag_len {
+        out.push(tag[i])
+    }
+    .Ok(out)
+}
+
+/// GCM decryption: verifies the trailing tag before returning the plaintext.
+priv fn aes_gcm_decrypt(
+    rk: [u32],
+    nr: u64,
+    iv: [u8],
+    input: [u8],
+    aad: [u8],
+    tag_len: u64
+) -> Result<Vec<u8>, str> {
+    if input.len() < tag_len {
+        return .Err("Decryption has failed.")
+    }
+    let clen = input.len() - tag_len
+    let ct: Vec<u8> = Vec.with_capacity(clen)
+    for i in 0..clen {
+        ct.push(input[i])
+    }
+    let tag = gcm_tag(rk, nr, iv, aad, ct.view_of())
+    let diff: u8 = 0
+    for i in 0..tag_len {
+        diff = diff | (input[clen + i] ^ tag[i])
+    }
+    if diff != 0u8 {
+        return .Err("Decryption has failed.")
+    }
+    let j0 = gcm_j0(iv)
+    .Ok(gctr(rk, nr, mut j0, ct.view_of()))
+}
+
+// -------------------------------------------------------------------------
+// ChaCha20, Salsa20 and Poly1305 (RFC 8439)
+// -------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn rotl32(v: u32, n: u32) -> u32 { (v << n) | (v >> (32u32 - n)) }
+
+/// ChaCha20 quarter round on the state vector `x`.
+@overflow(wrap)
+priv fn chacha_qr(mut x: Vec<u32>, a: u64, b: u64, c: u64, d: u64) {
+    // RFC 8439 section 2.1: a += b; d ^= a; d <<<= 16; c += d; b ^= c; b <<<= 12;
+    // a += b; d ^= a; d <<<= 8; c += d; b ^= c; b <<<= 7.
+    x[a] = x[a] + x[b]
+    x[d] = rotl32(x[d] ^ x[a], 16)
+    x[c] = x[c] + x[d]
+    x[b] = rotl32(x[b] ^ x[c], 12)
+    x[a] = x[a] + x[b]
+    x[d] = rotl32(x[d] ^ x[a], 8)
+    x[c] = x[c] + x[d]
+    x[b] = rotl32(x[b] ^ x[c], 7)
+}
+
+/// One ChaCha20 block (20 rounds) from the 16-word state `st`, serialized little-endian.
+@overflow(wrap)
+priv fn chacha_block(st: [u32]) -> Vec<u8> {
+    let x: Vec<u32> = Vec.with_capacity(16)
+    for i in 0..16u64 {
+        x.push(st[i])
+    }
+    let r: u64 = 0
+    while r < 10 {
+        chacha_qr(mut x, 0, 4, 8, 12)
+        chacha_qr(mut x, 1, 5, 9, 13)
+        chacha_qr(mut x, 2, 6, 10, 14)
+        chacha_qr(mut x, 3, 7, 11, 15)
+        chacha_qr(mut x, 0, 5, 10, 15)
+        chacha_qr(mut x, 1, 6, 11, 12)
+        chacha_qr(mut x, 2, 7, 8, 13)
+        chacha_qr(mut x, 3, 4, 9, 14)
+        r += 1
+    }
+    let out: Vec<u8> = Vec.with_capacity(64)
+    for i in 0..16u64 {
+        let w = x[i] + st[i]
+        out.push((w & 0xFFu32).to_u8())
+        out.push(((w >> 8) & 0xFFu32).to_u8())
+        out.push(((w >> 16) & 0xFFu32).to_u8())
+        out.push(((w >> 24) & 0xFFu32).to_u8())
+    }
+    out
+}
+
+/// Builds the ChaCha20 state (`chacha_set_nonce96`): 32-bit counter `ctr0`, then the 96-bit
+/// nonce read little-endian from `iv[0..12]`.
+priv fn chacha_state(key: [u8], iv: [u8], ctr0: u64) -> Vec<u32> {
+    let st: Vec<u32> = Vec.with_capacity(16)
+    // "expand 32-byte k"
+    st.push(0x61707865u32)
+    st.push(0x3320646eu32)
+    st.push(0x79622d32u32)
+    st.push(0x6b206574u32)
+    for i in 0..8u64 {
+        st.push(read_le32(key, 4 * i))
+    }
+    st.push((ctr0 & 0xFFFFFFFFu64).to_u32())
+    for i in 0..3u64 {
+        st.push(read_le32(iv, 4 * i))
+    }
+    st
+}
+
+/// XORs `input` with the ChaCha20 keystream starting at block counter `ctr0`.
+@overflow(wrap)
+priv fn chacha_keystream(key: [u8], iv: [u8], ctr0: u64, input: [u8]) -> Vec<u8> {
+    let st = chacha_state(key, iv, ctr0)
+    let out: Vec<u8> = Vec.with_capacity(input.len())
+    let p: u64 = 0
+    let ctr_lo: u32 = st[12]
+    while p < input.len() {
+        st[12] = ctr_lo
+        let ks = chacha_block(st.view_of())
+        let n = if input.len() - p < 64 { input.len() - p } else { 64 }
+        for i in 0..n {
+            out.push(input[p + i] ^ ks[i])
+        }
+        p += 64
+        ctr_lo = ctr_lo + 1u32
+    }
+    out
+}
+
+/// Salsa20 quarter round on the state vector `x`.
+@overflow(wrap)
+priv fn salsa_qr(mut x: Vec<u32>, a: u64, b: u64, c: u64, d: u64) {
+    x[b] = x[b] ^ rotl32(x[a] + x[d], 7)
+    x[c] = x[c] ^ rotl32(x[b] + x[a], 9)
+    x[d] = x[d] ^ rotl32(x[c] + x[b], 13)
+    x[a] = x[a] ^ rotl32(x[d] + x[c], 18)
+}
+
+/// One Salsa20 block (20 rounds) from the 16-word state `st`, serialized little-endian.
+@overflow(wrap)
+priv fn salsa_block(st: [u32]) -> Vec<u8> {
+    let x: Vec<u32> = Vec.with_capacity(16)
+    for i in 0..16u64 {
+        x.push(st[i])
+    }
+    let r: u64 = 0
+    while r < 10 {
+        salsa_qr(mut x, 0, 4, 8, 12)
+        salsa_qr(mut x, 5, 9, 13, 1)
+        salsa_qr(mut x, 10, 14, 2, 6)
+        salsa_qr(mut x, 15, 3, 7, 11)
+        salsa_qr(mut x, 0, 1, 2, 3)
+        salsa_qr(mut x, 5, 6, 7, 4)
+        salsa_qr(mut x, 10, 11, 8, 9)
+        salsa_qr(mut x, 15, 12, 13, 14)
+        r += 1
+    }
+    let out: Vec<u8> = Vec.with_capacity(64)
+    for i in 0..16u64 {
+        let w = x[i] + st[i]
+        out.push((w & 0xFFu32).to_u8())
+        out.push(((w >> 8) & 0xFFu32).to_u8())
+        out.push(((w >> 16) & 0xFFu32).to_u8())
+        out.push(((w >> 24) & 0xFFu32).to_u8())
+    }
+    out
+}
+
+/// Salsa20 stream (256-bit key, 64-bit nonce, 64-bit counter starting at zero).
+@overflow(wrap)
+priv fn salsa_stream(key: [u8], iv: [u8], input: [u8]) -> Vec<u8> {
+    let st: Vec<u32> = Vec.with_capacity(16)
+    st.push(0x61707865u32)
+    for i in 0..4u64 { st.push(read_le32(key, 4 * i)) }
+    st.push(0x3320646eu32)
+    st.push(read_le32(iv, 0))
+    st.push(read_le32(iv, 4))
+    st.push(0u32)
+    st.push(0u32)
+    st.push(0x79622d32u32)
+    for i in 0..4u64 { st.push(read_le32(key, 16 + 4 * i)) }
+    st.push(0x6b206574u32)
+    let out: Vec<u8> = Vec.with_capacity(input.len())
+    let p: u64 = 0
+    let ctr_lo: u32 = 0
+    let ctr_hi: u32 = 0
+    while p < input.len() {
+        st[8] = ctr_lo
+        st[9] = ctr_hi
+        let ks = salsa_block(st.view_of())
+        let n = if input.len() - p < 64 { input.len() - p } else { 64 }
+        for i in 0..n {
+            out.push(input[p + i] ^ ks[i])
+        }
+        p += 64
+        ctr_lo = ctr_lo + 1u32
+        if ctr_lo == 0u32 { ctr_hi = ctr_hi + 1u32 }
+    }
+    out
+}
+
+/// Poly1305 one-shot authenticator of `msg` under the 32-byte one-time `key`.
+@overflow(wrap)
+priv fn poly1305(key: [u8], msg: [u8]) -> Vec<u8> {
+    let t0 = read_le32(key, 0)
+    let t1 = read_le32(key, 4)
+    let t2 = read_le32(key, 8)
+    let t3 = read_le32(key, 12)
+    let r0: u64 = (t0 & 0x3ffffffu32).to_u64()
+    let r1: u64 = (((t0 >> 26) | (t1 << 6)) & 0x3ffff03u32).to_u64()
+    let r2: u64 = (((t1 >> 20) | (t2 << 12)) & 0x3ffc0ffu32).to_u64()
+    let r3: u64 = (((t2 >> 14) | (t3 << 18)) & 0x3f03fffu32).to_u64()
+    let r4: u64 = ((t3 >> 8) & 0x00fffffu32).to_u64()
+    let s1 = r1 * 5
+    let s2 = r2 * 5
+    let s3 = r3 * 5
+    let s4 = r4 * 5
+    let h0: u64 = 0
+    let h1: u64 = 0
+    let h2: u64 = 0
+    let h3: u64 = 0
+    let h4: u64 = 0
+    let nblocks = (msg.len() + 15) / 16
+    for b in 0..nblocks {
+        let p = b * 16
+        let rem = msg.len() - p
+        let full = rem >= 16
+        let m0 = if msg.len() - p > 0 { msg[p].to_u32() } else { 0u32 }
+        let m1 = if msg.len() - p > 1 { msg[p + 1].to_u32() } else { 0u32 }
+        let m2 = if msg.len() - p > 2 { msg[p + 2].to_u32() } else { 0u32 }
+        let m3 = if msg.len() - p > 3 { msg[p + 3].to_u32() } else { 0u32 }
+        let m4 = if msg.len() - p > 4 { msg[p + 4].to_u32() } else { 0u32 }
+        let m5 = if msg.len() - p > 5 { msg[p + 5].to_u32() } else { 0u32 }
+        let m6 = if msg.len() - p > 6 { msg[p + 6].to_u32() } else { 0u32 }
+        let m7 = if msg.len() - p > 7 { msg[p + 7].to_u32() } else { 0u32 }
+        let m8 = if msg.len() - p > 8 { msg[p + 8].to_u32() } else { 0u32 }
+        let m9 = if msg.len() - p > 9 { msg[p + 9].to_u32() } else { 0u32 }
+        let m10 = if msg.len() - p > 10 { msg[p + 10].to_u32() } else { 0u32 }
+        let m11 = if msg.len() - p > 11 { msg[p + 11].to_u32() } else { 0u32 }
+        let m12 = if msg.len() - p > 12 { msg[p + 12].to_u32() } else { 0u32 }
+        let m13 = if msg.len() - p > 13 { msg[p + 13].to_u32() } else { 0u32 }
+        let m14 = if msg.len() - p > 14 { msg[p + 14].to_u32() } else { 0u32 }
+        let m15 = if msg.len() - p > 15 { msg[p + 15].to_u32() } else { 0u32 }
+        // The high bit sits right after the last message byte of the block (`[0x01]`).
+        let hibit: u64 = if full { 0x1000000u64 } else { 0u64 }
+        let wb = rem / 4
+        let wbit = ((rem % 4) * 8).to_u32()
+        let p0 = if full || wb != 0 { 0u32 } else { 1u32 << wbit }
+        let p1 = if full || wb != 1 { 0u32 } else { 1u32 << wbit }
+        let p2 = if full || wb != 2 { 0u32 } else { 1u32 << wbit }
+        let p3 = if full || wb != 3 { 0u32 } else { 1u32 << wbit }
+        let w0 = m0 | (m1 << 8) | (m2 << 16) | (m3 << 24) | p0
+        let w1 = m4 | (m5 << 8) | (m6 << 16) | (m7 << 24) | p1
+        let w2 = m8 | (m9 << 8) | (m10 << 16) | (m11 << 24) | p2
+        let w3 = m12 | (m13 << 8) | (m14 << 16) | (m15 << 24) | p3
+        h0 = h0 + (w0 & 0x3ffffffu32).to_u64()
+        h1 = h1 + (((w0 >> 26) | (w1 << 6)) & 0x3ffffffu32).to_u64()
+        h2 = h2 + (((w1 >> 20) | (w2 << 12)) & 0x3ffffffu32).to_u64()
+        h3 = h3 + (((w2 >> 14) | (w3 << 18)) & 0x3ffffffu32).to_u64()
+        h4 = h4 + ((w3 >> 8).to_u64() | hibit)
+        // Every product below uses the limbs before this reduction (`o0..o4`).
+        let o0 = h0
+        let o1 = h1
+        let o2 = h2
+        let o3 = h3
+        let o4 = h4
+        let d0 = r0 * o0 + s4 * o1 + s3 * o2 + s2 * o3 + s1 * o4
+        let c0 = d0 >> 26
+        h0 = d0 & 0x3ffffff
+        let d1 = c0 + r0 * o1 + r1 * o0 + s4 * o2 + s3 * o3 + s2 * o4
+        let c1 = d1 >> 26
+        h1 = d1 & 0x3ffffff
+        let d2 = c1 + r0 * o2 + r1 * o1 + r2 * o0 + s4 * o3 + s3 * o4
+        let c2 = d2 >> 26
+        h2 = d2 & 0x3ffffff
+        let d3 = c2 + r0 * o3 + r1 * o2 + r2 * o1 + r3 * o0 + s4 * o4
+        let c3 = d3 >> 26
+        h3 = d3 & 0x3ffffff
+        let d4 = c3 + r0 * o4 + r1 * o3 + r2 * o2 + r3 * o1 + r4 * o0
+        h4 = d4 & 0x3ffffff
+        h0 = h0 + ((d4 >> 26) * 5)
+        h1 = h1 + (h0 >> 26)
+        h0 = h0 & 0x3ffffff
+    }
+    // Fully carry `h`.
+    let cc0 = h1 >> 26
+    h1 = h1 & 0x3ffffff
+    h2 = h2 + cc0
+    let cc1 = h2 >> 26
+    h2 = h2 & 0x3ffffff
+    h3 = h3 + cc1
+    let cc2 = h3 >> 26
+    h3 = h3 & 0x3ffffff
+    h4 = h4 + cc2
+    let cc3 = h4 >> 26
+    h4 = h4 & 0x3ffffff
+    h0 = h0 + (cc3 * 5)
+    let cc4 = h0 >> 26
+    h0 = h0 & 0x3ffffff
+    h1 = h1 + cc4
+    // Compute `h + -p` and select it when it does not underflow.
+    let g0 = h0 + 5
+    let gc0 = g0 >> 26
+    let g1 = h1 + gc0
+    let gc1 = g1 >> 26
+    let g2 = h2 + gc1
+    let gc2 = g2 >> 26
+    let g3 = h3 + gc2
+    let gc3 = g3 >> 26
+    let g4 = h4 + gc3 - 0x4000000
+    let under = (g4 >> 63) == 1u64
+    let f0 = if under { h0 } else { g0 & 0x3ffffff }
+    let f1 = if under { h1 } else { g1 & 0x3ffffff }
+    let f2 = if under { h2 } else { g2 & 0x3ffffff }
+    let f3 = if under { h3 } else { g3 & 0x3ffffff }
+    let f4 = if under { h4 } else { g4 }
+    let lo = f0 | (f1 << 26) | (f2 << 52)
+    let hi = (f2 >> 12) | (f3 << 14) | (f4 << 40)
+    // Add the second half of the key (`s`) as a 128-bit little-endian number.
+    let sk0 = read_le32(key, 16).to_u64() | (read_le32(key, 20).to_u64() << 32)
+    let sk1 = read_le32(key, 24).to_u64() | (read_le32(key, 28).to_u64() << 32)
+    let lo2 = lo + sk0
+    let carry = if lo2 < lo { 1u64 } else { 0u64 }
+    let hi2 = hi + sk1 + carry
+    let out: Vec<u8> = Vec.with_capacity(16)
+    for i in 0..8u64 { out.push(((lo2 >> (8 * i)) & 0xFFu64).to_u8()) }
+    for i in 0..8u64 { out.push(((hi2 >> (8 * i)) & 0xFFu64).to_u8()) }
+    out
+}
+
+/// ChaCha20-Poly1305 AEAD (RFC 8439): the tag is appended on encryption and verified on
+/// decryption. `Err` carries the GnuTLS message.
+priv fn chacha_poly1305(
+    key: [u8],
+    iv: [u8],
+    input: [u8],
+    aad: [u8],
+    encrypting: bool,
+    tag_len: u64
+) -> Result<Vec<u8>, str> {
+    let block0 = chacha_state(key, iv, 0)
+    let poly_key = chacha_block(block0.view_of())
+    if !encrypting {
+        if input.len() < tag_len {
+            return .Err("Decryption has failed.")
+        }
+    }
+    let clen = if encrypting { input.len() } else { input.len() - tag_len }
+    let body: Vec<u8> = Vec.with_capacity(clen)
+    for i in 0..clen {
+        body.push(input[i])
+    }
+    let text = chacha_keystream(key, iv, 1, body.view_of())
+    // Poly1305 always runs over the AAD and the ciphertext (RFC 8439 section 2.8).
+    let ct = if encrypting { text } else { body }
+    let alen = aad.len()
+    let mac_data: Vec<u8> = Vec.with_capacity(alen + clen + 32)
+    for i in 0..alen { mac_data.push(aad[i]) }
+    for _ in 0..((16 - (alen % 16)) % 16) { mac_data.push(0u8) }
+    for i in 0..clen { mac_data.push(ct[i]) }
+    for _ in 0..((16 - (clen % 16)) % 16) { mac_data.push(0u8) }
+    push_u64_le(mut mac_data, alen)
+    push_u64_le(mut mac_data, clen)
+    let tag = poly1305(poly_key.view_of(), mac_data.view_of())
+    if encrypting {
+        let out = text
+        for i in 0..tag_len {
+            out.push(tag[i])
+        }
+        return .Ok(out)
+    }
+    let diff: u8 = 0
+    for i in 0..tag_len {
+        diff = diff | (input[clen + i] ^ tag[i])
+    }
+    if diff != 0u8 {
+        return .Err("Decryption has failed.")
+    }
+    .Ok(text)
+}
+
+// -------------------------------------------------------------------------
+// 1610: X.509 certificate printing
+// -------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct DerTlv {
+    tag: u64,
+    start: u64,
+    len: u64,
+    ok: bool,
+}
+
+/// Reads the TLV at `pos`: `start` is the first content byte.
+priv fn der_tlv(d: [u8], pos: u64) -> DerTlv {
+    let bad = DerTlv { tag: 0, start: 0, len: 0, ok: false }
+    if pos + 2 > d.len() { return bad }
+    let tag = d[pos].to_u64()
+    let p = pos + 1
+    let l = d[p].to_u64()
+    let start = p + 1
+    let len: u64 = l
+    if l >= 0x80 {
+        let n = l & 0x7F
+        if n == 0 || n > 4 || start + n > d.len() { return bad }
+        len = 0
+        for i in 0..n {
+            len = (len << 8) | d[start + i].to_u64()
+        }
+        start = start + n
+    }
+    if start + len > d.len() { return bad }
+    DerTlv { tag: tag, start: start, len: len, ok: true }
+}
+
+/// Returns the byte length of the TLV at `pos` (header included).
+priv fn der_size(d: [u8], pos: u64) -> u64 {
+    let t = der_tlv(d, pos)
+    if !t.ok { return d.len() - pos }
+    (t.start + t.len) - pos
+}
+
+/// Returns the byte offset of the first occurrence of `pat` in `hay`, or `-1`.
+priv fn find_bytes(hay: [u8], pat: str) -> i64 {
+    let pb: [u8] = pat
+    let n = hay.len()
+    let m = pb.len()
+    if m == 0 || n < m { return -1 }
+    let i: u64 = 0
+    while i + m <= n {
+        let eq = true
+        let j: u64 = 0
+        while j < m {
+            if hay[i + j] != pb[j] { eq = false }
+            j += 1
+        }
+        if eq { return i.to_i64() }
+        i += 1
+    }
+    -1
+}
+
+/// True when `pat` starts at byte offset `pos` of `hay`.
+priv fn starts_with(hay: [u8], pos: u64, pat: str) -> bool {
+    let pb: [u8] = pat
+    if pos + pb.len() > hay.len() { return false }
+    let j: u64 = 0
+    while j < pb.len() {
+        if hay[pos + j] != pb[j] { return false }
+        j += 1
+    }
+    true
+}
+
+/// Value of a base64 digit (`64` for whitespace, `255` for any other byte).
+priv fn b64_val(b: u8) -> u64 {
+    if b == 0x2Bu8 { return 62 }
+    if b == 0x2Fu8 { return 63 }
+    if b >= 0x30u8 && b <= 0x39u8 { return 52 + (b - 0x30u8).to_u64() }
+    if b >= 0x41u8 && b <= 0x5Au8 { return (b - 0x41u8).to_u64() }
+    if b >= 0x61u8 && b <= 0x7Au8 { return 26 + (b - 0x61u8).to_u64() }
+    if b == 0x3Du8 || b == 0x0Au8 || b == 0x0Du8 || b == 0x20u8 || b == 0x09u8 { return 64 }
+    255
+}
+
+/// Decodes the base64 payload between the `-----BEGIN` and `-----END` lines of a PEM
+/// certificate. `Err (1)` = no header, `Err (2)` = invalid base64 character, `Err (3)` =
+/// truncated payload.
+priv fn pem_to_der(pem: [u8]) -> Result<Vec<u8>, u64> {
+    let begin = find_bytes(pem, "-----BEGIN")
+    if begin < 0 { return .Err(1) }
+    let i: u64 = begin.to_u64()
+    while i < pem.len() && pem[i] != 0x0Au8 {
+        i += 1
+    }
+    i += 1
+    let der: Vec<u8> = Vec.with_capacity(2048)
+    let acc: u64 = 0
+    let nbits: u64 = 0
+    while i < pem.len() {
+        let b = pem[i]
+        if starts_with(pem, i, "-----END") { return .Ok(der) }
+        let v = b64_val(b)
+        if v == 255 { return .Err(2) }
+        if v < 64 {
+            acc = (acc << 6) | v
+            nbits += 6
+            if nbits >= 8 {
+                nbits -= 8
+                der.push(((acc >> nbits) & 0xFFu64).to_u8())
+            }
+        }
+        i += 1
+    }
+    .Err(3)
+}
+
+/// Decodes the OID content `d[from..from + len]` to dotted-decimal text.
+priv fn oid_text(d: [u8], from: u64, len: u64) -> str {
+    if len == 0 { return "" }
+    let first = d[from].to_u64()
+    let a = if first < 40 { 0 } else if first < 80 { 1 } else { 2 }
+    let b = first - 40 * a
+    let out = "${a}.${b}"
+    let i = from + 1
+    let end = from + len
+    let val: u64 = 0
+    while i < end {
+        val = (val << 7) | (d[i].to_u64() & 0x7Fu64)
+        if d[i] & 0x80u8 == 0u8 {
+            out = "${out}.${val}"
+            val = 0
+        }
+        i += 1
+    }
+    out
+}
+
+/// Short name of a directory attribute OID.
+priv fn attr_name(oid: str) -> str {
+    match oid {
+        "2.5.4.3" => "CN",
+        "2.5.4.6" => "C",
+        "2.5.4.7" => "L",
+        "2.5.4.8" => "ST",
+        "2.5.4.10" => "O",
+        "2.5.4.11" => "OU",
+        "2.5.4.5" => "serialNumber",
+        "2.5.4.9" => "street",
+        "1.2.840.113549.1.9.1" => "EMAIL",
+        "0.9.2342.19200300.100.1.25" => "DC",
+        _ => "OID.${oid}",
+    }
+}
+
+/// Appends the UTF-8 encoding of code point `cp`.
+priv fn push_utf8(mut out: Vec<u8>, cp: u64) {
+    if cp < 0x80 {
+        out.push(cp.to_u8())
+    } else if cp < 0x800 {
+        out.push((0xC0u64 | (cp >> 6)).to_u8())
+        out.push((0x80u64 | (cp & 0x3Fu64)).to_u8())
+    } else if cp < 0x10000 {
+        out.push((0xE0u64 | (cp >> 12)).to_u8())
+        out.push((0x80u64 | ((cp >> 6) & 0x3Fu64)).to_u8())
+        out.push((0x80u64 | (cp & 0x3Fu64)).to_u8())
+    } else {
+        out.push((0xF0u64 | (cp >> 18)).to_u8())
+        out.push((0x80u64 | ((cp >> 12) & 0x3Fu64)).to_u8())
+        out.push((0x80u64 | ((cp >> 6) & 0x3Fu64)).to_u8())
+        out.push((0x80u64 | (cp & 0x3Fu64)).to_u8())
+    }
+}
+
+/// Text of an ASN.1 string value (UTF8String, PrintableString, IA5String, T61String,
+/// BMPString, UniversalString).
+priv fn asn1_text(d: [u8], t: DerTlv) -> str {
+    let out: Vec<u8> = Vec.with_capacity(t.len)
+    if t.tag == 0x1Eu64 && t.len % 2 == 0 {
+        let i = t.start
+        while i < t.start + t.len {
+            push_utf8(mut out, (d[i].to_u64() << 8) | d[i + 1].to_u64())
+            i += 2
+        }
+    } else if t.tag == 0x1Cu64 && t.len % 4 == 0 {
+        let i = t.start
+        while i < t.start + t.len {
+            push_utf8(mut out, ((d[i].to_u64() << 24) | (d[i + 1].to_u64() << 16)) | ((d[i + 2].to_u64() << 8) | d[i + 3].to_u64()))
+            i += 4
+        }
+    } else {
+        let i = t.start
+        while i < t.start + t.len {
+            out.push(d[i])
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Reversed-RDN rendering (`gnutls_x509_crt_print` lists the most specific attribute first).
+priv fn der_name(d: [u8], name: DerTlv) -> str {
+    // Collect the textual RDNs first, then emit them last-to-first.
+    let parts: Vec<str> = Vec.with_capacity(8)
+    let p = name.start
+    let end = name.start + name.len
+    while p < end {
+        let rdn = der_tlv(d, p)
+        if !rdn.ok { break }
+        let q = rdn.start
+        let rend = rdn.start + rdn.len
+        let rdn_text = ""
+        let first = true
+        while q < rend {
+            let atv = der_tlv(d, q)
+            if !atv.ok { break }
+            let oid = der_tlv(d, atv.start)
+            if !oid.ok { break }
+            let val = der_tlv(d, oid.start + oid.len)
+            if !val.ok { break }
+            let key = attr_name(oid_text(d, oid.start, oid.len))
+            let text = asn1_text(d, val)
+            if rdn_text != "" {
+                rdn_text = if first { "${rdn_text}," } else { "${rdn_text}+" }
+            }
+            rdn_text = "${rdn_text}${key}=${text}"
+            first = false
+            q = q + ((atv.start + atv.len) - q)
+        }
+        parts.push(rdn_text)
+        p = p + ((rdn.start + rdn.len) - p)
+    }
+    let out = ""
+    let i = parts.len()
+    while i > 0 {
+        i -= 1
+        if parts[i] == "" { continue }
+        if out != "" { out = "${out}," }
+        out = "${out}${parts[i]}"
+    }
+    out
+}
+
+priv const MONTH_NAMES: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+priv const WEEKDAY_NAMES: [str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+priv const HEX_DIGITS: [str; 16] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+
+/// Two decimal digits at `d[pos..pos + 2]`.
+priv fn two(d: [u8], pos: u64) -> u64 {
+    ((d[pos].to_u64() - 0x30u64) * 10) + (d[pos + 1].to_u64() - 0x30u64)
+}
+
+/// Days since 1970-01-01 of the civil date (proleptic Gregorian).
+priv fn days_from_civil(y0: i64, m: i64, day: i64) -> i64 {
+    let y = if m <= 2 { y0 - 1 } else { y0 }
+    let era = (if y >= 0 { y } else { y - 399 }) / 400
+    let yoe = y - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+/// Renders an ASN.1 `Time` (`UTCTime` or `GeneralizedTime`) as `Mon Sep  1 00:00:00 UTC 2020`.
+priv fn der_time(d: [u8], t: DerTlv) -> str {
+    let gen = t.tag == 0x18u64
+    if t.tag != 0x17u64 && !gen { return "" }
+    let base: u64 = if gen { 4 } else { 2 }
+    if t.len < base + 10 { return "" }
+    let year: i64 = if gen {
+        (two(d, t.start) * 100 + two(d, t.start + 2)).to_i64()
+    } else {
+        let yy = two(d, t.start).to_i64()
+        if yy < 50 { 2000 + yy } else { 1900 + yy }
+    }
+    let month = two(d, t.start + base).to_i64()
+    let day = two(d, t.start + base + 2).to_i64()
+    if month < 1 || month > 12 { return "" }
+    // 1970-01-01 was a Thursday (index 3 of a Monday-first week).
+    let wd = (((days_from_civil(year, month, day) + 3) % 7) + 7) % 7
+    let dd = if day < 10 { "  ${day}" } else { " ${day}" }
+    let wd_name = WEEKDAY_NAMES[wd.to_u64()]
+    let mon_name = MONTH_NAMES[(month - 1).to_u64()]
+    "${wd_name} ${mon_name}${dd} ${two(d, t.start + base + 4)}:${two(d, t.start + base + 6)}:${two(d, t.start + base + 8)} UTC ${year}"
+}
+
+/// Lowercase hex byte.
+priv fn hex2(b: u8) -> str {
+    "${HEX_DIGITS[(b >> 4).to_u64()]}${HEX_DIGITS[(b & 0x0Fu8).to_u64()]}"
+}
+
+/// Serial number as GnuTLS prints it: plain lowercase hex without a leading sign pad byte.
+priv fn serial_text(d: [u8], t: DerTlv) -> str {
+    let from = t.start
+    let to = t.start + t.len
+    let skip0 = from
+    while skip0 + 1 < to && d[skip0] == 0u8 {
+        skip0 += 1
+    }
+    let out = ""
+    let i = skip0
+    while i < to {
+        out = "${out}${hex2(d[i])}"
+        i += 1
+    }
+    out
+}
+
+/// `aa:bb:...` dump, 16 bytes per line, each line indented with three tabs.
+priv fn hex_dump(d: [u8], from: u64, len: u64) -> str {
+    let out = ""
+    let i = from
+    let to = from + len
+    let col: u64 = 0
+    while i < to {
+        if col == 0 { out = "${out}\n\t\t\t" }
+        if col != 0 { out = "${out}:" }
+        out = "${out}${hex2(d[i])}"
+        col += 1
+        if col == 16 { col = 0 }
+        i += 1
+    }
+    out
+}
+
+/// Significant bit length of the INTEGER `t` (leading sign pad bytes excluded).
+priv fn int_bits(d: [u8], t: DerTlv) -> u64 {
+    let to = t.start + t.len
+    let skip0 = t.start
+    while skip0 + 1 < to && d[skip0] == 0u8 {
+        skip0 += 1
+    }
+    let first = d[skip0]
+    let lz: u64 = 0
+    let mask: u64 = 0x80u64
+    let fb: u64 = first.to_u64()
+    while lz < 8 && (fb & mask) == 0u64 {
+        lz += 1
+        mask = mask >> 1u64
+    }
+    ((to - skip0) * 8u64) - lz
+}
+
+/// Name of the signature algorithm OID (GnuTLS `gnutls_sign_get_name`).
+priv fn sign_name(oid: str) -> str {
+    match oid {
+        "1.2.840.113549.1.1.5" => "RSA-SHA1",
+        "1.2.840.113549.1.1.11" => "RSA-SHA256",
+        "1.2.840.113549.1.1.12" => "RSA-SHA384",
+        "1.2.840.113549.1.1.13" => "RSA-SHA512",
+        "1.2.840.10045.4.3.2" => "ECDSA-SHA256",
+        "1.2.840.10045.4.3.3" => "ECDSA-SHA384",
+        "1.2.840.10045.4.3.4" => "ECDSA-SHA512",
+        "1.2.840.10045.4.1" => "ECDSA-SHA1",
+        "1.3.101.112" => "ED25519-SHA512",
+        _ => "Unknown",
+    }
+}
+
+/// Name of the subject public key algorithm OID and its security level line.
+priv fn pk_name(oid: str) -> str {
+    match oid {
+        "1.2.840.113549.1.1.1" => "RSA",
+        "1.2.840.10045.2.1" => "EC/ECDSA",
+        "1.3.101.112" => "Ed25519",
+        "1.3.101.113" => "Ed448",
+        _ => "Unknown",
+    }
+}
+
+/// Name of a named curve OID.
+priv fn curve_name(oid: str) -> str {
+    match oid {
+        "1.2.840.10045.3.1.7" => "SECP256R1",
+        "1.3.132.0.34" => "SECP384R1",
+        "1.3.132.0.35" => "SECP521R1",
+        "1.3.132.0.10" => "SECP256K1",
+        "1.2.840.10045.3.1.1" => "PRIME192V1",
+        _ => "Unknown",
+    }
+}
+
+/// Renders the `Extensions` block of `gnutls_x509_crt_print` (key identifiers and basic constraints).
+priv fn extensions_text(d: [u8], ext: DerTlv) -> str {
+    let out = "\n\tExtensions:"
+    let p = ext.start
+    let end = ext.start + ext.len
+    let shown: u64 = 0
+    while p < end {
+        let e = der_tlv(d, p)
+        if !e.ok { break }
+        let oid = der_tlv(d, e.start)
+        if !oid.ok { break }
+        let oid_s = oid_text(d, oid.start, oid.len)
+        let q = oid.start + oid.len
+        let nxt = der_tlv(d, q)
+        let critical = nxt.ok && nxt.tag == 0x01 && nxt.len > 0 && d[nxt.start] != 0u8
+        if nxt.ok && nxt.tag == 0x01 {
+            q = q + ((nxt.start + nxt.len) - q)
+        }
+        let val = der_tlv(d, q)
+        let crit = if critical { "critical" } else { "not critical" }
+        if val.ok {
+            if oid_s == "2.5.29.14" {
+                let inner = der_tlv(d, val.start)
+                let hexs = if inner.ok && inner.tag == 0x04 { serial_text(d, inner) } else { "" }
+                out = "${out}\n\t\tSubject Key Identifier (${crit}):\n\t\t\t${hexs}"
+                shown += 1
+            } else if oid_s == "2.5.29.35" {
+                let seq = der_tlv(d, val.start)
+                let kid = if seq.ok { der_tlv(d, seq.start) } else { DerTlv { tag: 0, start: 0, len: 0, ok: false } }
+                let hexs = if kid.ok && kid.tag == 0x80 { serial_text(d, kid) } else { "" }
+                out = "${out}\n\t\tAuthority Key Identifier (${crit}):\n\t\t\t${hexs}"
+                shown += 1
+            } else if oid_s == "2.5.29.19" {
+                let seq = der_tlv(d, val.start)
+                let ca = if seq.ok && seq.len > 0 { d[seq.start] != 0u8 } else { false }
+                let flag = if ca { "TRUE" } else { "FALSE" }
+                out = "${out}\n\t\tBasic Constraints (${crit}):\n\t\t\tCertificate Authority (CA): ${flag}"
+                shown += 1
+            }
+        }
+        p = p + ((e.start + e.len) - p)
+    }
+    out
+}
+
+/// `gnutls_x509_crt_print` subset: version, serial, issuer, validity, subject, public key,
+/// the common extensions, signature and fingerprints. `Err (3)` = malformed DER.
+priv fn format_cert(d: [u8], fp_sha1: str, fp_sha256: str) -> Result<str, u64> {
+    let cert = der_tlv(d, 0)
+    if !cert.ok || cert.tag != 0x30 { return .Err(3) }
+    let tbs = der_tlv(d, cert.start)
+    if !tbs.ok || tbs.tag != 0x30 { return .Err(3) }
+    let first = der_tlv(d, tbs.start)
+    if !first.ok { return .Err(3) }
+    let version: u64 = 1
+    let p1 = tbs.start + der_size(d, tbs.start)
+    if first.tag == 0xA0 {
+        let v = der_tlv(d, first.start)
+        if v.ok && v.len > 0 { version = d[v.start].to_u64() + 1 }
+    }
+    let serial = der_tlv(d, p1)
+    if !serial.ok { return .Err(3) }
+    let p2 = p1 + der_size(d, p1)
+    let sig = der_tlv(d, p2)
+    if !sig.ok { return .Err(3) }
+    let p3 = p2 + der_size(d, p2)
+    let issuer = der_tlv(d, p3)
+    if !issuer.ok { return .Err(3) }
+    let p4 = p3 + der_size(d, p3)
+    let validity = der_tlv(d, p4)
+    if !validity.ok { return .Err(3) }
+    let nb = der_tlv(d, validity.start)
+    if !nb.ok { return .Err(3) }
+    let na = der_tlv(d, nb.start + nb.len)
+    if !na.ok { return .Err(3) }
+    let p5 = p4 + der_size(d, p4)
+    let subject = der_tlv(d, p5)
+    if !subject.ok { return .Err(3) }
+    let p6 = p5 + der_size(d, p5)
+    let spki = der_tlv(d, p6)
+    if !spki.ok { return .Err(3) }
+    let p7 = p6 + der_size(d, p6)
+    let ext = der_tlv(d, p7)
+    let ext_block = if ext.ok && ext.tag == 0xA3 {
+        let seq = der_tlv(d, ext.start)
+        if seq.ok { extensions_text(d, seq) } else { "" }
+    } else {
+        ""
+    }
+    let sig_alg_tlv = der_tlv(d, cert.start + der_size(d, cert.start))
+    let sig_name = if sig_alg_tlv.ok {
+        let oid = der_tlv(d, sig_alg_tlv.start)
+        if oid.ok { sign_name(oid_text(d, oid.start, oid.len)) } else { "Unknown" }
+    } else {
+        "Unknown"
+    }
+    let sig_val_tlv = if sig_alg_tlv.ok { der_tlv(d, sig_alg_tlv.start + sig_alg_tlv.len) } else { DerTlv { tag: 0, start: 0, len: 0, ok: false } }
+    let sig_hex = if sig_val_tlv.ok && sig_val_tlv.tag == 0x03 && sig_val_tlv.len > 1 {
+        hex_dump(d, sig_val_tlv.start + 1, sig_val_tlv.len - 1)
+    } else {
+        ""
+    }
+    // SubjectPublicKeyInfo ::= SEQUENCE { AlgorithmIdentifier, BIT STRING }
+    let alg = der_tlv(d, spki.start)
+    let pk_oid = if alg.ok {
+        let o = der_tlv(d, alg.start)
+        if o.ok { oid_text(d, o.start, o.len) } else { "" }
+    } else {
+        ""
+    }
+    let pk_params = if alg.ok {
+        let o = der_tlv(d, alg.start)
+        if o.ok { der_tlv(d, o.start + o.len) } else { DerTlv { tag: 0, start: 0, len: 0, ok: false } }
+    } else {
+        DerTlv { tag: 0, start: 0, len: 0, ok: false }
+    }
+    let bits = der_tlv(d, alg.start + alg.len)
+    let pk_text = if !bits.ok || bits.tag != 0x03 {
+        ""
+    } else if pk_oid == "1.2.840.113549.1.1.1" {
+        // BIT STRING { 00, RSAPublicKey ::= SEQUENCE { modulus INTEGER, exponent INTEGER } }
+        let inner = der_tlv(d, bits.start + 1)
+        let ok = inner.ok && inner.tag == 0x30
+        let modulus = if ok { der_tlv(d, inner.start) } else { DerTlv { tag: 0, start: 0, len: 0, ok: false } }
+        let expo = if ok { der_tlv(d, modulus.start + modulus.len) } else { DerTlv { tag: 0, start: 0, len: 0, ok: false } }
+        let mbits = if modulus.ok { int_bits(d, modulus) } else { 0 }
+        let ebits = if expo.ok { int_bits(d, expo) } else { 0 }
+        let level = if mbits >= 4096 { "High" } else { "Medium" }
+        let mdump = if modulus.ok { hex_dump(d, modulus.start, modulus.len) } else { "" }
+        let edump = if expo.ok { hex_dump(d, expo.start, expo.len) } else { "" }
+        "\n\tAlgorithm Security Level: ${level} (${mbits} bits)\n\t\tModulus (bits ${mbits}):${mdump}\n\t\tExponent (bits ${ebits}):${edump}"
+    } else if pk_oid == "1.2.840.10045.2.1" {
+        let curve = if pk_params.ok && pk_params.tag == 0x06 { curve_name(oid_text(d, pk_params.start, pk_params.len)) } else { "Unknown" }
+        let n = (bits.len - 2) / 2
+        let xdump = hex_dump(d, bits.start + 2, n)
+        let ydump = hex_dump(d, bits.start + 2 + n, n)
+        "\n\tAlgorithm Security Level: High (${n * 8} bits)\n\t\tCurve:\t${curve}\n\t\tX:${xdump}\n\t\tY:${ydump}"
+    } else {
+        ""
+    }
+    let serial_s = serial_text(d, serial)
+    let issuer_s = der_name(d, issuer)
+    let nb_s = der_time(d, nb)
+    let na_s = der_time(d, na)
+    let subject_s = der_name(d, subject)
+    let pk_s = pk_name(pk_oid)
+    let text = "X.509 Certificate Information:\n\tVersion: ${version}\n\tSerial Number (hex): ${serial_s}\n\tIssuer: ${issuer_s}\n\tValidity:\n\t\tNot Before: ${nb_s}\n\t\tNot After: ${na_s}\n"
+    let t2 = "${text}\tSubject: ${subject_s}\n\tSubject Public Key Algorithm: ${pk_s}${pk_text}${ext_block}\n\tSignature Algorithm: ${sig_name}\n\tSignature:${sig_hex}\n"
+    let t3 = "${t2}Other Information:\n\tFingerprint:\n\t\tsha1:${fp_sha1}\n\t\tsha256:${fp_sha256}\n"
+    .Ok(t3)
+}
+
+/// `Fgnutls_format_certificate`.
+priv fn subr_gnutls_format_certificate(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let cert = vm.arg_stack[arg_base]
+    let full = match string_bytes(vm, cert) {
+        .Some(bs) => bs,
+        .None => return ctrl_wrong_type(mut vm, "stringp", cert),
+    }
+    // `gnutls_datum_t` takes `strlen`, so the PEM text ends at the first NUL byte.
+    let pem: Vec<u8> = Vec.with_capacity(full.len())
+    for i in 0..full.len() {
+        if full[i] == 0u8 { break }
+        pem.push(full[i])
+    }
+    let der = match pem_to_der(pem.view_of()) {
+        .Ok(v) => v,
+        .Err(_) => {
+            return cipher_error(mut vm, "gnutls-format-certificate error: Base64 unexpected header error.")
+        },
+    }
+    let fp1 = match digest_bytes(mut vm, D_SHA1, der.view_of()) {
+        .Ok(d) => d,
+        .Err(c) => return c,
+    }
+    let fp256 = match digest_bytes(mut vm, D_SHA256, der.view_of()) {
+        .Ok(d) => d,
+        .Err(c) => return c,
+    }
+    let fp1_s = bytes_hex(fp1.view_of())
+    let fp256_s = bytes_hex(fp256.view_of())
+    match format_cert(der.view_of(), fp1_s, fp256_s) {
+        .Ok(text) => core.host.alloc_str_ctrl(mut vm, text),
+        .Err(_) => cipher_error(mut vm, "gnutls-format-certificate error: ASN1 parser: Error in TAG."),
+    }
+}
+
+/// Lowercase hex of a byte string.
+priv fn bytes_hex(bs: [u8]) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < bs.len() {
+        out = "${out}${hex2(bs[i])}"
+        i += 1
+    }
+    out
+}
