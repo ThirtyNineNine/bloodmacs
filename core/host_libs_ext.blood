@@ -1174,8 +1174,7 @@ priv const CM_CBC: u64 = 1
 priv const CM_CFB: u64 = 2
 priv const CM_CFB8: u64 = 3
 priv const CM_GCM: u64 = 4
-priv const CM_CHACHA64: u64 = 5
-priv const CM_CHACHA32: u64 = 6
+priv const CM_CHACHA32: u64 = 5
 priv const CM_SALSA: u64 = 7
 priv const CM_CHACHA_POLY: u64 = 8
 
@@ -1191,8 +1190,8 @@ priv const DIGEST_NAMES: [str; 6] = ["MD5", "SHA1", "SHA224", "SHA256", "SHA384"
 priv const HASH_NAMES: [str; 6] = ["md5", "sha1", "sha224", "sha256", "sha384", "sha512"]
 priv const DIGEST_IDS: [u64; 6] = [2, 3, 9, 6, 7, 8]
 priv const DIGEST_LENS: [u64; 6] = [16, 20, 28, 32, 48, 64]
-// `gnutls-digests` / `gnutls-macs` catalogue order (GnuTLS lists algorithms by descending id).
-priv const DIGEST_ORDER: [u64; 6] = [D_MD5, D_SHA512, D_SHA384, D_SHA256, D_SHA224, D_SHA1]
+// `gnutls-digests` / `gnutls-macs` catalogue order (oracle-verified GNU Emacs 32 list order).
+priv const DIGEST_ORDER: [u64; 6] = [D_MD5, D_SHA224, D_SHA512, D_SHA384, D_SHA256, D_SHA1]
 priv const MAC_ORDER: [u64; 6] = [D_MD5, D_SHA224, D_SHA512, D_SHA384, D_SHA256, D_SHA1]
 
 priv const CIPHER_NAMES: [str; 17] = [
@@ -1223,7 +1222,7 @@ priv fn cipher_info(idx: u64) -> CipherInfo {
         4 => CipherInfo { id: 31, mode: CM_CFB8, tag: 0, blk: 16, key: 32, iv: 16 },
         5 => CipherInfo { id: 30, mode: CM_CFB8, tag: 0, blk: 16, key: 24, iv: 16 },
         6 => CipherInfo { id: 29, mode: CM_CFB8, tag: 0, blk: 16, key: 16, iv: 16 },
-        7 => CipherInfo { id: 35, mode: CM_CHACHA64, tag: 0, blk: 64, key: 32, iv: 16 },
+        7 => CipherInfo { id: 35, mode: CM_CHACHA32, tag: 0, blk: 64, key: 32, iv: 16 },
         8 => CipherInfo { id: 36, mode: CM_CHACHA32, tag: 0, blk: 64, key: 32, iv: 16 },
         9 => CipherInfo { id: 13, mode: CM_SALSA, tag: 0, blk: 64, key: 32, iv: 8 },
         10 => CipherInfo { id: 14, mode: CM_SALSA, tag: 0, blk: 64, key: 32, iv: 8 },
@@ -1428,31 +1427,59 @@ priv fn check_process(mut vm: runtime.gc.Vm, v: u64) -> Result<(), runtime.contr
     .Err(ctrl_wrong_type(mut vm, "processp", v))
 }
 
-/// Resolves an optional byte index: `nil` -> `dflt`; negative counts from the end (`len`).
-priv fn byte_index(mut vm: runtime.gc.Vm, v: u64, len: i64, dflt: i64) -> Result<i64, runtime.control.Control> {
+/// Number of characters in the bytes of a multibyte string (every byte that is not a
+/// UTF-8 continuation byte starts one character).
+priv fn str_chars(bs: [u8]) -> i64 {
+    let n: i64 = 0
+    for i in 0..bs.len() {
+        if bs[i] & 0xC0u8 != 0x80u8 { n += 1 }
+    }
+    n
+}
+
+/// Byte offset of character `cidx` in multibyte string bytes `bs`.
+priv fn str_char_to_byte(bs: [u8], cidx: i64) -> i64 {
+    let i: i64 = 0
+    let c: i64 = 0
+    while i.to_u64() < bs.len() && c < cidx {
+        if bs[i.to_u64()] & 0xC0u8 != 0x80u8 { c += 1 }
+        i += 1
+    }
+    i
+}
+
+/// Resolves an optional string index (`nil` -> `dflt`; negative counts from the end).
+/// Anything but a fixnum signals `(wrong-type-argument integerp V)` (`validate_subarray`).
+priv fn str_index(mut vm: runtime.gc.Vm, v: u64, size: i64, dflt: i64) -> Result<i64, runtime.control.Control> {
     if v == runtime.value.V_NIL { return .Ok(dflt) }
     if runtime.value.is_fix(v) {
         let n = runtime.value.as_fix(v)
-        if n < 0 { return .Ok(n + len) }
+        if n < 0 { return .Ok(n + size) }
         return .Ok(n)
     }
-    .Err(core.host.wrong_type(v))
+    .Err(ctrl_wrong_type(mut vm, "integerp", v))
 }
 
-/// Resolves an optional buffer position: `nil` -> `dflt`; must lie in `pmin..=pmax`.
-priv fn buffer_pos(mut vm: runtime.gc.Vm, v: u64, pmin: u64, pmax: u64, dflt: u64) -> Result<u64, runtime.control.Control> {
-    if v == runtime.value.V_NIL { return .Ok(dflt) }
-    if runtime.value.is_fix(v) {
-        let n = runtime.value.as_fix(v)
-        if n < pmin.to_i64() || n > pmax.to_i64() {
-            return .Err(ctrl_args_out_of_range(mut vm, v, v))
+/// Resolves an optional buffer position (`nil` -> `dflt`); fixnums and markers are accepted
+/// (`fix_position`). The range check is left to the caller, which reports the raw arguments.
+priv fn buffer_pos(mut vm: runtime.gc.Vm, v: u64, dflt: u64) -> Result<i64, runtime.control.Control> {
+    if v == runtime.value.V_NIL { return .Ok(dflt.to_i64()) }
+    if runtime.value.is_fix(v) { return .Ok(runtime.value.as_fix(v)) }
+    if runtime.value.is_veclike(v) {
+        let mi = runtime.value.as_idx(v)
+        if mi < vm.veclikes.len() {
+            if vm.veclikes[mi] is .Marker(mid) {
+                core.host.ensure_host(mut vm)
+                return .Ok(vm.host[0].buffers.markers.charpos(mid).to_i64())
+            }
         }
-        return .Ok(n.to_u64())
     }
-    .Err(core.host.wrong_type(v))
+    .Err(ctrl_wrong_type(mut vm, "integer-or-marker-p", v))
 }
 
-/// Copies the bytes of buffer `buf` between optional positions `start_v` / `end_v` (`nil` = BEGV / ZV).
+/// Copies the bytes of buffer `buf` between optional positions `start_v` / `end_v` (`nil` =
+/// BEGV / ZV). A reversed range is swapped; one outside BEGV..ZV signals
+/// `(args-out-of-range START END)` with the raw arguments (`extract_data_from_object`).
 priv fn extract_buffer_bytes(
     mut vm: runtime.gc.Vm,
     buf: u64,
@@ -1468,19 +1495,21 @@ priv fn extract_buffer_bytes(
         return .Err(.Signal { sym: runtime.symbol.SYM_ERROR, data: buf })
     }
     let bi = bid.to_u64()
-    let pmin = vm.host[0].buffers.bufs[bi].begv_char
-    let pmax = vm.host[0].buffers.bufs[bi].zv_char
-    let s_pos = match buffer_pos(mut vm, start_v, pmin, pmax, pmin) {
+    let pmin = vm.host[0].buffers.bufs[bi].begv_char.to_i64()
+    let pmax = vm.host[0].buffers.bufs[bi].zv_char.to_i64()
+    let s_pos = match buffer_pos(mut vm, start_v, pmin.to_u64()) {
         .Ok(p) => p,
         .Err(c) => return .Err(c),
     }
-    let e_pos = match buffer_pos(mut vm, end_v, pmin, pmax, pmax) {
+    let e_pos = match buffer_pos(mut vm, end_v, pmax.to_u64()) {
         .Ok(p) => p,
         .Err(c) => return .Err(c),
     }
-    if s_pos > e_pos { return .Err(ctrl_args_out_of_range(mut vm, start_v, end_v)) }
-    let lo_b = vm.host[0].buffers.bufs[bi].gap.charpos_to_bytepos(s_pos)
-    let hi_b = vm.host[0].buffers.bufs[bi].gap.charpos_to_bytepos(e_pos)
+    let lo = if s_pos > e_pos { e_pos } else { s_pos }
+    let hi = if s_pos > e_pos { s_pos } else { e_pos }
+    if lo < pmin || hi > pmax { return .Err(ctrl_args_out_of_range(mut vm, start_v, end_v)) }
+    let lo_b = vm.host[0].buffers.bufs[bi].gap.charpos_to_bytepos(lo.to_u64())
+    let hi_b = vm.host[0].buffers.bufs[bi].gap.charpos_to_bytepos(hi.to_u64())
     let out: Vec<u8> = Vec.with_capacity(hi_b - lo_b)
     let p = lo_b
     while p < hi_b {
@@ -1490,9 +1519,10 @@ priv fn extract_buffer_bytes(
     .Ok(out)
 }
 
-/// Extracts bytes from a GnuTLS "format of cryptography inputs" specification: a string, a
-/// buffer, `(STRING BEG END)` (byte indices, negative from the end) or `(BUFFER BEG END)`
-/// (buffer positions).
+/// Extracts bytes from a GnuTLS "format of cryptography inputs" specification
+/// (`extract_data_from_object`): a string, a buffer, `(STRING BEG END)` (character indices,
+/// negative from the end) or `(BUFFER BEG END)` (buffer positions). Any other object signals
+/// `(error "Invalid object argument" OBJ)`.
 priv fn extract_data(
     mut vm: runtime.gc.Vm,
     spec: u64
@@ -1518,21 +1548,23 @@ priv fn extract_data(
             .Some(b) => b,
             .None => return .Err(core.host.wrong_type(obj)),
         }
-        let len = bs.len().to_i64()
-        let s = match byte_index(mut vm, start_v, len, 0) {
+        let mb = vm.strings[runtime.value.as_idx(obj)].multibyte
+        let size = if mb { str_chars(bs.view_of()) } else { bs.len().to_i64() }
+        let s = match str_index(mut vm, start_v, size, 0) {
             .Ok(v) => v,
             .Err(c) => return .Err(c),
         }
-        let e = match byte_index(mut vm, end_v, len, len) {
+        let e = match str_index(mut vm, end_v, size, size) {
             .Ok(v) => v,
             .Err(c) => return .Err(c),
         }
-        if s < 0 || e < s || e > len {
+        if s < 0 || e < s || e > size {
             return .Err(ctrl_args_out_of_range_spec(mut vm, obj, start_v, end_v))
         }
-        let out: Vec<u8> = Vec.with_capacity((e - s).to_u64())
-        let i = s
-        while i < e {
+        let (sb, eb) = if mb { (str_char_to_byte(bs.view_of(), s), str_char_to_byte(bs.view_of(), e)) } else { (s, e) }
+        let out: Vec<u8> = Vec.with_capacity((eb - sb).to_u64())
+        let i = sb
+        while i < eb {
             out.push(bs[i.to_u64()])
             i += 1
         }
@@ -1541,7 +1573,7 @@ priv fn extract_data(
     if core.host.is_vl_kind(vm, obj, .Buffer) {
         return extract_buffer_bytes(mut vm, obj, start_v, end_v)
     }
-    .Err(ctrl_wrong_type(mut vm, "string-or-buffer", obj))
+    .Err(ctrl_error2(mut vm, "Invalid object argument", obj))
 }
 
 /// The string object of a key specification (`nil` when the data comes from a buffer).
@@ -2193,7 +2225,7 @@ priv fn subr_gnutls_boot(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> 
     let x509 = intern_val(mut vm, "gnutls-x509pki")
     let anon = intern_val(mut vm, "gnutls-anon")
     if type_v != x509 && type_v != anon {
-        return ctrl_error2(mut vm, "gnutls-boot: Invalid GnuTLS credential type", runtime.value.V_NIL)
+        return cipher_error(mut vm, "Invalid GnuTLS credential type")
     }
     let hostname = plist_get(vm, proplist, keyword(mut vm, ":hostname"))
     if hostname != runtime.value.V_NIL && !runtime.value.is_str(hostname) {
@@ -2377,6 +2409,7 @@ priv fn subr_gnutls_symmetric(
     let ci = cipher_info(idx)
     let name = CIPHER_NAMES[idx]
     let desc = if encrypting { "encrypt" } else { "decrypt" }
+    let ion = if encrypting { "encryption" } else { "decryption" }
 
     let kdata = match extract_data(mut vm, key) {
         .Ok(bs) => bs,
@@ -2387,12 +2420,18 @@ priv fn subr_gnutls_symmetric(
         return cipher_error(mut vm, "GnuTLS cipher ${name}/${desc} key length ${klen} is not equal to the required ${ci.key}")
     }
 
-    // `(iv-auto N)` asks GnuTLS for a fresh nonce of the cipher's IV size.
+    // `(iv-auto N)`: a fresh nonce of the requested length, which must then match the IV
+    // size like any other IV (`extract_data_from_object`).
     let iv_auto = runtime.value.is_cons(iv) && runtime.value.is_sym(vm.car_fast(iv))
         && sym_name(vm, vm.car_fast(iv)) == "iv-auto"
     let ivdata: Vec<u8> = Vec.with_capacity(ci.iv)
     if iv_auto {
-        ivdata = random_bytes(mut vm, ci.iv)
+        let rest = vm.cdr_fast(iv)
+        let want_v = if runtime.value.is_cons(rest) { vm.car_fast(rest) } else { runtime.value.V_NIL }
+        if !runtime.value.is_fix(want_v) || runtime.value.as_fix(want_v) < 0 {
+            return cipher_error(mut vm, "Without a length, ‘iv-auto’ can’t be used; see Elisp manual")
+        }
+        ivdata = random_bytes(mut vm, runtime.value.as_fix(want_v).to_u64())
     } else {
         ivdata = match extract_data(mut vm, iv) {
             .Ok(bs) => bs,
@@ -2429,11 +2468,12 @@ priv fn subr_gnutls_symmetric(
     let out = match cipher_run(mut vm, ci, kdata.view_of(), ivdata.view_of(), idata.view_of(), adata.view_of(), encrypting) {
         .Ok(o) => o,
         .Err(msg) => {
-            wipe_string(mut vm, wipe_target(vm, key))
+            // The C AEAD path signals before the key wipe; the block path wipes first.
             if aead {
-                return cipher_error(mut vm, "GnuTLS AEAD cipher ${name} ${desc}ion failed: ${msg}")
+                return cipher_error(mut vm, "GnuTLS AEAD cipher ${name} ${ion} failed: ${msg}")
             }
-            return cipher_error(mut vm, msg)
+            wipe_string(mut vm, wipe_target(vm, key))
+            return cipher_error(mut vm, "GnuTLS cipher ${name} ${ion} failed: ${msg}")
         },
     }
     wipe_string(mut vm, wipe_target(vm, key))
@@ -2502,13 +2542,8 @@ priv fn cipher_run(
             if encrypting { aes_gcm_encrypt(rk.view_of(), nr, iv, input, aad, ci.tag) }
             else { aes_gcm_decrypt(rk.view_of(), nr, iv, input, aad, ci.tag) }
         },
-        // Original ChaCha20: 64-bit nonce then 64-bit counter inside the 16-byte IV.
-        CM_CHACHA64 => {
-            let ctr = read_le32(iv, 8).to_u64() | (read_le32(iv, 12).to_u64() << 32)
-            .Ok(chacha_keystream(key, iv, 0, false, ctr, input))
-        },
-        // 32-bit counter then 96-bit nonce inside the 16-byte IV.
-        CM_CHACHA32 => .Ok(chacha_keystream(key, iv, 4, true, read_le32(iv, 0).to_u64(), input)),
+        // Both GnuTLS variants use `chacha_set_nonce96`: counter first, then the 96-bit nonce.
+        CM_CHACHA32 => .Ok(chacha_keystream(key, iv, read_le32(iv, 0).to_u64(), input)),
         CM_SALSA => .Ok(salsa_stream(key, iv, input)),
         CM_CHACHA_POLY => chacha_poly1305(key, iv, input, aad, encrypting, ci.tag),
         _ => .Err("The cipher type is unsupported."),
@@ -2984,7 +3019,7 @@ priv fn aes_gcm_decrypt(
     tag_len: u64
 ) -> Result<Vec<u8>, str> {
     if input.len() < tag_len {
-        return .Err("The input is shorter than the authentication tag.")
+        return .Err("Decryption has failed.")
     }
     let clen = input.len() - tag_len
     let ct: Vec<u8> = Vec.with_capacity(clen)
@@ -3055,9 +3090,9 @@ priv fn chacha_block(st: [u32]) -> Vec<u8> {
     out
 }
 
-/// Builds the ChaCha20 state: `nonce` is read from `iv[nonce_off..]` (8 or 12 bytes) and the
-/// counter starts at `ctr0` (a 64-bit value; only the low word is used for 12-byte nonces).
-priv fn chacha_state(key: [u8], iv: [u8], nonce_off: u64, nonce12: bool, ctr0: u64) -> Vec<u32> {
+/// Builds the ChaCha20 state (`chacha_set_nonce96`): 32-bit counter `ctr0`, then the 96-bit
+/// nonce read little-endian from `iv[0..12]`.
+priv fn chacha_state(key: [u8], iv: [u8], ctr0: u64) -> Vec<u32> {
     let st: Vec<u32> = Vec.with_capacity(16)
     // "expand 32-byte k"
     st.push(0x61707865u32)
@@ -3068,29 +3103,21 @@ priv fn chacha_state(key: [u8], iv: [u8], nonce_off: u64, nonce12: bool, ctr0: u
         st.push(read_le32(key, 4 * i))
     }
     st.push((ctr0 & 0xFFFFFFFFu64).to_u32())
-    if nonce12 {
-        for i in 0..3u64 {
-            st.push(read_le32(iv, nonce_off + 4 * i))
-        }
-    } else {
-        st.push((ctr0 >> 32).to_u32())
-        st.push(read_le32(iv, nonce_off))
-        st.push(read_le32(iv, nonce_off + 4))
+    for i in 0..3u64 {
+        st.push(read_le32(iv, 4 * i))
     }
     st
 }
 
-/// XORs `input` with the ChaCha20 keystream.
+/// XORs `input` with the ChaCha20 keystream starting at block counter `ctr0`.
 @overflow(wrap)
-priv fn chacha_keystream(key: [u8], iv: [u8], nonce_off: u64, nonce12: bool, ctr0: u64, input: [u8]) -> Vec<u8> {
-    let st = chacha_state(key, iv, nonce_off, nonce12, ctr0)
+priv fn chacha_keystream(key: [u8], iv: [u8], ctr0: u64, input: [u8]) -> Vec<u8> {
+    let st = chacha_state(key, iv, ctr0)
     let out: Vec<u8> = Vec.with_capacity(input.len())
     let p: u64 = 0
     let ctr_lo: u32 = st[12]
-    let ctr_hi: u32 = st[13]
     while p < input.len() {
         st[12] = ctr_lo
-        st[13] = ctr_hi
         let ks = chacha_block(st.view_of())
         let n = if input.len() - p < 64 { input.len() - p } else { 64 }
         for i in 0..n {
@@ -3098,7 +3125,6 @@ priv fn chacha_keystream(key: [u8], iv: [u8], nonce_off: u64, nonce12: bool, ctr
         }
         p += 64
         ctr_lo = ctr_lo + 1u32
-        if ctr_lo == 0u32 { ctr_hi = ctr_hi + 1u32 }
     }
     out
 }
@@ -3314,11 +3340,11 @@ priv fn chacha_poly1305(
     encrypting: bool,
     tag_len: u64
 ) -> Result<Vec<u8>, str> {
-    let ctr0 = chacha_state(key, iv, 0, true, 0)
-    let poly_key = chacha_block(ctr0.view_of())
+    let block0 = chacha_state(key, iv, 0)
+    let poly_key = chacha_block(block0.view_of())
     if !encrypting {
         if input.len() < tag_len {
-            return .Err("The input is shorter than the authentication tag.")
+            return .Err("Decryption has failed.")
         }
     }
     let clen = if encrypting { input.len() } else { input.len() - tag_len }
@@ -3326,7 +3352,7 @@ priv fn chacha_poly1305(
     for i in 0..clen {
         body.push(input[i])
     }
-    let text = chacha_keystream(key, iv, 0, true, 1, body.view_of())
+    let text = chacha_keystream(key, iv, 1, body.view_of())
     // Poly1305 always runs over the AAD and the ciphertext (RFC 8439 section 2.8).
     let ct = if encrypting { text } else { body }
     let alen = aad.len()
@@ -3892,15 +3918,21 @@ priv fn format_cert(d: [u8], fp_sha1: str, fp_sha256: str) -> Result<str, u64> {
 priv fn subr_gnutls_format_certificate(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
     if arg_len != 1 { return core.host.wrong_arity() }
     let cert = vm.arg_stack[arg_base]
-    let pem = match string_bytes(vm, cert) {
+    let full = match string_bytes(vm, cert) {
         .Some(bs) => bs,
         .None => return ctrl_wrong_type(mut vm, "stringp", cert),
     }
+    // `gnutls_datum_t` takes `strlen`, so the PEM text ends at the first NUL byte.
+    let pem: Vec<u8> = Vec.with_capacity(full.len())
+    for i in 0..full.len() {
+        if full[i] == 0u8 { break }
+        pem.push(full[i])
+    }
     let der = match pem_to_der(pem.view_of()) {
         .Ok(v) => v,
-        .Err(1) => return cipher_error(mut vm, "gnutls-format-certificate error: Base64 unexpected header error."),
-        .Err(2) => return cipher_error(mut vm, "gnutls-format-certificate error: Base64 unexpected header error."),
-        .Err(_) => return cipher_error(mut vm, "gnutls-format-certificate error: Base64 encoding error."),
+        .Err(_) => {
+            return cipher_error(mut vm, "gnutls-format-certificate error: Base64 unexpected header error.")
+        },
     }
     let fp1 = match digest_bytes(mut vm, D_SHA1, der.view_of()) {
         .Ok(d) => d,
@@ -3914,7 +3946,7 @@ priv fn subr_gnutls_format_certificate(mut vm: runtime.gc.Vm, arg_base: u64, arg
     let fp256_s = bytes_hex(fp256.view_of())
     match format_cert(der.view_of(), fp1_s, fp256_s) {
         .Ok(text) => core.host.alloc_str_ctrl(mut vm, text),
-        .Err(_) => cipher_error(mut vm, "gnutls-format-certificate error: The decoding error in ASN.1 derived structure."),
+        .Err(_) => cipher_error(mut vm, "gnutls-format-certificate error: ASN1 parser: Error in TAG."),
     }
 }
 
