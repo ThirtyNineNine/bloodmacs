@@ -873,7 +873,7 @@ priv fn region_text(
 
 /// Collects `(car ...)` of a proper list into a vector (cycle-safe).
 priv fn list_to_vec(vm: runtime.gc.Vm, list: u64) -> Vec<u64> {
-    let out: Vec<u64> = Vec.new()
+    let out: Vec<u64> = Vec.with_capacity(8)
     let cur = list
     let steps: u64 = 0
     while runtime.value.is_cons(cur) && steps < LIST_STEP_CAP {
@@ -903,8 +903,8 @@ priv fn subr_check_coding_systems_region(
     for k in 0..cs_vec.len() {
         if !coding_system_valid(vm, cs_vec[k]) { return sig_coding_system_error(mut vm, cs_vec[k]) }
     }
-    let bad_cs: Vec<u64> = Vec.new()
-    let bad_pos: Vec<u64> = Vec.new()
+    let bad_cs: Vec<u64> = Vec.with_capacity(cs_vec.len())
+    let bad_pos: Vec<u64> = Vec.with_capacity(cs_vec.len())
     let bs = rt.bytes.view_of()
     let n = bs.len()
     let pos_b: u64 = 0
@@ -930,7 +930,12 @@ priv fn subr_check_coding_systems_region(
     let k = cs_vec.len()
     while k > 0 {
         k -= 1
-        let positions: Vec<u64> = Vec.new()
+        // Pre-size by counting this system's positions.
+        let cnt: u64 = 0
+        for j in 0..bad_cs.len() {
+            if bad_cs[j] == k { cnt += 1 }
+        }
+        let positions: Vec<u64> = Vec.with_capacity(cnt)
         for j in 0..bad_cs.len() {
             if bad_cs[j] == k { positions.push(runtime.value.mk_fix(bad_pos[j].to_i64())) }
         }
@@ -1021,8 +1026,12 @@ priv fn subr_find_coding_systems_region_internal(
     let exclude = if arg_len >= 3 { vm.arg_stack[arg_base + 2] } else { runtime.value.V_NIL }
 
     // Base coding systems: `Vcoding_system_list` entries whose name is their own base name.
-    let cand: Vec<u64> = Vec.new()
+    core.host.ensure_host(mut vm)
+    let keys = vm.host[0].coding_plists.keys_view()
+    let keys_copy: Vec<u32> = Vec.with_capacity(keys.len())
+    for i in 0..keys.len() { keys_copy.push(keys[i]) }
     let static_names = text.coding_full.coding_system_base_list()
+    let cand: Vec<u64> = Vec.with_capacity(static_names.len() + keys_copy.len())
     for i in 0..static_names.len() {
         let sv = match intern_ctrl(mut vm, static_names[i]) {
             .Ok(s) => s,
@@ -1030,15 +1039,10 @@ priv fn subr_find_coding_systems_region_internal(
         }
         cand.push(sv)
     }
-    core.host.ensure_host(mut vm)
-    let keys = vm.host[0].coding_plists.keys_view()
-    let keys_copy: Vec<u32> = Vec.with_capacity(keys.len())
-    for i in 0..keys.len() { keys_copy.push(keys[i]) }
     for i in 0..keys_copy.len() {
         let ki = keys_copy[i].to_u64()
         if ki >= vm.syms.len() { continue }
-        let name = vm.syms[ki].name.clone()
-        if text.coding_full.coding_system_p(name) { continue }
+        if text.coding_full.coding_system_p(vm.syms[ki].name) { continue }
         let sv = runtime.symbol.sym_val_of(keys_copy[i])
         if coding_prop(vm, sv, ":name") != sv { continue }
         let dup = false
@@ -1049,7 +1053,7 @@ priv fn subr_find_coding_systems_region_internal(
         cand.push(sv)
     }
 
-    let safe: Vec<u64> = Vec.new()
+    let safe: Vec<u64> = Vec.with_capacity(cand.len())
     for k in 0..cand.len() {
         let cs = cand[k]
         if exclude != runtime.value.V_NIL && memq_list(vm, cs, exclude) { continue }
@@ -1136,14 +1140,13 @@ priv fn regex_matches_p(vm: runtime.gc.Vm, pattern: u64, target: u64) -> bool {
     if !is_live_str(vm, pattern) || !is_live_str(vm, target) { return false }
     let pi = runtime.value.as_idx(pattern)
     let ti = runtime.value.as_idx(target)
-    let pat = vm.strings[pi].bytes.view_of().to_vec()
-    let prog = match editor.regex.compile_regex(pat.view_of(), false) {
+    let pat = vm.strings[pi].bytes.view_of()
+    let prog = match editor.regex.compile_regex(pat, false) {
         .Ok(p) => p,
         .Err(_) => return false,
     }
     if vm.host.is_empty() { return false }
-    let tbl = vm.host[0].syntax_table
-    match editor.regex.re_search_forward(prog, vm.strings[ti].bytes.view_of(), 0, vm.strings[ti].bytes.len(), tbl) {
+    match editor.regex.re_search_forward(prog, vm.strings[ti].bytes.view_of(), 0, vm.strings[ti].bytes.len(), vm.host[0].syntax_table) {
         .Ok(.Some(_)) => true,
         _ => false,
     }
@@ -1349,8 +1352,7 @@ priv fn subr_unencodable_char_position(
     let si = runtime.value.as_idx(string_v)
     if !runtime.value.is_fix(start) { return sig_wta(start) }
     if !runtime.value.is_fix(end) { return sig_wta(end) }
-    let all_bytes = vm.strings[si].bytes.clone()
-    let size = count_chars(all_bytes.view_of()).to_i64()
+    let size = count_chars(vm.strings[si].bytes.view_of()).to_i64()
     let from0 = runtime.value.as_fix(start)
     let to0 = runtime.value.as_fix(end)
     let from = if from0 < 0 { from0 + size + 1 } else { from0 }
@@ -1372,8 +1374,9 @@ priv fn subr_unencodable_char_position(
         return .Signal { sym: runtime.symbol.SYM_ARGS_OUT_OF_RANGE, data: data }
     }
     if !vm.strings[si].multibyte { return .Ok(runtime.value.V_NIL) }
-    let from_b = char_to_byte_idx(all_bytes.view_of(), from.to_u64())
-    let to_b = char_to_byte_idx(all_bytes.view_of(), to.to_u64())
+    let all_bytes = vm.strings[si].bytes.view_of()
+    let from_b = char_to_byte_idx(all_bytes, from.to_u64())
+    let to_b = char_to_byte_idx(all_bytes, to.to_u64())
     if ascii_compatible && (to - from) == (to_b - from_b).to_i64() { return .Ok(runtime.value.V_NIL) }
     let sub: Vec<u8> = Vec.with_capacity(to_b - from_b)
     let bi2 = from_b
@@ -1395,7 +1398,8 @@ priv fn unencodable_scan(
     n: i64,
     single: bool
 ) -> runtime.control.Control {
-    let positions: Vec<u64> = Vec.new()
+    // At most `n` positions are recorded (the scan stops once `remaining` hits 0).
+    let positions: Vec<u64> = Vec.with_capacity(if n > 0 { n.to_u64() } else { 1u64 })
     let bs = bytes.view_of()
     let nb = bs.len()
     let pos_b: u64 = 0
@@ -1500,31 +1504,33 @@ priv fn push_utf8(mut out: Vec<u8>, cp: u32) {
     }
 }
 
-/// Applies HANDLE (`t`, `ignored`, character, or string) to one offending character.
-/// `Ok(None)` = skip, `Ok(Some(bytes))` = emit `bytes` (UTF-8), `Err(())` = HANDLE is `nil` -> result `nil`.
+/// Applies HANDLE (`t`, `ignored`, character, or string) to one offending character,
+/// appending the replacement straight to `out` (no per-character allocation).
+/// `Ok(true)` = emitted, `Ok(false)` = skipped, `Err(())` = HANDLE is `nil` -> result `nil`.
 /// `raw_cp` is the eight-bit character for `t` (ignored for over-Unicode sequences).
 priv fn apply_handle(
     vm: runtime.gc.Vm,
     handle: u64,
     raw_cp: u32,
-) -> Result<Option<Vec<u8>>, bool> {
+    mut out: Vec<u8>,
+) -> Result<bool, bool> {
     if handle == runtime.value.V_NIL { return .Err(false) }
     if handle == runtime.value.V_T {
-        let out: Vec<u8> = Vec.with_capacity(2)
         push_utf8(mut out, raw_cp)
-        return .Ok(.Some(out))
+        return .Ok(true)
     }
-    if is_named_sym(vm, handle, "ignored") { return .Ok(.None) }
+    if is_named_sym(vm, handle, "ignored") { return .Ok(false) }
     if runtime.value.is_fix(handle) {
         let c = runtime.value.as_fix(handle)
         if c < 0 || c > text.unicode_props.MAX_CHAR.to_i64() { return .Err(false) }
-        let out: Vec<u8> = Vec.with_capacity(5)
         push_utf8(mut out, c.to_u32())
-        return .Ok(.Some(out))
+        return .Ok(true)
     }
     if is_live_str(vm, handle) {
         let hi = runtime.value.as_idx(handle)
-        return .Ok(.Some(vm.strings[hi].bytes.clone()))
+        let rep = vm.strings[hi].bytes.view_of()
+        for i in 0..rep.len() { out.push(rep[i]) }
+        return .Ok(true)
     }
     .Err(false)
 }
@@ -1550,13 +1556,7 @@ priv fn decode_string_utf_8(
         let len = utf8_seq_len(b)
         if len == 0 || !utf8_seq_valid(in, pos, len) {
             // A 1-byte invalid sequence: HANDLE-8-BIT.
-            match apply_handle(vm, h8, text.unicode_props.raw_byte_to_char(b)) {
-                .Ok(.None) => {},
-                .Ok(.Some(rep)) => {
-                    for i in 0..rep.len() { out.push(rep[i]) }
-                },
-                .Err(e) => return .Err(e),
-            }
+            if apply_handle(vm, h8, text.unicode_props.raw_byte_to_char(b), mut out) is .Err(e) { return .Err(e) }
             pos += 1
             continue
         }
@@ -1569,13 +1569,7 @@ priv fn decode_string_utf_8(
                     k += 1
                 }
             } else {
-                match apply_handle(vm, hou, 0xFFFD) {
-                    .Ok(.None) => {},
-                    .Ok(.Some(rep)) => {
-                        for i in 0..rep.len() { out.push(rep[i]) }
-                    },
-                    .Err(e) => return .Err(e),
-                }
+                if apply_handle(vm, hou, 0xFFFD, mut out) is .Err(e) { return .Err(e) }
             }
             pos += len
             continue
@@ -1612,13 +1606,7 @@ priv fn encode_string_utf_8(
             if h8 == runtime.value.V_T {
                 out.push((cp & 255).to_u8())
             } else {
-                match apply_handle(vm, h8, cp) {
-                    .Ok(.None) => {},
-                    .Ok(.Some(rep)) => {
-                        for i in 0..rep.len() { out.push(rep[i]) }
-                    },
-                    .Err(e) => return .Err(e),
-                }
+                if apply_handle(vm, h8, cp, mut out) is .Err(e) { return .Err(e) }
             }
         } else if cp <= text.unicode_props.MAX_UNICODE {
             push_utf8(mut out, cp)
@@ -1631,13 +1619,7 @@ priv fn encode_string_utf_8(
                     k += 1
                 }
             } else {
-                match apply_handle(vm, hou, 0xFFFD) {
-                    .Ok(.None) => {},
-                    .Ok(.Some(rep)) => {
-                        for i in 0..rep.len() { out.push(rep[i]) }
-                    },
-                    .Err(e) => return .Err(e),
-                }
+                if apply_handle(vm, hou, 0xFFFD, mut out) is .Err(e) { return .Err(e) }
             }
         }
         pos += len
@@ -2145,7 +2127,7 @@ priv fn is_charset(vm: runtime.gc.Vm, cs: u64) -> bool {
 
 /// Names of all defined charsets (`Vcharset_list`).
 priv fn charset_list_names(vm: runtime.gc.Vm) -> Vec<str> {
-    let out: Vec<str> = Vec.new()
+    let out: Vec<str> = Vec.with_capacity(16)
     let cur = get_var_val(vm, "charset-list")
     let steps: u64 = 0
     while runtime.value.is_cons(cur) && steps < LIST_STEP_CAP {
@@ -2568,10 +2550,10 @@ priv fn subr_ccl_execute_on_string(
     }
     let si = runtime.value.as_idx(str_v)
     // The source is fed as characters unless bytes == chars (then as raw bytes).
-    let in_bytes = vm.strings[si].bytes.clone()
-    let in_mb = in_bytes.len() != count_chars(in_bytes.view_of())
+    let in_bytes = vm.strings[si].bytes.view_of()
+    let in_mb = in_bytes.len() != count_chars(in_bytes)
     let opts = text.ccl.CclStringOpts { multibyte: in_mb, contin: contin, unibyte_out: unibyte_p }
-    let out_bytes = match text.ccl.ccl_execute_on_string(prog.view_of(), mut st, in_bytes.view_of(), opts) {
+    let out_bytes = match text.ccl.ccl_execute_on_string(prog.view_of(), mut st, in_bytes, opts) {
         .Ok(b) => b,
         .Err(e) => return sig_ccl_error(mut vm, e),
     }
