@@ -476,19 +476,124 @@ pub fn GapBuf.copy_range(g: GapBuf, b_from: u64, b_to: u64, mut out: std.bytes.B
     }
 }
 
-/// Switches multibyte/unibyte interpretation without modifying a single raw byte in storage.
+/// One step of the unibyte <-> multibyte re-encoding walk (GNU Emacs `buffer.c:Fset_buffer_multibyte`):
+/// returns `(src_len, dst_len, dst_b0, dst_b1)`. Pass-through characters return their equal
+/// lengths and the caller copies `src_len` bytes verbatim. `dst_len == 2` with `src_len == 1`
+/// is a raw byte gaining its 2-byte Emacs form (`0xC0 | (b >> 6 & 1)`, `0x80 | (b & 63)`);
+/// `src_len == 2` with `dst_len == 1` is that form collapsing back into one unibyte byte.
+@inline(always)
+priv fn mb_conv_step(raw: [u8], phys: u64, n: u64, i: u64, to_multi: bool) -> (u64, u64, u8, u8) {
+    let b0 = raw[phys + i]
+    if b0 < 128u8 {
+        return (1, 1, b0, 0)
+    }
+    if to_multi {
+        // Strict `multibyte_length (p, pend, true, false)`: valid 2..4-byte forms stay verbatim.
+        if b0 >= 194u8 && b0 <= 223u8 && i + 1 < n {
+            if is_cont(raw[phys + i + 1]) { return (2, 2, 0, 0) }
+        } else if b0 >= 224u8 && b0 <= 239u8 && i + 2 < n {
+            let b1 = raw[phys + i + 1]
+            let b2 = raw[phys + i + 2]
+            if is_cont(b1) && is_cont(b2) && !(b0 == 224u8 && b1 < 160u8) && !(b0 == 237u8 && b1 >= 176u8) {
+                return (3, 3, 0, 0)
+            }
+        } else if b0 >= 240u8 && b0 <= 244u8 && i + 3 < n {
+            let b1 = raw[phys + i + 1]
+            let b2 = raw[phys + i + 2]
+            let b3 = raw[phys + i + 3]
+            if is_cont(b1) && is_cont(b2) && is_cont(b3) && !(b0 == 240u8 && b1 < 144u8) && !(b0 == 244u8 && b1 > 143u8) {
+                return (4, 4, 0, 0)
+            }
+        }
+        return (1, 2, (192u8 | ((b0 >> 6) & 1)), (128u8 | (b0 & 63)))
+    }
+    if (b0 == 192u8 || b0 == 193u8) && i + 1 < n {
+        let b1 = raw[phys + i + 1]
+        if is_cont(b1) {
+            return (2, 1, (128u8 | ((b0 & 1) << 6) | (b1 & 63)), 0)
+        }
+    }
+    (1, 1, b0, 0)
+}
+
+/// Converted byte length of the first `upto` logical bytes of a segment stored at physical `phys`.
 @overflow(wrap)
-pub fn GapBuf.set_multibyte(mut g: GapBuf, multibyte: bool) {
+priv fn mb_conv_len(raw: [u8], phys: u64, n: u64, upto: u64, to_multi: bool) -> u64 {
+    let i: u64 = 0
+    let total: u64 = 0
+    while i < upto {
+        let st = mb_conv_step(raw, phys, n, i, to_multi)
+        total += st.1
+        i += st.0
+    }
+    total
+}
+
+/// Emits the converted form of `n` logical bytes stored at physical `phys` into `out`.
+priv fn mb_conv_push(mut out: std.bytes.Bytes, raw: [u8], phys: u64, n: u64, to_multi: bool) {
+    let i: u64 = 0
+    while i < n {
+        let st = mb_conv_step(raw, phys, n, i, to_multi)
+        if st.1 == st.0 {
+            out.push_bytes(raw[(phys + i)..(phys + i + st.0)])
+        } else if st.1 == 2 {
+            out.push_byte(st.2)
+            out.push_byte(st.3)
+        } else {
+            out.push_byte(st.2)
+        }
+        i += st.0
+    }
+}
+
+/// Switches the unibyte/multibyte interpretation 1:1 with GNU Emacs `Fset_buffer_multibyte`:
+/// to multibyte, every byte outside a valid UTF-8 form takes its 2-byte raw-byte form
+/// (so overlong `0xE0 0x80 0x80` etc. become the raw 8-bit chars `0x3FFF80..0x3FFFFF`);
+/// to unibyte, every 2-byte raw-byte form collapses back into its single byte.
+/// `poss` holds logical byte positions (point, restriction bounds, markers); each is replaced
+/// in place by its position in the converted storage. The gap keeps its size and logical place.
+@overflow(wrap)
+pub fn GapBuf.set_multibyte(mut g: GapBuf, multibyte: bool, mut poss: Vec<u64>) {
     if g.multibyte == multibyte { return }
-    g.multibyte = multibyte
+    // Never split a character over the gap: back the gap up to the head of a straddling form.
     let len = g.len_bytes()
+    while g.gap_start > 0 && g.gap_start < len && is_cont(g.byte_at(g.gap_start)) {
+        g.move_gap_to(g.gap_start - 1)
+    }
+    let gs = g.gap_start
+    let shift = g.gap_end - gs
+    let raw = g.buf.view_of()
+    let left_len = mb_conv_len(raw, 0, gs, gs, multibyte)
+    let right_len = mb_conv_len(raw, gs + shift, len - gs, len - gs, multibyte)
+    let out = std.bytes.Bytes.with_capacity(left_len + shift + right_len)
+    mb_conv_push(mut out, raw, 0, gs, multibyte)
+    let z: u64 = 0
+    while z < shift {
+        out.push_byte(0u8)
+        z += 1
+    }
+    mb_conv_push(mut out, raw, gs + shift, len - gs, multibyte)
+    for k in 0..poss.len() {
+        let p = if poss[k] > len { len } else { poss[k] }
+        if p <= gs {
+            poss[k] = mb_conv_len(raw, 0, gs, p, multibyte)
+        } else {
+            poss[k] = left_len + shift + mb_conv_len(raw, gs + shift, len - gs, p - gs, multibyte)
+        }
+    }
+    g.buf = std.bytes.Bytes.into_vec(move out)
+    g.gap_start = left_len
+    g.gap_end = left_len + shift
+    g.multibyte = multibyte
+    let new_len = left_len + right_len
     if !multibyte {
-        g.total_chars = len
+        g.total_chars = new_len
     } else {
-        g.total_chars = count_chars_in_range(g, 0, len)
+        g.total_chars = count_chars_in_range(g, 0, new_len)
     }
     g.cached_charpos = 1
     g.cached_bytepos = 0
+    g.line_cache_valid = false
 }
 
 // =========================================================================
