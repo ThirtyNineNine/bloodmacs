@@ -353,7 +353,7 @@ priv fn convert_bytes_for_target(src: [u8], src_mb: bool, dst_mb: bool) -> Vec<u
 }
 
 priv fn take_or_init_buf_intervals(mut vm: runtime.gc.Vm, bid: u32) -> editor.intervals.IntervalTree {
-    let buf_chars = vm.host[0].buffers.bufs[bid.to_u64()].gap.len_chars()
+    let buf_chars = vm.host[0].buffers.gap_len_chars_at(bid.to_u64())
     let tree = match vm.host[0].buf_intervals.remove(bid) {
         .Some(t) => t,
         .None => editor.intervals.IntervalTree.with_len(buf_chars),
@@ -474,8 +474,11 @@ priv fn verify_buf_writable(
     }
 }
 
-/// Runs `before-change-functions` or `after-change-functions` if bound, non-nil, and not inhibited.
-priv fn run_change_hooks(
+/// Runs `before-change-functions` or `after-change-functions` plus the overlay modification hooks
+/// (`insert-in-front-hooks`, `insert-behind-hooks`, `modification-hooks`) 1:1 with GNU Emacs
+/// `insdel.c` `signal_before_change` / `signal_after_change`: nothing runs under
+/// `inhibit-modification-hooks`, and the hooks themselves run with that variable bound to `t`.
+pub fn run_change_hooks(
     mut vm: runtime.gc.Vm,
     var_name: str,
     args: [u64],
@@ -483,10 +486,30 @@ priv fn run_change_hooks(
     if read_special_bool(vm, "inhibit-modification-hooks", false) {
         return .None
     }
-    let hook_list = read_special_val(vm, var_name)
-    if hook_list == runtime.value.V_NIL {
-        return .None
+    let inh_sym = match runtime.obarray.intern_str(mut vm, "inhibit-modification-hooks") {
+        .Ok(s) => s,
+        .Err(he) => return .Some(runtime.control.sig_of_heap_err(he)),
     }
+    let inh_sid = match runtime.symbol.sym_id_of(inh_sym) {
+        .Some(sid) => sid,
+        .None => return .None,
+    }
+    let mark = vm.specpdl.len()
+    runtime.eval.spec_bind_dyn(mut vm, inh_sid, runtime.value.V_T)
+    let res = run_change_hooks_inner(mut vm, var_name, args)
+    runtime.specpdl.specpdl_unwind_to(mut vm, mark.to_u32())
+    res
+}
+
+priv fn run_change_hooks_inner(
+    mut vm: runtime.gc.Vm,
+    var_name: str,
+    args: [u64],
+) -> Option<runtime.control.Control> needs { std.sys.Fs, std.sys.Process } {
+    let is_before = var_name == "before-change-functions"
+    let hook_list = read_special_val(vm, var_name)
+    let has_list = hook_list != runtime.value.V_NIL
+    if has_list {
     // Snapshot functions first so hooks modifying the list don't corrupt traversal.
     let fns: Vec<u64> = Vec.with_capacity(4)
     if runtime.value.is_cons(hook_list) {
@@ -503,9 +526,20 @@ priv fn run_change_hooks(
     } else if hook_list != runtime.value.V_T {
         fns.push(hook_list)
     }
-    if fns.is_empty() { return .None }
     for i in 0..fns.len() {
         match runtime.eval.funcall(mut vm, fns[i], args) {
+            .Ok(_) => (),
+            other => return .Some(other),
+        }
+    }
+    }
+    if is_before {
+        match core.host_editor.report_overlay_modification(mut vm, false, args[0], args[1], runtime.value.V_NIL) {
+            .Ok(_) => (),
+            other => return .Some(other),
+        }
+    } else {
+        match core.host_editor.report_overlay_modification(mut vm, true, args[0], args[1], args[2]) {
             .Ok(_) => (),
             other => return .Some(other),
         }
@@ -549,33 +583,28 @@ priv fn alloc_buf_substr_from(
 priv fn delete_buf_range_unchecked(mut vm: runtime.gc.Vm, cur: u32, a: u64, b: u64) -> runtime.control.Control {
     if a >= b { return .Ok(runtime.value.V_NIL) }
     let ci = cur.to_u64()
-    let has_undo = vm.host[0].buf_undos.get_view(cur) is .Some(_)
-    let del_bytes: Vec<u8> = if has_undo {
-        match vm.host[0].buffers.buffer_substring_vec(a, b) {
+    // `del_range_2`: record the deleted text (with properties) before any position moves.
+    let text_v = if core.host_editor.undo_list_get(vm) != runtime.value.V_T {
+        match core.host_editor.alloc_buf_string_with_props(mut vm, cur, a, b) {
             .Ok(v) => v,
-            .Err(_) => Vec.new(),
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
         }
     } else {
-        Vec.new()
+        runtime.value.V_NIL
     }
-    let was_before_pt = vm.host[0].buffers.bufs[ci].pt_char == b
+    if core.host_editor.undo_record_delete(mut vm, a, b, text_v, true) is .Err(he) {
+        return runtime.control.sig_of_heap_err(he)
+    }
     let saved_ro = vm.host[0].buffers.bufs[ci].read_only
     vm.host[0].buffers.bufs[ci].read_only = false
     let res = vm.host[0].buffers.delete_region(a, b)
     vm.host[0].buffers.bufs[ci].read_only = saved_ro
     match res {
         .Ok(()) => {
-            if vm.host[0].buf_overlays.remove(cur) is .Some(otree) {
-                editor.overlay.on_delete(mut otree, a, b)
-                vm.host[0].buf_overlays.insert(cur, move otree)
-            }
+            core.host_editor.adjust_overlays_delete(mut vm, cur, a, b)
             if vm.host[0].buf_intervals.remove(cur) is .Some(tree) {
                 editor.intervals.on_delete(vm, mut tree, a, b)
                 vm.host[0].buf_intervals.insert(cur, move tree)
-            }
-            if vm.host[0].buf_undos.remove(cur) is .Some(ulog) {
-                ulog.record_delete_vec(a, move del_bytes, was_before_pt)
-                vm.host[0].buf_undos.insert(cur, move ulog)
             }
             .Ok(runtime.value.V_NIL)
         },
@@ -601,7 +630,7 @@ priv fn insert_buf_bytes_ext(
     if verify_buf_writable(mut vm, cur, old_pt, old_pt) is .Some(sig) {
         return sig
     }
-    let old_chars = vm.host[0].buffers.bufs[ci].gap.len_chars()
+    let old_chars = vm.host[0].buffers.gap_len_chars_at(ci)
     let saved_ro = vm.host[0].buffers.bufs[ci].read_only
     vm.host[0].buffers.bufs[ci].read_only = false
     let res = if before_markers {
@@ -612,16 +641,12 @@ priv fn insert_buf_bytes_ext(
     vm.host[0].buffers.bufs[ci].read_only = saved_ro
     match res {
         .Ok(()) => {
-            let new_chars = vm.host[0].buffers.bufs[ci].gap.len_chars()
+            let new_chars = vm.host[0].buffers.gap_len_chars_at(ci)
             let delta = if new_chars >= old_chars { new_chars - old_chars } else { 0 }
             if delta > 0 {
-                if vm.host[0].buf_overlays.remove(cur) is .Some(otree) {
-                    editor.overlay.on_insert_with_mode(mut otree, old_pt, delta, before_markers)
-                    vm.host[0].buf_overlays.insert(cur, move otree)
-                }
-                if vm.host[0].buf_undos.remove(cur) is .Some(ulog) {
-                    ulog.record_insert(old_pt, old_pt + delta)
-                    vm.host[0].buf_undos.insert(cur, move ulog)
+                core.host_editor.adjust_overlays_insert(mut vm, cur, old_pt, delta, before_markers)
+                if core.host_editor.undo_record_insert(mut vm, old_pt, delta) is .Err(he) {
+                    return runtime.control.sig_of_heap_err(he)
                 }
                 let has_runs = !runs.is_empty()
                 let has_tree = vm.host[0].buf_intervals.get_view(cur) is .Some(_)
@@ -667,7 +692,7 @@ priv fn subr_byte_to_position(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64
     }
     let b0 = (pos_byte_1 - 1).to_u64()
     let len_b = vm.host[0].buffers.bufs[ci].gap.len_bytes()
-    let len_c = vm.host[0].buffers.bufs[ci].gap.len_chars()
+    let len_c = vm.host[0].buffers.gap_len_chars_at(ci)
     if b0 == len_b {
         return .Ok(runtime.value.mk_fix((len_c + 1).to_i64()))
     }
@@ -712,7 +737,7 @@ priv fn subr_position_bytes(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) 
         .Ok(v) => v,
         .Err(c) => return c,
     }
-    let z = vm.host[0].buffers.bufs[ci].gap.len_chars().to_i64() + 1
+    let z = vm.host[0].buffers.gap_len_chars_at(ci).to_i64() + 1
     if pos_i < 1 || pos_i > z {
         return .Ok(runtime.value.V_NIL)
     }
@@ -888,7 +913,7 @@ priv fn subr_delete_and_extract_region(
 // Field Helpers & Subrs (`1355..=1357`): exact `editfns.c:find_field`
 // =========================================================================
 
-priv fn find_field_bounds(
+pub fn find_field_bounds(
     mut vm: runtime.gc.Vm,
     pos_arg: u64,
     merge_at_boundary: bool,
@@ -1014,6 +1039,129 @@ priv fn subr_field_string(
     }
     let cur = ensure_live_current_buf(mut vm)
     alloc_buf_substr_from(mut vm, cur, bounds.0, bounds.1, with_props)
+}
+
+/// (field-beginning &optional POS ESCAPE-FROM-EDGE LIMIT) -- 1:1 `editfns.c:Ffield_beginning`.
+pub fn subr_field_beginning(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len > 3 { return core.host.wrong_arity() }
+    let pos_v = if arg_len >= 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
+    let esc_v = if arg_len >= 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
+    let limit_v = if arg_len >= 3 { vm.arg_stack[arg_base + 2] } else { runtime.value.V_NIL }
+    match find_field_bounds(mut vm, pos_v, esc_v != runtime.value.V_NIL, limit_v, runtime.value.V_NIL) {
+        .Ok(b) => .Ok(runtime.value.mk_fix(b.0.to_i64())),
+        .Err(c) => c,
+    }
+}
+
+/// (field-end &optional POS ESCAPE-FROM-EDGE LIMIT) -- 1:1 `editfns.c:Ffield_end`.
+pub fn subr_field_end(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len > 3 { return core.host.wrong_arity() }
+    let pos_v = if arg_len >= 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
+    let esc_v = if arg_len >= 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
+    let limit_v = if arg_len >= 3 { vm.arg_stack[arg_base + 2] } else { runtime.value.V_NIL }
+    match find_field_bounds(mut vm, pos_v, esc_v != runtime.value.V_NIL, runtime.value.V_NIL, limit_v) {
+        .Ok(b) => .Ok(runtime.value.mk_fix(b.1.to_i64())),
+        .Err(c) => c,
+    }
+}
+
+/// True when buffer position `pos` of `bid` carries a non-nil `field` property (`Fget_char_property`,
+/// nil at `ZV`); `pos` must lie in `[BEGV, ZV]`.
+priv fn char_has_field(mut vm: runtime.gc.Vm, bid: u32, pos: u64, q_field: u64) -> bool {
+    let zv = vm.host[0].buffers.bufs[bid.to_u64()].zv_char
+    if pos >= zv {
+        return false
+    }
+    get_char_prop_buf(mut vm, bid, pos, q_field, false).0 != runtime.value.V_NIL
+}
+
+/// True when `[a, b)` of the current buffer contains a newline (`find_newline ... counted == 0`).
+priv fn range_has_newline(vm: runtime.gc.Vm, bid: u32, a: u64, b: u64) -> bool {
+    if a >= b {
+        return false
+    }
+    let gap = vm.host[0].buffers.text_buf_id(bid).to_u64()
+    let gb = vm.host[0].buffers.bufs[gap].gap.charpos_to_bytepos(b)
+    let ga = vm.host[0].buffers.bufs[gap].gap.charpos_to_bytepos(a)
+    let nl: u8 = 10
+    let p = ga
+    while p < gb {
+        if vm.host[0].buffers.bufs[gap].gap.byte_at(p) == nl {
+            return true
+        }
+        p += 1
+    }
+    false
+}
+
+/// (constrain-to-field NEW-POS OLD-POS &optional ESCAPE-FROM-EDGE ONLY-IN-LINE
+/// INHIBIT-CAPTURE-PROPERTY) -- 1:1 `editfns.c:Fconstrain_to_field`.
+pub fn subr_constrain_to_field(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len < 2 || arg_len > 5 { return core.host.wrong_arity() }
+    let new_v = vm.arg_stack[arg_base]
+    let old_v = vm.arg_stack[arg_base + 1]
+    let esc_v = if arg_len >= 3 { vm.arg_stack[arg_base + 2] } else { runtime.value.V_NIL }
+    let only_in_line = if arg_len >= 4 { vm.arg_stack[arg_base + 3] } else { runtime.value.V_NIL }
+    let inhibit_capture = if arg_len >= 5 { vm.arg_stack[arg_base + 4] } else { runtime.value.V_NIL }
+
+    let cur = ensure_live_current_buf(mut vm)
+    let ci = cur.to_u64()
+    let begv = vm.host[0].buffers.bufs[ci].begv_char
+    // A nil NEW-POS means point, and point is moved to the constrained position afterwards.
+    let set_point = new_v == runtime.value.V_NIL
+    let np0: i64 = if set_point {
+        vm.host[0].buffers.bufs[ci].pt_char.to_i64()
+    } else {
+        match extract_pos_i64(mut vm, new_v) {
+            .Ok(v) => v,
+            .Err(c) => return c,
+        }
+    }
+    let op = match extract_pos_i64(mut vm, old_v) {
+        .Ok(v) => v,
+        .Err(c) => return c,
+    }
+    let fwd = np0 > op
+    let np = np0.to_u64()
+    let opu = op.to_u64()
+    let q_field = intern_or_nil(mut vm, "field")
+
+    let np_new = np0
+    let field_between = char_has_field(mut vm, cur, np, q_field)
+        || char_has_field(mut vm, cur, opu, q_field)
+        || (np > begv && char_has_field(mut vm, cur, np - 1, q_field))
+        || (opu > begv && char_has_field(mut vm, cur, opu - 1, q_field))
+    let capture_ok = if inhibit_capture == runtime.value.V_NIL {
+        true
+    } else {
+        get_pos_prop_buf(mut vm, cur, opu, inhibit_capture) == runtime.value.V_NIL
+            && (opu <= begv
+                || get_char_prop_buf(mut vm, cur, opu, inhibit_capture, false).0 == runtime.value.V_NIL
+                || get_char_prop_buf(mut vm, cur, opu - 1, inhibit_capture, false).0 == runtime.value.V_NIL)
+    }
+    if !read_special_bool(vm, "inhibit-field-text-motion", false) && np0 != op && field_between && capture_ok {
+        // The field of OLD-POS is bounded by NEW-POS itself: the bound that lies on the far side of
+        // NEW-POS shows it already lies inside the field (ESCAPE-FROM-EDGE jumped over it).
+        let np_v = runtime.value.mk_fix(np0)
+        let bounds = if fwd {
+            find_field_bounds(mut vm, old_v, esc_v != runtime.value.V_NIL, runtime.value.V_NIL, np_v)
+        } else {
+            find_field_bounds(mut vm, old_v, esc_v != runtime.value.V_NIL, np_v, runtime.value.V_NIL)
+        }
+        let fb = match bounds {
+            .Ok(b) => (if fwd { b.1 } else { b.0 }).to_i64(),
+            .Err(c) => return c,
+        }
+        let constrain = if fwd { fb < np0 } else { fb > np0 }
+        let same_line = !range_has_newline(vm, cur, (if np0 < fb { np0 } else { fb }).to_u64(), (if np0 < fb { fb } else { np0 }).to_u64())
+        if constrain && (only_in_line == runtime.value.V_NIL || same_line) {
+            np_new = fb
+        }
+    }
+    if set_point && np_new != np0 {
+        let _ = vm.host[0].buffers.goto_char(np_new.to_u64())
+    }
+    .Ok(runtime.value.mk_fix(np_new))
 }
 
 // 1358: (insert-before-markers-and-inherit &rest ARGS)
@@ -1153,56 +1301,28 @@ priv fn subr_insert_byte(
 }
 
 // 1361/1362: (internal--labeled-narrow-to-region START END LABEL) / (internal--labeled-widen LABEL)
-// Uses a GC-rooted private special variable `internal--bloodmacs-labeled-restrictions` holding
-// an alist `((BUF-HANDLE . ((LABEL BEG-M END-M) ...)) ...)` matching `editfns.c:2738-3062`.
+// 1:1 `editfns.c:2884-3062`. The restriction stack lives in `BufferTable.labeled`; the labels are
+// Lisp values kept alive by the GC-rooted private variable `internal--bloodmacs-labeled-restrictions`,
+// a list of every label ever pushed.
 
-priv fn get_labeled_alist(vm: runtime.gc.Vm) -> u64 {
-    read_special_val(vm, "internal--bloodmacs-labeled-restrictions")
-}
-
-priv fn set_labeled_alist(mut vm: runtime.gc.Vm, val: u64) {
+/// Keeps `label` reachable for GC for as long as `BufferTable.labeled` references it.
+priv fn root_labeled_label(mut vm: runtime.gc.Vm, label: u64) {
     if runtime.obarray.intern_str(mut vm, "internal--bloodmacs-labeled-restrictions") is .Ok(sv) {
         if runtime.symbol.sym_id_of(sv) is .Some(sid) {
             let si = sid.to_u64()
             if si < vm.syms.len() {
-                vm.syms[si].val = val
-                vm.syms[si].flags = vm.syms[si].flags | runtime.symbol.SYM_SPECIAL | runtime.symbol.SYM_BOUND
+                let old = if (vm.syms[si].flags & runtime.symbol.SYM_BOUND) != 0 {
+                    vm.syms[si].val
+                } else {
+                    runtime.value.V_NIL
+                }
+                if vm.alloc_cons(label, old) is .Ok(c) {
+                    vm.syms[si].val = c
+                    vm.syms[si].flags = vm.syms[si].flags | runtime.symbol.SYM_BOUND
+                }
             }
         }
     }
-}
-
-priv fn make_triplet_marker_bounds(
-    mut vm: runtime.gc.Vm,
-    cur: u32,
-    label: u64,
-) -> Result<u64, runtime.pool.HeapError> {
-    let ci = cur.to_u64()
-    let beg_c = vm.host[0].buffers.bufs[ci].begv_char
-    let beg_b = vm.host[0].buffers.bufs[ci].begv_byte
-    let zv_c = vm.host[0].buffers.bufs[ci].zv_char
-    let zv_b = vm.host[0].buffers.bufs[ci].zv_byte
-    let bm = vm.host[0].buffers.markers.alloc(cur, beg_c, beg_b, false)
-    let em = vm.host[0].buffers.markers.alloc(cur, zv_c, zv_b, true)
-    let bmv = vm.alloc_veclike(move runtime.pool.VecLikeData.Marker(bm))?
-    let emv = vm.alloc_veclike(move runtime.pool.VecLikeData.Marker(em))?
-    let c3 = vm.alloc_cons(emv, runtime.value.V_NIL)?
-    let c2 = vm.alloc_cons(bmv, c3)?
-    vm.alloc_cons(label, c2)
-}
-
-priv fn find_buf_restriction_cell(vm: runtime.gc.Vm, buf_h: u64) -> u64 {
-    let cur = get_labeled_alist(vm)
-    let steps: u64 = 0
-    while runtime.value.is_cons(cur) && steps < 4096 {
-        let entry = vm.car_fast(cur)
-        if runtime.value.is_cons(entry) && vm.car_fast(entry) == buf_h {
-            return entry
-        }
-        cur = vm.cdr_fast(cur)
-        steps += 1
-    }
-    runtime.value.V_NIL
 }
 
 // 1361: (internal--labeled-narrow-to-region START END LABEL)
@@ -1217,82 +1337,33 @@ priv fn subr_internal_labeled_narrow(
     let label = vm.arg_stack[arg_base + 2]
     let cur = ensure_live_current_buf(mut vm)
     let ci = cur.to_u64()
-    let max_c = vm.host[0].buffers.bufs[ci].gap.len_chars().to_i64() + 1
+    let ti = vm.host[0].buffers.text_buf_id(cur).to_u64()
+    // `Fnarrow_to_region` validates `BEG <= s <= e <= Z` before any labeled clamping.
     let lo = if s_i <= e_i { s_i } else { e_i }
     let hi = if s_i <= e_i { e_i } else { s_i }
-    if lo < 1 || hi > max_c {
+    if lo < 1 || hi > vm.host[0].buffers.bufs[ti].gap.len_chars().to_i64() + 1 {
         return .Signal { sym: runtime.symbol.SYM_ARGS_OUT_OF_RANGE, data: runtime.value.V_NIL }
     }
-    let buf_h = match core.host.get_or_alloc_buf_handle(mut vm, cur) {
-        .Ok(h) => h,
-        .Err(he) => return runtime.control.sig_of_heap_err(he),
-    }
-    let outer_sym = intern_or_nil(mut vm, "internal--outermost-restriction")
-    let outer_trip = match make_triplet_marker_bounds(mut vm, cur, outer_sym) {
-        .Ok(t) => t,
-        .Err(he) => return runtime.control.sig_of_heap_err(he),
-    }
-    // Clamp to existing innermost labeled restriction if any (1:1 `editfns.c:3000-3013`)
-    let cell = find_buf_restriction_cell(vm, buf_h)
-    let eff_lo = lo.to_u64()
-    let eff_hi = hi.to_u64()
-    if cell != runtime.value.V_NIL {
-        let stack = vm.cdr_fast(cell)
-        if runtime.value.is_cons(stack) {
-            let top = vm.car_fast(stack)
-            if runtime.value.is_cons(top) && runtime.value.is_cons(vm.cdr_fast(top)) {
-                let c2 = vm.cdr_fast(top)
-                let bm_v = vm.car_fast(c2)
-                let c3 = vm.cdr_fast(c2)
-                if runtime.value.is_cons(c3) {
-                    let em_v = vm.car_fast(c3)
-                    if extract_marker_id(vm, bm_v) is .Some(bmid) && extract_marker_id(vm, em_v) is .Some(emid) {
-                        let lb = vm.host[0].buffers.markers.charpos(bmid)
-                        let le = vm.host[0].buffers.markers.charpos(emid)
-                        if eff_lo < lb { eff_lo = lb }
-                        if eff_lo > le { eff_lo = le }
-                        if eff_hi < lb { eff_hi = lb }
-                        if eff_hi > le { eff_hi = le }
-                    }
-                }
-            }
-        }
-    }
-    match vm.host[0].buffers.narrow_to_region(eff_lo, eff_hi) {
+    let had_top = vm.host[0].buffers.labeled_top(cur) is .Some(_)
+    let ob_c = vm.host[0].buffers.bufs[ci].begv_char
+    let ob_b = vm.host[0].buffers.bufs[ci].begv_byte
+    let oz_c = vm.host[0].buffers.bufs[ci].zv_char
+    let oz_b = vm.host[0].buffers.bufs[ci].zv_byte
+    let clamp = core.host_editor.labeled_clamp(vm, cur, lo.to_u64(), hi.to_u64())
+    match vm.host[0].buffers.narrow_to_region(clamp.0, clamp.1) {
         .Ok(()) => (),
         .Err(e) => return core.host.buf_err_ctrl(e),
     }
-    let new_trip = match make_triplet_marker_bounds(mut vm, cur, label) {
-        .Ok(t) => t,
-        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    if !had_top {
+        // The bounds in force when the first labeled restriction was entered.
+        vm.host[0].buffers.labeled_push(cur, runtime.value.V_NIL, ob_c, ob_b, oz_c, oz_b, true)
     }
-    if cell == runtime.value.V_NIL {
-        let s1 = match vm.alloc_cons(outer_trip, runtime.value.V_NIL) {
-            .Ok(c) => c,
-            .Err(he) => return runtime.control.sig_of_heap_err(he),
-        }
-        let s2 = match vm.alloc_cons(new_trip, s1) {
-            .Ok(c) => c,
-            .Err(he) => return runtime.control.sig_of_heap_err(he),
-        }
-        let entry = match vm.alloc_cons(buf_h, s2) {
-            .Ok(c) => c,
-            .Err(he) => return runtime.control.sig_of_heap_err(he),
-        }
-        let alist = get_labeled_alist(vm)
-        let new_alist = match vm.alloc_cons(entry, alist) {
-            .Ok(c) => c,
-            .Err(he) => return runtime.control.sig_of_heap_err(he),
-        }
-        set_labeled_alist(mut vm, new_alist)
-    } else {
-        let old_stack = vm.cdr_fast(cell)
-        let new_stack = match vm.alloc_cons(new_trip, old_stack) {
-            .Ok(c) => c,
-            .Err(he) => return runtime.control.sig_of_heap_err(he),
-        }
-        vm.cons[runtime.value.as_cons_idx(cell)].cdr = new_stack
-    }
+    let beg_c = vm.host[0].buffers.bufs[ci].begv_char
+    let beg_b = vm.host[0].buffers.bufs[ci].begv_byte
+    let zv_c = vm.host[0].buffers.bufs[ci].zv_char
+    let zv_b = vm.host[0].buffers.bufs[ci].zv_byte
+    vm.host[0].buffers.labeled_push(cur, label, beg_c, beg_b, zv_c, zv_b, false)
+    root_labeled_label(mut vm, label)
     .Ok(runtime.value.V_NIL)
 }
 
@@ -1305,48 +1376,15 @@ priv fn subr_internal_labeled_widen(
     if arg_len != 1 { return core.host.wrong_arity() }
     let label = vm.arg_stack[arg_base]
     let cur = ensure_live_current_buf(mut vm)
-    let buf_h = match core.host.get_or_alloc_buf_handle(mut vm, cur) {
-        .Ok(h) => h,
-        .Err(he) => return runtime.control.sig_of_heap_err(he),
-    }
-    let cell = find_buf_restriction_cell(vm, buf_h)
-    if cell != runtime.value.V_NIL {
-        let stack = vm.cdr_fast(cell)
-        if runtime.value.is_cons(stack) {
-            let top = vm.car_fast(stack)
-            if runtime.value.is_cons(top) && vm.car_fast(top) == label {
-                let rest = vm.cdr_fast(stack)
-                vm.cons[runtime.value.as_cons_idx(cell)].cdr = rest
-                stack = rest
+    match vm.host[0].buffers.labeled_top(cur) {
+        .Some(i) => {
+            if vm.host[0].buffers.labeled[i].label == label {
+                vm.host[0].buffers.labeled_pop(cur)
             }
-        }
-        if runtime.value.is_cons(stack) {
-            let top = vm.car_fast(stack)
-            if runtime.value.is_cons(top) {
-                let top_label = vm.car_fast(top)
-                let c2 = vm.cdr_fast(top)
-                if runtime.value.is_cons(c2) {
-                    let bm_v = vm.car_fast(c2)
-                    let c3 = vm.cdr_fast(c2)
-                    if runtime.value.is_cons(c3) {
-                        let em_v = vm.car_fast(c3)
-                        if extract_marker_id(vm, bm_v) is .Some(bmid) && extract_marker_id(vm, em_v) is .Some(emid) {
-                            let lb = vm.host[0].buffers.markers.charpos(bmid)
-                            let le = vm.host[0].buffers.markers.charpos(emid)
-                            let _ = vm.host[0].buffers.narrow_to_region(lb, le)
-                            let outer_sym = intern_or_nil(mut vm, "internal--outermost-restriction")
-                            if top_label == outer_sym {
-                                vm.cons[runtime.value.as_cons_idx(cell)].cdr = vm.cdr_fast(stack)
-                            }
-                            return .Ok(runtime.value.V_NIL)
-                        }
-                    }
-                }
-            }
-        }
+        },
+        .None => (),
     }
-    vm.host[0].buffers.widen()
-    .Ok(runtime.value.V_NIL)
+    core.host_editor.widen_current(mut vm)
 }
 
 // 1363/1364: (region-beginning) / (region-end)
@@ -1400,6 +1438,73 @@ priv fn is_callable_source(vm: runtime.gc.Vm, v: u64) -> bool {
     false
 }
 
+/// `textprop.c` undo part of `graft_intervals_into_buffer` for one relative property run `r` grafted
+/// at 1-indexed `dest`: records `(nil PROP OLD-VAL BEG . END)` for every property of the run whose
+/// value differs from the current one in the selected buffer.
+priv fn record_run_props(
+    mut vm: runtime.gc.Vm,
+    dest: u64,
+    r: runtime.pool.StrPropRun,
+) -> runtime.control.Control {
+    if r.beg >= r.end || r.plist == runtime.value.V_NIL {
+        return .Ok(runtime.value.V_NIL)
+    }
+    let keys: Vec<u64> = Vec.with_capacity(4)
+    core.host_editor.plist_keys(vm, r.plist, mut keys)
+    let vals: Vec<u64> = Vec.with_capacity(keys.len())
+    for i in 0..keys.len() {
+        vals.push(editor.intervals.plist_get(vm, r.plist, keys[i]))
+    }
+    core.host_editor.undo_record_property_changes(mut vm, vm.host[0].buffers.current_buf, dest + r.beg, dest + r.end, keys.view_of(), vals.view_of())
+}
+
+/// `graft_intervals_into_buffer (…, inherit = 0)` with its undo records: records, then applies, the
+/// relative property `runs` grafted at 1-indexed `dest` of buffer `cur`.
+priv fn graft_and_record(
+    mut vm: runtime.gc.Vm,
+    cur: u32,
+    dest: u64,
+    runs: [runtime.pool.StrPropRun],
+) -> runtime.control.Control {
+    if runs.is_empty() {
+        return .Ok(runtime.value.V_NIL)
+    }
+    for i in 0..runs.len() {
+        match record_run_props(mut vm, dest, runs[i]) {
+            .Ok(_) => (),
+            sig => return sig,
+        }
+    }
+    match vm.host[0].buf_intervals.remove(cur) {
+        .Some(tree) => {
+            editor.intervals.graft_runs(vm, mut tree, dest, runs)
+            vm.host[0].buf_intervals.insert(cur, move tree)
+        },
+        .None => (),
+    }
+    .Ok(runtime.value.V_NIL)
+}
+
+/// `undo.c:record_change` for the selected buffer: `record_delete (BEG, text, false)` followed by
+/// `record_insert (BEG, LEN)`, with the text taken from the current buffer contents.
+priv fn record_change(mut vm: runtime.gc.Vm, beg: u64, len: u64) -> runtime.control.Control {
+    if len == 0 {
+        return .Ok(runtime.value.V_NIL)
+    }
+    let cur = vm.host[0].buffers.current_buf
+    let text = match core.host_editor.alloc_buf_string_with_props(mut vm, cur, beg, beg + len) {
+        .Ok(v) => v,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    if core.host_editor.undo_record_delete(mut vm, beg, beg + len, text, false) is .Err(he) {
+        return runtime.control.sig_of_heap_err(he)
+    }
+    if core.host_editor.undo_record_insert(mut vm, beg, len) is .Err(he) {
+        return runtime.control.sig_of_heap_err(he)
+    }
+    .Ok(runtime.value.V_NIL)
+}
+
 /// Performs atomic `insdel.c:replace_range` on `[from, to)` in current buffer `cur`,
 /// preserving exact marker adjustment, point adjustment, overlay updates, undo, and `inherit` intervals!
 priv fn do_replace_range_atomic(
@@ -1411,33 +1516,29 @@ priv fn do_replace_range_atomic(
     ins_chars: u64,
     src_runs: [runtime.pool.StrPropRun],
     inherit: bool,
-) {
+    record_undo: bool,
+) -> runtime.control.Control {
     let ci = cur.to_u64()
     let del_chars = if to > from { to - from } else { 0 }
-    if del_chars == 0 && ins_chars == 0 { return }
+    if del_chars == 0 && ins_chars == 0 { return .Ok(runtime.value.V_NIL) }
 
     let from_byte = vm.host[0].buffers.bufs[ci].gap.charpos_to_bytepos(from)
     let to_byte = vm.host[0].buffers.bufs[ci].gap.charpos_to_bytepos(to)
     let del_bytes = to_byte - from_byte
     let ins_b_len = ins_bytes.len()
 
-    // Record undo before mutating
-    if vm.host[0].buf_undos.get_view(cur) is .Some(_) {
-        let del_vec: Vec<u8> = if del_bytes > 0 {
-            let tmp = std.bytes.Bytes.with_capacity(del_bytes)
-            vm.host[0].buffers.bufs[ci].gap.copy_range(from_byte, to_byte, mut tmp)
-            std.bytes.Bytes.into_vec(move tmp)
-        } else {
-            Vec.new()
+    // `replace_range`: the insertion is recorded first so that undo deletes before re-inserting.
+    // (`replace_range_2` of `translate-region-internal` records nothing: `record_undo` is off there.)
+    if record_undo && core.host_editor.undo_list_get(vm) != runtime.value.V_T && del_chars > 0 {
+        let deletion = match core.host_editor.alloc_buf_string_with_props(mut vm, cur, from, to) {
+            .Ok(v) => v,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
         }
-        if vm.host[0].buf_undos.remove(cur) is .Some(ulog) {
-            if ins_chars > 0 {
-                ulog.record_insert(from + del_chars, from + del_chars + ins_chars)
-            }
-            if del_chars > 0 {
-                ulog.record_delete_vec(from, move del_vec, false)
-            }
-            vm.host[0].buf_undos.insert(cur, move ulog)
+        if core.host_editor.undo_record_insert(mut vm, from + del_chars, ins_chars) is .Err(he) {
+            return runtime.control.sig_of_heap_err(he)
+        }
+        if core.host_editor.undo_record_delete(mut vm, from, from + del_chars, deletion, false) is .Err(he) {
+            return runtime.control.sig_of_heap_err(he)
         }
     }
 
@@ -1505,19 +1606,21 @@ priv fn do_replace_range_atomic(
     let has_runs = !src_runs.is_empty()
     let has_tree = vm.host[0].buf_intervals.get_view(cur) is .Some(_)
     if has_tree || has_runs {
-        let total_before = (vm.host[0].buffers.bufs[ci].gap.len_chars().to_i64() - delta_chars_i).to_u64()
+        let total_before = (vm.host[0].buffers.gap_len_chars_at(ci).to_i64() - delta_chars_i).to_u64()
         let tree = match vm.host[0].buf_intervals.remove(cur) {
             .Some(t) => t,
             .None => editor.intervals.IntervalTree.with_len(total_before),
         }
         editor.intervals.on_replace_range(vm, mut tree, from, del_chars, ins_chars, inherit)
-        if has_runs {
-            editor.intervals.graft_runs(vm, mut tree, from, src_runs)
-        }
         vm.host[0].buf_intervals.insert(cur, move tree)
+    }
+    match graft_and_record(mut vm, cur, from, src_runs) {
+        .Ok(_) => (),
+        other => return other,
     }
 
     vm.host[0].buffers.bufs[ci].modified = true
+    .Ok(runtime.value.V_NIL)
 }
 
 priv fn decode_region_chars(bytes: [u8], multibyte: bool) -> (Vec<u32>, Vec<u64>) {
@@ -1695,7 +1798,10 @@ priv fn subr_replace_region_contents(
         if run_change_hooks(mut vm, "before-change-functions", bc_args) is .Some(sig) {
             return sig
         }
-        do_replace_range_atomic(mut vm, cur, min_a, max_a, src_bytes.view_of(), size_b, src_runs.view_of(), inherit)
+        match do_replace_range_atomic(mut vm, cur, min_a, max_a, src_bytes.view_of(), size_b, src_runs.view_of(), inherit, true) {
+            .Ok(_) => (),
+            other => return other,
+        }
         let ac_args: [u64; 3] = [
             runtime.value.mk_fix(min_a.to_i64()),
             runtime.value.mk_fix((min_a + size_b).to_i64()),
@@ -1748,7 +1854,7 @@ priv fn subr_replace_region_contents(
         let ins_b1 = boffs_b[mid_b_end]
         let sub_runs = slice_runs_subrange(src_runs.view_of(), pref, mid_b_end)
         let sub_bytes = src_bytes.view_of()[ins_b0..ins_b1]
-        do_replace_range_atomic(
+        match do_replace_range_atomic(
             mut vm,
             cur,
             min_a + pref,
@@ -1757,7 +1863,11 @@ priv fn subr_replace_region_contents(
             mid_b_end - pref,
             sub_runs.view_of(),
             inherit,
-        )
+            true,
+        ) {
+            .Ok(_) => (),
+            other => return other,
+        }
     }
 
     // If source had properties on preserved prefix/suffix, apply them too when `!inherit`.
@@ -1916,7 +2026,10 @@ priv fn subr_translate_region_internal(
                 if nc != oc {
                     let rep: Vec<u8> = Vec.with_capacity(5)
                     encode_char_for_buf(nc, buf_mb, mut rep)
-                    do_replace_range_atomic(mut vm, cur, pos, pos + 1, rep.view_of(), 1, empty_runs.view_of(), true)
+                    match do_replace_range_atomic(mut vm, cur, pos, pos + 1, rep.view_of(), 1, empty_runs.view_of(), true, false) {
+                        .Ok(_) => (),
+                        other => return other,
+                    }
                     pos_byte += rep.len()
                     pos += 1
                     changed += 1
@@ -1934,7 +2047,10 @@ priv fn subr_translate_region_internal(
                     if nc != oc {
                         let rep: Vec<u8> = Vec.with_capacity(5)
                         encode_char_for_buf(nc, buf_mb, mut rep)
-                        do_replace_range_atomic(mut vm, cur, pos, pos + 1, rep.view_of(), 1, empty_runs.view_of(), true)
+                        match do_replace_range_atomic(mut vm, cur, pos, pos + 1, rep.view_of(), 1, empty_runs.view_of(), true, false) {
+                            .Ok(_) => (),
+                            other => return other,
+                        }
                         pos_byte += rep.len()
                         pos += 1
                         changed += 1
@@ -1973,7 +2089,10 @@ priv fn subr_translate_region_internal(
                     encode_char_for_buf(runtime.value.as_fix(target_v).to_u32(), buf_mb, mut rep)
                     rep_chars = 1
                 }
-                do_replace_range_atomic(mut vm, cur, pos, pos + match_len, rep.view_of(), rep_chars, empty_runs.view_of(), true)
+                match do_replace_range_atomic(mut vm, cur, pos, pos + match_len, rep.view_of(), rep_chars, empty_runs.view_of(), true, false) {
+                    .Ok(_) => (),
+                    other => return other,
+                }
                 pos_byte += rep.len()
                 pos += rep_chars
                 end_pos = (end_pos.to_i64() + rep_chars.to_i64() - match_len.to_i64()).to_u64()
@@ -2081,12 +2200,29 @@ priv fn subr_transpose_regions(
         for k in 0..len1_byte { swapped.push(orig_v[k]) }
     }
 
-    // Record undo if enabled
-    if vm.host[0].buf_undos.remove(cur) is .Some(ulog) {
-        ulog.record_insert(start1, end2)
-        ulog.record_delete_vec(start1, move orig_all, false)
-        vm.host[0].buf_undos.insert(cur, move ulog)
+    // Undo records (`editfns.c:Ftranspose_regions` `record_change`): equal-length regions are
+    // recorded separately (as one span when adjacent), otherwise the whole span is one change.
+    if core.host_editor.undo_list_get(vm) != runtime.value.V_T {
+        if len1 == len2 && end1 != start2 {
+            match record_change(mut vm, start1, len1) {
+                .Ok(_) => (),
+                other => return other,
+            }
+            match record_change(mut vm, start2, len2) {
+                .Ok(_) => (),
+                other => return other,
+            }
+        } else {
+            match record_change(mut vm, start1, end2 - start1) {
+                .Ok(_) => (),
+                other => return other,
+            }
+        }
     }
+    // `modify_text (start1, end2)`: the text of the span changed.
+    let ti = vm.host[0].buffers.text_buf_id(cur).to_u64()
+    vm.host[0].buffers.bufs[ti].modiff += (end2 - start1).to_i64()
+    vm.host[0].buffers.bufs[ti].chars_modiff = vm.host[0].buffers.bufs[ti].modiff
 
     // Snapshot text-property runs BEFORE modifying intervals
     let has_tree = vm.host[0].buf_intervals.get_view(cur) is .Some(_)
@@ -2107,20 +2243,41 @@ priv fn subr_transpose_regions(
     vm.host[0].buffers.bufs[ci].gap.delete_range(start1_byte, end2_byte)
     vm.host[0].buffers.bufs[ci].gap.insert_bytes(start1_byte, swapped.view_of())
 
-    // Update intervals
+    // Update intervals: every property of the span is cleared (`set_text_properties_1 (…, Qnil)`),
+    // then the saved runs are grafted at their new places; the undo records follow the same order.
+    let old_keys: Vec<u64> = Vec.with_capacity(8)
+    if vm.host[0].buf_intervals.get_view(cur) is .Some(tree) {
+        let tl = editor.intervals.IntervalTree.total_len(tree)
+        let covered_end = if tl < end2 { tl } else { end2 }
+        let p = if start1 < covered_end { start1 } else { covered_end }
+        while p < covered_end {
+            let next = editor.intervals.next_property_change(vm, tree, p, covered_end) ?? covered_end
+            let seg_end = if next <= p { covered_end } else { next }
+            core.host_editor.plist_keys(vm, editor.intervals.text_properties_at(tree, p), mut old_keys)
+            p = seg_end
+        }
+    }
+    let no_vals: Vec<u64> = Vec.new()
+    match core.host_editor.undo_record_property_changes(mut vm, cur, start1, end2, old_keys.view_of(), no_vals.view_of()) {
+        .Ok(_) => (),
+        sig => return sig,
+    }
     if has_tree {
         let tree = take_or_init_buf_intervals(mut vm, cur)
         editor.intervals.set_text_properties(vm, mut tree, start1, end2, runtime.value.V_NIL)
-        if !runs2.is_empty() {
-            editor.intervals.graft_runs(vm, mut tree, start1, runs2.view_of())
-        }
-        if len_mid > 0 && !runs_mid.is_empty() {
-            editor.intervals.graft_runs(vm, mut tree, start1 + len2, runs_mid.view_of())
-        }
-        if !runs1.is_empty() {
-            editor.intervals.graft_runs(vm, mut tree, end2 - len1, runs1.view_of())
-        }
         vm.host[0].buf_intervals.insert(cur, move tree)
+    }
+    match graft_and_record(mut vm, cur, start1, runs2.view_of()) {
+        .Ok(_) => (),
+        other => return other,
+    }
+    match graft_and_record(mut vm, cur, start1 + len2, runs_mid.view_of()) {
+        .Ok(_) => (),
+        other => return other,
+    }
+    match graft_and_record(mut vm, cur, end2 - len1, runs1.view_of()) {
+        .Ok(_) => (),
+        other => return other,
     }
 
     // Update point & markers (exact `editfns.c:4497-4563` & `4825-4840`)
@@ -2530,7 +2687,7 @@ priv fn normalize_prop_range(vm: runtime.gc.Vm, target: PropTarget, start_i: i64
     let hi = if start_i <= end_i { end_i } else { start_i }
     match target {
         .Buf(bid) => {
-            let max_c = vm.host[0].buffers.bufs[bid.to_u64()].gap.len_chars().to_i64() + 1
+            let max_c = vm.host[0].buffers.gap_len_chars_at(bid.to_u64()).to_i64() + 1
             if lo < 1 || hi > max_c {
                 return .Err(.Signal { sym: runtime.symbol.SYM_ARGS_OUT_OF_RANGE, data: runtime.value.V_NIL })
             }
@@ -2657,7 +2814,7 @@ priv fn get_pos_prop_buf(mut vm: runtime.gc.Vm, bid: u32, pos: u64, prop: u64) -
 
     if vm.host[0].buf_overlays.get_view(bid) is .Some(otree) {
         let q_beg = if pos > 1 { pos - 1 } else { 1 }
-        let buf_z = vm.host[0].buffers.bufs[bid.to_u64()].gap.len_chars() + 1
+        let buf_z = vm.host[0].buffers.gap_len_chars_at(bid.to_u64()) + 1
         let tids: Vec<u32> = Vec.with_capacity(8)
         editor.overlay.overlays_in_z(otree, q_beg, pos + 1, buf_z, mut tids)
         for i in 0..tids.len() {
@@ -2708,7 +2865,7 @@ priv fn next_overlay_change_buf(vm: runtime.gc.Vm, bid: u32, pos: u64) -> u64 {
     let best = zv
     if vm.host[0].buf_overlays.get_view(bid) is .Some(otree) {
         let tids: Vec<u32> = Vec.with_capacity(16)
-        let buf_z = vm.host[0].buffers.bufs[bid.to_u64()].gap.len_chars() + 1
+        let buf_z = vm.host[0].buffers.gap_len_chars_at(bid.to_u64()) + 1
         editor.overlay.overlays_in_z(otree, pos, zv, buf_z, mut tids)
         for i in 0..tids.len() {
             let tid = tids[i]
@@ -2727,7 +2884,7 @@ priv fn prev_overlay_change_buf(vm: runtime.gc.Vm, bid: u32, pos: u64) -> u64 {
     let best = begv
     if vm.host[0].buf_overlays.get_view(bid) is .Some(otree) {
         let tids: Vec<u32> = Vec.with_capacity(16)
-        let buf_z = vm.host[0].buffers.bufs[bid.to_u64()].gap.len_chars() + 1
+        let buf_z = vm.host[0].buffers.gap_len_chars_at(bid.to_u64()) + 1
         editor.overlay.overlays_in_z(otree, begv, pos, buf_z, mut tids)
         for i in 0..tids.len() {
             let tid = tids[i]
@@ -2928,7 +3085,7 @@ priv fn subr_next_prev_char_prop_change(
     let cur = ensure_live_current_buf(mut vm)
     let ci = cur.to_u64()
     let p_i = match extract_pos_i64(mut vm, vm.arg_stack[arg_base]) { .Ok(v) => v, .Err(c) => return c }
-    let max_c = vm.host[0].buffers.bufs[ci].gap.len_chars().to_i64() + 1
+    let max_c = vm.host[0].buffers.gap_len_chars_at(ci).to_i64() + 1
     if p_i < 1 || p_i > max_c {
         return .Signal { sym: runtime.symbol.SYM_ARGS_OUT_OF_RANGE, data: runtime.value.mk_fix(p_i) }
     }
@@ -3111,6 +3268,11 @@ priv fn subr_remove_list_of_text_properties(mut vm: runtime.gc.Vm, arg_base: u64
             if vm.host[0].buf_intervals.get_view(bid) is .None {
                 return .Ok(runtime.value.V_NIL)
             }
+            let no_vals: Vec<u64> = Vec.new()
+            match core.host_editor.undo_record_property_changes(mut vm, bid, rng.0, rng.1, keys.view_of(), no_vals.view_of()) {
+                .Ok(_) => (),
+                sig => return sig,
+            }
             let tree = take_or_init_buf_intervals(mut vm, bid)
             let res = editor.intervals.remove_list_of_text_properties(mut vm, mut tree, rng.0, rng.1, keys.view_of())
             vm.host[0].buf_intervals.insert(bid, move tree)
@@ -3166,7 +3328,16 @@ priv fn do_casify_region(
     vm.host[0].buffers.bufs[ci].gap.copy_range(b_from, b_to, mut tmp)
     let raw = std.bytes.Bytes.into_vec(move tmp)
 
-    let case_tbl = vm.host[0].standard_case_table
+    // `prepare_casing_context`: the current case table and the buffer's live syntax table.
+    let cur_ct = match core.host_editor.current_case_table(mut vm) {
+        .Ok(ct) => ct,
+        .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
+    }
+    let case_tbl = match core.host_editor.prepare_case_table(mut vm, cur_ct, true) {
+        .Ok(ct) => ct,
+        .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
+    }
+    core.host_editor.sync_active_syntax_table(mut vm)
     let csw = read_special_bool(vm, "case-symbols-as-words", false)
     let converted = editor.casefiddle.casify_bytes_ctx(
         vm,
@@ -3200,7 +3371,10 @@ priv fn do_casify_region(
 
     let opoint = vm.host[0].buffers.bufs[ci].pt_char
     let empty_runs: Vec<runtime.pool.StrPropRun> = Vec.new()
-    do_replace_range_atomic(mut vm, cur, start, end, converted.view_of(), new_chars, empty_runs.view_of(), true)
+    match do_replace_range_atomic(mut vm, cur, start, end, converted.view_of(), new_chars, empty_runs.view_of(), true, true) {
+        .Ok(_) => (),
+        other => return .Err(other),
+    }
 
     // Restore point (matching `casefiddle.c:521-522` — `casify_region` preserves opoint adjusted for growth!)
     let new_end = start + new_chars

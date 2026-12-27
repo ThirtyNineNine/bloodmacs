@@ -81,4 +81,4 @@ No wave advances until its blocking `WAVE-EXIT` task passes and is demonstrated 
   ```
 - **Subagent Authors:** NEVER run `blood build/check/test` in parallel authoring subagents. Only the coordinator builds/tests sequentially.
 - **Git Identity & Hygiene:** `Oleg Veschin <veschindev@gmail.com>`. Track new files immediately (`git add -N`/`git add`), merge `--no-ff` into `main` after closed gates, push `origin`.
-- **Project Skills:** Read `.agents/skills/bloodmacs-task-loop/SKILL.md`, `.agents/skills/bloodmacs-integrity/SKILL.md`, `.agents/skills/emacs-parity/SKILL.md`, and `.agents/skills/bloodmacs-bench/SKILL.md` before authoring or reviewing code.
+- **Project Skills:** Read `.agents/skills/bloodmacs-task-loop/SKILL.md`, `.agents/skills/bloodmacs-orchestrator/SKILL.md` (when orchestrating GLM-5.4 workers from Opus/Gemini), `.agents/skills/bloodmacs-glm-worker/SKILL.md` (when running as a GLM-5.4 worker), `.agents/skills/bloodmacs-integrity/SKILL.md`, `.agents/skills/emacs-parity/SKILL.md`, and `.agents/skills/bloodmacs-bench/SKILL.md` before authoring or reviewing code.

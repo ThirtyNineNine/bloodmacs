@@ -6,6 +6,7 @@ namespace core.host
 //   - 800..=999  -> `core.host_os`     (fileio, modes, handlers, env, time, codings, unicode width)
 //   - 1000..=1199 -> `core.host_ui`    (keymaps, windows, frames, minibuf/completion, commandp, subr/alias C-primitives)
 //   - 1200..=1299 -> `core.host_libs`  (json, xml, zlib, sqlite, bool-vector, abi module-load)
+//   - 1430..=1435 -> `core.host_ui`    (window configuration, window parameters, `window-minibuffer-p`, `command-remapping`)
 
 pub struct HostProcessEntry {
     pub id: u32
@@ -51,6 +52,7 @@ pub struct HostState {
     pub charset_plists: Map<u32, u64>
     pub coding_plists: Map<u32, u64>
     pub frame_params: u64
+    pub win_params: Map<u32, u64>
     pub processes: Vec<HostProcessEntry>
     pub next_proc_id: u32
     pub next_watch_id: u32
@@ -93,6 +95,7 @@ pub fn HostState.new() -> HostState {
         charset_plists: Map.new(),
         coding_plists: Map.new(),
         frame_params: runtime.value.V_NIL,
+        win_params: Map.new(),
         processes: Vec.new(),
         next_proc_id: 1,
         next_watch_id: 1,
@@ -122,6 +125,12 @@ pub fn push_host_gc_roots(mut vm: runtime.gc.Vm) {
     roots.push(vm.host[0].global_map)
     roots.push(vm.host[0].standard_case_table)
     roots.push(vm.host[0].frame_params)
+
+    let wpk = vm.host[0].win_params.keys_view()
+    roots.reserve(wpk.len())
+    for i in 0..wpk.len() {
+        if vm.host[0].win_params.lookup(wpk[i]) is .Some(pv) { roots.push(pv) }
+    }
 
     let csk = vm.host[0].charset_plists.keys_view()
     roots.reserve(csk.len())
@@ -226,6 +235,16 @@ pub fn remap_host_cons(mut vm: runtime.gc.Vm, remap: [u32]) {
     vm.host[0].global_map = remap_cval(vm.host[0].global_map, remap)
     vm.host[0].standard_case_table = remap_cval(vm.host[0].standard_case_table, remap)
     vm.host[0].frame_params = remap_cval(vm.host[0].frame_params, remap)
+
+    let wpk = vm.host[0].win_params.keys_view()
+    let wp_copy: Vec<u32> = Vec.with_capacity(wpk.len())
+    for i in 0..wpk.len() { wp_copy.push(wpk[i]) }
+    for i in 0..wp_copy.len() {
+        let k = wp_copy[i]
+        if vm.host[0].win_params.lookup(k) is .Some(pv) {
+            vm.host[0].win_params.insert(k, remap_cval(pv, remap))
+        }
+    }
 
     let csk = vm.host[0].charset_plists.keys_view()
     let csk_copy: Vec<u32> = Vec.with_capacity(csk.len())
@@ -840,6 +859,16 @@ pub fn init_session_vars(mut vm: runtime.gc.Vm) {
     if vm.alloc_bytes(b"/usr/local/bin/", false) is .Ok(v) { bind_special(mut vm, "exec-directory", v) }
     if vm.alloc_bytes(b"emacs/", false) is .Ok(v) { bind_special(mut vm, "source-directory", v) }
     if vm.alloc_bytes(b"/tmp/", false) is .Ok(v) { bind_special(mut vm, "temporary-file-directory", v) }
+    if vm.alloc_bytes(b"/tmp/", false) is .Ok(v) { bind_special(mut vm, "small-temporary-file-directory", v) }
+    bind_special(mut vm, "window-point-insertion-type", runtime.value.V_NIL)
+    // `window.c:DEFVAR_LISP ("window-point-insertion-type")`: keep a registered default value so a
+    // buffer switch restores nil instead of unbinding the symbol.
+    ensure_host(mut vm)
+    if runtime.obarray.intern_str(mut vm, "window-point-insertion-type") is .Ok(wp_sym) {
+        if runtime.symbol.sym_id_of(wp_sym) is .Some(wp_sid) {
+            vm.host[0].buffers.setq_default(wp_sid, runtime.value.V_NIL)
+        }
+    }
     if vm.alloc_bytes(b"~/.emacs.d/", false) is .Ok(v) { bind_special(mut vm, "user-emacs-directory", v) }
     if vm.alloc_bytes(b"Copyright (C) 2026 Free Software Foundation, Inc.", false) is .Ok(v) { bind_special(mut vm, "emacs-copyright", v) }
     if vm.alloc_bytes(b":", false) is .Ok(v) { bind_special(mut vm, "path-separator", v) }
@@ -1038,6 +1067,12 @@ pub fn dispatch_host_subr(
     }
     if sid < 1400 {
         return core.host_editor_edit.dispatch(mut vm, sid, arg_base, arg_len)
+    }
+    if sid == 1436 {
+        return core.host_os.subr_recent_auto_save_p(vm, arg_len)
+    }
+    if (sid >= 1430 && sid <= 1442) || (sid >= 1650 && sid <= 1682) {
+        return core.host_ui.dispatch_ext(mut vm, sid, arg_base, arg_len)
     }
     if sid < 1450 {
         return core.host_editor_search.dispatch(mut vm, sid, arg_base, arg_len)
