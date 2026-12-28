@@ -62,7 +62,7 @@ pub fn register(mut vm: runtime.gc.Vm) {
     runtime.obarray.register_subr(mut vm, "read-from-string", 150)
     runtime.obarray.register_subr(mut vm, "prin1-to-string", 151)
     runtime.obarray.register_subr(mut vm, "format", 152)
-    runtime.obarray.register_subr(mut vm, "format-message", 152)
+    runtime.obarray.register_subr(mut vm, "format-message", 170)
     runtime.obarray.register_subr(mut vm, "error", 153)
     runtime.obarray.register_subr(mut vm, "error-message-string", 154)
     runtime.obarray.register_subr(mut vm, "princ", 155)
@@ -404,6 +404,74 @@ priv fn subr_type_of(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runt
         }
     }
     intern_ok(mut vm, "unknown")
+}
+
+/// Applies `text-quoting-style` ONLY to the format template (`arg_stack[arg_base]`) before formatting,
+/// matching GNU Emacs 32 `editfns.c:Fformat_message` / `Fmessage` / `eval.c:Ferror` (never mutates `%s` args).
+priv fn format_message_to_lisp_str(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64
+) -> Result<u64, runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let orig_fmt = vm.arg_stack[arg_base]
+    let style: u8 = 0 // 0=curve (default), 1=straight, 2=grave
+    if runtime.obarray.intern_soft_str(vm, "text-quoting-style") is .Some(qsym) {
+        if runtime.obarray.symbol_value(vm, qsym) is .Ok(qv) {
+            if runtime.symbol.sym_id_of(qv) is .Some(qsid) {
+                let qsi = qsid.to_u64()
+                if qsi < vm.syms.len() {
+                    if vm.syms[qsi].name == "grave" {
+                        style = 2
+                    } else if vm.syms[qsi].name == "straight" {
+                        style = 1
+                    }
+                }
+            }
+        }
+    }
+    if style == 2 || !runtime.value.is_str(orig_fmt) {
+        return format_args_to_lisp_str(mut vm, arg_base, arg_len)
+    }
+    let si = runtime.value.as_idx(orig_fmt)
+    if si >= vm.strings.len() || !vm.strings[si].alive {
+        return format_args_to_lisp_str(mut vm, arg_base, arg_len)
+    }
+    let n = vm.strings[si].bytes.len()
+    let need_subst = false
+    for i in 0..n {
+        let b = vm.strings[si].bytes[i]
+        if b == 96u8 || (style == 0 && b == 39u8) {
+            need_subst = true
+            break
+        }
+    }
+    if !need_subst {
+        return format_args_to_lisp_str(mut vm, arg_base, arg_len)
+    }
+    let out: Vec<u8> = Vec.with_capacity(n + 16)
+    for i in 0..n {
+        let b = vm.strings[si].bytes[i]
+        if b == 96u8 {
+            if style == 1 {
+                out.push(39u8)
+            } else {
+                out.push(0xE2u8); out.push(0x80u8); out.push(0x98u8)
+            }
+        } else if style == 0 && b == 39u8 {
+            out.push(0xE2u8); out.push(0x80u8); out.push(0x99u8)
+        } else {
+            out.push(b)
+        }
+    }
+    let mb = style == 0 || vm.strings[si].multibyte
+    let new_fmt = match vm.alloc_bytes(out.view_of(), mb) {
+        .Ok(nsv) => nsv,
+        .Err(he) => return .Err(sig_heap_err(he)),
+    }
+    vm.arg_stack[arg_base] = new_fmt
+    let res = format_args_to_lisp_str(mut vm, arg_base, arg_len)
+    vm.arg_stack[arg_base] = orig_fmt
+    res
 }
 
 pub fn overriding_plist_env_val(vm: runtime.gc.Vm) -> u64 {
@@ -2050,10 +2118,18 @@ pub fn dispatch(mut vm: runtime.gc.Vm, id: u16, arg_base: u64, arg_len: u64) -> 
                 .Err(sig) => sig,
             }
         },
-        // 153: error
+        // 170: format-message (1:1 editfns.c Fformat_message: apply `text-quoting-style` to template BEFORE formatting)
+        170 => {
+            if arg_len < 1 { return wrong_arity() }
+            match format_message_to_lisp_str(mut vm, arg_base, arg_len) {
+                .Ok(sv) => .Ok(sv),
+                .Err(sig) => sig,
+            }
+        },
+        // 153: error (1:1 eval.c Ferror: uses format-message quoting on template)
         153 => {
             if arg_len < 1 { return wrong_arity() }
-            let msg_str = match format_args_to_lisp_str(mut vm, arg_base, arg_len) {
+            let msg_str = match format_message_to_lisp_str(mut vm, arg_base, arg_len) {
                 .Ok(sv) => sv,
                 .Err(sig) => return sig,
             }
@@ -2142,13 +2218,13 @@ pub fn dispatch(mut vm: runtime.gc.Vm, id: u16, arg_base: u64, arg_len: u64) -> 
             }
             .Ok(runtime.value.V_T)
         },
-        // 159: message
+        // 159: message (1:1 editfns.c Fmessage: uses format-message quoting on template)
         159 => {
             if arg_len < 1 { return wrong_arity() }
             if vm.arg_stack[arg_base] == runtime.value.V_NIL {
                 return .Ok(runtime.value.V_NIL)
             }
-            match format_args_to_lisp_str(mut vm, arg_base, arg_len) {
+            match format_message_to_lisp_str(mut vm, arg_base, arg_len) {
                 .Ok(sv) => {
                     if runtime.value.is_str(sv) {
                         let si = runtime.value.as_idx(sv)

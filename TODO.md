@@ -45,10 +45,10 @@
 - [x] 26 Core bytecomp resolve_fun SymWithPos, byte-op-error-backtrace & fun-value-as-head -- `tasks/26-core-bytecomp-sympos-backtrace-head.md` -- G25 -> G26 -- `scenarios/26-core-bytecomp-sympos-backtrace-head.feature`
 - [x] 27 Core function-put, function-attributes, mountpoint & gv-tests.el 10/10 (bytecomp 111/111) -- `tasks/27-core-bytecomp-gv-function-put-100.md` -- G26 -> G27 -- `scenarios/27-core-bytecomp-gv-function-put-100.feature`
 - [x] 28 RETRO-4 (Bytecomp 100% & gv): release build, bench_gate, README 100% & Zero-Trust audit -- `tasks/28-retro-4-bytecomp-100-and-gv.md` -- G27 -> G28 -- `scenarios/28-retro-4-bytecomp-100-and-gv.feature`
-- [ ] 29 Core macroexp (6/6), cconv (18/18) & nadvice (13/13) closure/advice parity -- `tasks/29-core-macroexp-cconv-nadvice-100.md` -- G28 -> G29 -- `scenarios/29-core-macroexp-cconv-nadvice-100.feature`
-- [ ] 30 Core cl-macs (79/79), cl-seq (61/61) & cl-generic Core parity -- `tasks/30-core-cl-macs-seq-generic-100.md` -- G28 -> G30 -- `scenarios/30-core-cl-macs-seq-generic-100.feature`
-- [ ] 31 Core eieio-tests.el (46/46) Record type-error & cl-struct/oclosure parity -- `tasks/31-core-eieio-record-dispatch-100.md` -- G28 -> G31 -- `scenarios/31-core-eieio-record-dispatch-100.feature`
-- [ ] 32 RETRO-5 (Core Stdlib & EIEIO): release build, bench_gate, Zero-Trust & regression audit -- `tasks/32-retro-5-core-stdlib-eieio.md` -- G29, G30, G31 -> G32 -- `scenarios/32-retro-5-core-stdlib-eieio.feature`
+- [x] 29 Core macroexp (6/6), cconv (18/18) & nadvice (13/13) closure/advice parity -- `tasks/29-core-macroexp-cconv-nadvice-100.md` -- G28 -> G29 -- `scenarios/29-core-macroexp-cconv-nadvice-100.feature`
+- [x] 30 Core cl-macs (79/79), cl-seq (61/61) & cl-generic Core parity -- `tasks/30-core-cl-macs-seq-generic-100.md` -- G28 -> G30 -- `scenarios/30-core-cl-macs-seq-generic-100.feature`
+- [x] 31 Core eieio-tests.el (46/46) Record type-error & cl-struct/oclosure parity -- `tasks/31-core-eieio-record-dispatch-100.md` -- G28 -> G31 -- `scenarios/31-core-eieio-record-dispatch-100.feature`
+- [x] 32 RETRO-5 (Core Stdlib & EIEIO): release build, bench_gate, Zero-Trust & regression audit -- `tasks/32-retro-5-core-stdlib-eieio.md` -- G29, G30, G31 -> G32 -- `scenarios/32-retro-5-core-stdlib-eieio.feature`
 - [ ] 33 Core syntax (1/1), lisp (36/36) & lisp-mode (25/25) parse-partial-sexp parity -- `tasks/33-core-syntax-lisp-mode-100.md` -- G32 -> G33 -- `scenarios/33-core-syntax-lisp-mode-100.feature`
 - [ ] 34 Core pp (5/5), unsafep (5/5) & copyright (4/4) printer/editing parity -- `tasks/34-core-pp-unsafep-copyright-100.md` -- G32 -> G34 -- `scenarios/34-core-pp-unsafep-copyright-100.feature`
 - [ ] 35 Core track-changes (1/1) & before/after-change-functions hook parity -- `tasks/35-core-track-changes-hooks-100.md` -- G32 -> G35 -- `scenarios/35-core-track-changes-hooks-100.feature`

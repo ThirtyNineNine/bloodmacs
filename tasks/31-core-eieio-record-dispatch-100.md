@@ -2,7 +2,7 @@
 id: "31"
 title: "Core eieio-tests.el (46/46) Record type-error & cl-struct/oclosure parity"
 priority: "P0"
-status: pending
+status: done
 depends_on: ["G28"]
 gate_out: "G31"
 tz: ["FR-01", "FR-11", "NFR-01"]
@@ -33,4 +33,5 @@ Fix `Record` type-checking, slot indexing, and `wrong-type-argument` payloads so
 
 ## Verification evidence
 
-pending
+
+- eieio-tests (42/42) + methodinvoke (9/9) + persist (10/10) + data/fns/eval | 61/61 EIEIO PASS 1:1 Emacs 32, cl-type-of unwrap & whole-class Record/Closure parity verified, Auditor ACCEPT (9f221a6b) | subr_data module-ptr guard noted for future sweep

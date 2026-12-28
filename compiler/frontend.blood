@@ -668,9 +668,42 @@ priv fn lookup_compiler_macro(vm: runtime.gc.Vm, ctx: FrontendCtx, sid: u32) -> 
     .None
 }
 
+priv fn specbind_compiler_dynvars(
+    mut vm: runtime.gc.Vm,
+    ctx: FrontendCtx,
+    m: compiler.ir.IrModule
+) -> u32 {
+    let sm = vm.specpdl.len().to_u32()
+    runtime.eval.spec_bind_dyn(
+        mut vm,
+        runtime.symbol.SYM_LEXICAL_BINDING,
+        if ctx.is_lexical { runtime.value.V_T } else { runtime.value.V_NIL }
+    )
+    if runtime.obarray.intern_str(mut vm, "macroexp--dynvars") is .Ok(md_sym) {
+        if runtime.symbol.sym_id_of(md_sym) is .Some(md_sid) {
+            let cur_list = match runtime.obarray.symbol_value(vm, md_sym) {
+                .Ok(v) => v,
+                .Err(_) => runtime.value.V_NIL,
+            }
+            let acc = cur_list
+            for i in 0..m.top_special_at.len() {
+                let sv = runtime.symbol.sym_val_of(m.top_special_at[i].1)
+                if vm.alloc_cons(sv, acc) is .Ok(c) { acc = c }
+            }
+            for i in 0..ctx.local_specials.len() {
+                let sv = runtime.symbol.sym_val_of(ctx.local_specials[i])
+                if vm.alloc_cons(sv, acc) is .Ok(c) { acc = c }
+            }
+            runtime.eval.spec_bind_dyn(mut vm, md_sid, acc)
+        }
+    }
+    sm
+}
+
 priv fn macroexpand_head(
     mut vm: runtime.gc.Vm,
     ctx: FrontendCtx,
+    m: compiler.ir.IrModule,
     form: u64,
     start_depth: u32
 ) -> Result<(u64, u32), compiler.ir.CompileError> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
@@ -707,7 +740,9 @@ priv fn macroexpand_head(
             p = vm.cdr_fast(p)
         }
         root_if_heap(mut vm, cur)
+        let exp_sm = specbind_compiler_dynvars(mut vm, ctx, m)
         let exp_res = runtime.eval.funcall(mut vm, expander, args_vec.view_of())
+        runtime.eval.spec_unwind_to(mut vm, exp_sm)
         match exp_res {
             .Ok(expanded) => {
                 if is_cm && expanded == cur {
@@ -1461,7 +1496,10 @@ priv fn eval_compile_time_body(
     let pre_specials_len = vm.syms.len()
     let raw_progn = mk_cons_ce(mut vm, runtime.symbol.sym_val_of(runtime.symbol.SYM_PROGN), body_list)?
     root_if_heap(mut vm, raw_progn)
-    let res_val: u64 = match runtime.eval.eval_with_lexical(mut vm, raw_progn, ctx.is_lexical) {
+    let ewc_sm = specbind_compiler_dynvars(mut vm, ctx, m)
+    let eval_ctrl = runtime.eval.eval_with_lexical(mut vm, raw_progn, ctx.is_lexical)
+    runtime.eval.spec_unwind_to(mut vm, ewc_sm)
+    let res_val: u64 = match eval_ctrl {
         .Ok(v) => v,
         .Signal { sym, .. } => return .Err(.EvalWhenCompileError { sig_sym: sym }),
         .Quit => return .Err(.EvalWhenCompileError { sig_sym: runtime.symbol.SYM_QUIT }),
@@ -1591,7 +1629,7 @@ priv fn lower_expr(
     if ldepth >= MAX_LOWER_DEPTH {
         return .Err(.MalformedForm { form: "expr", detail: "nesting-depth-exceeded" })
     }
-    let exp = macroexpand_head(mut vm, ctx, raw_form, mdepth)?
+    let exp = macroexpand_head(mut vm, ctx, m, raw_form, mdepth)?
     let form = exp.0
     let cur_mdepth = exp.1
 
@@ -1895,7 +1933,7 @@ priv fn process_top_level(
     if ldepth >= MAX_LOWER_DEPTH {
         return .Err(.MalformedForm { form: "top-level", detail: "nesting-depth-exceeded" })
     }
-    let exp = macroexpand_head(mut vm, ctx, raw_form, mdepth)?
+    let exp = macroexpand_head(mut vm, ctx, m, raw_form, mdepth)?
     let form = exp.0
     let cur_mdepth = exp.1
 

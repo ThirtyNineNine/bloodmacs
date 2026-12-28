@@ -302,7 +302,8 @@ priv fn coerce_defvar_bool_pure(vm: runtime.gc.Vm, sid: u32, val: u64) -> u64 {
 priv fn check_and_coerce_c_var(
     mut vm: runtime.gc.Vm,
     sid: u32,
-    val: u64
+    val: u64,
+    for_local: bool
 ) -> Result<u64, runtime.control.Control> {
     if val == runtime.value.V_UNBOUND { return .Ok(val) }
     let si = sid.to_u64()
@@ -311,14 +312,15 @@ priv fn check_and_coerce_c_var(
     if (fl & (runtime.symbol.SYM_DEFVAR_BOOL | runtime.symbol.SYM_DEFVAR_INT | runtime.symbol.SYM_C_VALIDATED)) == 0 {
         return .Ok(val)
     }
-    check_and_coerce_c_var_slow(mut vm, sid, val)
+    check_and_coerce_c_var_slow(mut vm, sid, val, for_local)
 }
 
 @inline(never)
 priv fn check_and_coerce_c_var_slow(
     mut vm: runtime.gc.Vm,
     sid: u32,
-    val: u64
+    val: u64,
+    for_local: bool
 ) -> Result<u64, runtime.control.Control> {
     let si = sid.to_u64()
     let fl = vm.syms[si].flags
@@ -342,6 +344,9 @@ priv fn check_and_coerce_c_var_slow(
             .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
         }
         return .Err(.Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: d1 })
+    }
+    if !for_local {
+        return .Ok(val)
     }
     if vm.syms[si].name == "scroll-up-aggressively" || vm.syms[si].name == "scroll-down-aggressively" {
         if val == runtime.value.V_NIL { return .Ok(val) }
@@ -633,7 +638,14 @@ priv fn spec_bind_dyn_checked(
     let val = if val0 == runtime.value.V_UNBOUND {
         val0
     } else {
-        match check_and_coerce_c_var(mut vm, sid, val0) {
+        let is_cur_loc = if !vm.host.is_empty() {
+            let cur = vm.host[0].buffers.current_buf
+            cur != editor.buffer.BUF_NONE && vm.host[0].buffers.is_alive(cur)
+                && vm.host[0].buffers.local_variable_p(sid, cur)
+        } else {
+            false
+        }
+        match check_and_coerce_c_var(mut vm, sid, val0, is_cur_loc) {
             .Ok(v) => v,
             .Err(sig) => return .Some(sig),
         }
@@ -773,7 +785,7 @@ priv fn set_dynamic_var(
         }
         return .Signal { sym: runtime.symbol.SYM_SETTING_CONSTANT, data: runtime.symbol.sym_val_of(sid) }
     }
-    let stored_val = match check_and_coerce_c_var(mut vm, sid, val) {
+    let stored_val = match check_and_coerce_c_var(mut vm, sid, val, true) {
         .Ok(v) => v,
         .Err(sig) => return sig,
     }
@@ -2099,7 +2111,8 @@ priv fn eval_builtin_inner(
 
     if sid == runtime.symbol.SYM_APPLY {
         let ab = arg_base
-        return match flatten_apply_in_place(mut vm, ab, arg_len) {
+        let abtm = bt_push_from_arg_stack(mut vm, runtime.symbol.sym_val_of(runtime.symbol.SYM_APPLY), ab, arg_len, true)
+        let ares = match flatten_apply_in_place(mut vm, ab, arg_len) {
             .Ok(r) => {
                 let need_root = !runtime.value.is_sym(r.0) && !runtime.value.is_subr(r.0)
                 let froot = vm.roots_stack.len()
@@ -2111,6 +2124,8 @@ priv fn eval_builtin_inner(
             },
             .Err(sig) => sig,
         }
+        bt_pop(mut vm, abtm)
+        return ares
     }
 
     .Signal { sym: runtime.symbol.SYM_VOID_FUNCTION, data: runtime.symbol.sym_val_of(sid) }
@@ -2276,8 +2291,36 @@ priv fn flatten_apply_in_place(
     arg_base: u64,
     arg_len: u64
 ) -> Result<(u64, u64), runtime.control.Control> {
-    if arg_len < 2 {
+    if arg_len < 1 {
         return .Err(.Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL })
+    }
+    if arg_len == 1 {
+        let single = vm.arg_stack[arg_base]
+        vm.arg_stack.truncate(arg_base)
+        if single == runtime.value.V_NIL {
+            return .Ok((runtime.value.V_NIL, 0))
+        }
+        if !runtime.value.is_cons(single) {
+            return .Err(sig_wta_pred_eval(mut vm, "listp", single))
+        }
+        let target_fun = vm.car_fast(single)
+        let cur = vm.cdr_fast(single)
+        let tort = cur
+        let step: u64 = 0
+        while runtime.value.is_cons(cur) {
+            let elem = vm.car_fast(cur)
+            vm.arg_stack.push(elem)
+            cur = vm.cdr_fast(cur)
+            step += 1
+            if cur == tort {
+                return .Err(.Signal { sym: runtime.symbol.SYM_CIRCULAR_LIST, data: single })
+            }
+            if (step & (step - 1)) == 0 { tort = cur }
+        }
+        if cur != runtime.value.V_NIL {
+            return .Err(sig_wta_pred_eval(mut vm, "listp", cur))
+        }
+        return .Ok((target_fun, vm.arg_stack.len() - arg_base))
     }
     let target_fun = vm.arg_stack[arg_base]
     let tail_list = vm.arg_stack[arg_base + arg_len - 1]
@@ -2294,7 +2337,7 @@ priv fn flatten_apply_in_place(
         cur = vm.cdr_fast(cur)
     }
     if cur != runtime.value.V_NIL {
-        return .Err(.Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: cur })
+        return .Err(sig_wta_pred_eval(mut vm, "listp", cur))
     }
     .Ok((target_fun, vm.arg_stack.len() - arg_base))
 }
@@ -2344,13 +2387,19 @@ priv fn apply_fun_fast(
     let fun = fun0
     let arg_base = arg_base0
     let arg_len = arg_len0
+    let has_apply_bt = false
+    let apply_btm: (u64, u64) = (0, 0)
 
     while true {
         match resolve_fun(mut vm, fun) {
-            .Err(sig) => return sig,
+            .Err(sig) => {
+                if has_apply_bt { bt_pop(mut vm, apply_btm) }
+                return sig
+            },
             .Builtin(bid) => {
                 if bid == runtime.symbol.SYM_FUNCALL {
                     if arg_len < 1 {
+                        if has_apply_bt { bt_pop(mut vm, apply_btm) }
                         return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
                     }
                     fun = vm.arg_stack[arg_base]
@@ -2359,33 +2408,48 @@ priv fn apply_fun_fast(
                     continue
                 }
                 if bid == runtime.symbol.SYM_APPLY {
+                    let abtm = bt_push_from_arg_stack(mut vm, runtime.symbol.sym_val_of(runtime.symbol.SYM_APPLY), arg_base, arg_len, true)
+                    if !has_apply_bt {
+                        apply_btm = abtm
+                        has_apply_bt = true
+                    }
                     match flatten_apply_in_place(mut vm, arg_base, arg_len) {
                         .Ok(r) => {
                             fun = r.0
                             arg_len = r.1
                             continue
                         },
-                        .Err(sig) => return sig,
+                        .Err(sig) => {
+                            bt_pop(mut vm, apply_btm)
+                            return sig
+                        },
                     }
                 }
                 let bres = eval_builtin(mut vm, bid, arg_base, arg_len)
+                if has_apply_bt { bt_pop(mut vm, apply_btm) }
                 if bres is .Signal { sym, .. } {
                     record_backtrace_frame(mut vm, fun, sym)
                 }
                 return bres
             },
             .ByteCode(bc_fn) => {
-                if check_quit(mut vm) { return .Quit }
+                if check_quit(mut vm) {
+                    if has_apply_bt { bt_pop(mut vm, apply_btm) }
+                    return .Quit
+                }
                 let btm = bt_push_from_arg_stack(mut vm, fun, arg_base, arg_len, true)
                 let bcres = runtime.bytecode.exec_closure_from_arg_stack(mut vm, bc_fn, arg_base, arg_len, arg_base0, depth)
-                bt_pop(mut vm, btm)
+                bt_pop(mut vm, if has_apply_bt { apply_btm } else { btm })
                 if bcres is .Signal { sym, .. } {
                     record_backtrace_frame(mut vm, fun, sym)
                 }
                 return bcres
             },
             .ModuleFn(mfn) => {
-                if check_quit(mut vm) { return .Quit }
+                if check_quit(mut vm) {
+                    if has_apply_bt { bt_pop(mut vm, apply_btm) }
+                    return .Quit
+                }
                 let btm = bt_push_from_arg_stack(mut vm, fun, arg_base, arg_len, true)
                 let margs: Vec<u64> = Vec.with_capacity(arg_len)
                 for i in 0..arg_len {
@@ -2393,16 +2457,20 @@ priv fn apply_fun_fast(
                 }
                 vm.arg_stack.truncate(arg_base0)
                 let mres = core.host.call_module_function(mut vm, fun, mfn, margs.view_of())
-                bt_pop(mut vm, btm)
+                bt_pop(mut vm, if has_apply_bt { apply_btm } else { btm })
                 if mres is .Signal { sym, .. } {
                     record_backtrace_frame(mut vm, fun, sym)
                 }
                 return mres
             },
             .Closure(cl) => {
-                if check_quit(mut vm) { return .Quit }
+                if check_quit(mut vm) {
+                    if has_apply_bt { bt_pop(mut vm, apply_btm) }
+                    return .Quit
+                }
                 let next_depth = depth + 1
                 if next_depth >= max_eval_depth(vm) {
+                    if has_apply_bt { bt_pop(mut vm, apply_btm) }
                     return .Signal { sym: runtime.symbol.SYM_ERROR, data: runtime.value.V_NIL }
                 }
                 let btm = bt_push_from_arg_stack(mut vm, fun, arg_base, arg_len, true)
@@ -2415,7 +2483,7 @@ priv fn apply_fun_fast(
                     .Ok(b) => b,
                     .Err(sig) => {
                         vm.roots_stack.truncate(cl_root_mark)
-                        bt_pop(mut vm, btm)
+                        bt_pop(mut vm, if has_apply_bt { apply_btm } else { btm })
                         return sig
                     },
                 }
@@ -2426,7 +2494,7 @@ priv fn apply_fun_fast(
                 } else {
                     eval_progn_fast(mut vm, cl.body, br.lex_mark, next_depth, cl.is_lexical)
                 }
-                bt_pop(mut vm, btm)
+                bt_pop(mut vm, if has_apply_bt { apply_btm } else { btm })
                 if res is .Signal { sym, .. } {
                     record_backtrace_frame(mut vm, fun, sym)
                 }
@@ -2833,7 +2901,7 @@ priv fn finish_defvar_const(mut vm: runtime.gc.Vm, sid0: u32, val: u64) -> runti
         }
         return .Signal { sym: runtime.symbol.SYM_SETTING_CONSTANT, data: sym_v }
     }
-    let stored_val = match check_and_coerce_c_var(mut vm, sid, val) {
+    let stored_val = match check_and_coerce_c_var(mut vm, sid, val, false) {
         .Ok(v) => v,
         .Err(sig) => return sig,
     }
@@ -2865,7 +2933,7 @@ priv fn finish_defvar_const(mut vm: runtime.gc.Vm, sid0: u32, val: u64) -> runti
 priv fn finish_defvar_specpdl_slot(mut vm: runtime.gc.Vm, sid0: u32, spec_k: u64, val: u64) -> runtime.control.Control {
     let sid = resolve_var_alias(vm, sid0)
     let orig_sym_v = runtime.symbol.sym_val_of(sid0)
-    let stored_val = match check_and_coerce_c_var(mut vm, sid, val) {
+    let stored_val = match check_and_coerce_c_var(mut vm, sid, val, false) {
         .Ok(v) => v,
         .Err(sig) => return sig,
     }
@@ -3572,6 +3640,14 @@ priv fn eval_fast(
                             return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: cur }
                         }
                         let mlen = vm.arg_stack.len() - arg_mark
+                        // 1:1 GNU Emacs `eval.c:2790`: bind `lexical-binding` during macro expansion
+                        // so `macroexp--dynamic-variable-p` knows whether the enclosing eval is lexical.
+                        let m_spec_mark = vm.specpdl.len().to_u32()
+                        spec_bind_dyn(
+                            mut vm,
+                            runtime.symbol.SYM_LEXICAL_BINDING,
+                            if is_lex { runtime.value.V_T } else { runtime.value.V_NIL }
+                        )
                         let expanded = if runtime.value.is_subr(macro_fn) {
                             let subr_id = runtime.value.as_subr_id(macro_fn)
                             let mres = if (subr_id >= 500 && subr_id < 526) || (subr_id >= 542 && subr_id < 550) {
@@ -3579,6 +3655,7 @@ priv fn eval_fast(
                             } else {
                                 eval_builtin(mut vm, subr_id.to_u32(), arg_mark, mlen)
                             }
+                            spec_unwind_to_with_watchers(mut vm, m_spec_mark)
                             match mres {
                                 .Ok(v) => v,
                                 other => {
@@ -3587,7 +3664,9 @@ priv fn eval_fast(
                                 },
                             }
                         } else {
-                            match apply_fun_fast(mut vm, macro_fn, arg_mark, mlen, cur_depth) {
+                            let mres = apply_fun_fast(mut vm, macro_fn, arg_mark, mlen, cur_depth)
+                            spec_unwind_to_with_watchers(mut vm, m_spec_mark)
+                            match mres {
                                 .Ok(v) => v,
                                 other => {
                                     vm.arg_stack.truncate(arg_mark)
@@ -3825,16 +3904,20 @@ priv fn spill_invoke(
     let fun = fun0
     let cur_base = arg_mark
     let cur_len = vm.arg_stack.len() - arg_mark
+    let has_apply_bt = false
+    let apply_btm: (u64, u64) = (0, 0)
 
     while true {
         match resolve_fun(mut vm, fun) {
             .Err(sig) => {
+                if has_apply_bt { bt_pop(mut vm, apply_btm) }
                 vm.arg_stack.truncate(arg_mark)
                 return (false, runtime.value.V_NIL, caller_lex_base, caller_depth, caller_is_lex, sig)
             },
             .Builtin(bid) => {
                 if bid == runtime.symbol.SYM_FUNCALL {
                     if cur_len < 1 {
+                        if has_apply_bt { bt_pop(mut vm, apply_btm) }
                         vm.arg_stack.truncate(arg_mark)
                         return (false, runtime.value.V_NIL, caller_lex_base, caller_depth, caller_is_lex,
                             .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL })
@@ -3845,6 +3928,11 @@ priv fn spill_invoke(
                     continue
                 }
                 if bid == runtime.symbol.SYM_APPLY {
+                    let abtm = bt_push_from_arg_stack(mut vm, runtime.symbol.sym_val_of(runtime.symbol.SYM_APPLY), cur_base, cur_len, true)
+                    if !has_apply_bt {
+                        apply_btm = abtm
+                        has_apply_bt = true
+                    }
                     match flatten_apply_in_place(mut vm, cur_base, cur_len) {
                         .Ok(r) => {
                             fun = r.0
@@ -3852,12 +3940,14 @@ priv fn spill_invoke(
                             continue
                         },
                         .Err(sig) => {
+                            bt_pop(mut vm, apply_btm)
                             vm.arg_stack.truncate(arg_mark)
                             return (false, runtime.value.V_NIL, caller_lex_base, caller_depth, caller_is_lex, sig)
                         },
                     }
                 }
                 let res = eval_builtin(mut vm, bid, cur_base, cur_len)
+                if has_apply_bt { bt_pop(mut vm, apply_btm) }
                 vm.arg_stack.truncate(arg_mark)
                 if res is .Signal { sym, .. } {
                     record_backtrace_frame(mut vm, fun, sym)
@@ -3866,12 +3956,13 @@ priv fn spill_invoke(
             },
             .ByteCode(bc_fn) => {
                 if check_quit(mut vm) {
+                    if has_apply_bt { bt_pop(mut vm, apply_btm) }
                     vm.arg_stack.truncate(arg_mark)
                     return (false, runtime.value.V_NIL, caller_lex_base, caller_depth, caller_is_lex, .Quit)
                 }
                 let btm = bt_push_from_arg_stack(mut vm, fun, cur_base, cur_len, true)
                 let res = runtime.bytecode.exec_closure_from_arg_stack(mut vm, bc_fn, cur_base, cur_len, arg_mark, caller_depth)
-                bt_pop(mut vm, btm)
+                bt_pop(mut vm, if has_apply_bt { apply_btm } else { btm })
                 if res is .Signal { sym, .. } {
                     record_backtrace_frame(mut vm, fun, sym)
                 }
@@ -3879,6 +3970,7 @@ priv fn spill_invoke(
             },
             .ModuleFn(mfn) => {
                 if check_quit(mut vm) {
+                    if has_apply_bt { bt_pop(mut vm, apply_btm) }
                     vm.arg_stack.truncate(arg_mark)
                     return (false, runtime.value.V_NIL, caller_lex_base, caller_depth, caller_is_lex, .Quit)
                 }
@@ -3889,7 +3981,7 @@ priv fn spill_invoke(
                 }
                 vm.arg_stack.truncate(arg_mark)
                 let res = core.host.call_module_function(mut vm, fun, mfn, margs.view_of())
-                bt_pop(mut vm, btm)
+                bt_pop(mut vm, if has_apply_bt { apply_btm } else { btm })
                 if res is .Signal { sym, .. } {
                     record_backtrace_frame(mut vm, fun, sym)
                 }
@@ -3897,11 +3989,13 @@ priv fn spill_invoke(
             },
             .Closure(cl) => {
                 if check_quit(mut vm) {
+                    if has_apply_bt { bt_pop(mut vm, apply_btm) }
                     vm.arg_stack.truncate(arg_mark)
                     return (false, runtime.value.V_NIL, caller_lex_base, caller_depth, caller_is_lex, .Quit)
                 }
                 let next_depth = caller_depth + 1
                 if next_depth >= max_eval_depth(vm) {
+                    if has_apply_bt { bt_pop(mut vm, apply_btm) }
                     vm.arg_stack.truncate(arg_mark)
                     return (false, runtime.value.V_NIL, caller_lex_base, caller_depth, caller_is_lex,
                         .Signal { sym: runtime.symbol.SYM_ERROR, data: runtime.value.V_NIL })
@@ -3915,7 +4009,7 @@ priv fn spill_invoke(
                     .Ok(b) => b,
                     .Err(sig) => {
                         vm.roots_stack.truncate(cl_root_mark)
-                        bt_pop(mut vm, btm)
+                        bt_pop(mut vm, if has_apply_bt { apply_btm } else { btm })
                         vm.arg_stack.truncate(arg_mark)
                         return (false, runtime.value.V_NIL, caller_lex_base, caller_depth, caller_is_lex, sig)
                     },
@@ -3926,8 +4020,13 @@ priv fn spill_invoke(
                 sf.lex_mark = br.lex_mark
                 sf.spec_mark = br.spec_mark
                 sf.root_mark = cl_root_mark
-                sf.bt_frame_mark = btm.0
-                sf.bt_arg_mark = btm.1
+                if has_apply_bt {
+                    sf.bt_frame_mark = apply_btm.0
+                    sf.bt_arg_mark = apply_btm.1
+                } else {
+                    sf.bt_frame_mark = btm.0
+                    sf.bt_arg_mark = btm.1
+                }
                 frames.push(move sf)
                 let sp = spill_start_progn(vm, mut frames, cl.body, br.lex_mark, next_depth, cl.is_lexical)
                 return (sp.0, sp.1, br.lex_mark, next_depth, cl.is_lexical, sp.2)
@@ -4820,6 +4919,13 @@ priv fn eval_spill_loop(
                             evaluating = false
                             continue
                         }
+                        // 1:1 GNU Emacs `eval.c:2790`: bind `lexical-binding` during macro expansion.
+                        let m_spec_mark = vm.specpdl.len().to_u32()
+                        spec_bind_dyn(
+                            mut vm,
+                            runtime.symbol.SYM_LEXICAL_BINDING,
+                            if cur_is_lex { runtime.value.V_T } else { runtime.value.V_NIL }
+                        )
                         if runtime.value.is_subr(macro_fn) {
                             let subr_id = runtime.value.as_subr_id(macro_fn)
                             let mlen = vm.arg_stack.len() - arg_mark
@@ -4828,6 +4934,7 @@ priv fn eval_spill_loop(
                             } else {
                                 eval_builtin(mut vm, subr_id.to_u32(), arg_mark, mlen)
                             }
+                            spec_unwind_to_with_watchers(mut vm, m_spec_mark)
                             vm.arg_stack.truncate(arg_mark)
                             match mres {
                                 .Ok(expanded) => {
@@ -4847,6 +4954,7 @@ priv fn eval_spill_loop(
                             continue
                         }
                         let mf = mk_frame(.MacroExpand, cur_lex_base, cur_depth, cur_is_lex)
+                        mf.spec_mark = m_spec_mark
                         frames.push(move mf)
                         let inv = spill_invoke(mut vm, mut frames, macro_fn, arg_mark, cur_lex_base, cur_depth, cur_is_lex)
                         evaluating = inv.0
@@ -5332,6 +5440,7 @@ priv fn eval_spill_loop(
                         }
                     },
                     .MacroExpand => {
+                        spec_unwind_to_with_watchers(mut vm, f.spec_mark)
                         let next_depth = f.depth + 1
                         cur_lex_base = f.lex_base
                         cur_is_lex = f.is_lex
@@ -5353,6 +5462,11 @@ priv fn eval_spill_loop(
                         vm.roots_stack.truncate(f.root_mark)
                     }
                     vm.arg_stack.truncate(f.arg_mark)
+                    cur_lex_base = f.lex_base
+                    cur_depth = f.depth
+                    cur_is_lex = f.is_lex
+                } else if f.kind == .MacroExpand {
+                    spec_unwind_to_with_watchers(mut vm, f.spec_mark)
                     cur_lex_base = f.lex_base
                     cur_depth = f.depth
                     cur_is_lex = f.is_lex
@@ -6578,7 +6692,7 @@ priv fn subr_arity_pair_full(id: u16) -> (i64, i64) {
     {
         return (1, -1)
     }
-    if u == runtime.symbol.SYM_APPLY { return (2, -1) }
+    if u == runtime.symbol.SYM_APPLY { return (1, -1) }
     if u == runtime.symbol.SYM_CAR || u == runtime.symbol.SYM_CDR
         || u == runtime.symbol.SYM_NOT || u == runtime.symbol.SYM_NULL
         || u == runtime.symbol.SYM_CONSP || u == runtime.symbol.SYM_ADD1
@@ -6604,9 +6718,9 @@ priv fn subr_arity_pair_full(id: u16) -> (i64, i64) {
         return (1, 2)
     }
     if id == 135 || id == 329 || id == 332 || id == 335 || id == 401 { return (3, 3) }
-    if id == 140 || id == 141 || id == 166 || id == 167 || id == 1091 { return (2, 3) }
+    if id == 140 || id == 141 || id == 166 || id == 167 || id == 1009 || id == 1091 { return (2, 3) }
     if id == 165 { return (0, 0) }
-    if id == 152 || id == 153 || id == 159 || id == 326 { return (1, -1) }
+    if id == 152 || id == 153 || id == 159 || id == 170 || id == 326 { return (1, -1) }
     if id == 146 { return (0, -1) }
     (0, -1)
 }
@@ -7088,6 +7202,51 @@ priv fn subr_funcall_with_delayed_message(
 }
 
 // 590: (eval-region START END &optional PRINTFLAG READ-FUNCTION)
+priv fn spec_bind_named_eval(mut vm: runtime.gc.Vm, name: str, val: u64) {
+    if runtime.obarray.intern_str(mut vm, name) is .Ok(sv) {
+        if runtime.symbol.sym_id_of(sv) is .Some(sid) {
+            let si = sid.to_u64()
+            if si < vm.syms.len() {
+                vm.syms[si].flags = vm.syms[si].flags | runtime.symbol.SYM_SPECIAL
+            }
+            spec_bind_dyn(mut vm, sid, val)
+        }
+    }
+}
+
+priv fn eval_one_form_eager(
+    mut vm: runtime.gc.Vm,
+    form: u64,
+    printflag: u64
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let rmark = vm.roots_stack.len()
+    vm.roots_stack.push(form)
+    vm.roots_stack.push(printflag)
+    let imfl = runtime.load.get_eager_macroexpand_fn(vm)
+    let ev_res = match imfl {
+        .Some(imfl_fn) => runtime.load.eager_expand_eval(mut vm, vm.roots_stack[rmark], imfl_fn, 0),
+        .None => eval(mut vm, vm.roots_stack[rmark]),
+    }
+    let ev = match ev_res {
+        .Ok(v) => v,
+        other => {
+            vm.roots_stack.truncate(rmark)
+            return other
+        },
+    }
+    let _ = runtime.load.record_top_level_def(mut vm, vm.roots_stack[rmark])
+    let live_pf = vm.roots_stack[rmark + 1]
+    if live_pf != runtime.value.V_NIL {
+        let am = vm.arg_stack.len()
+        vm.arg_stack.push(ev)
+        vm.arg_stack.push(live_pf)
+        let _ = runtime.subr_data.dispatch(mut vm, 156, am, 2)
+        vm.arg_stack.truncate(am)
+    }
+    vm.roots_stack.truncate(rmark)
+    .Ok(ev)
+}
+
 priv fn eval_bytes_forms(
     mut vm: runtime.gc.Vm,
     bs: [u8],
@@ -7095,28 +7254,71 @@ priv fn eval_bytes_forms(
 ) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     let pos: u64 = 0
     let n = bs.len()
+    let pf_root = vm.roots_stack.len()
+    vm.roots_stack.push(printflag)
     while pos < n {
         match runtime.reader.read_from_bytes(mut vm, bs, pos) {
             .Ok(r) => {
                 let form = r.0
                 pos = r.1
-                let ev = match eval(mut vm, form) {
-                    .Ok(v) => v,
-                    other => return other,
-                }
-                if printflag != runtime.value.V_NIL {
-                    let am = vm.arg_stack.len()
-                    vm.arg_stack.push(ev)
-                    vm.arg_stack.push(printflag)
-                    let _ = runtime.subr_data.dispatch(mut vm, 156, am, 2)
-                    vm.arg_stack.truncate(am)
+                let live_pf = vm.roots_stack[pf_root]
+                match eval_one_form_eager(mut vm, form, live_pf) {
+                    .Ok(_) => (),
+                    other => {
+                        vm.roots_stack.truncate(pf_root)
+                        return other
+                    },
                 }
             },
             .Err(.EndOfFile) => break,
-            .Err(he) => return runtime.control.sig_of_heap_err(he),
+            .Err(he) => {
+                vm.roots_stack.truncate(pf_root)
+                return runtime.control.sig_of_heap_err(he)
+            },
         }
     }
+    vm.roots_stack.truncate(pf_root)
     .Ok(runtime.value.V_NIL)
+}
+
+priv fn skip_ws_comments_in_slice_chars(bs: [u8]) -> u64 {
+    let i: u64 = 0
+    let n = bs.len()
+    let chars: u64 = 0
+    while i < n {
+        let b = bs[i]
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8 {
+            i += 1
+            chars += 1
+            continue
+        }
+        if b == 59u8 {
+            while i < n && bs[i] != 10u8 {
+                if (bs[i] & 0xC0u8) != 0x80u8 {
+                    chars += 1
+                }
+                i += 1
+            }
+            if i < n && bs[i] == 10u8 {
+                i += 1
+                chars += 1
+            }
+            continue
+        }
+        break
+    }
+    chars
+}
+
+priv fn is_default_read_sym(vm: runtime.gc.Vm, v: u64) -> bool {
+    if v == runtime.value.V_NIL { return true }
+    if runtime.symbol.sym_id_of(v) is .Some(sid) {
+        let si = sid.to_u64()
+        if si < vm.syms.len() && vm.syms[si].name == "read" {
+            return true
+        }
+    }
+    false
 }
 
 priv fn subr_eval_region(
@@ -7130,6 +7332,7 @@ priv fn subr_eval_region(
     let start_v = coerce_marker_val(vm, vm.arg_stack[arg_base])
     let end_v = coerce_marker_val(vm, vm.arg_stack[arg_base + 1])
     let printflag = if arg_len >= 3 { vm.arg_stack[arg_base + 2] } else { runtime.value.V_NIL }
+    let read_fn_arg = if arg_len >= 4 { vm.arg_stack[arg_base + 3] } else { runtime.value.V_NIL }
     if !runtime.value.is_fix(start_v) {
         return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: start_v }
     }
@@ -7146,11 +7349,214 @@ priv fn subr_eval_region(
     if lo < pmin || hi > pmax {
         return .Signal { sym: runtime.symbol.SYM_ARGS_OUT_OF_RANGE, data: start_v }
     }
-    let raw = match vm.host[0].buffers.buffer_substring_vec(lo.to_u64(), hi.to_u64()) {
-        .Ok(v) => v,
-        .Err(_) => return .Signal { sym: runtime.symbol.SYM_ARGS_OUT_OF_RANGE, data: start_v },
+
+    let eff_read_fn = if read_fn_arg != runtime.value.V_NIL {
+        read_fn_arg
+    } else {
+        let lrf = get_internal_sym_val(vm, "load-read-function")
+        if is_default_read_sym(vm, lrf) { runtime.value.V_NIL } else { lrf }
     }
-    eval_bytes_forms(mut vm, raw.view_of(), printflag)
+
+    let am0 = vm.arg_stack.len()
+    let buf_v = match core.host.dispatch_host_subr(mut vm, 610, am0, 0) {
+        .Ok(v) => v,
+        _ => runtime.value.V_NIL,
+    }
+    let filename_v = match core.host.dispatch_host_subr(mut vm, 619, am0, 0) {
+        .Ok(v) => if runtime.value.is_str(v) { v } else { runtime.value.V_NIL },
+        _ => runtime.value.V_NIL,
+    }
+
+    let eff_read_fn = active_custom_load_read_fn(vm)
+    let rmark = vm.roots_stack.len()
+    vm.roots_stack.push(buf_v)
+    vm.roots_stack.push(filename_v)
+    vm.roots_stack.push(printflag)
+    vm.roots_stack.push(eff_read_fn)
+    vm.roots_stack.push(eff_read_fn)
+
+    let spec_mark = vm.specpdl.len().to_u32()
+    let std_out_v = if printflag == runtime.value.V_NIL {
+        match runtime.obarray.intern_str(mut vm, "symbolp") {
+            .Ok(sv) => sv,
+            .Err(_) => runtime.value.V_NIL,
+        }
+    } else {
+        printflag
+    }
+    spec_bind_named_eval(mut vm, "standard-output", std_out_v)
+    let prev_ebl = get_internal_sym_val(vm, "eval-buffer-list")
+    if vm.alloc_cons(vm.roots_stack[rmark], prev_ebl) is .Ok(ebl_c) {
+        spec_bind_named_eval(mut vm, "eval-buffer-list", ebl_c)
+    }
+    let init_cll = if runtime.value.is_str(vm.roots_stack[rmark + 1]) {
+        match vm.alloc_cons(vm.roots_stack[rmark + 1], runtime.value.V_NIL) {
+            .Ok(c) => c,
+            .Err(he) => {
+                spec_unwind_to_with_watchers(mut vm, spec_mark)
+                vm.roots_stack.truncate(rmark)
+                return runtime.control.sig_of_heap_err(he)
+            },
+        }
+    } else {
+        runtime.value.V_NIL
+    }
+    spec_bind_named_eval(mut vm, "current-load-list", init_cll)
+
+    let res: runtime.control.Control = if vm.roots_stack[rmark + 3] == runtime.value.V_NIL {
+        let raw = match vm.host[0].buffers.buffer_substring_vec(lo.to_u64(), hi.to_u64()) {
+            .Ok(v) => v,
+            .Err(_) => {
+                spec_unwind_to_with_watchers(mut vm, spec_mark)
+                vm.roots_stack.truncate(rmark)
+                return .Signal { sym: runtime.symbol.SYM_ARGS_OUT_OF_RANGE, data: start_v }
+            },
+        }
+        eval_bytes_forms(mut vm, raw.view_of(), vm.roots_stack[rmark + 2])
+    } else {
+        let cur_pos = lo.to_u64()
+        let end_pos = hi.to_u64()
+        let pmin_u = pmin.to_u64()
+        let continue_reading = true
+        let loop_res: runtime.control.Control = .Ok(runtime.value.V_NIL)
+        while continue_reading && cur_pos < end_pos {
+            let saved_exc = vm.host[0].buffers.save_excursion_save()
+            let saved_res = vm.host[0].buffers.save_restriction_save()
+            let _ = vm.host[0].buffers.narrow_to_region(pmin_u, end_pos)
+            let rem_bs = match vm.host[0].buffers.buffer_substring_vec(cur_pos, end_pos) {
+                .Ok(v) => v,
+                .Err(_) => {
+                    vm.host[0].buffers.save_restriction_restore(saved_res)
+                    vm.host[0].buffers.save_excursion_restore(saved_exc)
+                    break
+                },
+            }
+            let skipped = skip_ws_comments_in_slice_chars(rem_bs.view_of())
+            cur_pos += skipped
+            if cur_pos >= end_pos {
+                vm.host[0].buffers.save_restriction_restore(saved_res)
+                vm.host[0].buffers.save_excursion_restore(saved_exc)
+                break
+            }
+            let _ = vm.host[0].buffers.goto_char(cur_pos)
+            let rargs: [u64; 1] = [vm.roots_stack[rmark]]
+            let read_res = funcall(mut vm, vm.roots_stack[rmark + 3], rargs)
+            let new_pt = vm.host[0].buffers.point()
+            let cur_zv = vm.host[0].buffers.point_max()
+            if new_pt >= cur_zv || new_pt >= end_pos {
+                continue_reading = false
+            } else {
+                cur_pos = new_pt
+            }
+            let before_r = vm.host[0].buffers.current_buf
+            vm.host[0].buffers.save_restriction_restore(saved_res)
+            vm.host[0].buffers.save_excursion_restore(saved_exc)
+            let after_r = vm.host[0].buffers.current_buf
+            if before_r != after_r {
+                switch_buffer_locals_eval(mut vm, before_r, after_r)
+            }
+            let form = match read_res {
+                .Ok(v) => v,
+                other => {
+                    loop_res = other
+                    break
+                },
+            }
+            match eval_one_form_eager(mut vm, form, vm.roots_stack[rmark + 2]) {
+                .Ok(_) => (),
+                other => {
+                    loop_res = other
+                    break
+                },
+            }
+        }
+        loop_res
+    }
+
+    spec_unwind_to_with_watchers(mut vm, spec_mark)
+    vm.roots_stack.truncate(rmark)
+    res
+}
+
+priv fn eval_buf_with_read_fn(
+    mut vm: runtime.gc.Vm,
+    buf_root_idx: u64,
+    print_root_idx: u64,
+    rfn_root_idx: u64,
+    pmin_u: u64,
+    start_pos: u64,
+    end_pos: u64
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let cur_pos = start_pos
+    let continue_reading = true
+    let loop_res: runtime.control.Control = .Ok(runtime.value.V_NIL)
+    while continue_reading && cur_pos < end_pos {
+        let saved_exc = vm.host[0].buffers.save_excursion_save()
+        let saved_res = vm.host[0].buffers.save_restriction_save()
+        let _ = vm.host[0].buffers.narrow_to_region(pmin_u, end_pos)
+        let rem_bs = match vm.host[0].buffers.buffer_substring_vec(cur_pos, end_pos) {
+            .Ok(v) => v,
+            .Err(_) => {
+                vm.host[0].buffers.save_restriction_restore(saved_res)
+                vm.host[0].buffers.save_excursion_restore(saved_exc)
+                break
+            },
+        }
+        let skipped = skip_ws_comments_in_slice_chars(rem_bs.view_of())
+        cur_pos += skipped
+        if cur_pos >= end_pos {
+            vm.host[0].buffers.save_restriction_restore(saved_res)
+            vm.host[0].buffers.save_excursion_restore(saved_exc)
+            break
+        }
+        let _ = vm.host[0].buffers.goto_char(cur_pos)
+        let rargs: [u64; 1] = [vm.roots_stack[buf_root_idx]]
+        let read_res = funcall(mut vm, vm.roots_stack[rfn_root_idx], rargs)
+        let new_pt = vm.host[0].buffers.point()
+        let cur_zv = vm.host[0].buffers.point_max()
+        if new_pt >= cur_zv || new_pt >= end_pos {
+            continue_reading = false
+        } else {
+            cur_pos = new_pt
+        }
+        let before_r = vm.host[0].buffers.current_buf
+        vm.host[0].buffers.save_restriction_restore(saved_res)
+        vm.host[0].buffers.save_excursion_restore(saved_exc)
+        let after_r = vm.host[0].buffers.current_buf
+        if before_r != after_r {
+            switch_buffer_locals_eval(mut vm, before_r, after_r)
+        }
+        let form = match read_res {
+            .Ok(v) => v,
+            other => {
+                loop_res = other
+                break
+            },
+        }
+        match eval_one_form_eager(mut vm, form, vm.roots_stack[print_root_idx]) {
+            .Ok(_) => (),
+            other => {
+                loop_res = other
+                break
+            },
+        }
+    }
+    loop_res
+}
+
+priv fn active_custom_load_read_fn(vm: runtime.gc.Vm) -> u64 {
+    let lrf = get_internal_sym_val(vm, "load-read-function")
+    if lrf == runtime.value.V_NIL { return runtime.value.V_NIL }
+    if runtime.symbol.sym_id_of(lrf) is .Some(lsid) {
+        let lsi = lsid.to_u64()
+        if lsi < vm.syms.len() && vm.syms[lsi].name == "read" {
+            let fn_val = vm.syms[lsi].func
+            if runtime.value.is_subr(fn_val) {
+                return runtime.value.V_NIL
+            }
+        }
+    }
+    lrf
 }
 
 // 591: (eval-buffer &optional BUFFER PRINTFLAG FILENAME UNIBYTE DO-ALLOW-PRINT)
@@ -7165,6 +7571,11 @@ priv fn subr_eval_buffer(
     core.host.ensure_host(mut vm)
     let buf_arg = if arg_len >= 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
     let printflag = if arg_len >= 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
+    let filename_arg = if arg_len >= 3 { vm.arg_stack[arg_base + 2] } else { runtime.value.V_NIL }
+    let do_allow_print = if arg_len >= 5 { vm.arg_stack[arg_base + 4] } else { runtime.value.V_NIL }
+    if filename_arg != runtime.value.V_NIL && !runtime.value.is_str(filename_arg) {
+        return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: filename_arg }
+    }
     let target_bid: u32 = if buf_arg == runtime.value.V_NIL {
         vm.host[0].buffers.current_buf
     } else if runtime.value.is_str(buf_arg) {
@@ -7219,7 +7630,78 @@ priv fn subr_eval_buffer(
             return .Signal { sym: runtime.symbol.SYM_ERROR, data: buf_arg }
         },
     }
-    let res = eval_bytes_forms(mut vm, raw.view_of(), printflag)
+
+    let am0 = vm.arg_stack.len()
+    let buf_v = match core.host.dispatch_host_subr(mut vm, 610, am0, 0) {
+        .Ok(v) => v,
+        _ => runtime.value.V_NIL,
+    }
+    let filename_v = if filename_arg != runtime.value.V_NIL {
+        filename_arg
+    } else {
+        match core.host.dispatch_host_subr(mut vm, 619, am0, 0) {
+            .Ok(v) => if runtime.value.is_str(v) { v } else { runtime.value.V_NIL },
+            _ => runtime.value.V_NIL,
+        }
+    }
+
+    let eff_read_fn = active_custom_load_read_fn(vm)
+    let rmark = vm.roots_stack.len()
+    vm.roots_stack.push(buf_v)
+    vm.roots_stack.push(filename_v)
+    vm.roots_stack.push(printflag)
+    vm.roots_stack.push(eff_read_fn)
+
+    let spec_mark = vm.specpdl.len().to_u32()
+    let std_out_v = if printflag == runtime.value.V_NIL && do_allow_print == runtime.value.V_NIL {
+        match runtime.obarray.intern_str(mut vm, "symbolp") {
+            .Ok(sv) => sv,
+            .Err(_) => runtime.value.V_NIL,
+        }
+    } else {
+        printflag
+    }
+    spec_bind_named_eval(mut vm, "standard-output", std_out_v)
+    let prev_ebl = get_internal_sym_val(vm, "eval-buffer-list")
+    if vm.alloc_cons(vm.roots_stack[rmark], prev_ebl) is .Ok(ebl_c) {
+        spec_bind_named_eval(mut vm, "eval-buffer-list", ebl_c)
+    }
+    if !vm.host[0].buffers.local_variable_p(runtime.symbol.SYM_LEXICAL_BINDING, target_bid) {
+        if runtime.load.detect_lexical_cookie(raw.view_of()) is .Some(lb) {
+            spec_bind_dyn(
+                mut vm,
+                runtime.symbol.SYM_LEXICAL_BINDING,
+                if lb { runtime.value.V_T } else { runtime.value.V_NIL }
+            )
+        }
+    }
+    let init_cll = if runtime.value.is_str(vm.roots_stack[rmark + 1]) {
+        match vm.alloc_cons(vm.roots_stack[rmark + 1], runtime.value.V_NIL) {
+            .Ok(c) => c,
+            .Err(he) => {
+                spec_unwind_to_with_watchers(mut vm, spec_mark)
+                vm.roots_stack.truncate(rmark)
+                let before_r = vm.host[0].buffers.current_buf
+                vm.host[0].buffers.save_excursion_restore(saved_exc)
+                let after_r = vm.host[0].buffers.current_buf
+                if before_r != after_r {
+                    switch_buffer_locals_eval(mut vm, before_r, after_r)
+                }
+                return runtime.control.sig_of_heap_err(he)
+            },
+        }
+    } else {
+        runtime.value.V_NIL
+    }
+    spec_bind_named_eval(mut vm, "current-load-list", init_cll)
+
+    let res = if vm.roots_stack[rmark + 3] == runtime.value.V_NIL {
+        eval_bytes_forms(mut vm, raw.view_of(), vm.roots_stack[rmark + 2])
+    } else {
+        eval_buf_with_read_fn(mut vm, rmark, rmark + 2, rmark + 3, pmin, pmin, pmax)
+    }
+    spec_unwind_to_with_watchers(mut vm, spec_mark)
+    vm.roots_stack.truncate(rmark)
     let before_r = vm.host[0].buffers.current_buf
     vm.host[0].buffers.save_excursion_restore(saved_exc)
     let after_r = vm.host[0].buffers.current_buf

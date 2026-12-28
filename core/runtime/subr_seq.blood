@@ -136,6 +136,23 @@ priv fn sig_oob(v: u64) -> runtime.control.Control {
 }
 
 @inline(never)
+priv fn sig_wna_sym(mut vm: runtime.gc.Vm, fn_name: str, got: u64) -> runtime.control.Control {
+    let fsym = match runtime.obarray.intern_str(mut vm, fn_name) {
+        .Ok(s) => s,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let tail = match vm.alloc_cons(runtime.value.mk_fix(got.to_i64()), runtime.value.V_NIL) {
+        .Ok(c) => c,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let data = match vm.alloc_cons(fsym, tail) {
+        .Ok(c) => c,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: data }
+}
+
+@inline(never)
 priv fn sig_wta_pred(mut vm: runtime.gc.Vm, pred_name: str, arg: u64) -> runtime.control.Control {
     let rmark = vm.roots_stack.len()
     vm.roots_stack.push(arg)
@@ -442,7 +459,7 @@ priv fn big_mod_u64(b: runtime.value.BigInt, m: u64) -> u64 {
 
 /// Checks proper list length with Brent cycle detection.
 @overflow(wrap)
-priv fn list_len_checked(vm: runtime.gc.Vm, list: u64) -> Result<u64, runtime.control.Control> {
+priv fn list_len_checked(mut vm: runtime.gc.Vm, list: u64) -> Result<u64, runtime.control.Control> {
     let cur = list
     let tort = list
     let power: u64 = 1
@@ -462,7 +479,7 @@ priv fn list_len_checked(vm: runtime.gc.Vm, list: u64) -> Result<u64, runtime.co
         }
     }
     if cur != runtime.value.V_NIL {
-        return .Err(sig_wta(cur))
+        return .Err(sig_wta_pred(mut vm, "listp", cur))
     }
     .Ok(total)
 }
@@ -486,13 +503,17 @@ priv fn str_aref_char(vm: runtime.gc.Vm, si: u64, u: u64) -> Option<i64> {
     .Some(dec.0.to_i64())
 }
 
-priv fn do_aref(mut vm: runtime.gc.Vm, array: u64, idx_v: u64, array_pred: str) -> runtime.control.Control {
+priv fn do_aref(mut vm: runtime.gc.Vm, array: u64, idx_v: u64, array_pred: str, allow_rec_closure: bool) -> runtime.control.Control {
+    // GNU Emacs 32.0.50: `aref` executes CHECK_FIXNUM(idx) before checking `array`;
+    // `elt` executes CHECK_ARRAY(sequence, Qsequencep) before calling `Faref` (which checks fixnump).
+    if allow_rec_closure {
+        if !runtime.value.is_fix(idx_v) { return sig_wta_pred(mut vm, "fixnump", idx_v) }
+    }
     if runtime.value.is_str(array) {
         let si = runtime.value.as_idx(array)
         if si >= vm.strings.len() || !vm.strings[si].alive {
             return sig_wta_pred(mut vm, array_pred, array)
         }
-        if is_bignum(vm, idx_v) { return sig_oob_2(mut vm, array, idx_v) }
         if !runtime.value.is_fix(idx_v) { return sig_wta_pred(mut vm, "fixnump", idx_v) }
         let idx_i = runtime.value.as_fix(idx_v)
         if idx_i < 0 { return sig_oob_2(mut vm, array, idx_v) }
@@ -515,8 +536,9 @@ priv fn do_aref(mut vm: runtime.gc.Vm, array: u64, idx_v: u64, array_pred: str) 
                 .Err(he) => runtime.control.sig_of_heap_err(he),
             }
         }
-        if kind == .Vector || kind == .Record || kind == .Closure || kind == .BoolVector {
-            if is_bignum(vm, idx_v) { return sig_oob_2(mut vm, array, idx_v) }
+        let ok_kind = kind == .Vector || kind == .BoolVector
+            || (allow_rec_closure && (kind == .Closure || (kind == .Record && !core.host.is_module_or_user_ptr(vm, array))))
+        if ok_kind {
             if !runtime.value.is_fix(idx_v) { return sig_wta_pred(mut vm, "fixnump", idx_v) }
             let idx_i = runtime.value.as_fix(idx_v)
             if idx_i < 0 { return sig_oob_2(mut vm, array, idx_v) }
@@ -543,32 +565,33 @@ priv fn do_aref(mut vm: runtime.gc.Vm, array: u64, idx_v: u64, array_pred: str) 
 }
 
 priv fn subr_aref(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
-    if arg_len != 2 { return sig_wna() }
-    do_aref(mut vm, vm.arg_stack[arg_base], vm.arg_stack[arg_base + 1], "arrayp")
+    if arg_len != 2 { return sig_wna_sym(mut vm, "aref", arg_len) }
+    do_aref(mut vm, vm.arg_stack[arg_base], vm.arg_stack[arg_base + 1], "arrayp", true)
 }
 
 priv fn subr_aset(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
-    if arg_len != 3 { return sig_wna() }
+    if arg_len != 3 { return sig_wna_sym(mut vm, "aset", arg_len) }
     let array = vm.arg_stack[arg_base]
     let idx_v = vm.arg_stack[arg_base + 1]
     let newelt = vm.arg_stack[arg_base + 2]
+
+    // GNU Emacs 32.0.50 data.c:Faset checks CHECK_FIXNUM(idx) first.
+    if !runtime.value.is_fix(idx_v) { return sig_wta_pred(mut vm, "fixnump", idx_v) }
+    let idx_i = runtime.value.as_fix(idx_v)
 
     if runtime.value.is_str(array) {
         let si = runtime.value.as_idx(array)
         if si >= vm.strings.len() || !vm.strings[si].alive {
             return sig_wta_pred(mut vm, "arrayp", array)
         }
-        if is_bignum(vm, idx_v) { return sig_oob_2(mut vm, array, idx_v) }
-        if !runtime.value.is_fix(idx_v) { return sig_wta_pred(mut vm, "fixnump", idx_v) }
-        let idx_i = runtime.value.as_fix(idx_v)
         if idx_i < 0 { return sig_oob_2(mut vm, array, idx_v) }
         let u = idx_i.to_u64()
-        if !is_char_val(newelt) { return sig_wta_pred(mut vm, "characterp", newelt) }
-        let ch = runtime.value.as_fix(newelt).to_u32()
         let blen = vm.strings[si].bytes.len()
         if u >= blen { return sig_oob_2(mut vm, array, idx_v) }
 
         if !vm.strings[si].multibyte {
+            if !is_char_val(newelt) { return sig_wta_pred(mut vm, "characterp", newelt) }
+            let ch = runtime.value.as_fix(newelt).to_u32()
             if ch > 255 {
                 let msg_str = match vm.alloc_bytes("Attempt to store non-byte value into unibyte string", false) {
                     .Ok(sv) => sv,
@@ -588,6 +611,8 @@ priv fn subr_aset(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime
         let .Some(span) = mb_char_span_at(vm, si, u) else {
             return sig_oob_2(mut vm, array, idx_v)
         }
+        if !is_char_val(newelt) { return sig_wta_pred(mut vm, "characterp", newelt) }
+        let ch = runtime.value.as_fix(newelt).to_u32()
         let pos = span.0
         let old_len = span.1
         if ch >= 128 {
@@ -621,10 +646,7 @@ priv fn subr_aset(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime
         let vi = runtime.value.as_idx(array)
         if vi >= vm.veclikes.len() { return sig_wta_pred(mut vm, "arrayp", array) }
         let kind = runtime.pool.veclike_kind(vm.veclikes[vi])
-        if kind == .Vector || kind == .Record || kind == .Closure || kind == .BoolVector {
-            if is_bignum(vm, idx_v) { return sig_oob_2(mut vm, array, idx_v) }
-            if !runtime.value.is_fix(idx_v) { return sig_wta_pred(mut vm, "fixnump", idx_v) }
-            let idx_i = runtime.value.as_fix(idx_v)
+        if kind == .Vector || kind == .BoolVector || (kind == .Record && !core.host.is_module_or_user_ptr(vm, array)) {
             if idx_i < 0 { return sig_oob_2(mut vm, array, idx_v) }
             let u = idx_i.to_u64()
             let old = std.Vec.replace(mut vm.veclikes, vi, move runtime.pool.VecLikeData.Free) ?? runtime.pool.VecLikeData.Free
@@ -646,15 +668,6 @@ priv fn subr_aset(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime
                     }
                     elems[u] = newelt
                     let _ = std.Vec.replace(mut vm.veclikes, vi, move runtime.pool.VecLikeData.Record(elems)) ?? runtime.pool.VecLikeData.Free
-                    return .Ok(newelt)
-                },
-                .Closure(elems) => {
-                    if u >= elems.len() {
-                        let _ = std.Vec.replace(mut vm.veclikes, vi, move runtime.pool.VecLikeData.Closure(elems)) ?? runtime.pool.VecLikeData.Free
-                        return sig_oob_2(mut vm, array, idx_v)
-                    }
-                    elems[u] = newelt
-                    let _ = std.Vec.replace(mut vm.veclikes, vi, move runtime.pool.VecLikeData.Closure(elems)) ?? runtime.pool.VecLikeData.Free
                     return .Ok(newelt)
                 },
                 .BoolVector { len, bytes } => {
@@ -682,9 +695,7 @@ priv fn subr_aset(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime
             }
         }
         if kind == .CharTable {
-            if !runtime.value.is_fix(idx_v) { return sig_wta_pred(mut vm, "fixnump", idx_v) }
-            let c = runtime.value.as_fix(idx_v)
-            if c < 0 || c > MAX_CHAR_VAL { return sig_wta_pred(mut vm, "characterp", idx_v) }
+            if idx_i < 0 || idx_i > MAX_CHAR_VAL { return sig_wta_pred(mut vm, "characterp", idx_v) }
             return match runtime.tables.set_char_table_range(mut vm, array, idx_v, newelt) {
                 .Ok(_) => .Ok(newelt),
                 .Err(he) => runtime.control.sig_of_heap_err(he),
@@ -774,12 +785,12 @@ priv fn subr_elt(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.
         }
         return sig_wta_pred(mut vm, "integerp", n_v)
     }
-    do_aref(mut vm, seq, n_v, "sequencep")
+    do_aref(mut vm, seq, n_v, "sequencep", false)
 }
 
 @overflow(wrap)
 priv fn subr_copy_sequence(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
-    if arg_len != 1 { return sig_wna() }
+    if arg_len != 1 { return sig_wna_sym(mut vm, "copy-sequence", arg_len) }
     let arg = vm.arg_stack[arg_base]
     if arg == runtime.value.V_NIL { return .Ok(runtime.value.V_NIL) }
 
@@ -812,13 +823,13 @@ priv fn subr_copy_sequence(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -
                 step = 0
             }
         }
-        if cur != runtime.value.V_NIL { return sig_wta(cur) }
+        if cur != runtime.value.V_NIL { return sig_wta_pred(mut vm, "listp", cur) }
         return .Ok(head)
     }
 
     if runtime.value.is_str(arg) {
         let si = runtime.value.as_idx(arg)
-        if si >= vm.strings.len() || !vm.strings[si].alive { return sig_wta(arg) }
+        if si >= vm.strings.len() || !vm.strings[si].alive { return sig_wta_pred(mut vm, "sequencep", arg) }
         let mb = vm.strings[si].multibyte
         let cp = vm.strings[si].bytes.clone()
         let new_s = match vm.alloc_vec_bytes(move cp, mb) {
@@ -839,7 +850,7 @@ priv fn subr_copy_sequence(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -
 
     if runtime.value.is_veclike(arg) {
         let vi = runtime.value.as_idx(arg)
-        if vi >= vm.veclikes.len() { return sig_wta(arg) }
+        if vi >= vm.veclikes.len() { return sig_wta_pred(mut vm, "sequencep", arg) }
         let kind = runtime.pool.veclike_kind(vm.veclikes[vi])
         if kind == .Vector {
             let cp: Vec<u64> = match vm.veclikes[vi] {
@@ -851,7 +862,7 @@ priv fn subr_copy_sequence(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -
                 .Err(he) => runtime.control.sig_of_heap_err(he),
             }
         }
-        if kind == .Record {
+        if kind == .Record && !core.host.is_module_or_user_ptr(vm, arg) {
             let cp: Vec<u64> = match vm.veclikes[vi] {
                 .Record(elems) => elems.clone(),
                 _ => Vec.new(),
@@ -888,18 +899,18 @@ priv fn subr_copy_sequence(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -
         }
     }
 
-    sig_wta(arg)
+    sig_wta_pred(mut vm, "sequencep", arg)
 }
 
 priv fn subr_fillarray(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
-    if arg_len != 2 { return sig_wna() }
+    if arg_len != 2 { return sig_wna_sym(mut vm, "fillarray", arg_len) }
     let array = vm.arg_stack[arg_base]
     let item = vm.arg_stack[arg_base + 1]
 
     if runtime.value.is_str(array) {
         let si = runtime.value.as_idx(array)
-        if si >= vm.strings.len() || !vm.strings[si].alive { return sig_wta(array) }
-        if !is_char_val(item) { return sig_wta(item) }
+        if si >= vm.strings.len() || !vm.strings[si].alive { return sig_wta_pred(mut vm, "arrayp", array) }
+        if !is_char_val(item) { return sig_wta_pred(mut vm, "characterp", item) }
         let ch = runtime.value.as_fix(item).to_u32()
         if !vm.strings[si].multibyte {
             let bv: u8 = if ch <= 255 {
@@ -936,9 +947,9 @@ priv fn subr_fillarray(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> ru
 
     if runtime.value.is_veclike(array) {
         let vi = runtime.value.as_idx(array)
-        if vi >= vm.veclikes.len() { return sig_wta(array) }
+        if vi >= vm.veclikes.len() { return sig_wta_pred(mut vm, "arrayp", array) }
         let kind = runtime.pool.veclike_kind(vm.veclikes[vi])
-        if kind == .Vector || kind == .Record {
+        if kind == .Vector {
             let old = std.Vec.replace(mut vm.veclikes, vi, move runtime.pool.VecLikeData.Free) ?? runtime.pool.VecLikeData.Free
             match move old {
                 .Vector(elems) => {
@@ -947,14 +958,9 @@ priv fn subr_fillarray(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> ru
                     vm.note_veclike_mut(vi)
                     return .Ok(array)
                 },
-                .Record(elems) => {
-                    for elem in mut elems { elem = item }
-                    let _ = std.Vec.replace(mut vm.veclikes, vi, move runtime.pool.VecLikeData.Record(elems)) ?? runtime.pool.VecLikeData.Free
-                    return .Ok(array)
-                },
                 other => {
                     let _ = std.Vec.replace(mut vm.veclikes, vi, move other) ?? runtime.pool.VecLikeData.Free
-                    return sig_wta(array)
+                    return sig_wta_pred(mut vm, "arrayp", array)
                 },
             }
         }
@@ -981,7 +987,7 @@ priv fn subr_fillarray(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> ru
                 },
                 other => {
                     let _ = std.Vec.replace(mut vm.veclikes, vi, move other) ?? runtime.pool.VecLikeData.Free
-                    return sig_wta(array)
+                    return sig_wta_pred(mut vm, "arrayp", array)
                 },
             }
         }
@@ -993,16 +999,16 @@ priv fn subr_fillarray(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> ru
         }
     }
 
-    sig_wta(array)
+    sig_wta_pred(mut vm, "arrayp", array)
 }
 
 priv fn subr_make_vector(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
-    if arg_len != 2 { return sig_wna() }
+    if arg_len != 2 { return sig_wna_sym(mut vm, "make-vector", arg_len) }
     let len_v = vm.arg_stack[arg_base]
     let init = vm.arg_stack[arg_base + 1]
-    if !runtime.value.is_fix(len_v) { return sig_wta(len_v) }
+    if !runtime.value.is_fix(len_v) { return sig_wta_pred(mut vm, "wholenump", len_v) }
     let n = runtime.value.as_fix(len_v)
-    if n < 0 { return sig_wta(len_v) }
+    if n < 0 { return sig_wta_pred(mut vm, "wholenump", len_v) }
     let elems: Vec<u64> = Vec.filled(n.to_u64(), init)
     match vm.alloc_vector(move elems) {
         .Ok(v) => .Ok(v),
@@ -1023,19 +1029,20 @@ priv fn subr_vector(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runti
 
 priv fn subr_vconcat(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
     // Pass 1: validate every argument, detect circular/improper lists, compute exact output length.
+    // GNU Emacs 32.0.50 fns.c:concat_to_vector accepts Vector, Cons, nil, String, BoolVector, Closure (NOT Record/CharTable).
     let total: u64 = 0
     for i in 0..arg_len {
         let a = vm.arg_stack[arg_base + i]
         if a == runtime.value.V_NIL { continue }
         if runtime.value.is_cons(a) {
-            let l = match list_len_checked(vm, a) {
+            let l = match list_len_checked(mut vm, a) {
                 .Ok(n) => n,
                 .Err(sig) => return sig,
             }
             total += l
         } else if runtime.value.is_str(a) {
             let si = runtime.value.as_idx(a)
-            if si >= vm.strings.len() || !vm.strings[si].alive { return sig_wta(a) }
+            if si >= vm.strings.len() || !vm.strings[si].alive { return sig_wta_pred(mut vm, "sequencep", a) }
             if !vm.strings[si].multibyte {
                 total += vm.strings[si].bytes.len()
             } else {
@@ -1043,14 +1050,20 @@ priv fn subr_vconcat(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runt
             }
         } else if runtime.value.is_veclike(a) {
             let vi = runtime.value.as_idx(a)
-            if vi >= vm.veclikes.len() { return sig_wta(a) }
-            match vm.veclikes[vi] {
-                .Vector(elems) => { total += elems.len() },
-                .BoolVector { len, .. } => { total += len },
-                _ => return sig_wta(a),
+            if vi >= vm.veclikes.len() { return sig_wta_pred(mut vm, "sequencep", a) }
+            let add_len: Option<u64> = match vm.veclikes[vi] {
+                .Vector(elems) => .Some(elems.len()),
+                .Closure(elems) => .Some(elems.len()),
+                .BoolVector { len, .. } => .Some(len),
+                _ => .None,
+            }
+            if add_len is .Some(al) {
+                total += al
+            } else {
+                return sig_wta_pred(mut vm, "sequencep", a)
             }
         } else {
-            return sig_wta(a)
+            return sig_wta_pred(mut vm, "sequencep", a)
         }
     }
 
@@ -1100,6 +1113,12 @@ priv fn subr_vconcat(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runt
                         w += 1
                     }
                 },
+                .Closure(elems) => {
+                    for j in 0..elems.len() {
+                        out[w] = elems[j]
+                        w += 1
+                    }
+                },
                 .BoolVector { len, bytes } => {
                     for j in 0..len {
                         let bi = j >> 3
@@ -1120,12 +1139,12 @@ priv fn subr_vconcat(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runt
 }
 
 priv fn subr_make_list(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
-    if arg_len != 2 { return sig_wna() }
+    if arg_len != 2 { return sig_wna_sym(mut vm, "make-list", arg_len) }
     let len_v = vm.arg_stack[arg_base]
     let init = vm.arg_stack[arg_base + 1]
-    if !runtime.value.is_fix(len_v) { return sig_wta(len_v) }
+    if !runtime.value.is_fix(len_v) { return sig_wta_pred(mut vm, "wholenump", len_v) }
     let n = runtime.value.as_fix(len_v)
-    if n < 0 { return sig_wta(len_v) }
+    if n < 0 { return sig_wta_pred(mut vm, "wholenump", len_v) }
     let head = runtime.value.V_NIL
     for _ in 0..n.to_u64() {
         head = match vm.alloc_cons(init, head) {
@@ -1137,7 +1156,7 @@ priv fn subr_make_list(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> ru
 }
 
 priv fn subr_record(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
-    if arg_len < 1 { return sig_wna() }
+    if arg_len < 1 { return sig_wna_sym(mut vm, "record", arg_len) }
     let elems: Vec<u64> = Vec.with_capacity(arg_len)
     for i in 0..arg_len {
         elems.push(vm.arg_stack[arg_base + i])
@@ -1149,13 +1168,13 @@ priv fn subr_record(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runti
 }
 
 priv fn subr_make_record(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
-    if arg_len != 3 { return sig_wna() }
+    if arg_len != 3 { return sig_wna_sym(mut vm, "make-record", arg_len) }
     let rtype = vm.arg_stack[arg_base]
     let len_v = vm.arg_stack[arg_base + 1]
     let init = vm.arg_stack[arg_base + 2]
-    if !runtime.value.is_fix(len_v) { return sig_wta(len_v) }
+    if !runtime.value.is_fix(len_v) { return sig_wta_pred(mut vm, "wholenump", len_v) }
     let n = runtime.value.as_fix(len_v)
-    if n < 0 { return sig_wta(len_v) }
+    if n < 0 { return sig_wta_pred(mut vm, "wholenump", len_v) }
     let un = n.to_u64()
     let elems: Vec<u64> = Vec.with_capacity(un + 1)
     elems.push(rtype)
@@ -1465,7 +1484,7 @@ priv fn subr_concat(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runti
         if a == runtime.value.V_NIL { continue }
         if runtime.value.is_str(a) {
             let si = runtime.value.as_idx(a)
-            if si >= vm.strings.len() || !vm.strings[si].alive { return sig_wta(a) }
+            if si >= vm.strings.len() || !vm.strings[si].alive { return sig_wta_pred(mut vm, "sequencep", a) }
             if vm.strings[si].multibyte {
                 any_mb_flag = true
             }
@@ -1476,7 +1495,7 @@ priv fn subr_concat(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runti
             let step: u64 = 0
             while runtime.value.is_cons(cur) {
                 let c = vm.car_fast(cur)
-                if !is_char_val(c) { return sig_wta(c) }
+                if !is_char_val(c) { return sig_wta_pred(mut vm, "characterp", c) }
                 let ch = runtime.value.as_fix(c)
                 if ch >= 128 && ch < 4194176 {
                     need_mb = true
@@ -1490,25 +1509,30 @@ priv fn subr_concat(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runti
                     step = 0
                 }
             }
-            if cur != runtime.value.V_NIL { return sig_wta(cur) }
+            if cur != runtime.value.V_NIL { return sig_wta_pred(mut vm, "listp", cur) }
         } else if runtime.value.is_veclike(a) {
             let vi = runtime.value.as_idx(a)
-            if vi >= vm.veclikes.len() { return sig_wta(a) }
+            if vi >= vm.veclikes.len() { return sig_wta_pred(mut vm, "sequencep", a) }
+            let is_vec = false
+            let bad_char: Option<u64> = .None
             match vm.veclikes[vi] {
                 .Vector(elems) => {
+                    is_vec = true
                     for j in 0..elems.len() {
                         let c = elems[j]
-                        if !is_char_val(c) { return sig_wta(c) }
+                        if !is_char_val(c) { bad_char = .Some(c); break }
                         let ch = runtime.value.as_fix(c)
                         if ch >= 128 && ch < 4194176 {
                             need_mb = true
                         }
                     }
                 },
-                _ => return sig_wta(a),
+                _ => (),
             }
+            if !is_vec { return sig_wta_pred(mut vm, "sequencep", a) }
+            if bad_char is .Some(bc) { return sig_wta_pred(mut vm, "characterp", bc) }
         } else {
-            return sig_wta(a)
+            return sig_wta_pred(mut vm, "sequencep", a)
         }
     }
 
@@ -1699,15 +1723,15 @@ priv fn subr_substring(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64, allow
 
     if allow_vector && runtime.value.is_veclike(seq) {
         let vi = runtime.value.as_idx(seq)
-        if vi >= vm.veclikes.len() { return sig_wta(seq) }
-        if runtime.pool.veclike_kind(vm.veclikes[vi]) != .Vector { return sig_wta(seq) }
+        if vi >= vm.veclikes.len() { return sig_wta_pred(mut vm, "arrayp", seq) }
+        if runtime.pool.veclike_kind(vm.veclikes[vi]) != .Vector { return sig_wta_pred(mut vm, "arrayp", seq) }
         if from_v != runtime.value.V_NIL {
             if is_bignum(vm, from_v) { return sig_oob(from_v) }
-            if !runtime.value.is_fix(from_v) { return sig_wta(from_v) }
+            if !runtime.value.is_fix(from_v) { return sig_wta_pred(mut vm, "integerp", from_v) }
         }
         if to_v != runtime.value.V_NIL {
             if is_bignum(vm, to_v) { return sig_oob(to_v) }
-            if !runtime.value.is_fix(to_v) { return sig_wta(to_v) }
+            if !runtime.value.is_fix(to_v) { return sig_wta_pred(mut vm, "integerp", to_v) }
         }
         let out: Vec<u64> = Vec.new()
         let err_ctrl: Option<runtime.control.Control> = match vm.veclikes[vi] {
@@ -1736,18 +1760,18 @@ priv fn subr_substring(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64, allow
         }
     }
 
-    sig_wta(seq)
+    sig_wta_pred(mut vm, if allow_vector { "arrayp" } else { "stringp" }, seq)
 }
 
 priv fn subr_make_string(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
-    if arg_len < 2 || arg_len > 3 { return sig_wna() }
+    if arg_len < 2 || arg_len > 3 { return sig_wna_sym(mut vm, "make-string", arg_len) }
     let len_v = vm.arg_stack[arg_base]
     let init_v = vm.arg_stack[arg_base + 1]
     let force_mb = arg_len == 3 && vm.arg_stack[arg_base + 2] != runtime.value.V_NIL
-    if !runtime.value.is_fix(len_v) { return sig_wta(len_v) }
+    if !runtime.value.is_fix(len_v) { return sig_wta_pred(mut vm, "wholenump", len_v) }
     let n = runtime.value.as_fix(len_v)
-    if n < 0 { return sig_wta(len_v) }
-    if !is_char_val(init_v) { return sig_wta(init_v) }
+    if n < 0 { return sig_wta_pred(mut vm, "wholenump", len_v) }
+    if !is_char_val(init_v) { return sig_wta_pred(mut vm, "characterp", init_v) }
     let un = n.to_u64()
     let ch = runtime.value.as_fix(init_v).to_u32()
     let mb = force_mb || ch >= 128

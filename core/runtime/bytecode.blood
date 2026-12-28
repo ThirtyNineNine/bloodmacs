@@ -3114,7 +3114,10 @@ priv fn dispatch_call_external(
         return .Signal { sym: runtime.symbol.SYM_ERROR, data: runtime.value.V_NIL }
     }
     if is_bytecode_closure(vm, orig_fun) {
-        return exec_closure_depth(mut vm, mut cache, orig_fun, args, depth)
+        let btm = runtime.eval.bt_push(mut vm, orig_fun, args, true)
+        let res = exec_closure_depth(mut vm, mut cache, orig_fun, args, depth)
+        runtime.eval.bt_pop(mut vm, btm)
+        return res
     }
 
     // Resolve symbol indirections with strict macro rejection (M1!)
@@ -3131,11 +3134,51 @@ priv fn dispatch_call_external(
             return dispatch_call_external(mut vm, mut cache, args[0], args[1..args.len()], depth + 1)
         }
         if sid == runtime.symbol.SYM_APPLY {
-            if args.len() < 2 {
+            if args.len() < 1 {
                 return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
+            }
+            let abtm = runtime.eval.bt_push(mut vm, runtime.symbol.sym_val_of(runtime.symbol.SYM_APPLY), args, true)
+            if args.len() == 1 {
+                let single = args[0]
+                if single == runtime.value.V_NIL {
+                    let empty_a: Vec<u64> = []
+                    let r0 = dispatch_call_external(mut vm, mut cache, runtime.value.V_NIL, empty_a.view_of(), depth + 1)
+                    runtime.eval.bt_pop(mut vm, abtm)
+                    return r0
+                }
+                if !runtime.value.is_cons(single) {
+                    let err_v = bc_sig_wta_pred(mut vm, "listp", single)
+                    runtime.eval.bt_pop(mut vm, abtm)
+                    return err_v
+                }
+                let target = vm.car_fast(single)
+                let tail = vm.cdr_fast(single)
+                let flat_copy: Vec<u64> = Vec.with_capacity(8)
+                let cur = tail
+                let tort = cur
+                let step: u64 = 0
+                while runtime.value.is_cons(cur) {
+                    flat_copy.push(vm.car_fast(cur))
+                    cur = vm.cdr_fast(cur)
+                    step += 1
+                    if cur == tort {
+                        runtime.eval.bt_pop(mut vm, abtm)
+                        return .Signal { sym: runtime.symbol.SYM_CIRCULAR_LIST, data: single }
+                    }
+                    if (step & (step - 1)) == 0 { tort = cur }
+                }
+                if cur != runtime.value.V_NIL {
+                    let err_v = bc_sig_wta_pred(mut vm, "listp", cur)
+                    runtime.eval.bt_pop(mut vm, abtm)
+                    return err_v
+                }
+                let r1 = dispatch_call_external(mut vm, mut cache, target, flat_copy.view_of(), depth + 1)
+                runtime.eval.bt_pop(mut vm, abtm)
+                return r1
             }
             let arg_base = vm.arg_stack.len()
             if flatten_apply_to_arg_stack(mut vm, args, arg_base) is .Some(err) {
+                runtime.eval.bt_pop(mut vm, abtm)
                 return err
             }
             let flat_len = vm.arg_stack.len() - arg_base
@@ -3143,7 +3186,9 @@ priv fn dispatch_call_external(
             let flat_copy: Vec<u64> = Vec.with_capacity(flat_len)
             for i in 0..flat_len { flat_copy.push(vm.arg_stack[arg_base + i]) }
             vm.arg_stack.truncate(arg_base)
-            return dispatch_call_external(mut vm, mut cache, target, flat_copy.view_of(), depth + 1)
+            let r2 = dispatch_call_external(mut vm, mut cache, target, flat_copy.view_of(), depth + 1)
+            runtime.eval.bt_pop(mut vm, abtm)
+            return r2
         }
         let si = sid.to_u64()
         if si >= vm.syms.len() {
@@ -3159,7 +3204,10 @@ priv fn dispatch_call_external(
                 return .Signal { sym: runtime.symbol.SYM_INVALID_FUNCTION, data: orig_fun }
             }
             if is_bytecode_closure(vm, def) {
-                return exec_closure_depth(mut vm, mut cache, def, args, depth)
+                let btm = runtime.eval.bt_push(mut vm, orig_fun, args, true)
+                let res = exec_closure_depth(mut vm, mut cache, def, args, depth)
+                runtime.eval.bt_pop(mut vm, btm)
+                return res
             }
             cur = def
             steps += 1
@@ -3169,7 +3217,10 @@ priv fn dispatch_call_external(
     }
 
     if is_bytecode_closure(vm, cur) {
-        return exec_closure_depth(mut vm, mut cache, cur, args, depth)
+        let btm = runtime.eval.bt_push(mut vm, orig_fun, args, true)
+        let res = exec_closure_depth(mut vm, mut cache, cur, args, depth)
+        runtime.eval.bt_pop(mut vm, btm)
+        return res
     }
     runtime.eval.funcall(mut vm, orig_fun, args)
 }
@@ -3502,6 +3553,8 @@ priv fn exec_pure_op(
                     if runtime.value.is_veclike(arr) {
                         let vi = runtime.value.as_idx(arr)
                         if vi < vm.veclikes.len() {
+                            let is_rec_hit = false
+                            let rec_val: u64 = 0
                             match vm.veclikes[vi] {
                                 .Vector(elems) => if u < elems.len() {
                                     stack[sp - 2] = elems[u]
@@ -3509,9 +3562,8 @@ priv fn exec_pure_op(
                                     return (true, .None)
                                 },
                                 .Record(elems) => if u < elems.len() {
-                                    stack[sp - 2] = elems[u]
-                                    sp -= 1
-                                    return (true, .None)
+                                    rec_val = elems[u]
+                                    is_rec_hit = true
                                 },
                                 .Closure(elems) => if u < elems.len() {
                                     stack[sp - 2] = elems[u]
@@ -3519,6 +3571,11 @@ priv fn exec_pure_op(
                                     return (true, .None)
                                 },
                                 _ => (),
+                            }
+                            if is_rec_hit && !core.host.is_module_or_user_ptr(vm, arr) {
+                                stack[sp - 2] = rec_val
+                                sp -= 1
+                                return (true, .None)
                             }
                         }
                     } else if runtime.value.is_str(arr) {
@@ -3749,10 +3806,16 @@ priv fn exec_pure_op(
             } else if runtime.value.is_veclike(v) {
                 let vi = runtime.value.as_idx(v)
                 if vi < vm.veclikes.len() {
+                    let is_rec_len = false
+                    let rec_len: i64 = 0
                     match vm.veclikes[vi] {
                         .Vector(elems) => { stack[sp - 1] = runtime.value.mk_fix(elems.len().to_i64()); return (true, .None) },
-                        .Record(elems) => { stack[sp - 1] = runtime.value.mk_fix(elems.len().to_i64()); return (true, .None) },
+                        .Record(elems) => { rec_len = elems.len().to_i64(); is_rec_len = true },
                         _ => (),
+                    }
+                    if is_rec_len && !core.host.is_module_or_user_ptr(vm, v) {
+                        stack[sp - 1] = runtime.value.mk_fix(rec_len)
+                        return (true, .None)
                     }
                 }
             }
@@ -3873,7 +3936,7 @@ priv fn exec_pure_op(
                     if vi < vm.veclikes.len() && !vm.bc_watched_vl.get(vi) {
                         let u = idx_i.to_u64()
                         let kind = runtime.pool.veclike_kind(vm.veclikes[vi])
-                        if kind == .Vector || kind == .Record {
+                        if kind == .Vector || (kind == .Record && !core.host.is_module_or_user_ptr(vm, arr)) {
                             let old = std.Vec.replace(mut vm.veclikes, vi, move runtime.pool.VecLikeData.Free) ?? runtime.pool.VecLikeData.Free
                             let ok = false
                             match move old {
@@ -4003,7 +4066,7 @@ priv fn exec_cold_op(
                     return .Some(.Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: sym })
                 }
             } else {
-                return .Some(.Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: sym })
+                return .Some(bc_sig_wta_pred(mut vm, "symbolp", sym))
             }
         },
         105 => {
@@ -4261,16 +4324,22 @@ priv fn exec_cold_op(
                     let vi = runtime.value.as_idx(arr)
                     let u = idx_i.to_u64()
                     if vi < vm.veclikes.len() {
+                        let is_rec_hit = false
+                        let rec_val: u64 = 0
                         match vm.veclikes[vi] {
                             .Vector(elems) => if u < elems.len() {
                                 vm.bc_stack[sp - 1] = elems[u]
                                 handled = true
                             },
                             .Record(elems) => if u < elems.len() {
-                                vm.bc_stack[sp - 1] = elems[u]
-                                handled = true
+                                rec_val = elems[u]
+                                is_rec_hit = true
                             },
                             _ => (),
+                        }
+                        if is_rec_hit && !core.host.is_module_or_user_ptr(vm, arr) {
+                            vm.bc_stack[sp - 1] = rec_val
+                            handled = true
                         }
                     }
                 }
@@ -4296,7 +4365,7 @@ priv fn exec_cold_op(
                     let u = idx_i.to_u64()
                     if vi < vm.veclikes.len() {
                         let kind = runtime.pool.veclike_kind(vm.veclikes[vi])
-                        if kind == .Vector || kind == .Record {
+                        if kind == .Vector || (kind == .Record && !core.host.is_module_or_user_ptr(vm, arr)) {
                             let old = std.Vec.replace(mut vm.veclikes, vi, move runtime.pool.VecLikeData.Free) ?? runtime.pool.VecLikeData.Free
                             match move old {
                                 .Vector(elems) => {
@@ -4355,7 +4424,7 @@ priv fn exec_cold_op(
                     vm.bc_stack[sp - 1] = runtime.value.V_NIL
                 }
             } else {
-                return .Some(.Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: sym })
+                return .Some(bc_sig_wta_pred(mut vm, "symbolp", sym))
             }
         },
         67 => {
@@ -4953,7 +5022,7 @@ priv fn call_slow_path(
         }
     }
 
-    if resolved_ok && runtime.value.is_veclike(target_fun) {
+    if !is_apply && resolved_ok && runtime.value.is_veclike(target_fun) {
         let callee_opt: Option<u32> = match cache.lookup_closure_fast(vm, target_fun) {
             .Some(mi) => .Some(mi),
             .None => if is_bytecode_closure(vm, target_fun) {
@@ -5409,6 +5478,8 @@ priv fn handle_non_local(
                 }
             } else if err_qop == QOP_SETCAR || err_qop == QOP_SETCDR {
                 active_ctrl = bc_sig_wta_pred(mut vm, "consp", data)
+            } else if err_qop == QOP_GET || err_qop == QOP_SYMBOL_FUNCTION {
+                active_ctrl = bc_sig_wta_pred(mut vm, "symbolp", data)
             }
             if cache.gc_epoch != vm.gc_epoch || cache.mut_epoch != vm.mut_epoch {
                 cache.sync_epochs(vm, false)
@@ -5754,12 +5825,23 @@ priv fn exec_inline_subr(
             if runtime.value.is_fix(a0) && sym_fixnum != runtime.value.V_UNBOUND {
                 return sym_fixnum
             }
-            if runtime.value.is_veclike(a0) {
+            if runtime.value.is_veclike(a0) && !core.host.is_module_or_user_ptr(vm, a0) {
                 let rvi = runtime.value.as_idx(a0)
                 if rvi < vm.veclikes.len() {
-                    match vm.veclikes[rvi] {
-                        .Record(elems) => if !elems.is_empty() { return elems[0] },
-                        _ => (),
+                    let rec_t: Option<u64> = match vm.veclikes[rvi] {
+                        .Record(elems) => if !elems.is_empty() { .Some(elems[0]) } else { .None },
+                        _ => .None,
+                    }
+                    if rec_t is .Some(t0) {
+                        if runtime.value.is_veclike(t0) && !core.host.is_module_or_user_ptr(vm, t0) {
+                            let t0i = runtime.value.as_idx(t0)
+                            if t0i < vm.veclikes.len() {
+                                if vm.veclikes[t0i] is .Record(celems) {
+                                    if celems.len() > 1 { return celems[1] }
+                                }
+                            }
+                        }
+                        return t0
                     }
                 }
             }
@@ -8266,16 +8348,22 @@ priv fn exec_bytecode_loop_inner(
                         let u = idx_i.to_u64()
                         if vi < vm.veclikes.len() {
                             let ok = false
+                            let is_rec_hit = false
+                            let rec_val: u64 = 0
                             match vm.veclikes[vi] {
                                 .Vector(elems) => if u < elems.len() {
                                     stack[sp - 2] = elems[u]
                                     ok = true
                                 },
                                 .Record(elems) => if u < elems.len() {
-                                    stack[sp - 2] = elems[u]
-                                    ok = true
+                                    rec_val = elems[u]
+                                    is_rec_hit = true
                                 },
                                 _ => (),
+                            }
+                            if is_rec_hit && !core.host.is_module_or_user_ptr(vm, arr) {
+                                stack[sp - 2] = rec_val
+                                ok = true
                             }
                             if ok { sp -= 1; continue }
                         }

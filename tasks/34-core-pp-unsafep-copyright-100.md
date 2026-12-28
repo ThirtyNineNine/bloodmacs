@@ -8,7 +8,7 @@ gate_out: "G34"
 tz: ["FR-01", "FR-03", "FR-04", "FR-11", "NFR-01"]
 scenarios: ["scenarios/34-core-pp-unsafep-copyright-100.feature"]
 contracts: ["docs/contracts/elisp-runtime.md", "docs/contracts/text-buffer.md"]
-files: ["core/runtime/printer.blood", "core/host_editor_edit.blood"]
+files: ["core/runtime/printer.blood", "core/runtime/reader.blood"]
 ---
 
 ## Outcome

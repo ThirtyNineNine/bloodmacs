@@ -323,13 +323,37 @@ pub fn Vm.root_set(mut vm: Vm, kind: RootKind, i: u64, v: u64) {
     }
 }
 
+/// Production VMs initialized with `capacity >= 16 Mi` objects may grow dynamically up to
+/// `DYNAMIC_GROW_MAX_CAP` (256 Mi objects) when Lisp legitimately keeps tens of millions of live
+/// cells (e.g. `cl-seq-test-bug24264`), while bounded test/bench VMs (`capacity < 16 Mi`) and
+/// explicit `alloc_budget` limits keep strict hard OOM caps and small workloads pay zero extra RSS.
+const DYNAMIC_GROW_MIN_CAP: u64 = 16777216
+const DYNAMIC_GROW_MAX_CAP: u64 = 268435456
+
+@inline(never)
+priv fn try_grow_capacity(mut vm: Vm) -> bool {
+    if vm.alloc_budget > 0 { return false }
+    if vm.capacity < DYNAMIC_GROW_MIN_CAP || vm.capacity >= DYNAMIC_GROW_MAX_CAP {
+        return false
+    }
+    let next = vm.capacity << 1
+    vm.capacity = if next > DYNAMIC_GROW_MAX_CAP || next <= vm.capacity {
+        DYNAMIC_GROW_MAX_CAP
+    } else {
+        next
+    }
+    true
+}
+
 @inline(always)
-priv fn check_alloc_limits(vm: Vm) -> Result<(), runtime.pool.HeapError> {
+priv fn check_alloc_limits(mut vm: Vm) -> Result<(), runtime.pool.HeapError> {
     if vm.alloc_budget > 0 && vm.alloc_total >= vm.alloc_budget {
         return .Err(.AllocBudgetExceeded { limit: vm.alloc_budget })
     }
     if vm.live_total >= vm.capacity {
-        return .Err(.OutOfMemory { capacity: vm.capacity })
+        if !try_grow_capacity(mut vm) {
+            return .Err(.OutOfMemory { capacity: vm.capacity })
+        }
     }
     .Ok(())
 }
@@ -370,7 +394,9 @@ priv fn alloc_cons_slow(mut vm: Vm, car: u64, cdr: u64) -> u64 {
         return runtime.value.V_UNBOUND
     }
     if vm.live_total >= vm.capacity {
-        return runtime.value.V_UNBOUND
+        if !try_grow_capacity(mut vm) {
+            return runtime.value.V_UNBOUND
+        }
     }
     if vm.cons_free_count > 0 {
         if vm.cons_free_word == 0 {
@@ -522,7 +548,7 @@ pub fn Vm.setcdr(mut vm: Vm, v: u64, cdr: u64) -> Result<(), runtime.pool.HeapEr
 
 pub fn Vm.alloc_float(mut vm: Vm, f: f64) -> Result<u64, runtime.pool.HeapError> {
     sync_cons_bump(mut vm)
-    check_alloc_limits(vm)?
+    check_alloc_limits(mut vm)?
     if !vm.free_floats.is_empty() {
         let idx = vm.free_floats.pop() ?? 0
         vm.floats[idx.to_u64()] = f
@@ -559,7 +585,7 @@ pub fn Vm.float_val(vm: Vm, v: u64) -> Result<f64, runtime.pool.HeapError> {
 
 pub fn Vm.alloc_vec_bytes(mut vm: Vm, move buf: Vec<u8>, multibyte: bool) -> Result<u64, runtime.pool.HeapError> {
     sync_cons_bump(mut vm)
-    check_alloc_limits(vm)?
+    check_alloc_limits(mut vm)?
     if !vm.free_strings.is_empty() {
         let idx = vm.free_strings.pop() ?? 0
         vm.strings[idx.to_u64()] = runtime.pool.RawStr { bytes: buf, multibyte: multibyte, alive: true }
@@ -584,7 +610,7 @@ pub fn Vm.alloc_vec_bytes(mut vm: Vm, move buf: Vec<u8>, multibyte: bool) -> Res
 /// Zero-malloc recycled string concatenation directly from `vm.arg_stack[arg_base..arg_base+arg_len]`.
 pub fn Vm.alloc_str_concat_args(mut vm: Vm, arg_base: u64, arg_len: u64, total: u64, multibyte: bool) -> Result<u64, runtime.pool.HeapError> {
     sync_cons_bump(mut vm)
-    check_alloc_limits(vm)?
+    check_alloc_limits(mut vm)?
     let reused = !vm.free_strings.is_empty()
     let idx: u32 = if reused {
         vm.free_strings.pop() ?? 0
@@ -631,7 +657,7 @@ pub fn Vm.alloc_str_concat_args(mut vm: Vm, arg_base: u64, arg_len: u64, total: 
 /// Zero-malloc recycled substring slice copy directly from `vm.strings[src_idx].bytes[bf..bt]`.
 pub fn Vm.alloc_str_substr(mut vm: Vm, src_idx: u64, bf: u64, bt: u64, multibyte: bool) -> Result<u64, runtime.pool.HeapError> {
     sync_cons_bump(mut vm)
-    check_alloc_limits(vm)?
+    check_alloc_limits(mut vm)?
     let total = bt - bf
     let reused = !vm.free_strings.is_empty()
     let idx: u32 = if reused {
@@ -669,7 +695,7 @@ pub fn Vm.alloc_str_substr(mut vm: Vm, src_idx: u64, bf: u64, bt: u64, multibyte
 
 pub fn Vm.alloc_bytes(mut vm: Vm, raw: [u8], multibyte: bool) -> Result<u64, runtime.pool.HeapError> {
     sync_cons_bump(mut vm)
-    check_alloc_limits(vm)?
+    check_alloc_limits(mut vm)?
     let buf: Vec<u8> = raw.to_vec()
     if !vm.free_strings.is_empty() {
         let idx = vm.free_strings.pop() ?? 0
@@ -705,7 +731,7 @@ pub fn Vm.str_bytes(vm: Vm, v: u64) -> Result<Vec<u8>, runtime.pool.HeapError> {
 
 priv fn alloc_veclike_data(mut vm: Vm, move data: runtime.pool.VecLikeData) -> Result<u64, runtime.pool.HeapError> {
     sync_cons_bump(mut vm)
-    check_alloc_limits(vm)?
+    check_alloc_limits(mut vm)?
     if !vm.free_veclikes.is_empty() {
         let idx = vm.free_veclikes.pop() ?? 0
         vm.veclikes[idx.to_u64()] = data
@@ -733,7 +759,7 @@ pub fn Vm.alloc_veclike(mut vm: Vm, move data: runtime.pool.VecLikeData) -> Resu
 
 pub fn Vm.alloc_hash_table_slab(mut vm: Vm, move ht: runtime.tables.HashTableData) -> Result<u64, runtime.pool.HeapError> {
     sync_cons_bump(mut vm)
-    check_alloc_limits(vm)?
+    check_alloc_limits(mut vm)?
     if vm.free_veclikes.is_empty() && vm.veclikes.len() >= runtime.pool.FREE_NONE.to_u64() {
         return .Err(.OutOfMemory { capacity: vm.capacity })
     }
@@ -765,7 +791,7 @@ pub fn Vm.alloc_hash_table_slab(mut vm: Vm, move ht: runtime.tables.HashTableDat
 
 pub fn Vm.alloc_char_table_slab(mut vm: Vm, move ct: runtime.tables.CharTableData) -> Result<u64, runtime.pool.HeapError> {
     sync_cons_bump(mut vm)
-    check_alloc_limits(vm)?
+    check_alloc_limits(mut vm)?
     if vm.free_veclikes.is_empty() && vm.veclikes.len() >= runtime.pool.FREE_NONE.to_u64() {
         return .Err(.OutOfMemory { capacity: vm.capacity })
     }

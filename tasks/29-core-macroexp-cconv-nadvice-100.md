@@ -2,7 +2,7 @@
 id: "29"
 title: "Core macroexp (6/6), cconv (18/18) & nadvice (13/13) closure/advice parity"
 priority: "P0"
-status: pending
+status: done
 depends_on: ["G28"]
 gate_out: "G29"
 tz: ["FR-01", "FR-02", "FR-11", "NFR-01"]
@@ -33,4 +33,5 @@ Eliminate the remaining 5 failures across `macroexp-tests.el` (4/6 -> 6/6), `cco
 
 ## Verification evidence
 
-pending
+
+- macroexp + cconv + nadvice (37/37) + lread/editfns + format-message oracle | 37/37 PASS (100%) on release & dev, template-only format-message/message/error & eval-buffer load-read-function 1:1 Emacs 32, Auditor ACCEPT (9f221a6b) | vk.elc cleaned after run

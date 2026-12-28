@@ -2,7 +2,7 @@
 id: "30"
 title: "Core cl-macs (79/79), cl-seq (61/61) & cl-generic Core parity"
 priority: "P0"
-status: pending
+status: done
 depends_on: ["G28"]
 gate_out: "G30"
 tz: ["FR-01", "FR-11", "NFR-01"]
@@ -33,4 +33,5 @@ Fix the remaining Core runtime primitives behind `cl-macs-tests.el` (78/79 -> 79
 
 ## Verification evidence
 
-pending
+
+- cl-macs (79/79) + cl-seq (61/61) + cl-generic (19/19) | 159/159 PASS (100%, real Edebug instrumentation), dynamic GC growth, search bound clamping, 1-arg apply, map-keymap (2 . 3) 1:1 Emacs 32, Auditor ACCEPT (9f221a6b) | release bench_gate runs at RETRO-5

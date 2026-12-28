@@ -627,7 +627,7 @@ priv fn slice_eq_bytes(bs: [u8], start: u64, end: u64, target: [u8]) -> bool {
 }
 
 /// Detects Emacs file-local `-*- lexical-binding: t/nil -*-` cookie on line 1 (or line 2 after `#!`).
-priv fn detect_lexical_cookie(src: [u8]) -> Option<bool> {
+pub fn detect_lexical_cookie(src: [u8]) -> Option<bool> {
     let n = src.len()
     if n == 0 { return .None }
     let line_start: u64 = 0
@@ -1025,7 +1025,7 @@ priv fn attach_current_load_list(mut vm: runtime.gc.Vm, item: u64) -> Result<(),
     .Ok(())
 }
 
-priv fn record_top_level_def(mut vm: runtime.gc.Vm, form: u64) -> Result<(), runtime.pool.HeapError> {
+pub fn record_top_level_def(mut vm: runtime.gc.Vm, form: u64) -> Result<(), runtime.pool.HeapError> {
     if !runtime.value.is_cons(form) { return .Ok(()) }
     let head = vm.car_fast(form)
     let rest = vm.cdr_fast(form)
@@ -1238,7 +1238,7 @@ priv fn warn_unescaped_char_literals_if_any(
     }
 }
 
-priv fn get_eager_macroexpand_fn(vm: runtime.gc.Vm) -> Option<u64> {
+pub fn get_eager_macroexpand_fn(vm: runtime.gc.Vm) -> Option<u64> {
     let .Some(imfl) = runtime.obarray.intern_soft_str(vm, "internal-macroexpand-for-load") else {
         return .None
     }
@@ -1260,7 +1260,7 @@ priv fn get_eager_macroexpand_fn(vm: runtime.gc.Vm) -> Option<u64> {
 /// recursively eager-expands and evaluates each subform sequentially so macros
 /// defined earlier in the `progn` take effect for later subforms; otherwise
 /// runs full `(internal-macroexpand-for-load val t)` and evaluates.
-priv fn eager_expand_eval(
+pub fn eager_expand_eval(
     mut vm: runtime.gc.Vm,
     form: u64,
     imfl: u64,
@@ -1712,8 +1712,9 @@ priv fn subr_load_file(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> ru
 // 522: (require FEATURE &optional FILENAME NOERROR)
 priv fn subr_require(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len < 1 || arg_len > 3 { return sig_arity() }
-    let feature = vm.arg_stack[arg_base]
-    let .Some(feat_sid) = runtime.symbol.sym_id_of(feature) else { return sig_type(feature) }
+    let raw_feature = vm.arg_stack[arg_base]
+    let .Some(feat_sid) = runtime.subr_data.unwrap_sym_id(vm, raw_feature) else { return sig_type(raw_feature) }
+    let feature = runtime.symbol.sym_val_of(feat_sid)
     let filename_v = if arg_len >= 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
     let noerror = arg_len >= 3 && vm.arg_stack[arg_base + 2] != runtime.value.V_NIL
 
@@ -1782,8 +1783,9 @@ priv fn subr_require(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runt
 // 523: (provide FEATURE &optional SUBFEATURES)
 priv fn subr_provide(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len < 1 || arg_len > 2 { return sig_arity() }
-    let feature = vm.arg_stack[arg_base]
-    let .Some(feat_sid) = runtime.symbol.sym_id_of(feature) else { return sig_type(feature) }
+    let raw_feature = vm.arg_stack[arg_base]
+    let .Some(feat_sid) = runtime.subr_data.unwrap_sym_id(vm, raw_feature) else { return sig_type(raw_feature) }
+    let feature = runtime.symbol.sym_val_of(feat_sid)
     let subfeatures = if arg_len >= 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
     if subfeatures != runtime.value.V_NIL && !runtime.value.is_cons(subfeatures) {
         return sig_type(subfeatures)
@@ -1937,8 +1939,9 @@ priv fn subr_eval_after_load(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64)
 // 526: (featurep FEATURE &optional SUBFEATURE)
 priv fn subr_featurep(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
     if arg_len < 1 || arg_len > 2 { return sig_arity() }
-    let feature = vm.arg_stack[arg_base]
-    let .Some(sid) = runtime.symbol.sym_id_of(feature) else { return sig_type(feature) }
+    let raw_feature = vm.arg_stack[arg_base]
+    let .Some(sid) = runtime.subr_data.unwrap_sym_id(vm, raw_feature) else { return sig_type(raw_feature) }
+    let feature = runtime.symbol.sym_val_of(sid)
     if !memq_has(vm, feature, get_var_val(vm, "features")) {
         return .Ok(runtime.value.V_NIL)
     }

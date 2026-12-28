@@ -2,7 +2,7 @@
 id: "32"
 title: "RETRO-5 (Core Stdlib & EIEIO): release build, bench_gate, Zero-Trust & regression audit"
 priority: "P0"
-status: pending
+status: done
 depends_on: ["G29", "G30", "G31"]
 gate_out: "G32"
 tz: ["FR-01", "FR-02", "FR-11", "NFR-01", "NFR-03", "NFR-09", "NFR-10"]
@@ -34,4 +34,5 @@ Consolidate Batch C (`G29..G31`) on a release `--opt 3 --lto thin` build, verify
 
 ## Verification evidence
 
-pending
+
+- judge verify-freeze && judge run --wave core --strict && 11 suites 378/378 && bench_gate | RETRO-5 Batch C PASS: 378/378 Core stdlib/CL/EIEIO/bytecomp/gv PASS, batch_compile_3mod 32%, geomean 66% <= 80%, RSS<=C, Auditor ACCEPT (e812b318) | rebuild bench_gate at Task 36 WAVE-EXIT
