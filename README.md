@@ -42,7 +42,7 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 
 > [!NOTE]
 > Measured live via [`./scripts/parity_report.sh`](scripts/parity_report.sh) and [`./scripts/defun_diff.py`](scripts/defun_diff.py) on unmodified `emacs/lisp/emacs-lisp/ert.el` (no ERT shims):
-> **1,090 / 1,516 Linux C `DEFUN`s live (71%; Core 927 / 927 = 100%, TUI 145 / 369 = 39%)** · **`loadup.el` 108 / 108 (10.4 MiB `.bdmp`, 8.3 ms cold start)** · **`emacs/test/src/*-tests.el`: 26 / 49 PASS + 11 skip-only (35 / 35 Core suites `0 unexpected`)**.
+> **1,090 / 1,516 Linux C `DEFUN`s live (71%; Core 927 / 927 = 100%, TUI 145 / 369 = 39%)** · **`loadup.el` 108 / 108 (10.4 MiB `.bdmp`, 8.3 ms cold start)** · **`emacs/test/src/*-tests.el`: 26 / 49 PASS + 12 skip-only (35 / 35 Core suites `0 unexpected`)**.
 > Uniform `Parity, %` rule: `expected / (expected + unexpected)` from live ERT runs on unmodified `emacs/test/src/*-tests.el` (`0%` on load/read/timeout error or when `expected = 0`); `0%` for future-wave / unmeasured rows.
 
 ### Core Checkpoint

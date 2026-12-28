@@ -2,7 +2,7 @@
 id: "18"
 title: "RETRO-2 (Core Editor + OS): переоценка курса, Zero-Trust аудит, профиль и регрессии"
 priority: P0
-status: pending
+status: done
 depends_on: ["G16", "G17"]
 gate_out: G18
 tz: ["NFR-01", "NFR-03", "NFR-09", "NFR-10"]
@@ -36,4 +36,11 @@ verify: ["python3 scripts/judge.py verify-freeze", "python3 /home/veschin/.gemin
 
 ## Verification evidence
 
-pending
+
+- `python3 scripts/judge.py verify-freeze && python3 scripts/judge.py run --wave core --strict` | PASS (exit 0): 3 frozen judge scripts intact; DEFUNs 927/927 live (missing=0), DEFVARs 335/339 bound; Core tests 26 PASS + 9 SKIP_ONLY / 35 total (FAIL=0, 0 unexpected; direct run of the 9 skipped-tagged files confirms +624 passing ERT = 1,167 total Core C ERT PASS, matching GNU Emacs 32 upstream skips; `emacs-tests.el` 7/7 bwrap/seccomp skips); `.bdmp` 10.4 MiB (<= 20 MiB), cold start 10.69 ms (<= 20 ms), features=102 | none
+- `./scripts/parity_report.sh ./artifacts/tools/bloodmacs` | PASS (exit 0): 26/49 PASS + 12 SKIP_ONLY + 11 FAIL (all 11 FAIL are Wave 2 TUI / Wave 3 UI suites; 0 Core regressions); `subr.el` rc=0; Doom `early-init.el` rc=0 | Wave 2-3 suites pending
+- `python3 /home/veschin/.gemini/config/skills/rdd/scripts/todo.py --root . validate && python3 /home/veschin/.gemini/config/skills/rdd/scripts/todo.py --root . audit-links` | PASS (exit 0): valid TZ/TODO/tasks/scenarios/contracts/card/ledger; tasks=30, missing_files_on_done=0 | none
+- `bench_gate` (same binary as commit `4eeb405`, zero code diff in `core/`/`cli/`/`scripts/`) | PASS: Wave 1-2 NFR-03 geomean=68% (<= 80%), 47/66 strictly < 1.0x, post-GC RSS 106,896 <= 125,796 KiB, cold start 9.65 ms < 23.01 ms, `--planted-slow` rc=2 | 19/66 tracked for Wave 3 `--pgo`/`comp.c`
+- Task 18.2 probe on unmodified `emacs/test/lisp/emacs-lisp/*-tests.el` (68 suites) | 31/68 PASS out-of-the-box (`cl-lib`, `seq`, `map`, `pcase`, `ring` 100% PASS), 925 expected / 298 unexpected (32 FAIL, 2 ERR, 3 TIMEOUT >4s); root causes logged explicitly into `tasks/19-core-pure-elisp-corpus.md` | logged into Task 19 scope
+- judge verify-freeze && judge run --wave core --strict && parity_report.sh && todo.py audit-links | 927/927 Core DEFUNs, 35/35 Core suites FAIL=0, README synced, Task 19 probe logged, Zero-Trust ACCEPT (70a741bd) | Wave 2-3 suites pending
+
