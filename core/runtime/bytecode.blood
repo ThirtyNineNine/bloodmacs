@@ -4029,15 +4029,17 @@ priv fn exec_cold_op(
             }
         },
         103 => {
-            // QOP_VARSET
+            // QOP_VARSET (1:1 `data.c:set_internal` including buffer-local, auto-local, and watchers)
             let sym = cache.consts[cbase + arg.to_u64()]
-            let tsym = if runtime.symbol.sym_id_of(sym) is .Some(sid0) {
-                runtime.symbol.sym_val_of(runtime.eval.resolve_var_alias(vm, sid0))
-            } else { sym }
             sp -= 1
-            match runtime.obarray.set_sym(mut vm, tsym, vm.bc_stack[sp]) {
-                .Ok(_) => (),
-                .Err(he) => return .Some(runtime.control.sig_of_heap_err(he)),
+            let val = vm.bc_stack[sp]
+            if runtime.symbol.sym_id_of(sym) is .Some(sid0) {
+                match runtime.eval.set_dynamic_var(mut vm, sid0, val) {
+                    .Ok(_) => (),
+                    other => return .Some(other),
+                }
+            } else {
+                return .Some(.Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: sym })
             }
         },
         104 => {
@@ -4884,6 +4886,16 @@ priv struct BcLoopState {
 }
 
 @inline(never)
+priv fn bt_sym_for_closure(vm: runtime.gc.Vm, fval: u64) -> u64 {
+    for i in 0..vm.syms.len() {
+        if (vm.syms[i].flags & runtime.symbol.SYM_FBOUND) != 0 && vm.syms[i].func == fval {
+            return runtime.symbol.sym_val_of(i.to_u32())
+        }
+    }
+    fval
+}
+
+@inline(never)
 @overflow(wrap)
 priv fn call_slow_path(
     mut vm: runtime.gc.Vm,
@@ -4977,6 +4989,7 @@ priv fn call_slow_path(
                 let need_bt = subr_id == 587 || subr_id == 1196 || subr_id == 1119 || subr_id == 1120
                     || subr_id == runtime.symbol.SYM_SIGNAL || subr_id == 581
                     || subr_id == 1068 || subr_id == 1069
+                    || subr_id == 1777 || subr_id == 1684
                 let bt_mark_f = vm.bt_frames.len()
                 let bt_mark_a = vm.bt_args.len()
                 if need_bt {
@@ -4984,17 +4997,17 @@ priv fn call_slow_path(
                     for fi in 1..st.fp {
                         let fmi = st.frames[fi].meta_idx.to_u64()
                         if fmi < cache.metas.len() {
-                            let fval = runtime.value.mk_veclike(cache.metas[fmi].vi.to_u32())
+                            let fval = bt_sym_for_closure(vm, runtime.value.mk_veclike(cache.metas[fmi].vi.to_u32()))
                             let aoff = vm.bt_args.len().to_u32()
-                            vm.bt_frames.push(runtime.gc.BtFrame { fun: fval, arg_off: aoff, arg_len: 0, evald: true })
+                            vm.bt_frames.push(runtime.gc.BtFrame { fun: fval, arg_off: aoff, arg_len: 0, evald: true, lex_base: 0u32, lex_end: 0u32, spec_idx: vm.specpdl.len().to_u32() })
                         }
                     }
                     if st.fp > 0 {
                         let cmi = st.cur_meta_idx.to_u64()
                         if cmi < cache.metas.len() {
-                            let fval = runtime.value.mk_veclike(cache.metas[cmi].vi.to_u32())
+                            let fval = bt_sym_for_closure(vm, runtime.value.mk_veclike(cache.metas[cmi].vi.to_u32()))
                             let aoff = vm.bt_args.len().to_u32()
-                            vm.bt_frames.push(runtime.gc.BtFrame { fun: fval, arg_off: aoff, arg_len: 0, evald: true })
+                            vm.bt_frames.push(runtime.gc.BtFrame { fun: fval, arg_off: aoff, arg_len: 0, evald: true, lex_base: 0u32, lex_end: 0u32, spec_idx: vm.specpdl.len().to_u32() })
                         }
                     }
                 }
@@ -5501,14 +5514,14 @@ priv fn handle_non_local(
                     if fmi < cache.metas.len() {
                         let fval = runtime.value.mk_veclike(cache.metas[fmi].vi.to_u32())
                         let aoff = vm.bt_args.len().to_u32()
-                        vm.bt_frames.push(runtime.gc.BtFrame { fun: fval, arg_off: aoff, arg_len: 0, evald: true })
+                        vm.bt_frames.push(runtime.gc.BtFrame { fun: fval, arg_off: aoff, arg_len: 0, evald: true, lex_base: 0u32, lex_end: 0u32, spec_idx: vm.specpdl.len().to_u32() })
                     }
                 }
                 let cmi = st.cur_meta_idx.to_u64()
                 if cmi < cache.metas.len() {
                     let fval = runtime.value.mk_veclike(cache.metas[cmi].vi.to_u32())
                     let aoff = vm.bt_args.len().to_u32()
-                    vm.bt_frames.push(runtime.gc.BtFrame { fun: fval, arg_off: aoff, arg_len: 0, evald: true })
+                    vm.bt_frames.push(runtime.gc.BtFrame { fun: fval, arg_off: aoff, arg_len: 0, evald: true, lex_base: 0u32, lex_end: 0u32, spec_idx: vm.specpdl.len().to_u32() })
                 }
             }
             push_bc_err_op_frame(mut vm, err_qop, err_arg, sp)
@@ -8214,15 +8227,38 @@ priv fn exec_bytecode_loop_inner(
                 }
             },
             103 => {
-                // QOP_VARSET direct write without leaving hot loop
+                // QOP_VARSET: zero-overhead fast path for plain globals; cold path syncs buffer-locals,
+                // `SYM_AUTO_LOCAL`, watchers, constants, and C-var coercion 1:1 with `data.c:set_internal`!
                 let sym = consts[cbase + arg.to_u64()]
-                let tsym = if runtime.symbol.sym_id_of(sym) is .Some(sid0) {
-                    runtime.symbol.sym_val_of(runtime.eval.resolve_var_alias(vm, sid0))
-                } else { sym }
                 sp -= 1
-                match runtime.obarray.set_sym(mut vm, tsym, stack[sp]) {
-                    .Ok(_) => { continue },
-                    .Err(he) => { non_local = .Some(runtime.control.sig_of_heap_err(he)) },
+                let val = stack[sp]
+                if runtime.symbol.sym_id_of(sym) is .Some(sid0) {
+                    let sid = runtime.eval.resolve_var_alias(vm, sid0)
+                    let si = sid.to_u64()
+                    if si < vm.syms.len()
+                        && (vm.syms[si].flags & (runtime.symbol.SYM_CONSTANT | runtime.symbol.SYM_LOCALIZED | runtime.symbol.SYM_AUTO_LOCAL | runtime.symbol.SYM_DEFVAR_BOOL | runtime.symbol.SYM_DEFVAR_INT | runtime.symbol.SYM_C_VALIDATED)) == 0
+                        && vm.syms[si].plist == runtime.value.V_NIL
+                    {
+                        vm.syms[si].val = val
+                        vm.syms[si].flags = vm.syms[si].flags | runtime.symbol.SYM_BOUND
+                        continue
+                    }
+                    vm.bc_stack = move stack
+                    cache.insns = move insns
+                    cache.consts = move consts
+                    st.frames = move frames
+                    let sres = runtime.eval.set_dynamic_var(mut vm, sid0, val)
+                    stack = std.mem.take(mut vm.bc_stack)
+                    insns = std.mem.take(mut cache.insns)
+                    consts = std.mem.take(mut cache.consts)
+                    frames = std.mem.take(mut st.frames)
+                    st.bc_cap = stack.len()
+                    match sres {
+                        .Ok(_) => { continue },
+                        other => { non_local = .Some(other) },
+                    }
+                } else {
+                    non_local = .Some(.Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: sym })
                 }
             },
             104 => {

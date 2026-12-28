@@ -773,10 +773,32 @@ pub fn text_properties_at(tree: IntervalTree, pos: u64) -> u64 {
 }
 
 /// Returns the value of `prop` at 1-indexed `pos`, or `V_NIL` if absent / out of range.
+/// 1:1 GNU Emacs `textprop.c:textget`: looks up `prop` in `props`, falling back to
+/// `(get (plist-get props 'category) prop)` when `props` has a symbol `'category` property.
+pub fn textget(vm: runtime.gc.Vm, props: u64, prop: u64) -> u64 {
+    if props == runtime.value.V_NIL { return runtime.value.V_NIL }
+    let direct = plist_get(vm, props, prop)
+    if direct != runtime.value.V_NIL {
+        return direct
+    }
+    if runtime.obarray.intern_soft_str(vm, "category") is .Some(cat_key) {
+        if prop != cat_key {
+            let cat_val = plist_get(vm, props, cat_key)
+            if runtime.symbol.sym_id_of(cat_val) is .Some(csid) {
+                let csi = csid.to_u64()
+                if csi < vm.syms.len() && vm.syms[csi].plist != runtime.value.V_NIL {
+                    return plist_get(vm, vm.syms[csi].plist, prop)
+                }
+            }
+        }
+    }
+    runtime.value.V_NIL
+}
+
 pub fn get_text_property(vm: runtime.gc.Vm, tree: IntervalTree, pos: u64, prop: u64) -> u64 {
     let props = text_properties_at(tree, pos)
     if props == runtime.value.V_NIL { return runtime.value.V_NIL }
-    plist_get(vm, props, prop)
+    textget(vm, props, prop)
 }
 
 /// GNU Emacs `next-single-property-change` (`emacs/src/textprop.c:927-1114`):
@@ -800,7 +822,7 @@ pub fn next_single_property_change(vm: runtime.gc.Vm, tree: IntervalTree, pos: u
     if loc.node == NONE {
         return if has_limit { .Some(limit) } else { .None }
     }
-    let start_val = plist_get(vm, tree.nodes[loc.node.to_u64()].props, prop)
+    let start_val = textget(vm, tree.nodes[loc.node.to_u64()].props, prop)
     let cur = loc.node
     let cur_end = loc.end
 
@@ -812,7 +834,7 @@ pub fn next_single_property_change(vm: runtime.gc.Vm, tree: IntervalTree, pos: u
         if nxt == NONE {
             return if has_limit { .Some(limit) } else { .None }
         }
-        let nxt_val = plist_get(vm, tree.nodes[nxt.to_u64()].props, prop)
+        let nxt_val = textget(vm, tree.nodes[nxt.to_u64()].props, prop)
         if nxt_val != start_val {
             return .Some(cur_end)
         }
@@ -842,7 +864,7 @@ pub fn previous_single_property_change(vm: runtime.gc.Vm, tree: IntervalTree, po
     if loc.node == NONE {
         return if has_limit { .Some(limit) } else { .None }
     }
-    let start_val = plist_get(vm, tree.nodes[loc.node.to_u64()].props, prop)
+    let start_val = textget(vm, tree.nodes[loc.node.to_u64()].props, prop)
     let cur = loc.node
     let cur_start = loc.start
 
@@ -854,7 +876,7 @@ pub fn previous_single_property_change(vm: runtime.gc.Vm, tree: IntervalTree, po
         if prv == NONE {
             return if has_limit { .Some(limit) } else { .None }
         }
-        let prv_val = plist_get(vm, tree.nodes[prv.to_u64()].props, prop)
+        let prv_val = textget(vm, tree.nodes[prv.to_u64()].props, prop)
         if prv_val != start_val {
             return .Some(cur_start)
         }

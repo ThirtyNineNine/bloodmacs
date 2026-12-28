@@ -1176,7 +1176,7 @@ priv fn subr_recursion_depth(vm: runtime.gc.Vm, arg_len: u64) -> runtime.control
     .Ok(runtime.value.mk_fix(depth + mb_depth))
 }
 
-// 1777: (recursive-edit) — tracks `recursion-depth` around `core.host_ui`'s loop
+// 1777: (recursive-edit) — tracks `recursion-depth` and runs kbd-macro command loop when active
 priv fn subr_recursive_edit(
     mut vm: runtime.gc.Vm,
     arg_len: u64
@@ -1184,7 +1184,19 @@ priv fn subr_recursive_edit(
     if arg_len != 0 { return core.host.wrong_arity() }
     let old_depth = get_sym_fix(vm, SYM_RECURSION_DEPTH, 0)
     set_sym_val(mut vm, SYM_RECURSION_DEPTH, runtime.value.mk_fix(old_depth + 1))
-    let res = core.host_ui.dispatch_ext(mut vm, 1684, 0, 0)
+    let in_kbd_macro = get_sym_or_nil(vm, "executing-kbd-macro") != runtime.value.V_NIL
+    let has_kbd_input = !at_end_of_kbd_macro(vm) || requeued_events_pending(vm)
+    let res = if in_kbd_macro || has_kbd_input {
+        // 1:1 `keyboard.c:1338-1340`: run `post-command-hook` safely on entry to `command_loop_1`
+        let _ = run_hook_if_nonnil(mut vm, "post-command-hook")
+        if !at_end_of_kbd_macro(vm) || requeued_events_pending(vm) {
+            run_kbd_macro_command_loop(mut vm, true)
+        } else {
+            .Ok(runtime.value.V_NIL)
+        }
+    } else {
+        core.host_ui.dispatch_ext(mut vm, 1684, 0, 0)
+    }
     set_sym_val(mut vm, SYM_RECURSION_DEPTH, runtime.value.mk_fix(old_depth))
     res
 }
@@ -2233,6 +2245,48 @@ priv fn active_maps_composite(
     first_event: u64,
     second_event: u64
 ) -> Result<u64, runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let km_sym = intern_sym(mut vm, "keymap")?
+    // 1:1 GNU Emacs `keyboard.c:9823-9835` (`read_key_sequence`): when `overriding-local-map` is
+    // non-nil, key lookup checks `(otlp?, overriding-local-map, global-map)` in that exact order!
+    let ov_local = get_sym_or_nil(vm, "overriding-local-map")
+    if ov_local != runtime.value.V_NIL {
+        let otlp = get_sym_or_nil(vm, "overriding-terminal-local-map")
+        let rmark = vm.roots_stack.len()
+        vm.roots_stack.push(km_sym)
+        vm.roots_stack.push(ov_local)
+        vm.roots_stack.push(otlp)
+        let gmap = match runtime.obarray.intern_soft_str(vm, "current-global-map") {
+            .Some(cgm) => match runtime.eval.funcall(mut vm, cgm, []) {
+                .Ok(v) => v,
+                _ => runtime.value.V_NIL,
+            },
+            .None => runtime.value.V_NIL,
+        }
+        vm.roots_stack.push(gmap)
+        let acc = runtime.value.V_NIL
+        if vm.roots_stack[rmark + 3] != runtime.value.V_NIL {
+            acc = match vm.alloc_cons(vm.roots_stack[rmark + 3], acc) {
+                .Ok(c) => c,
+                .Err(he) => { vm.roots_stack.truncate(rmark); return .Err(runtime.control.sig_of_heap_err(he)) },
+            }
+        }
+        acc = match vm.alloc_cons(vm.roots_stack[rmark + 1], acc) {
+            .Ok(c) => c,
+            .Err(he) => { vm.roots_stack.truncate(rmark); return .Err(runtime.control.sig_of_heap_err(he)) },
+        }
+        if vm.roots_stack[rmark + 2] != runtime.value.V_NIL {
+            acc = match vm.alloc_cons(vm.roots_stack[rmark + 2], acc) {
+                .Ok(c) => c,
+                .Err(he) => { vm.roots_stack.truncate(rmark); return .Err(runtime.control.sig_of_heap_err(he)) },
+            }
+        }
+        let res: Result<u64, runtime.control.Control> = match vm.alloc_cons(vm.roots_stack[rmark], acc) {
+            .Ok(c) => .Ok(c),
+            .Err(he) => .Err(runtime.control.sig_of_heap_err(he)),
+        }
+        vm.roots_stack.truncate(rmark)
+        return res
+    }
     let pos = if runtime.value.is_cons(first_event) {
         event_start_of(vm, first_event)
     } else {
@@ -2250,7 +2304,6 @@ priv fn active_maps_composite(
         .Ok(v) => v,
         other => return .Err(other),
     }
-    let km_sym = intern_sym(mut vm, "keymap")?
     match vm.alloc_cons(km_sym, maps_list) {
         .Ok(c) => .Ok(c),
         .Err(he) => .Err(runtime.control.sig_of_heap_err(he)),
@@ -2741,6 +2794,35 @@ priv fn read_key_sequence_core(
                     .Err(sig) => return .Err(sig),
                 }
 
+                // 1:1 GNU Emacs `keyboard.c:read_key_sequence` meta-prefix-char expansion:
+                // When an event `MOD_META | base` (e.g. `M-RET` = 134217741) is not directly bound,
+                // split it into `[meta-prefix-char, base]` (i.e. `[27, 13]`) so `ESC RET` bindings match!
+                if new_binding == runtime.value.V_NIL && runtime.value.is_fix(key) {
+                    let kv = runtime.value.as_fix(key).to_u64()
+                    if (kv & MOD_META.to_u64()) != 0u64 && (READ_KEY_ELTS.to_i64() - t) > 1 {
+                        let base_key = runtime.value.mk_fix((kv & (MOD_META.to_u64() ^ std.u64.MAX)).to_i64())
+                        let meta_pfx = get_sym_fix(vm, "meta-prefix-char", 27)
+                        let esc_key = runtime.value.mk_fix(meta_pfx)
+                        let esc_b = match access_keymap_single(mut vm, current_binding, esc_key, true, 0) {
+                            .Ok(b) => b,
+                            .Err(sig) => return .Err(sig),
+                        }
+                        if esc_b != runtime.value.V_NIL {
+                            // Shift any remaining mock_input events right by 1 to insert `base_key` at `t + 1`
+                            let shift_i = mock_input
+                            while shift_i > t + 1 && shift_i < READ_KEY_ELTS.to_i64() {
+                                keybuf[shift_i.to_u64()] = keybuf[(shift_i - 1).to_u64()]
+                                shift_i -= 1
+                            }
+                            keybuf[t.to_u64()] = esc_key
+                            keybuf[(t + 1).to_u64()] = base_key
+                            mock_input = if mock_input > t + 1 { mock_input + 1 } else { t + 2 }
+                            key = esc_key
+                            new_binding = esc_b
+                        }
+                    }
+                }
+
                 if new_binding != runtime.value.V_NIL {
                     if t + 1 > first_unbound { first_unbound = t + 1 }
                     break
@@ -3108,6 +3190,199 @@ priv fn prefix_numeric_val_local(vm: runtime.gc.Vm, raw: u64) -> i64 {
     1
 }
 
+priv fn run_hook_if_nonnil(mut vm: runtime.gc.Vm, hook_name: str) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if get_sym_or_nil(vm, hook_name) == runtime.value.V_NIL {
+        return .Ok(runtime.value.V_NIL)
+    }
+    let .Some(rh) = runtime.obarray.intern_soft_str(vm, "run-hooks") else {
+        return .Ok(runtime.value.V_NIL)
+    }
+    if !is_fbound_sym(vm, rh) {
+        return .Ok(runtime.value.V_NIL)
+    }
+    let hs = match runtime.obarray.intern_str(mut vm, hook_name) {
+        .Ok(s) => s,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let hargs: [u64; 1] = [hs]
+    runtime.eval.funcall(mut vm, rh, hargs)
+}
+
+/// Shared 1:1 GNU Emacs kbd-macro command loop (`pre-command-hook` -> `call-interactively`
+/// -> `post-command-hook`), used by both `execute-kbd-macro` (`catch_exit = false`) and
+/// `read-from-minibuffer` under `executing-kbd-macro` (`catch_exit = true`).
+pub fn run_kbd_macro_command_loop(
+    mut vm: runtime.gc.Vm,
+    catch_exit: bool,
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let exit_tag = if catch_exit {
+        match runtime.obarray.intern_str(mut vm, "exit") {
+            .Ok(s) => s,
+            .Err(_) => runtime.value.V_NIL,
+        }
+    } else {
+        runtime.value.V_NIL
+    }
+    let exit_hmark: u32 = if catch_exit && exit_tag != runtime.value.V_NIL {
+        runtime.control.handler_push(mut vm, .Catch, exit_tag, 0)
+    } else {
+        vm.handlers.len().to_u32()
+    }
+
+    let cmd_guard: u32 = 0
+    let out_ctrl: runtime.control.Control = .Ok(runtime.value.V_NIL)
+    while cmd_guard < 10000 {
+        cmd_guard += 1
+        if at_end_of_kbd_macro(vm) && !requeued_events_pending(vm) {
+            break
+        }
+        let rks = match read_key_sequence_core(mut vm, runtime.value.V_NIL, false, false, true, true) {
+            .Ok(r) => r,
+            .Err(sig) => {
+                out_ctrl = sig
+                break
+            },
+        }
+        if rks.eof_macro || rks.keys.is_empty() {
+            break
+        }
+        let last_ev = rks.keys[rks.keys.len() - 1]
+        set_sym_val(mut vm, "last-command-event", last_ev)
+        let cmd0 = if rks.remapped != runtime.value.V_NIL { rks.remapped } else { rks.cmd }
+        if cmd0 == runtime.value.V_NIL {
+            continue
+        }
+        // Transfer prefix-arg -> current-prefix-arg
+        let pa = get_sym_or_nil(vm, "prefix-arg")
+        set_sym_val(mut vm, "current-prefix-arg", pa)
+        set_sym_val(mut vm, "prefix-arg", runtime.value.V_NIL)
+        set_sym_val(mut vm, "this-command", cmd0)
+        set_sym_val(mut vm, "real-this-command", cmd0)
+
+        let pre_ctrl = run_hook_if_nonnil(mut vm, "pre-command-hook")
+        if !(pre_ctrl is .Ok(_)) {
+            if catch_exit {
+                if pre_ctrl is .Throw { tag, val } {
+                    if tag == exit_tag {
+                        if val != runtime.value.V_NIL {
+                            out_ctrl = .Signal { sym: runtime.symbol.SYM_QUIT, data: runtime.value.V_NIL }
+                        }
+                        break
+                    }
+                }
+            }
+            out_ctrl = pre_ctrl
+            break
+        }
+
+        let cmd = get_sym_or_nil(vm, "this-command")
+        if cmd == runtime.value.V_NIL {
+            set_sym_val(mut vm, "last-command", runtime.value.V_NIL)
+            set_sym_val(mut vm, "current-prefix-arg", runtime.value.V_NIL)
+            continue
+        }
+
+        let ci_sym = match intern_sym(mut vm, "call-interactively") {
+            .Ok(s) => s,
+            .Err(sig) => {
+                out_ctrl = sig
+                break
+            },
+        }
+        // 1:1 `keyboard.c:command_loop_2`: wrap interactive command execution inside an error
+        // condition-case handler whenever a custom `command-error-function` is installed so outer
+        // `handler-bind` (e.g. ERT's debugger) does not intercept errors meant for `command-error-function`!
+        let use_cef_guard = if catch_exit {
+            let cef0 = get_sym_or_nil(vm, "command-error-function")
+            let is_def0 = if runtime.symbol.sym_id_of(cef0) is .Some(csid0) {
+                let csi0 = csid0.to_u64()
+                csi0 < vm.syms.len() && vm.syms[csi0].name == "command-error-default-function"
+            } else { false }
+            cef0 != runtime.value.V_NIL && !is_def0
+        } else { false }
+        let err_hmark = if use_cef_guard {
+            runtime.control.handler_push(mut vm, .ConditionCase, runtime.symbol.sym_val_of(runtime.symbol.SYM_ERROR), 0)
+        } else {
+            vm.handlers.len().to_u32()
+        }
+        let cargs: [u64; 1] = [cmd]
+        let cres = runtime.eval.funcall(mut vm, ci_sym, cargs)
+        if use_cef_guard {
+            runtime.control.handler_pop_to(mut vm, err_hmark)
+        }
+        set_sym_val(mut vm, "last-command", get_sym_or_nil(vm, "this-command"))
+        set_sym_val(mut vm, "current-prefix-arg", runtime.value.V_NIL)
+        if !(cres is .Ok(_)) {
+            if catch_exit {
+                if cres is .Throw { tag, val } {
+                    if tag == exit_tag {
+                        if val != runtime.value.V_NIL {
+                            out_ctrl = .Signal { sym: runtime.symbol.SYM_QUIT, data: runtime.value.V_NIL }
+                        }
+                        break
+                    }
+                }
+                // 1:1 `keyboard.c:cmd_error`: when a custom `command-error-function` is installed
+                // inside `recursive-edit`, handle command errors by invoking it, stopping the
+                // active kbd macro, running `post-command-hook`, and continuing the command loop!
+                if cres is .Signal { sym, data } {
+                    if sym != runtime.symbol.SYM_QUIT {
+                        let cef = get_sym_or_nil(vm, "command-error-function")
+                        let is_default_cef = if runtime.symbol.sym_id_of(cef) is .Some(csid) {
+                            let csi = csid.to_u64()
+                            csi < vm.syms.len() && vm.syms[csi].name == "command-error-default-function"
+                        } else { false }
+                        if cef != runtime.value.V_NIL && !is_default_cef {
+                            let err_obj = match vm.alloc_cons(runtime.symbol.sym_val_of(sym), data) {
+                                .Ok(c) => c,
+                                .Err(_) => runtime.symbol.sym_val_of(sym),
+                            }
+                            let ctx_s = match core.host.alloc_str_ctrl(mut vm, "") {
+                                .Ok(s) => s,
+                                _ => runtime.value.V_NIL,
+                            }
+                            set_sym_val(mut vm, "executing-kbd-macro", runtime.value.V_NIL)
+                            let eargs: [u64; 3] = [err_obj, ctx_s, cmd]
+                            let _ = runtime.eval.funcall(mut vm, cef, eargs)
+                            let _ = run_hook_if_nonnil(mut vm, "post-command-hook")
+                            continue
+                        }
+                    }
+                }
+            }
+            out_ctrl = cres
+            break
+        }
+
+        let post_ctrl = run_hook_if_nonnil(mut vm, "post-command-hook")
+        if !(post_ctrl is .Ok(_)) {
+            if catch_exit {
+                if post_ctrl is .Throw { tag, val } {
+                    if tag == exit_tag {
+                        if val != runtime.value.V_NIL {
+                            out_ctrl = .Signal { sym: runtime.symbol.SYM_QUIT, data: runtime.value.V_NIL }
+                        }
+                        break
+                    }
+                }
+            }
+            // 1:1 `keyboard.c:safe_run_hooks`: trap non-quit errors inside `post-command-hook`
+            if post_ctrl is .Signal { sym, .. } {
+                if sym != runtime.symbol.SYM_QUIT {
+                    continue
+                }
+            }
+            out_ctrl = post_ctrl
+            break
+        }
+    }
+
+    if catch_exit && exit_tag != runtime.value.V_NIL {
+        runtime.control.handler_pop_to(mut vm, exit_hmark)
+    }
+    out_ctrl
+}
+
 priv fn subr_execute_kbd_macro(
     mut vm: runtime.gc.Vm,
     arg_base: u64,
@@ -3161,55 +3436,9 @@ priv fn subr_execute_kbd_macro(
             }
         }
 
-        // Command loop over macro events
-        let cmd_guard: u32 = 0
-        let loop_err: Option<runtime.control.Control> = .None
-        while cmd_guard < 10000 {
-            cmd_guard += 1
-            if at_end_of_kbd_macro(vm) && !requeued_events_pending(vm) {
-                break
-            }
-            let rks = match read_key_sequence_core(mut vm, runtime.value.V_NIL, false, false, true, true) {
-                .Ok(r) => r,
-                .Err(sig) => {
-                    loop_err = .Some(sig)
-                    break
-                },
-            }
-            if rks.eof_macro || rks.keys.is_empty() {
-                break
-            }
-            let last_ev = rks.keys[rks.keys.len() - 1]
-            set_sym_val(mut vm, "last-command-event", last_ev)
-            let cmd = if rks.remapped != runtime.value.V_NIL { rks.remapped } else { rks.cmd }
-            if cmd == runtime.value.V_NIL {
-                continue
-            }
-            // Transfer prefix-arg -> current-prefix-arg
-            let pa = get_sym_or_nil(vm, "prefix-arg")
-            set_sym_val(mut vm, "current-prefix-arg", pa)
-            set_sym_val(mut vm, "prefix-arg", runtime.value.V_NIL)
-            set_sym_val(mut vm, "this-command", cmd)
-            set_sym_val(mut vm, "real-this-command", cmd)
-
-            let ci_sym = match intern_sym(mut vm, "call-interactively") {
-                .Ok(s) => s,
-                .Err(sig) => {
-                    loop_err = .Some(sig)
-                    break
-                },
-            }
-            let cargs: [u64; 1] = [cmd]
-            let cres = runtime.eval.funcall(mut vm, ci_sym, cargs)
-            set_sym_val(mut vm, "last-command", get_sym_or_nil(vm, "this-command"))
-            set_sym_val(mut vm, "current-prefix-arg", runtime.value.V_NIL)
-            if !(cres is .Ok(_)) {
-                loop_err = .Some(cres)
-                break
-            }
-        }
-        if loop_err is .Some(err_c) {
-            out_ctrl = err_c
+        let loop_res = run_kbd_macro_command_loop(mut vm, false)
+        if !(loop_res is .Ok(_)) {
+            out_ctrl = loop_res
             break
         }
         repeat -= 1

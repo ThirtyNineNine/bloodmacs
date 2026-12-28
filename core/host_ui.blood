@@ -5918,7 +5918,82 @@ pub fn dispatch(
             }
             .Ok(runtime.value.V_NIL)
         },
-        1179 => .Ok(runtime.value.V_NIL), // Snarf-documentation
+        1179 => {
+            // (Snarf-documentation FILENAME) — 1:1 `doc.c:Fsnarf_documentation`:
+            // scans `DOC` for `\x1fS<file>\n` source-file markers and populates `build-files`
+            // so `help-C-file-name` / `find-func` resolve C subr/var source files!
+            if arg_len != 1 { return core.host.wrong_arity() }
+            let fn_v = vm.arg_stack[arg_base]
+            let .Some(fname) = core.host.extract_str(vm, fn_v) else { return core.host.wrong_type(fn_v) }
+            let doc_dir = match runtime.obarray.intern_soft_str(vm, "doc-directory") {
+                .Some(s) => match runtime.obarray.symbol_value(vm, s) {
+                    .Ok(v) => core.host.extract_str(vm, v) ?? "emacs/etc/",
+                    .Err(_) => "emacs/etc/",
+                },
+                .None => "emacs/etc/",
+            }
+            let cand1 = if fname.starts_with("/") { fname.clone() } else if doc_dir.ends_with("/") { "${doc_dir}${fname}" } else { "${doc_dir}/${fname}" }
+            let cand2 = "artifacts/oracle/install/share/emacs/32.0.50/etc/${fname}"
+            let raw_opt: Option<Vec<u8>> = match try std.sys.Fs.read(cand1) {
+                .Ok(b) => .Some(b),
+                .Err(_) => match try std.sys.Fs.read(cand2) {
+                    .Ok(b2) => .Some(b2),
+                    .Err(_) => .None,
+                },
+            }
+            if raw_opt is .Some(raw_b) {
+                let raw = raw_b.view_of()
+                let files: Vec<str> = Vec.with_capacity(128)
+                let n = raw.len()
+                let i: u64 = 0
+                while i + 2 < n {
+                    if raw[i] == 31u8 && raw[i + 1] == 83u8 {
+                        let start = i + 2
+                        let j = start
+                        while j < n && raw[j] != 10u8 && raw[j] != 31u8 { j += 1 }
+                        if j > start {
+                            let s = try { std.text.from_utf8_slice(raw[start..j])? } catch { std.Malformed { .. } => "" }
+                            if !s.is_empty() {
+                                let dup = false
+                                for fi in 0..files.len() {
+                                    if files[fi] == s {
+                                        dup = true
+                                        break
+                                    }
+                                }
+                                if !dup {
+                                    files.push(s)
+                                }
+                            }
+                        }
+                        i = j
+                    } else {
+                        i += 1
+                    }
+                }
+                if !files.is_empty() {
+                    let rmark = vm.roots_stack.len()
+                    vm.roots_stack.push(runtime.value.V_NIL) // acc
+                    let k = files.len()
+                    while k > 0 {
+                        k -= 1
+                        let fbs: [u8] = files[k]
+                        if vm.alloc_bytes(fbs, false) is .Ok(sv) {
+                            let cur_acc = vm.roots_stack[rmark]
+                            if vm.alloc_cons(sv, cur_acc) is .Ok(nc) {
+                                vm.roots_stack[rmark] = nc
+                            }
+                        }
+                    }
+                    let bf_list = vm.roots_stack[rmark]
+                    vm.roots_stack.truncate(rmark)
+                    if runtime.obarray.intern_str(mut vm, "build-files") is .Ok(bf_sym) {
+                        let _ = runtime.obarray.set_sym(mut vm, bf_sym, bf_list)
+                    }
+                }
+            }
+            .Ok(runtime.value.V_NIL)
+        },
         1180 => subr_interactive_form(mut vm, arg_base, arg_len),
         1181 => {
             // (get-load-suffixes) -> product of load-suffixes x (load-file-rep-suffixes or '(""))
@@ -5960,6 +6035,16 @@ pub fn dispatch(
         1182 => {
             // (display-supports-face-attributes-p ATTRIBUTES &optional DISPLAY)
             if arg_len < 1 || arg_len > 2 { return core.host.wrong_arity() }
+            let nonint = match runtime.obarray.intern_soft_str(vm, "noninteractive") {
+                .Some(s) => match runtime.obarray.symbol_value(vm, s) {
+                    .Ok(v) => v != runtime.value.V_NIL,
+                    .Err(_) => false,
+                },
+                .None => false,
+            }
+            if nonint {
+                return .Ok(runtime.value.V_NIL)
+            }
             .Ok(runtime.value.V_T)
         },
         1183 => {

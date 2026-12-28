@@ -622,6 +622,9 @@ priv fn make_default_frame_params(mut vm: runtime.gc.Vm, fid: u32, cols: i64, ro
     let sname = intern_sym(mut vm, "name")?
     let stty = intern_sym(mut vm, "tty-type")?
     let svis = intern_sym(mut vm, "visibility")?
+    let stbl = intern_sym(mut vm, "tab-bar-lines")?
+    let stool = intern_sym(mut vm, "tool-bar-lines")?
+    let smenu = intern_sym(mut vm, "menu-bar-lines")?
     let fname_s = "F${(fid + 1).to_i64()}"
     let fname_bs: [u8] = fname_s
     let fname = match vm.alloc_bytes(fname_bs, true) {
@@ -633,6 +636,9 @@ priv fn make_default_frame_params(mut vm: runtime.gc.Vm, fid: u32, cols: i64, ro
         .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
     }
     let alist = runtime.value.V_NIL
+    alist = alist_set_eq(mut vm, alist, smenu, runtime.value.mk_fix(1))?
+    alist = alist_set_eq(mut vm, alist, stool, runtime.value.mk_fix(0))?
+    alist = alist_set_eq(mut vm, alist, stbl, runtime.value.mk_fix(0))?
     alist = alist_set_eq(mut vm, alist, svis, runtime.value.V_T)?
     alist = alist_set_eq(mut vm, alist, stty, ttyname)?
     alist = alist_set_eq(mut vm, alist, sname, fname)?
@@ -1074,7 +1080,26 @@ priv fn subr_window_buffer(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -
     let bid = w.buf_id
     let bi = bid.to_u64()
     if bi >= vm.host[0].buffers.bufs.len() || !vm.host[0].buffers.bufs[bi].alive {
-        bid = vm.host[0].buffers.current_buf
+        // Fallback: never leak a minibuffer buffer into an ordinary window!
+        let fb = vm.host[0].buffers.current_buf
+        let fb_is_mb = if !w.is_minibuf {
+            if vm.host[0].buffers.buffer_name(fb) is .Some(fnm) {
+                fnm.len() >= 10 && fnm[0..10] == " *Minibuf-"
+            } else { false }
+        } else { false }
+        if fb_is_mb {
+            let nbufs_fb = vm.host[0].buffers.bufs.len()
+            for bi_fb in 0..nbufs_fb {
+                if vm.host[0].buffers.bufs[bi_fb].alive {
+                    let bn_fb = vm.host[0].buffers.bufs[bi_fb].name
+                    if !(bn_fb.len() >= 10 && bn_fb[0..10] == " *Minibuf-") {
+                        fb = bi_fb.to_u32()
+                        break
+                    }
+                }
+            }
+        }
+        bid = fb
     }
     match core.host.get_or_alloc_buf_handle(mut vm, bid) {
         .Ok(h) => .Ok(h),
@@ -1152,7 +1177,11 @@ priv fn subr_select_window(
         .Err(sig) => return sig,
     }
     let prev_sel = vm.host[0].frame.windows.selected_window
-    if !w.is_minibuf {
+    if w.is_minibuf {
+        if vm.host[0].minibuf.depth > 0 {
+            vm.host[0].frame.windows.selected_window = w.id
+        }
+    } else {
         if !vm.host[0].frame.windows.select_window(w.id) {
             return signal_error_msg(mut vm, "Cannot select window")
         }

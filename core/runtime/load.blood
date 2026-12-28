@@ -1035,7 +1035,7 @@ pub fn record_top_level_def(mut vm: runtime.gc.Vm, form: u64) -> Result<(), runt
     if head == runtime.symbol.sym_val_of(runtime.symbol.SYM_DEFUN)
         || head == runtime.symbol.sym_val_of(runtime.symbol.SYM_DEFMACRO)
     {
-        let pair = vm.alloc_cons(head, name)?
+        let pair = vm.alloc_cons(runtime.symbol.sym_val_of(runtime.symbol.SYM_DEFUN), name)?
         return attach_current_load_list(mut vm, pair)
     }
     if head == runtime.symbol.sym_val_of(runtime.symbol.SYM_DEFVAR)
@@ -1370,11 +1370,12 @@ priv fn load_internal(
         .Err(he) => return runtime.control.sig_of_heap_err(he),
     }
 
-    // Detect file-local `-*- lexical-binding: t/nil -*-` cookie
+    // Detect file-local `-*- lexical-binding: t/nil -*-` cookie (1:1 `lread.c:Fload`:
+    // files without a cookie ALWAYS default to `nil` / dynamic binding, never inheriting caller!)
     let file_lex_v = match detect_lexical_cookie(raw_bytes.view_of()) {
         .Some(true) => runtime.value.V_T,
         .Some(false) => runtime.value.V_NIL,
-        .None => vm.syms[runtime.symbol.SYM_LEXICAL_BINDING.to_u64()].val,
+        .None => runtime.value.V_NIL,
     }
 
     // Snapshot `features` and `load-history` for atomic rollback on any mid-file error!
@@ -1397,7 +1398,7 @@ priv fn load_internal(
     specbind_named(mut vm, "load-in-progress", runtime.value.V_T)
     specbind_named(mut vm, "current-load-list", init_cll)
     specbind_named(mut vm, VAR_LOADING_FILES, new_active)
-    runtime.specpdl.specpdl_bind(mut vm, runtime.symbol.SYM_LEXICAL_BINDING, file_lex_v)
+    runtime.eval.spec_bind_dyn(mut vm, runtime.symbol.SYM_LEXICAL_BINDING, file_lex_v)
 
     let src = raw_bytes.view_of()
     let n = src.len()
@@ -1548,20 +1549,72 @@ priv fn load_internal(
         vm.alloc_cons(path_v, rev_list)
     }
 
+    let entry = match entry_res {
+        .Ok(e) => e,
+        .Err(he) => {
+            runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
+            let _ = vm.root_pop(.Stack)
+            let _ = vm.root_pop(.Stack)
+            return runtime.control.sig_of_heap_err(he)
+        },
+    }
+    // Root `entry` across `warn_unescaped_char_literals_if_any`, `specpdl_unwind_to`, and `alloc_cons`
+    // so GC can NEVER sweep `entry` or its filename string `path_v` into `#<dead-string>`!
+    let entry_rmark = vm.roots_stack.len()
+    vm.roots_stack.push(entry)
+
     if !is_elc && !is_so {
         warn_unescaped_char_literals_if_any(mut vm, src, path_v)
     }
 
     runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
+    let live_entry = vm.roots_stack[entry_rmark]
+    vm.roots_stack.truncate(entry_rmark)
     let _ = vm.root_pop(.Stack)
     let _ = vm.root_pop(.Stack)
 
-    let entry = match entry_res {
-        .Ok(e) => e,
-        .Err(he) => return runtime.control.sig_of_heap_err(he),
-    }
+    let lh_rmark = vm.roots_stack.len()
+    vm.roots_stack.push(live_entry)
     let lh = get_var_val(vm, "load-history")
-    match vm.alloc_cons(entry, lh) {
+    // 1:1 `lread.c:build_load_history`: remove any prior entry for the same filename string!
+    let fname_lh = if runtime.value.is_cons(live_entry) { vm.car_fast(live_entry) } else { runtime.value.V_NIL }
+    if runtime.value.is_str(fname_lh) {
+        let fsi = runtime.value.as_idx(fname_lh)
+        if fsi < vm.strings.len() && vm.strings[fsi].alive {
+            let fbs = vm.strings[fsi].bytes.clone()
+            let prev_c = runtime.value.V_NIL
+            let scan = lh
+            let g: u32 = 0
+            while runtime.value.is_cons(scan) && g < 65536 {
+                let ent = vm.car_fast(scan)
+                let nxt = vm.cdr_fast(scan)
+                let same = if runtime.value.is_cons(ent) {
+                    let k = vm.car_fast(ent)
+                    if runtime.value.is_str(k) {
+                        let ksi = runtime.value.as_idx(k)
+                        ksi < vm.strings.len() && vm.strings[ksi].alive
+                            && vm.strings[ksi].bytes.view_of() == fbs.view_of()
+                    } else { false }
+                } else { false }
+                if same {
+                    if prev_c == runtime.value.V_NIL {
+                        lh = nxt
+                    } else {
+                        vm.cons[runtime.value.as_cons_idx(prev_c)].cdr = nxt
+                    }
+                } else {
+                    prev_c = scan
+                }
+                scan = nxt
+                g += 1
+            }
+        }
+    }
+    vm.roots_stack.push(lh)
+    let new_lh_res = vm.alloc_cons(vm.roots_stack[lh_rmark], vm.roots_stack[lh_rmark + 1])
+    let entry = vm.roots_stack[lh_rmark]
+    vm.roots_stack.truncate(lh_rmark)
+    match new_lh_res {
         .Ok(new_lh) => set_var_val(mut vm, "load-history", new_lh),
         .Err(he) => return runtime.control.sig_of_heap_err(he),
     }
@@ -1585,15 +1638,43 @@ priv fn load_internal(
         psteps += 1
     }
 
-    // Run `after-load-alist` hooks for file & provided features ONLY AFTER atomic commit!
+    // Run `after-load-alist` hooks and `after-load-functions` ONLY AFTER atomic commit!
+    let alf_path = if runtime.value.is_cons(entry) { vm.car_fast(entry) } else { runtime.value.V_NIL }
+    let alf_rmark = vm.roots_stack.len()
+    vm.roots_stack.push(alf_path)
     match run_after_load_for_file(mut vm, norm_path, file_str) {
         .Ok(_) => (),
-        other => return other,
+        other => {
+            vm.roots_stack.truncate(alf_rmark)
+            return other
+        },
     }
     for pf in provided_feats {
         match run_after_load_for_feature(mut vm, pf) {
             .Ok(_) => (),
-            other => return other,
+            other => {
+                vm.roots_stack.truncate(alf_rmark)
+                return other
+            },
+        }
+    }
+    let live_alf_path = vm.roots_stack[alf_rmark]
+    vm.roots_stack.truncate(alf_rmark)
+    if live_alf_path != runtime.value.V_NIL {
+        if runtime.obarray.intern_soft_str(vm, "after-load-functions") is .Some(alf_sym) {
+            let has_alf = match runtime.obarray.symbol_value(vm, alf_sym) {
+                .Ok(v) => v != runtime.value.V_NIL,
+                .Err(_) => false,
+            }
+            if has_alf {
+                if runtime.obarray.intern_soft_str(vm, "run-hook-with-args") is .Some(rhwa_sym) {
+                    let alf_args: [u64; 2] = [alf_sym, live_alf_path]
+                    match runtime.eval.funcall(mut vm, rhwa_sym, alf_args) {
+                        .Ok(_) => (),
+                        other => return other,
+                    }
+                }
+            }
         }
     }
     .Ok(runtime.value.V_T)
@@ -1810,8 +1891,9 @@ priv fn subr_provide(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runt
     }
 
     let in_load = get_var_val(vm, "load-in-progress") != runtime.value.V_NIL
-    if in_load {
-        // Record `(provide . feature)` in `current-load-list` ONLY while loading a file!
+    let cll_active = get_var_val(vm, "current-load-list") != runtime.value.V_NIL
+    if in_load || cll_active {
+        // Record `(provide . feature)` in `current-load-list` while inside `load` or `eval-buffer`/`eval-region`!
         let prov_sym = match runtime.obarray.intern_str(mut vm, "provide") {
             .Ok(s) => s,
             .Err(he) => return runtime.control.sig_of_heap_err(he),
@@ -1823,8 +1905,10 @@ priv fn subr_provide(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runt
         if attach_current_load_list(mut vm, pair) is .Err(he) {
             return runtime.control.sig_of_heap_err(he)
         }
-        // Defer `after-load-alist` feature hooks until `load_internal` commits cleanly!
-        return .Ok(feature)
+        if in_load {
+            // Defer `after-load-alist` feature hooks until `load_internal` commits cleanly!
+            return .Ok(feature)
+        }
     }
 
     // Outside of `load`, fire `after-load-alist` hooks registered for `feature` immediately

@@ -1806,6 +1806,61 @@ pub fn do_buf_insert_bytes(
     }
 }
 
+/// Inserts raw bytes into the current buffer WITHOUT inheriting adjacent text properties
+/// (1:1 GNU Emacs `print.c:printchar` -> `insert_1_both(..., inherit=false)`).
+pub fn do_buf_insert_bytes_no_inherit(
+    mut vm: runtime.gc.Vm,
+    bs: [u8],
+    before_markers: bool,
+) -> runtime.control.Control {
+    let cur = ensure_live_current_buf(mut vm)
+    let ci = cur.to_u64()
+    if bs.len() == 0 { return .Ok(runtime.value.V_NIL) }
+    core.host.ensure_sym_cache(mut vm)
+    let inhibit_ro = core.host.fast_sym_val_or_nil(vm, vm.host[0].sym_cache.inhibit_read_only) != runtime.value.V_NIL
+    let saved_ro = vm.host[0].buffers.bufs[ci].read_only
+    let var_ro = core.host.fast_sym_val_or_nil(vm, vm.host[0].sym_cache.buffer_read_only) != runtime.value.V_NIL
+    if (saved_ro || var_ro) && !inhibit_ro {
+        return signal_err_msg(mut vm, "buffer-read-only", "Buffer is read-only")
+    }
+    if saved_ro && inhibit_ro {
+        vm.host[0].buffers.bufs[ci].read_only = false
+    }
+    let old_pt = vm.host[0].buffers.bufs[ci].pt_char
+    let old_chars = vm.host[0].buffers.gap_len_chars_at(ci)
+    let was_modified = vm.host[0].buffers.bufs[ci].modified
+    let res = if before_markers {
+        vm.host[0].buffers.insert_before_markers(bs)
+    } else {
+        vm.host[0].buffers.insert(bs)
+    }
+    if saved_ro && inhibit_ro {
+        vm.host[0].buffers.bufs[ci].read_only = true
+    }
+    match res {
+        .Ok(()) => {
+            let new_chars = vm.host[0].buffers.gap_len_chars_at(ci)
+            let delta = if new_chars >= old_chars { new_chars - old_chars } else { 0 }
+            if delta > 0 {
+                adjust_overlays_insert(mut vm, cur, old_pt, delta, before_markers)
+                if undo_record_insert_after(mut vm, old_pt, delta, was_modified) is .Err(he) {
+                    return runtime.control.sig_of_heap_err(he)
+                }
+                if vm.host[0].buf_intervals.get_view(cur) is .Some(_) {
+                    let tree = match vm.host[0].buf_intervals.remove(cur) {
+                        .Some(t) => t,
+                        .None => editor.intervals.IntervalTree.with_len(if new_chars >= delta { new_chars - delta } else { 0 }),
+                    }
+                    editor.intervals.on_insert_props(vm, mut tree, old_pt, delta, runtime.value.V_NIL)
+                    vm.host[0].buf_intervals.insert(cur, move tree)
+                }
+            }
+            .Ok(runtime.value.V_NIL)
+        },
+        .Err(e) => core.host.buf_err_ctrl(e),
+    }
+}
+
 /// Zero-clone string insertion fast path when `si` is a live `vm.strings[si]` and no Lisp before-hooks run.
 priv fn do_buf_insert_str_zero_clone(mut vm: runtime.gc.Vm, si: u64, before_markers: bool) -> runtime.control.Control {
     let cur = ensure_live_current_buf(mut vm)
@@ -1986,6 +2041,30 @@ pub fn create_buffer_hooked(mut vm: runtime.gc.Vm, name: str, inhibit_hooks: boo
     let res = vm.host[0].buffers.get_buffer_create_inhibit(name, inhibit_hooks)
     let bid = res.0
     let created = res.1
+    if created {
+        // 1:1 GNU Emacs `buffer.c:Fget_buffer_create`: every new buffer inherits `default-directory`
+        // from the current buffer (`BVAR(current_buffer, directory)`), NOT the global default!
+        if runtime.obarray.intern_soft_str(vm, "default-directory") is .Some(dd_sym) {
+            if runtime.symbol.sym_id_of(dd_sym) is .Some(dd_sid) {
+                let dsi = dd_sid.to_u64()
+                if dsi < vm.syms.len() && (vm.syms[dsi].flags & runtime.symbol.SYM_BOUND) != 0 {
+                    let cur_dd = vm.syms[dsi].val
+                    let bi = bid.to_u64()
+                    let found_dd = false
+                    for j in 0..vm.host[0].buffers.bufs[bi].locals.len() {
+                        if vm.host[0].buffers.bufs[bi].locals[j].sym_id == dd_sid {
+                            vm.host[0].buffers.bufs[bi].locals[j].val = cur_dd
+                            found_dd = true
+                            break
+                        }
+                    }
+                    if !found_dd {
+                        vm.host[0].buffers.bufs[bi].locals.push(editor.buffer.LocalBinding { sym_id: dd_sid, val: cur_dd })
+                    }
+                }
+            }
+        }
+    }
     if created && !inhibit_hooks {
         match run_buffer_list_update_hook(mut vm) {
             .Ok(_) => (),
@@ -2315,6 +2394,33 @@ priv fn subr_kill_buffer(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> 
     let killed = vm.host[0].buffers.kill_buffer(bid)
     if killed {
         let next_cur = ensure_live_current_buf(mut vm)
+        // 1:1 GNU Emacs `buffer.c:Fkill_buffer` (`replace-buffer-in-windows`):
+        // never leave a dead `buf_id` attached to any live window!
+        let repl_bid = next_cur
+        let repl_is_mb = if vm.host[0].buffers.buffer_name(repl_bid) is .Some(rn) {
+            rn.len() >= 10 && rn[0..10] == " *Minibuf-"
+        } else { false }
+        if repl_is_mb {
+            let nbufs_w = vm.host[0].buffers.bufs.len()
+            for bi_w in 0..nbufs_w {
+                if vm.host[0].buffers.bufs[bi_w].alive {
+                    let bn_w = vm.host[0].buffers.bufs[bi_w].name
+                    if !(bn_w.len() >= 10 && bn_w[0..10] == " *Minibuf-") {
+                        repl_bid = bi_w.to_u32()
+                        break
+                    }
+                }
+            }
+        }
+        let nwins = vm.host[0].frame.windows.windows.len()
+        for wi in 0..nwins {
+            if vm.host[0].frame.windows.windows[wi].alive
+                && !vm.host[0].frame.windows.windows[wi].is_minibuf
+                && vm.host[0].frame.windows.windows[wi].buf_id == bid
+            {
+                vm.host[0].frame.windows.windows[wi].buf_id = repl_bid
+            }
+        }
         if was_cur {
             switch_buffer_locals(mut vm, editor.buffer.BUF_NONE, next_cur)
         }
@@ -2675,6 +2781,87 @@ priv fn subr_insert_impl(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64, bef
             }
         } else {
             return core.host.wrong_type(arg)
+        }
+    }
+    .Ok(runtime.value.V_NIL)
+}
+
+/// 1:1 GNU Emacs `editfns.c:Finsert_and_inherit`: inserts arguments at point and inherits
+/// sticky text properties from surrounding buffer text via `merge_properties_sticky`.
+priv fn subr_insert_and_inherit(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if arg_len == 0 { return .Ok(runtime.value.V_NIL) }
+    let cur = ensure_live_current_buf(mut vm)
+    let ci = cur.to_u64()
+    let old_pt = vm.host[0].buffers.bufs[ci].pt_char
+    let begv = vm.host[0].buffers.bufs[ci].begv_char
+    let zv = vm.host[0].buffers.bufs[ci].zv_char
+
+    // Compute sticky inherited plist BEFORE inserting
+    let pleft = if old_pt > begv {
+        match vm.host[0].buf_intervals.get_view(cur) {
+            .Some(tree) => editor.intervals.text_properties_at(tree, old_pt - 1),
+            .None => runtime.value.V_NIL,
+        }
+    } else {
+        runtime.value.V_NIL
+    }
+    let pright = if old_pt < zv {
+        match vm.host[0].buf_intervals.get_view(cur) {
+            .Some(tree) => editor.intervals.text_properties_at(tree, old_pt),
+            .None => runtime.value.V_NIL,
+        }
+    } else {
+        runtime.value.V_NIL
+    }
+    let inherited = if pleft == runtime.value.V_NIL && pright == runtime.value.V_NIL {
+        runtime.value.V_NIL
+    } else {
+        let sym_fs = match runtime.obarray.intern_str(mut vm, "front-sticky") {
+            .Ok(s) => s,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+        let sym_rn = match runtime.obarray.intern_str(mut vm, "rear-nonsticky") {
+            .Ok(s) => s,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+        match editor.intervals.merge_properties_sticky(mut vm, pleft, pright, sym_fs, sym_rn) {
+            .Ok(pl) => pl,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+    }
+
+    let rmark = vm.roots_stack.len()
+    vm.roots_stack.push(inherited)
+    let ins_res = subr_insert_impl(mut vm, arg_base, arg_len, false)
+    let live_inh = vm.roots_stack[rmark]
+    vm.roots_stack.truncate(rmark)
+    match ins_res {
+        .Ok(_) => (),
+        other => return other,
+    }
+    if live_inh != runtime.value.V_NIL {
+        let new_pt = vm.host[0].buffers.bufs[ci].pt_char
+        if new_pt > old_pt {
+            let b_len = vm.host[0].buffers.bufs[ci].gap.len_chars()
+            let tree = match vm.host[0].buf_intervals.remove(cur) {
+                .Some(t) => t,
+                .None => editor.intervals.IntervalTree.with_len(b_len),
+            }
+            let pl = live_inh
+            let steps: u32 = 0
+            while runtime.value.is_cons(pl) && steps < 256 {
+                let k = vm.car_fast(pl)
+                let rest = vm.cdr_fast(pl)
+                if !runtime.value.is_cons(rest) { break }
+                let v = vm.car_fast(rest)
+                if editor.intervals.put_text_property(mut vm, mut tree, old_pt, new_pt, k, v) is .Err(he) {
+                    vm.host[0].buf_intervals.insert(cur, move tree)
+                    return runtime.control.sig_of_heap_err(he)
+                }
+                pl = vm.cdr_fast(rest)
+                steps += 1
+            }
+            vm.host[0].buf_intervals.insert(cur, move tree)
         }
     }
     .Ok(runtime.value.V_NIL)
@@ -3681,14 +3868,31 @@ priv fn subr_kill_local_variable(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: 
 
 priv fn subr_kill_all_local_variables(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len > 1 { return core.host.wrong_arity() }
-    let cur = ensure_live_current_buf(mut vm)
-    let ci = cur.to_u64()
     let kill_perm = arg_len == 1 && vm.arg_stack[arg_base] != runtime.value.V_NIL
     let is_reset = if arg_len == 1 {
         if runtime.symbol.sym_id_of(vm.arg_stack[arg_base]) is .Some(asid) {
             asid.to_u64() < vm.syms.len() && vm.syms[asid.to_u64()].name == "reset"
         } else { false }
     } else { false }
+    // 1:1 GNU Emacs `buffer.c:Fkill_all_local_variables`: run `change-major-mode-hook` FIRST
+    // before killing buffer-local variables (e.g., `tar-change-major-mode-hook` swaps tar data back!).
+    if runtime.obarray.intern_soft_str(vm, "change-major-mode-hook") is .Some(cmmh_sym) {
+        let has_hook = match runtime.obarray.symbol_value(vm, cmmh_sym) {
+            .Ok(v) => v != runtime.value.V_NIL,
+            .Err(_) => false,
+        }
+        if has_hook {
+            if runtime.obarray.intern_soft_str(vm, "run-hooks") is .Some(rh_sym) {
+                let hargs: [u64; 1] = [cmmh_sym]
+                match runtime.eval.funcall(mut vm, rh_sym, hargs) {
+                    .Ok(_) => (),
+                    other => return other,
+                }
+            }
+        }
+    }
+    let cur = ensure_live_current_buf(mut vm)
+    let ci = cur.to_u64()
     // Sync any mutated auto-locals first so they are restored cleanly.
     let nauto = vm.host[0].buffers.auto_local_syms.len()
     for k in 0..nauto {
@@ -4147,7 +4351,7 @@ priv fn subr_get_text_property(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u6
             if p_i == char_len.to_i64() { return .Ok(runtime.value.V_NIL) }
             let pl = str_props_at_fast(vm, idx, p_i.to_u64())
             if pl == runtime.value.V_NIL { return .Ok(runtime.value.V_NIL) }
-            .Ok(editor.intervals.plist_get(vm, pl, prop))
+            .Ok(editor.intervals.textget(vm, pl, prop))
         },
     }
 }
@@ -5854,9 +6058,20 @@ priv fn ensure_std_syntax_table_lisp(mut vm: runtime.gc.Vm) -> Result<u64, runti
     if vm.host[0].buffers.default_value(SYNTAX_TABLE_LOCAL_KEY) is .Some(v) {
         if is_syntax_table_val(vm, v) { return .Ok(v) }
     }
+    if runtime.obarray.intern_soft_str(vm, "internal--standard-syntax-table") is .Some(sym) {
+        if runtime.obarray.symbol_value(vm, sym) is .Ok(v) {
+            if is_syntax_table_val(vm, v) {
+                vm.host[0].buffers.setq_default(SYNTAX_TABLE_LOCAL_KEY, v)
+                return .Ok(v)
+            }
+        }
+    }
     let std_tbl = editor.syntax.standard_syntax_table()
     let ct = build_lisp_syntax_table(mut vm, std_tbl)?
     vm.host[0].buffers.setq_default(SYNTAX_TABLE_LOCAL_KEY, ct)
+    if runtime.obarray.intern_str(mut vm, "internal--standard-syntax-table") is .Ok(sym) {
+        let _ = runtime.obarray.set_sym(mut vm, sym, ct)
+    }
     .Ok(ct)
 }
 
@@ -7351,7 +7566,7 @@ pub fn dispatch(
                     let end_u = if e_i < 0 { 0u64 } else if e_i.to_u64() > char_len { char_len } else { e_i.to_u64() }
                     while pos < end_u {
                         let pl = str_props_at_fast(vm, idx, pos)
-                        let cur_v = if pl == runtime.value.V_NIL { runtime.value.V_NIL } else { editor.intervals.plist_get(vm, pl, prop) }
+                        let cur_v = if pl == runtime.value.V_NIL { runtime.value.V_NIL } else { editor.intervals.textget(vm, pl, prop) }
                         let eq = cur_v == target_val
                         if (want_not && !eq) || (!want_not && eq) {
                             return .Ok(runtime.value.mk_fix(pos.to_i64()))
@@ -7663,7 +7878,7 @@ pub fn dispatch(
             .Ok(runtime.value.V_NIL)
         },
 
-        761 => subr_insert_impl(mut vm, arg_base, arg_len, false),
+        761 => subr_insert_and_inherit(mut vm, arg_base, arg_len),
 
         762 => subr_point_min_marker(mut vm, arg_len),
         763 => subr_point_max_marker(mut vm, arg_len),

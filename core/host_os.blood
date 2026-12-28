@@ -315,7 +315,7 @@ pub fn dispatch(
         932 => subr_process_command(vm, arg_base, arg_len),
         933 => subr_process_id(vm, arg_base, arg_len),
         934 => subr_process_live_p(vm, arg_base, arg_len),
-        935 => subr_process_mark(vm, arg_base, arg_len),
+        935 => subr_process_mark(mut vm, arg_base, arg_len),
         936 => subr_delete_process(mut vm, arg_base, arg_len),
         937 => subr_accept_process_output(mut vm, arg_base, arg_len),
         938 => subr_process_send_string(mut vm, arg_base, arg_len),
@@ -1921,7 +1921,7 @@ priv fn subr_write_region(
 
     // Resolve write coding system (`coding-system-for-write` -> `-*- coding: -*-` -> `buffer-file-coding-system` -> `find-operation-coding-system`).
     let bfcs_v = if !is_str_src && cur_wbuf != editor.buffer.BUF_NONE {
-        get_buf_local_var(vm, cur_wbuf, "buffer-file-coding-system")
+        get_var_val(vm, "buffer-file-coding-system")
     } else {
         runtime.value.V_NIL
     }
@@ -1970,16 +1970,26 @@ priv fn subr_write_region(
         }
     }
 
+    let w_req_norm: str = if w_req_name == "dos" {
+        "undecided-dos"
+    } else if w_req_name == "mac" {
+        "undecided-mac"
+    } else if w_req_name == "unix" {
+        "undecided-unix"
+    } else {
+        w_req_name
+    }
+
     let used_w_sym = runtime.value.V_NIL
-    let data: Vec<u8> = if w_req_name == "no-conversion" || w_req_name == "binary" {
-        used_w_sym = set_last_coding_used_name(mut vm, w_req_name)
+    let data: Vec<u8> = if w_req_norm == "no-conversion" || w_req_norm == "binary" {
+        used_w_sym = set_last_coding_used_name(mut vm, w_req_norm)
         if wbuf_mb && !text.unicode_props.is_all_ascii(raw_data.view_of()) {
             text.coding_full.encode_coding_bytes(raw_data.view_of(), .RawTextUnix)
         } else {
             raw_data
         }
     } else {
-        let wsp = strip_coding_eol(w_req_name)
+        let wsp = strip_coding_eol(w_req_norm)
         let weol = wsp.1 ?? text.coding_full.EolKind.Unix
         let wesuf = eol_suffix_str(weol)
         let wcbase = canonical_coding_base(vm, wsp.0)
@@ -2145,20 +2155,35 @@ priv fn subr_directory_files(
         final_names.truncate(max_count)
     }
 
-    let acc = runtime.value.V_NIL
+    // GC-root `acc` and `sv` across every allocation in the loop so a mid-loop GC never sweeps
+    // previously allocated filename strings into `#<dead-string>`!
+    let rmark = vm.roots_stack.len()
+    vm.roots_stack.push(runtime.value.V_NIL) // +0: acc
+    vm.roots_stack.push(runtime.value.V_NIL) // +1: sv
     let idx = final_names.len()
     while idx > 0 {
         idx -= 1
         let sv = match alloc_str_res(mut vm, final_names[idx]) {
             .Ok(v) => v,
-            .Err(he) => return runtime.control.sig_of_heap_err(he),
+            .Err(he) => {
+                vm.roots_stack.truncate(rmark)
+                return runtime.control.sig_of_heap_err(he)
+            },
         }
-        acc = match vm.alloc_cons(sv, acc) {
+        vm.roots_stack[rmark + 1] = sv
+        let cur_acc = vm.roots_stack[rmark]
+        let next_acc = match vm.alloc_cons(vm.roots_stack[rmark + 1], cur_acc) {
             .Ok(c) => c,
-            .Err(he) => return runtime.control.sig_of_heap_err(he),
+            .Err(he) => {
+                vm.roots_stack.truncate(rmark)
+                return runtime.control.sig_of_heap_err(he)
+            },
         }
+        vm.roots_stack[rmark] = next_acc
     }
-    .Ok(acc)
+    let out_acc = vm.roots_stack[rmark]
+    vm.roots_stack.truncate(rmark)
+    .Ok(out_acc)
 }
 
 // 804: (file-attributes FILENAME &optional ID-FORMAT)
@@ -6123,9 +6148,43 @@ priv fn subr_encode_char(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runt
 
 priv fn subr_decode_char(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
     if arg_len < 2 || arg_len > 3 { return core.host.wrong_arity() }
+    let cs_v = vm.arg_stack[arg_base]
     let code = vm.arg_stack[arg_base + 1]
     if !runtime.value.is_fix(code) { return core.host.wrong_type(code) }
-    .Ok(code)
+    let c = runtime.value.as_fix(code)
+    let nm = get_sym_name(vm, cs_v) ?? ""
+    if nm == "ascii" {
+        if c < 0 || c > 127 { return .Ok(runtime.value.V_NIL) }
+        return .Ok(code)
+    } else if nm == "unicode" || nm == "ucs" || nm == "emacs" {
+        if c < 0 || c > 0x3FFFFF { return .Ok(runtime.value.V_NIL) }
+        return .Ok(code)
+    } else if nm == "iso-8859-1" {
+        if c < 0 || c > 255 { return .Ok(runtime.value.V_NIL) }
+        return .Ok(code)
+    } else if nm == "latin-iso8859-1" {
+        if c < 32 || c > 127 { return .Ok(runtime.value.V_NIL) }
+        return .Ok(runtime.value.mk_fix(c + 128))
+    } else if nm == "eight-bit" {
+        if c < 0 || c > 255 { return .Ok(runtime.value.V_NIL) }
+        return .Ok(runtime.value.mk_fix(if c < 128 { c } else { 0x3FFF00 + c }))
+    } else if nm == "vietnamese-viscii-lower" {
+        if c < 32 || c > 127 { return .Ok(runtime.value.V_NIL) }
+        return .Ok(runtime.value.mk_fix(0x200200 + (c - 32)))
+    } else if nm == "vietnamese-viscii-upper" {
+        if c < 32 || c > 127 { return .Ok(runtime.value.V_NIL) }
+        return .Ok(runtime.value.mk_fix(0x200280 + (c - 32)))
+    }
+    // Other non-Unicode charsets map into Emacs's non-Unicode space (>= 0x200000) so they
+    // NEVER collide with ASCII 0..127 (e.g. `characters.el` VISCII/Mule setup).
+    if c < 0 || c > 0x1FFFFF { return .Ok(runtime.value.V_NIL) }
+    let sid_off: i64 = match runtime.symbol.sym_id_of(cs_v) {
+        .Some(sid) => ((sid.to_i64() & 0xFF) + 16) * 256,
+        .None => 0x1000,
+    }
+    let mapped = 0x200000 + sid_off + (c & 0xFFFF)
+    if mapped > 0x3FFEFF { return .Ok(runtime.value.V_NIL) }
+    .Ok(runtime.value.mk_fix(mapped))
 }
 
 priv fn push_plist_pair(mut vm: runtime.gc.Vm, pl: u64, key_name: str, val: u64) -> Result<u64, runtime.pool.HeapError> {
@@ -6404,7 +6463,7 @@ priv fn subr_locate_file_internal(
     mut vm: runtime.gc.Vm,
     arg_base: u64,
     arg_len: u64
-) -> runtime.control.Control needs { std.sys.Fs } {
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len < 2 || arg_len > 4 { return core.host.wrong_arity() }
     let fn_v = vm.arg_stack[arg_base]
     let .Some(fname) = core.host.extract_str(vm, fn_v) else { return core.host.wrong_type(fn_v) }
@@ -6429,7 +6488,7 @@ priv fn subr_locate_file_internal(
     }
 
     let dirs: Vec<str> = Vec.with_capacity(8)
-    if fname.starts_with("/") {
+    if fname.starts_with("/") || fname.starts_with("~") {
         dirs.push("")
     } else {
         let cur = path_v
@@ -6446,7 +6505,39 @@ priv fn subr_locate_file_internal(
         }
     }
 
+    // 1:1 GNU Emacs `lread.c:openp`: classify `PREDICATE`:
+    //   - `nil` / `t` / fixnum access mask / symbol (`dir-ok`/`readable`/`exists`/`writable`/`executable`) / list of those symbols
+    //   - callable function (Closure, Subr, `(lambda ...)`, or fbound non-keyword symbol)
     let allow_dir = is_sym_named(vm, pred_v, "dir-ok")
+    if runtime.value.is_cons(pred_v) && !is_sym_named(vm, vm.car_fast(pred_v), "lambda") {
+        let pc = pred_v
+        let ps: u32 = 0
+        while runtime.value.is_cons(pc) && ps < 32 {
+            if is_sym_named(vm, vm.car_fast(pc), "dir-ok") { allow_dir = true }
+            pc = vm.cdr_fast(pc)
+            ps += 1
+        }
+    }
+    let pred_is_fn = false
+    if pred_v != runtime.value.V_NIL
+        && pred_v != runtime.value.V_T
+        && !runtime.value.is_fix(pred_v)
+        && !allow_dir
+        && !is_sym_named(vm, pred_v, "readable")
+        && !is_sym_named(vm, pred_v, "exists")
+        && !is_sym_named(vm, pred_v, "writable")
+        && !is_sym_named(vm, pred_v, "executable")
+    {
+        if runtime.value.is_cons(pred_v) {
+            pred_is_fn = is_sym_named(vm, vm.car_fast(pred_v), "lambda")
+        } else {
+            pred_is_fn = true
+        }
+    }
+
+    let rmark = vm.roots_stack.len()
+    vm.roots_stack.push(pred_v)
+
     for di in 0..dirs.len() {
         let dir = dirs[di]
         for si in 0..sufs.len() {
@@ -6458,26 +6549,55 @@ priv fn subr_locate_file_internal(
             } else {
                 "${dir}/${fname}${suf}"
             }
-            let ok = try {
-                let st0 = std.sys.Fs.stat(cand)?
+            let cand_fs = expand_path(vm, cand)
+            let stat_kind: i32 = try {
+                let st0 = std.sys.Fs.stat(cand_fs)?
                 let st = if st0.kind is .Symlink {
-                    let r = std.sys.Fs.resolve(cand)?
+                    let r = std.sys.Fs.resolve(cand_fs)?
                     std.sys.Fs.stat(r)?
                 } else {
                     st0
                 }
                 match st.kind {
-                    .Dir => allow_dir,
-                    _ => true,
+                    .Dir => 2i32,
+                    _ => 1i32,
                 }
             } catch {
-                std.sys.IoError { .. } => false,
+                std.sys.IoError { .. } => 0i32,
             }
-            if ok {
-                return core.host.alloc_str_ctrl(mut vm, cand)
+            if stat_kind == 0i32 {
+                continue
+            }
+            if pred_is_fn {
+                let cand_sv = match alloc_str_res(mut vm, cand_fs) {
+                    .Ok(v) => v,
+                    .Err(he) => {
+                        vm.roots_stack.truncate(rmark)
+                        return runtime.control.sig_of_heap_err(he)
+                    },
+                }
+                let live_pred = vm.roots_stack[rmark]
+                let pargs: [u64; 1] = [cand_sv]
+                let pres = match runtime.eval.funcall(mut vm, live_pred, pargs) {
+                    .Ok(v) => v,
+                    other => {
+                        vm.roots_stack.truncate(rmark)
+                        return other
+                    },
+                }
+                if pres != runtime.value.V_NIL {
+                    if stat_kind != 2i32 || is_sym_named(vm, pres, "dir-ok") {
+                        vm.roots_stack.truncate(rmark)
+                        return core.host.alloc_str_ctrl(mut vm, cand_fs)
+                    }
+                }
+            } else if stat_kind != 2i32 || allow_dir {
+                vm.roots_stack.truncate(rmark)
+                return core.host.alloc_str_ctrl(mut vm, cand_fs)
             }
         }
     }
+    vm.roots_stack.truncate(rmark)
     .Ok(runtime.value.V_NIL)
 }
 
@@ -6534,9 +6654,17 @@ priv fn sig_errno_exec_err(mut vm: runtime.gc.Vm, op_msg: str, err_num: i32, pro
 
 priv fn is_existing_dir(p: str) -> bool needs { std.sys.Fs } {
     if p.is_empty() { return false }
-    match try std.sys.Fs.stat(p) {
-        .Ok(st) => st.kind is .Dir,
-        .Err(_) => false,
+    try {
+        let st0 = std.sys.Fs.stat(p)?
+        let st = if st0.kind is .Symlink {
+            let r = std.sys.Fs.resolve(p)?
+            std.sys.Fs.stat(r)?
+        } else {
+            st0
+        }
+        st.kind is .Dir
+    } catch {
+        std.sys.IoError { .. } => false,
     }
 }
 
@@ -6544,7 +6672,8 @@ priv fn resolve_default_cwd(mut vm: runtime.gc.Vm) -> str needs { std.sys.Fs, st
     let dv = get_var_val(vm, "default-directory")
     if core.host.extract_str(vm, dv) is .Some(d) {
         if !d.is_empty() {
-            if is_existing_dir(d) { return d }
+            let exp_d = expand_path(vm, d)
+            if is_existing_dir(exp_d) { return exp_d }
             // Consult `unhandled-file-name-directory` handler if `default-directory` is magic (e.g. `test-handler:/dir/`).
             if runtime.obarray.intern_str(mut vm, "unhandled-file-name-directory") is .Ok(op_sym) {
                 let hctrl = fast_find_file_name_handler(mut vm, dv, op_sym)
@@ -6553,7 +6682,8 @@ priv fn resolve_default_cwd(mut vm: runtime.gc.Vm) -> str needs { std.sys.Fs, st
                         let hargs: [u64; 2] = [op_sym, dv]
                         if runtime.eval.funcall(mut vm, hv, hargs) is .Ok(rv) {
                             if core.host.extract_str(vm, rv) is .Some(ud) {
-                                if is_existing_dir(ud) { return ud }
+                                let exp_ud = expand_path(vm, ud)
+                                if is_existing_dir(exp_ud) { return exp_ud }
                             }
                         }
                     }
@@ -8588,10 +8718,36 @@ priv fn subr_process_live_p(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> r
     .Ok(runtime.value.V_NIL)
 }
 
-priv fn subr_process_mark(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+priv fn subr_process_mark(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
     if arg_len != 1 { return core.host.wrong_arity() }
     if find_proc_idx(vm, vm.arg_stack[arg_base]) is .Some(idx) {
-        return .Ok(vm.host[0].processes[idx].mark)
+        let cur_m = vm.host[0].processes[idx].mark
+        if cur_m != runtime.value.V_NIL {
+            return .Ok(cur_m)
+        }
+        // 1:1 GNU Emacs `process.c`: every process has a real marker (`process-mark`),
+        // attached to `process-buffer` at `point-max` when the process has a live buffer.
+        let pbuf = vm.host[0].processes[idx].buffer
+        let mid: u32 = vm.host[0].buffers.markers.alloc_empty()
+        if core.host.is_vl_kind(vm, pbuf, .Buffer) {
+            let bvi = runtime.value.as_idx(pbuf)
+            if bvi < vm.veclikes.len() {
+                if vm.veclikes[bvi] is .Buffer(bid) {
+                    if vm.host[0].buffers.is_alive(bid) {
+                        let bi = bid.to_u64()
+                        let pmax_c = vm.host[0].buffers.bufs[bi].zv_char
+                        let pmax_b = vm.host[0].buffers.bufs[bi].zv_byte
+                        mid = vm.host[0].buffers.markers.alloc(bid, pmax_c, pmax_b, false)
+                    }
+                }
+            }
+        }
+        let mh = match vm.alloc_veclike(runtime.pool.VecLikeData.Marker(mid)) {
+            .Ok(v) => v,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+        vm.host[0].processes[idx].mark = mh
+        return .Ok(mh)
     }
     .Ok(runtime.value.V_NIL)
 }

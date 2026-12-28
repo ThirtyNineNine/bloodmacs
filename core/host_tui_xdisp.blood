@@ -85,7 +85,7 @@ pub fn register(mut vm: runtime.gc.Vm) {
     // 1 indent.c DEFUN (2007)
     runtime.obarray.register_subr(mut vm, "line-number-display-width", 2007)
 
-    // 8 TUI / Parity Upgrades (2008..=2015)
+    // 10 TUI / Parity Upgrades (2008..=2017)
     runtime.obarray.register_subr(mut vm, "current-column", 2008)
     runtime.obarray.register_subr(mut vm, "move-to-column", 2009)
     runtime.obarray.register_subr(mut vm, "indent-to", 2010)
@@ -94,6 +94,8 @@ pub fn register(mut vm: runtime.gc.Vm) {
     runtime.obarray.register_subr(mut vm, "message", 2013)
     runtime.obarray.register_subr(mut vm, "read-from-minibuffer", 2014)
     runtime.obarray.register_subr(mut vm, "read-string", 2015)
+    runtime.obarray.register_subr(mut vm, "face-attribute-relative-p", 2016)
+    runtime.obarray.register_subr(mut vm, "merge-face-attribute", 2017)
 }
 
 // =========================================================================
@@ -3089,12 +3091,20 @@ priv fn subr_message(
     core.host.ensure_host(mut vm)
     vm.host[0].frame.set_echo(std.text.from_utf8_lossy(msg_bs.view_of()))
 
-    // Respect `message-log-max` (nil disables logging to messages buffer)
-    let log_enabled = match get_sym_val_opt(vm, "message-log-max") {
-        .Some(v) => v != runtime.value.V_NIL,
-        .None => true,
+    // Respect `message-log-max` (nil or 0 disables logging; empty `(message "")` does NOT log or truncate!)
+    let log_max_v = match get_sym_val_opt(vm, "message-log-max") {
+        .Some(v) => v,
+        .None => runtime.value.V_T,
     }
-    if log_enabled {
+    let log_limit: i64 = if msg_bs.is_empty() || log_max_v == runtime.value.V_NIL {
+        0
+    } else if runtime.value.is_fix(log_max_v) {
+        let n = runtime.value.as_fix(log_max_v)
+        if n <= 0 { 0 } else { n }
+    } else {
+        -1
+    }
+    if log_limit != 0 {
         let msg_buf_name: str = match get_sym_val_opt(vm, "messages-buffer-name") {
             .Some(v) => match core.host.extract_str(vm, v) {
                 .Some(s) => s,
@@ -3107,13 +3117,55 @@ priv fn subr_message(
         let mbi = msg_bid.to_u64()
         if mbi < vm.host[0].buffers.bufs.len() && vm.host[0].buffers.bufs[mbi].alive {
             let old_buf = vm.host[0].buffers.current_buf
-            msg_bs.push(nl_b)
             let _ = vm.host[0].buffers.set_buffer(msg_bid)
             let old_ro = vm.host[0].buffers.bufs[mbi].read_only
             vm.host[0].buffers.bufs[mbi].read_only = false
+            let pmax0 = vm.host[0].buffers.point_max()
+            if pmax0 > 1 {
+                let needs_nl = match vm.host[0].buffers.buffer_substring_vec(pmax0 - 1, pmax0) {
+                    .Ok(tail_bs) => tail_bs.is_empty() || tail_bs[tail_bs.len() - 1] != 10u8,
+                    .Err(_) => false,
+                }
+                if needs_nl {
+                    let _ = vm.host[0].buffers.goto_char(pmax0)
+                    let nl_arr: [u8; 1] = [10u8]
+                    let _ = vm.host[0].buffers.insert(nl_arr)
+                }
+            }
+            msg_bs.push(nl_b)
             let pmax = vm.host[0].buffers.point_max()
             let _ = vm.host[0].buffers.goto_char(pmax)
             let _ = vm.host[0].buffers.insert(msg_bs.view_of())
+            if log_limit > 0 {
+                // Count total newlines in `*Messages*` and trim oldest lines exceeding `log_limit`
+                let pmax_after = vm.host[0].buffers.point_max()
+                if pmax_after > 1 {
+                    if vm.host[0].buffers.buffer_substring_vec(1, pmax_after) is .Ok(all_bs) {
+                        let total_nl: i64 = 0
+                        for k in 0..all_bs.len() {
+                            if all_bs[k] == 10u8 { total_nl += 1 }
+                        }
+                        if total_nl > log_limit {
+                            let drop_nl = total_nl - log_limit
+                            let seen: i64 = 0
+                            let cut_byte: u64 = 0
+                            for k in 0..all_bs.len() {
+                                if all_bs[k] == 10u8 {
+                                    seen += 1
+                                    if seen == drop_nl {
+                                        cut_byte = k + 1
+                                        break
+                                    }
+                                }
+                            }
+                            if cut_byte > 0 {
+                                let cut_chars = core.host_editor.str_char_len(all_bs[0..cut_byte], vm.host[0].buffers.bufs[mbi].gap.multibyte)
+                                let _ = vm.host[0].buffers.delete_region(1, 1 + cut_chars)
+                            }
+                        }
+                    }
+                }
+            }
             vm.host[0].buffers.bufs[mbi].read_only = old_ro
             if old_buf != editor.buffer.BUF_NONE && old_buf != msg_bid {
                 let _ = vm.host[0].buffers.set_buffer(old_buf)
@@ -3129,23 +3181,47 @@ priv fn subr_message(
 // (Fixes `xdisp-tests--in-minibuffer` when `executing-kbd-macro` is non-nil!)
 // =========================================================================
 
-priv fn ensure_in_minibuffer_list(mut vm: runtime.gc.Vm, buf_h: u64) {
+priv fn ensure_in_minibuffer_list_at(mut vm: runtime.gc.Vm, depth: u32, buf_h: u64) {
     let ml_sym = intern_or_nil(mut vm, "minibuffer-list")
     if ml_sym == runtime.value.V_NIL { return }
+    let rmark = vm.roots_stack.len()
+    vm.roots_stack.push(buf_h)
     let cur = match runtime.obarray.symbol_value(vm, ml_sym) {
         .Ok(v) => v,
         .Err(_) => runtime.value.V_NIL,
     }
+    let elems: Vec<u64> = Vec.with_capacity(depth.to_u64() + 2)
     let scan = cur
     let guard: u64 = 0
     while runtime.value.is_cons(scan) && guard < 256 {
-        guard += 1
-        if vm.car_fast(scan) == buf_h { return }
+        elems.push(vm.car_fast(scan))
         scan = vm.cdr_fast(scan)
+        guard += 1
     }
-    if vm.alloc_cons(buf_h, cur) is .Ok(nl) {
-        let _ = runtime.obarray.set_sym(mut vm, ml_sym, nl)
+    // Slot 0 MUST hold `" *Minibuf-0*"` (1:1 `minibuf.c:init_minibuf_once`) so slot `depth` matches `this_minibuffer_depth`!
+    if elems.is_empty() {
+        let mb0_id = vm.host[0].buffers.get_buffer_create(" *Minibuf-0*")
+        let mb0_h = match core.host.get_or_alloc_buf_handle(mut vm, mb0_id) {
+            .Ok(h) => h,
+            .Err(_) => runtime.value.V_NIL,
+        }
+        elems.push(mb0_h)
     }
+    let idx = depth.to_u64()
+    while elems.len() <= idx {
+        elems.push(runtime.value.V_NIL)
+    }
+    elems[idx] = vm.roots_stack[rmark]
+    let out = runtime.value.V_NIL
+    let i = elems.len()
+    while i > 0 {
+        i -= 1
+        if vm.alloc_cons(elems[i], out) is .Ok(c) {
+            out = c
+        }
+    }
+    let _ = runtime.obarray.set_sym(mut vm, ml_sym, out)
+    vm.roots_stack.truncate(rmark)
 }
 
 priv fn make_minibuf_prompt_plist(mut vm: runtime.gc.Vm) -> Result<u64, runtime.pool.HeapError> {
@@ -3168,6 +3244,8 @@ priv fn enter_real_minibuffer(
     mut vm: runtime.gc.Vm,
     prompt_v: u64,
     init_v: u64,
+    keymap_v: u64,
+    read_v: u64,
     def_v: u64,
     bind_comp_table_nil: bool,
 ) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
@@ -3184,7 +3262,7 @@ priv fn enter_real_minibuffer(
         .Ok(h) => h,
         .Err(he) => return runtime.control.sig_of_heap_err(he),
     }
-    ensure_in_minibuffer_list(mut vm, mb_h)
+    ensure_in_minibuffer_list_at(mut vm, new_depth, mb_h)
 
     let old_sel_win = vm.host[0].frame.windows.selected_window
     let old_cur_buf = vm.host[0].buffers.current_buf
@@ -3195,13 +3273,22 @@ priv fn enter_real_minibuffer(
     let old_mb_point = vm.host[0].frame.windows.windows[mb_wi].window_point
     let old_mb_height = vm.host[0].frame.windows.windows[mb_wi].height
     let old_prompt = get_sym_val_opt(vm, "bloodmacs--minibuf-prompt") ?? runtime.value.V_NIL
+    let old_rec_depth_v = get_sym_val_opt(vm, "bloodmacs--recursion-depth") ?? runtime.value.mk_fix(0)
+    let old_rec_depth: i64 = if runtime.value.is_fix(old_rec_depth_v) { runtime.value.as_fix(old_rec_depth_v) } else { 0 }
+    // `recursion-depth` already returns `bloodmacs--recursion-depth + vm.host[0].minibuf.depth`,
+    // so do NOT double-increment `bloodmacs--recursion-depth`; record `old_rec_depth + new_depth`!
+    let cur_cmd_loop_level: i64 = old_rec_depth + new_depth.to_i64()
+    let old_cll_v = get_sym_val_opt(vm, "bloodmacs--minibuf-cmd-loop-levels") ?? runtime.value.V_NIL
     let spec_mark = vm.specpdl.len().to_u32()
 
     let rmark = vm.roots_stack.len()
-    vm.roots_stack.push(prompt_v)
-    vm.roots_stack.push(init_v)
-    vm.roots_stack.push(def_v)
-    vm.roots_stack.push(old_prompt)
+    vm.roots_stack.push(prompt_v)   // +0
+    vm.roots_stack.push(init_v)     // +1
+    vm.roots_stack.push(def_v)      // +2
+    vm.roots_stack.push(old_prompt) // +3
+    vm.roots_stack.push(keymap_v)   // +4
+    vm.roots_stack.push(read_v)     // +5
+    vm.roots_stack.push(old_cll_v)  // +6
 
     if bind_comp_table_nil {
         if runtime.obarray.intern_str(mut vm, "minibuffer-completion-table") is .Ok(mct) {
@@ -3212,7 +3299,52 @@ priv fn enter_real_minibuffer(
     }
 
     vm.host[0].minibuf.depth = new_depth
+    // Record `cur_cmd_loop_level` at index `new_depth` in `bloodmacs--minibuf-cmd-loop-levels` so
+    // `(minibuffer-innermost-command-loop-p)` matches 1:1 with `minibuf.c:read_minibuf`!
+    let cll_elems: Vec<u64> = Vec.with_capacity(new_depth.to_u64() + 1)
+    let scan_cll = vm.roots_stack[rmark + 6]
+    let cll_guard: u64 = 0
+    while runtime.value.is_cons(scan_cll) && cll_guard < 256 {
+        cll_elems.push(vm.car_fast(scan_cll))
+        scan_cll = vm.cdr_fast(scan_cll)
+        cll_guard += 1
+    }
+    while cll_elems.len() <= new_depth.to_u64() {
+        cll_elems.push(runtime.value.mk_fix(0))
+    }
+    cll_elems[new_depth.to_u64()] = runtime.value.mk_fix(cur_cmd_loop_level)
+    let new_cll = runtime.value.V_NIL
+    let ci_cll = cll_elems.len()
+    while ci_cll > 0 {
+        ci_cll -= 1
+        if vm.alloc_cons(cll_elems[ci_cll], new_cll) is .Ok(c) {
+            new_cll = c
+        }
+    }
+    set_internal_sym(mut vm, "bloodmacs--minibuf-cmd-loop-levels", new_cll)
     set_internal_sym(mut vm, "bloodmacs--minibuf-prompt", prompt_v)
+
+    // 1:1 GNU Emacs `minibuf.c:read_minibuf`: inherit caller's `default-directory` into minibuffer!
+    if runtime.obarray.intern_soft_str(vm, "default-directory") is .Some(dd_sym) {
+        if runtime.symbol.sym_id_of(dd_sym) is .Some(dd_sid) {
+            let dsi = dd_sid.to_u64()
+            if dsi < vm.syms.len() && (vm.syms[dsi].flags & runtime.symbol.SYM_BOUND) != 0 {
+                let caller_dd = vm.syms[dsi].val
+                let mbi_dd = mb_bid.to_u64()
+                let updated_dd = false
+                for j in 0..vm.host[0].buffers.bufs[mbi_dd].locals.len() {
+                    if vm.host[0].buffers.bufs[mbi_dd].locals[j].sym_id == dd_sid {
+                        vm.host[0].buffers.bufs[mbi_dd].locals[j].val = caller_dd
+                        updated_dd = true
+                        break
+                    }
+                }
+                if !updated_dd {
+                    vm.host[0].buffers.bufs[mbi_dd].locals.push(editor.buffer.LocalBinding { sym_id: dd_sid, val: caller_dd })
+                }
+            }
+        }
+    }
 
     // Switch to minibuffer window and buffer
     vm.host[0].frame.windows.selected_window = mb_win_id
@@ -3221,6 +3353,19 @@ priv fn enter_real_minibuffer(
     if old_cur_buf != mb_bid {
         core.host_editor.switch_buffer_locals(mut vm, old_cur_buf, mb_bid)
         let _ = vm.host[0].buffers.set_buffer(mb_bid)
+    }
+
+    // Install active minibuffer keymap (`keymap_v` or `minibuffer-local-map`) via `use-local-map`
+    let eff_km = if vm.roots_stack[rmark + 4] != runtime.value.V_NIL {
+        vm.roots_stack[rmark + 4]
+    } else {
+        get_sym_val_opt(vm, "minibuffer-local-map") ?? runtime.value.V_NIL
+    }
+    if eff_km != runtime.value.V_NIL {
+        if runtime.obarray.intern_soft_str(vm, "use-local-map") is .Some(ulm_sym) {
+            let uargs: [u64; 1] = [eff_km]
+            let _ = runtime.eval.funcall(mut vm, ulm_sym, uargs)
+        }
     }
 
     // Reset minibuffer contents cleanly: widen, erase, insert prompt with field/read-only props
@@ -3271,8 +3416,14 @@ priv fn enter_real_minibuffer(
         .Ok(runtime.value.V_NIL)
     }
 
-    // Grab final minibuffer text if hook returned normally (without throwing/signaling)
-    let fallback_out: Option<u64> = match hook_ctrl {
+    // If `minibuffer-setup-hook` returned normally, run the live recursive kbd-macro command loop!
+    let run_ctrl: runtime.control.Control = match hook_ctrl {
+        .Ok(_) => core.host_tui_keyboard.run_kbd_macro_command_loop(mut vm, true),
+        other => other,
+    }
+
+    // Grab final minibuffer text if command loop returned normally (via `exit-minibuffer` or macro EOF)
+    let fallback_out: Option<u64> = match run_ctrl {
         .Ok(_) => {
             let zv_after = vm.host[0].buffers.bufs[mbi].zv_char
             let start_c = 1 + pchars
@@ -3293,10 +3444,15 @@ priv fn enter_real_minibuffer(
         _ => .None,
     }
 
-    // UNCONDITIONAL CLEANUP (zero heap allocations — preserves any Throw/Signal payload!)
+    let live_def = vm.roots_stack[rmark + 2]
+    let live_read = vm.roots_stack[rmark + 5]
     let saved_old_prompt = vm.roots_stack[rmark + 3]
+    let saved_old_cll = vm.roots_stack[rmark + 6]
+
+    // UNCONDITIONAL CLEANUP (zero heap allocations — preserves any Throw/Signal payload!)
     vm.roots_stack.truncate(rmark)
     vm.host[0].minibuf.depth = old_depth
+    set_internal_sym(mut vm, "bloodmacs--minibuf-cmd-loop-levels", saved_old_cll)
     set_internal_sym(mut vm, "bloodmacs--minibuf-prompt", saved_old_prompt)
     vm.host[0].frame.windows.selected_window = old_sel_win
     if mb_wi < vm.host[0].frame.windows.windows.len() {
@@ -3314,8 +3470,25 @@ priv fn enter_real_minibuffer(
     }
     runtime.eval.spec_unwind_to(mut vm, spec_mark)
 
-    match hook_ctrl {
-        .Ok(_) => .Ok(fallback_out ?? runtime.value.V_NIL),
+    match run_ctrl {
+        .Ok(_) => {
+            let out_s = fallback_out ?? runtime.value.V_NIL
+            if live_read != runtime.value.V_NIL && is_live_str(vm, out_s) {
+                if runtime.obarray.intern_soft_str(vm, "read-from-string") is .Some(rfs_sym) {
+                    let src = if vm.strings[runtime.value.as_idx(out_s)].bytes.is_empty() && is_live_str(vm, live_def) {
+                        live_def
+                    } else {
+                        out_s
+                    }
+                    let rargs: [u64; 1] = [src]
+                    return match runtime.eval.funcall(mut vm, rfs_sym, rargs) {
+                        .Ok(pair) => if runtime.value.is_cons(pair) { .Ok(vm.car_fast(pair)) } else { .Ok(pair) },
+                        other => other,
+                    }
+                }
+            }
+            .Ok(out_s)
+        },
         other => other,
     }
 }
@@ -3336,8 +3509,10 @@ priv fn subr_read_from_minibuffer_tui(
     }
     let prompt_v = vm.arg_stack[arg_base]
     let init_v = if arg_len >= 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
+    let kmap_v = if arg_len >= 3 { vm.arg_stack[arg_base + 2] } else { runtime.value.V_NIL }
+    let read_v = if arg_len >= 4 { vm.arg_stack[arg_base + 3] } else { runtime.value.V_NIL }
     let def_v = if arg_len >= 6 { vm.arg_stack[arg_base + 5] } else { runtime.value.V_NIL }
-    enter_real_minibuffer(mut vm, prompt_v, init_v, def_v, false)
+    enter_real_minibuffer(mut vm, prompt_v, init_v, kmap_v, read_v, def_v, false)
 }
 
 // 2015: (read-string PROMPT &optional INITIAL-INPUT HISTORY DEFAULT-VALUE INHERIT-INPUT-METHOD)
@@ -3357,7 +3532,109 @@ priv fn subr_read_string_tui(
     let prompt_v = vm.arg_stack[arg_base]
     let init_v = if arg_len >= 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
     let def_v = if arg_len >= 4 { vm.arg_stack[arg_base + 3] } else { runtime.value.V_NIL }
-    enter_real_minibuffer(mut vm, prompt_v, init_v, def_v, true)
+    enter_real_minibuffer(mut vm, prompt_v, init_v, runtime.value.V_NIL, runtime.value.V_NIL, def_v, true)
+}
+
+// =========================================================================
+// 2016 & 2017: `face-attribute-relative-p` & `merge-face-attribute` (`xfaces.c:4196-4235`)
+// =========================================================================
+
+priv fn is_face_unspecified_val(vm: runtime.gc.Vm, v: u64) -> bool {
+    let .Some(sid) = runtime.symbol.sym_id_of(v) else { return false }
+    let si = sid.to_u64()
+    if si >= vm.syms.len() { return false }
+    vm.syms[si].name == "unspecified" || vm.syms[si].name == ":ignore-defface"
+}
+
+priv fn is_height_attr(vm: runtime.gc.Vm, attr: u64) -> bool {
+    let .Some(sid) = runtime.symbol.sym_id_of(attr) else { return false }
+    let si = sid.to_u64()
+    si < vm.syms.len() && vm.syms[si].name == ":height"
+}
+
+// 2016: (face-attribute-relative-p ATTRIBUTE VALUE)
+priv fn subr_face_attribute_relative_p(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 2 { return core.host.wrong_arity() }
+    let attr = vm.arg_stack[arg_base]
+    let val = vm.arg_stack[arg_base + 1]
+    if is_face_unspecified_val(vm, val) {
+        return .Ok(runtime.value.V_T)
+    }
+    if is_height_attr(vm, attr) {
+        return .Ok(if runtime.value.is_fix(val) { runtime.value.V_NIL } else { runtime.value.V_T })
+    }
+    .Ok(runtime.value.V_NIL)
+}
+
+// 2017: (merge-face-attribute ATTRIBUTE VALUE1 VALUE2)
+priv fn subr_merge_face_attribute(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if arg_len != 3 { return core.host.wrong_arity() }
+    let attr = vm.arg_stack[arg_base]
+    let val1 = vm.arg_stack[arg_base + 1]
+    let val2 = vm.arg_stack[arg_base + 2]
+    if is_face_unspecified_val(vm, val1) {
+        return .Ok(val2)
+    }
+    if !is_height_attr(vm, attr) {
+        return .Ok(val1)
+    }
+    // 1:1 `xfaces.c:merge_face_heights (val1, val2, val1)`
+    if runtime.value.is_fix(val1) {
+        return .Ok(val1)
+    }
+    if runtime.value.is_float(val1) {
+        let f1 = vm.floats[runtime.value.as_idx(val1)]
+        if runtime.value.is_fix(val2) {
+            let scaled = (f1 * runtime.value.as_fix(val2).to_f64()).to_i64()
+            return .Ok(runtime.value.mk_fix(scaled))
+        }
+        if runtime.value.is_float(val2) {
+            let f2 = vm.floats[runtime.value.as_idx(val2)]
+            return match vm.alloc_float(f1 * f2) {
+                .Ok(v) => .Ok(v),
+                .Err(he) => runtime.control.sig_of_heap_err(he),
+            }
+        }
+        if is_face_unspecified_val(vm, val2) {
+            return .Ok(val1)
+        }
+        return .Ok(val1)
+    }
+    // Check functionp(val1)
+    let is_fn = if runtime.obarray.intern_soft_str(vm, "functionp") is .Some(fp_sym) {
+        let fargs: [u64; 1] = [val1]
+        match runtime.eval.funcall(mut vm, fp_sym, fargs) {
+            .Ok(rv) => rv != runtime.value.V_NIL,
+            _ => false,
+        }
+    } else {
+        false
+    }
+    if is_fn {
+        let rmark = vm.roots_stack.len()
+        vm.roots_stack.push(val1)
+        vm.roots_stack.push(val2)
+        let cargs: [u64; 1] = [val2]
+        let call_res = match runtime.eval.funcall(mut vm, val1, cargs) {
+            .Ok(rv) => {
+                let orig_to = vm.roots_stack[rmark + 1]
+                let orig_from = vm.roots_stack[rmark]
+                if runtime.value.is_fix(orig_to) && !runtime.value.is_fix(rv) {
+                    orig_from
+                } else {
+                    rv
+                }
+            },
+            _ => vm.roots_stack[rmark],
+        }
+        vm.roots_stack.truncate(rmark)
+        return .Ok(call_res)
+    }
+    .Ok(val1)
 }
 
 // =========================================================================
@@ -3407,6 +3684,8 @@ pub fn dispatch(
         2013 => subr_message(mut vm, arg_base, arg_len),
         2014 => subr_read_from_minibuffer_tui(mut vm, arg_base, arg_len),
         2015 => subr_read_string_tui(mut vm, arg_base, arg_len),
+        2016 => subr_face_attribute_relative_p(vm, arg_base, arg_len),
+        2017 => subr_merge_face_attribute(mut vm, arg_base, arg_len),
         _ => .Signal { sym: runtime.symbol.SYM_VOID_FUNCTION, data: runtime.symbol.sym_val_of(sid.to_u32()) },
     }
 }

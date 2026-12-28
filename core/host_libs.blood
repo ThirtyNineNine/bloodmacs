@@ -2047,21 +2047,30 @@ priv fn subr_set_buffer_local_toplevel_value(mut vm: runtime.gc.Vm, arg_base: u6
             let _ = vm.host[0].buffers.make_local_variable(sid, val)
             vm.syms[si].flags = vm.syms[si].flags | runtime.symbol.SYM_LOCALIZED
         }
-        // If dynamically let-bound, update the outermost specpdl entry's saved toplevel value.
+        // If dynamically let-bound *in this buffer*, update the outermost local specpdl entry's saved toplevel value.
+        // 1:1 GNU Emacs `data.c:Fset_buffer_local_toplevel_value`: ignore `let` bindings made in OTHER buffers!
         for k in 0..vm.specpdl.len() {
-            if vm.specpdl[k].sym_id == sid {
+            if vm.specpdl[k].sym_id == sid
+                && vm.specpdl[k].kind == runtime.specpdl.SPECPDL_KIND_LOCAL
+                && vm.specpdl[k].bound_buf == cur
+            {
                 vm.specpdl[k].old_val = val
                 vm.specpdl[k].old_flags = vm.specpdl[k].old_flags | runtime.symbol.SYM_BOUND
                 return .Ok(runtime.value.V_NIL)
             }
         }
-        // Not let-bound: update both buffer-local slot and vm.syms.
+        // Not let-bound in this buffer: update both buffer-local slot and vm.syms.
         let bi = cur.to_u64()
+        let updated_loc = false
         for j in 0..vm.host[0].buffers.bufs[bi].locals.len() {
             if vm.host[0].buffers.bufs[bi].locals[j].sym_id == sid {
                 vm.host[0].buffers.bufs[bi].locals[j].val = val
+                updated_loc = true
                 break
             }
+        }
+        if !updated_loc {
+            vm.host[0].buffers.bufs[bi].locals.push(editor.buffer.LocalBinding { sym_id: sid, val: val })
         }
         vm.syms[si].val = val
         vm.syms[si].flags = vm.syms[si].flags | runtime.symbol.SYM_BOUND

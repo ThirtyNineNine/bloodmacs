@@ -345,15 +345,18 @@ priv fn looks_like_number(bs: [u8]) -> bool {
 
 priv fn print_symbol(bs: [u8], interned: bool, vars: PrintVars, mut out: std.bytes.Bytes) {
     let n = bs.len()
+    if vars.gensym && !interned {
+        out.push_str("#:")
+    }
     if !vars.escape {
         out.push_bytes(bs)
         return
     }
-    if vars.gensym && !interned {
-        out.push_str("#:")
-    } else if n == 0 {
-        out.push_str("##")
-        return
+    if !vars.gensym || interned {
+        if n == 0 {
+            out.push_str("##")
+            return
+        }
     }
     if n == 0 {
         return
@@ -1055,7 +1058,11 @@ priv fn try_print_leaf(vm: runtime.gc.Vm, v: u64, vars: PrintVars, mut out: std.
                 if !vm.print_unreadable_map.is_empty() && try_emit_unreadable_override(vm, v, mut out) { return true }
                 if !vm.host.is_empty() && vm.host[0].buffers.is_alive(bid) {
                     if vm.host[0].buffers.buffer_name(bid) is .Some(bname) {
-                        out.push_str("#<buffer ${bname}>")
+                        if !vars.escape {
+                            out.push_str(bname)
+                        } else {
+                            out.push_str("#<buffer ${bname}>")
+                        }
                         return true
                     }
                 }
@@ -2864,15 +2871,17 @@ pub fn emit_bytes_to_stream(mut vm: runtime.gc.Vm, bs: [u8], stream: u64) -> run
                         return .Signal { sym: runtime.symbol.SYM_ERROR, data: eff }
                     }
                     let saved = vm.host[0].buffers.current_buf
-                    let _ = vm.host[0].buffers.set_buffer(bid)
-                    let ins_res = vm.host[0].buffers.insert(bs)
-                    if saved != editor.buffer.BUF_NONE {
+                    if saved != bid {
+                        core.host_editor.switch_buffer_locals(mut vm, saved, bid)
+                        let _ = vm.host[0].buffers.set_buffer(bid)
+                    }
+                    let ins_ctrl = core.host_editor.do_buf_insert_bytes_no_inherit(mut vm, bs, false)
+                    if saved != editor.buffer.BUF_NONE && saved != bid && vm.host[0].buffers.is_alive(saved) {
+                        let cur_after = vm.host[0].buffers.current_buf
+                        core.host_editor.switch_buffer_locals(mut vm, cur_after, saved)
                         let _ = vm.host[0].buffers.set_buffer(saved)
                     }
-                    return match ins_res {
-                        .Ok(()) => .Ok(runtime.value.V_NIL),
-                        .Err(_) => .Signal { sym: runtime.symbol.SYM_ERROR, data: eff },
-                    }
+                    return ins_ctrl
                 },
                 .Marker(mid) => {
                     core.host.ensure_host(mut vm)
@@ -2881,14 +2890,20 @@ pub fn emit_bytes_to_stream(mut vm: runtime.gc.Vm, bs: [u8], stream: u64) -> run
                         return .Signal { sym: runtime.symbol.SYM_ERROR, data: eff }
                     }
                     let saved_state = vm.host[0].buffers.save_excursion_save()
-                    let _ = vm.host[0].buffers.set_buffer(m.buf_id)
-                    let _ = vm.host[0].buffers.goto_char(m.charpos)
-                    let ins_res = vm.host[0].buffers.insert_before_markers(bs)
-                    vm.host[0].buffers.save_excursion_restore(saved_state)
-                    return match ins_res {
-                        .Ok(()) => .Ok(runtime.value.V_NIL),
-                        .Err(_) => .Signal { sym: runtime.symbol.SYM_ERROR, data: eff },
+                    let prev_cur = vm.host[0].buffers.current_buf
+                    if prev_cur != m.buf_id {
+                        core.host_editor.switch_buffer_locals(mut vm, prev_cur, m.buf_id)
+                        let _ = vm.host[0].buffers.set_buffer(m.buf_id)
                     }
+                    let _ = vm.host[0].buffers.goto_char(m.charpos)
+                    let ins_ctrl = core.host_editor.do_buf_insert_bytes_no_inherit(mut vm, bs, true)
+                    let before_r = vm.host[0].buffers.current_buf
+                    vm.host[0].buffers.save_excursion_restore(saved_state)
+                    let after_r = vm.host[0].buffers.current_buf
+                    if before_r != after_r {
+                        core.host_editor.switch_buffer_locals(mut vm, before_r, after_r)
+                    }
+                    return ins_ctrl
                 },
                 _ => (),
             }

@@ -1404,31 +1404,59 @@ priv fn subr_append(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runti
         } else if runtime.value.is_veclike(seq) {
             let vi = runtime.value.as_idx(seq)
             if vi >= vm.veclikes.len() { return sig_type(seq) }
-            let bv_len: u64 = 0
-            let bv_bytes: Vec<u8> = match vm.veclikes[vi] {
-                .BoolVector { len, bytes } => {
-                    bv_len = len
-                    bytes.clone()
-                },
-                _ => return sig_type(seq),
+            let is_cl = match vm.veclikes[vi] {
+                .Closure(_) => true,
+                _ => false,
             }
-            for j in 0..bv_len {
-                let bi = j >> 3
-                let elem = if bi < bv_bytes.len() && (bv_bytes[bi] & (1u8 << (j & 7).to_u8())) != 0 {
-                    runtime.value.V_T
-                } else {
-                    runtime.value.V_NIL
+            if is_cl {
+                let clen: u64 = match vm.veclikes[vi] {
+                    .Closure(es) => es.len(),
+                    _ => 0,
                 }
-                let cell = match vm.alloc_cons(elem, runtime.value.V_NIL) {
-                    .Ok(nc) => nc,
-                    .Err(he) => return runtime.control.sig_of_heap_err(he),
+                for j in 0..clen {
+                    let elem = match vm.veclikes[vi] {
+                        .Closure(es) => if j < es.len() { es[j] } else { runtime.value.V_NIL },
+                        _ => runtime.value.V_NIL,
+                    }
+                    let cell = match vm.alloc_cons(elem, runtime.value.V_NIL) {
+                        .Ok(nc) => nc,
+                        .Err(he) => return runtime.control.sig_of_heap_err(he),
+                    }
+                    if head == runtime.value.V_NIL {
+                        head = cell
+                        tail = cell
+                    } else {
+                        vm.cons[runtime.value.as_cons_idx(tail)].cdr = cell
+                        tail = cell
+                    }
                 }
-                if head == runtime.value.V_NIL {
-                    head = cell
-                    tail = cell
-                } else {
-                    vm.cons[runtime.value.as_cons_idx(tail)].cdr = cell
-                    tail = cell
+            } else {
+                let bv_len: u64 = 0
+                let bv_bytes: Vec<u8> = match vm.veclikes[vi] {
+                    .BoolVector { len, bytes } => {
+                        bv_len = len
+                        bytes.clone()
+                    },
+                    _ => return sig_type(seq),
+                }
+                for j in 0..bv_len {
+                    let bi = j >> 3
+                    let elem = if bi < bv_bytes.len() && (bv_bytes[bi] & (1u8 << (j & 7).to_u8())) != 0 {
+                        runtime.value.V_T
+                    } else {
+                        runtime.value.V_NIL
+                    }
+                    let cell = match vm.alloc_cons(elem, runtime.value.V_NIL) {
+                        .Ok(nc) => nc,
+                        .Err(he) => return runtime.control.sig_of_heap_err(he),
+                    }
+                    if head == runtime.value.V_NIL {
+                        head = cell
+                        tail = cell
+                    } else {
+                        vm.cons[runtime.value.as_cons_idx(tail)].cdr = cell
+                        tail = cell
+                    }
                 }
             }
         } else {
@@ -2799,6 +2827,8 @@ priv fn subr_mapcar(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runti
             }
         }
         let is_sub1 = is_builtin_sym_or_subr(vm, fun, runtime.symbol.SYM_SUB1)
+        let rmark = vm.roots_stack.len()
+        vm.roots_stack.push(runtime.value.V_NIL) // +0: head (GC-rooted across every `call1`!)
         let cur = seq
         let tort = seq
         let steps: u64 = 0
@@ -2809,27 +2839,49 @@ priv fn subr_mapcar(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runti
                 if runtime.value.fix_sub_checked(c.car, runtime.value.mk_fix(1)) is .Some(v) {
                     v
                 } else {
-                    match call1(mut vm, fun, c.car) { .Ok(v) => v, other => return other }
+                    match call1(mut vm, fun, c.car) {
+                        .Ok(v) => v,
+                        other => {
+                            vm.roots_stack.truncate(rmark)
+                            return other
+                        },
+                    }
                 }
             } else {
                 match call1(mut vm, fun, c.car) {
                     .Ok(v) => v,
-                    other => return other,
+                    other => {
+                        vm.roots_stack.truncate(rmark)
+                        return other
+                    },
                 }
             }
             let cell = vm.alloc_cons_fast(val, runtime.value.V_NIL)
             if cell == runtime.value.V_UNBOUND {
-                return .Signal { sym: runtime.symbol.SYM_MEMORY_FULL, data: runtime.value.V_NIL }
+                let c_rmark = vm.roots_stack.len()
+                vm.roots_stack.push(val)
+                cell = match vm.alloc_cons(vm.roots_stack[c_rmark], runtime.value.V_NIL) {
+                    .Ok(nc) => nc,
+                    .Err(he) => {
+                        vm.roots_stack.truncate(rmark)
+                        return runtime.control.sig_of_heap_err(he)
+                    },
+                }
+                vm.roots_stack.truncate(c_rmark)
             }
             if head == runtime.value.V_NIL {
                 head = cell
                 tail = cell
+                vm.roots_stack[rmark] = head
             } else {
                 vm.cons[runtime.value.as_cons_idx(tail)].cdr = cell
                 tail = cell
             }
             cur = c.cdr
-            if cur == tort { return sig_circular(seq) }
+            if cur == tort {
+                vm.roots_stack.truncate(rmark)
+                return sig_circular(seq)
+            }
             steps += 1
             if steps == limit {
                 tort = cur
@@ -2837,30 +2889,44 @@ priv fn subr_mapcar(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runti
                 steps = 0
             }
         }
+        vm.roots_stack.truncate(rmark)
         if cur != runtime.value.V_NIL { return sig_type(cur) }
         return .Ok(head)
     }
 
     if vec_len_opt(vm, seq) is .Some(vlen) {
         let vi = runtime.value.as_idx(seq)
+        let rmark = vm.roots_stack.len()
+        vm.roots_stack.push(runtime.value.V_NIL) // +0: head
         for i in 0..vlen {
             let elem = vec_elem_at(vm, vi, i)
             let val = match call1(mut vm, fun, elem) {
                 .Ok(v) => v,
-                other => return other,
+                other => {
+                    vm.roots_stack.truncate(rmark)
+                    return other
+                },
             }
-            let cell = match vm.alloc_cons(val, runtime.value.V_NIL) {
+            let c_rmark = vm.roots_stack.len()
+            vm.roots_stack.push(val)
+            let cell = match vm.alloc_cons(vm.roots_stack[c_rmark], runtime.value.V_NIL) {
                 .Ok(nc) => nc,
-                .Err(he) => return runtime.control.sig_of_heap_err(he),
+                .Err(he) => {
+                    vm.roots_stack.truncate(rmark)
+                    return runtime.control.sig_of_heap_err(he)
+                },
             }
+            vm.roots_stack.truncate(c_rmark)
             if head == runtime.value.V_NIL {
                 head = cell
                 tail = cell
+                vm.roots_stack[rmark] = head
             } else {
                 vm.cons[runtime.value.as_cons_idx(tail)].cdr = cell
                 tail = cell
             }
         }
+        vm.roots_stack.truncate(rmark)
         return .Ok(head)
     }
 
@@ -2869,26 +2935,39 @@ priv fn subr_mapcar(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runti
         if si >= vm.strings.len() || !vm.strings[si].alive { return sig_type(seq) }
         let byte_len = vm.strings[si].bytes.len()
         let mb = vm.strings[si].multibyte
+        let rmark = vm.roots_stack.len()
+        vm.roots_stack.push(runtime.value.V_NIL) // +0: head
         let pos: u64 = 0
         while pos < byte_len {
             let dec = str_decode_next(vm, si, pos, mb)
             let val = match call1(mut vm, fun, runtime.value.mk_fix(dec.0.to_i64())) {
                 .Ok(v) => v,
-                other => return other,
+                other => {
+                    vm.roots_stack.truncate(rmark)
+                    return other
+                },
             }
-            let cell = match vm.alloc_cons(val, runtime.value.V_NIL) {
+            let c_rmark = vm.roots_stack.len()
+            vm.roots_stack.push(val)
+            let cell = match vm.alloc_cons(vm.roots_stack[c_rmark], runtime.value.V_NIL) {
                 .Ok(nc) => nc,
-                .Err(he) => return runtime.control.sig_of_heap_err(he),
+                .Err(he) => {
+                    vm.roots_stack.truncate(rmark)
+                    return runtime.control.sig_of_heap_err(he)
+                },
             }
+            vm.roots_stack.truncate(c_rmark)
             if head == runtime.value.V_NIL {
                 head = cell
                 tail = cell
+                vm.roots_stack[rmark] = head
             } else {
                 vm.cons[runtime.value.as_cons_idx(tail)].cdr = cell
                 tail = cell
             }
             pos = dec.1
         }
+        vm.roots_stack.truncate(rmark)
         return .Ok(head)
     }
 
@@ -3143,7 +3222,8 @@ priv fn subr_mapconcat(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> ru
     }
 
     if runtime.value.is_cons(seq) {
-        let pieces: Vec<u64> = Vec.with_capacity(16)
+        // GC-root every collected piece directly on `vm.roots_stack` across `call1`!
+        let rmark = vm.roots_stack.len()
         let count: u64 = 0
         let cur = seq
         let tort = seq
@@ -3153,13 +3233,19 @@ priv fn subr_mapconcat(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> ru
             let c = vm.cons_cell_fast(cur)
             let piece = match call1(mut vm, fun, c.car) {
                 .Ok(v) => v,
-                other => return other,
+                other => {
+                    vm.roots_stack.truncate(rmark)
+                    return other
+                },
             }
-            if count > 0 && has_sep { pieces.push(sep) }
-            pieces.push(piece)
+            if count > 0 && has_sep { vm.roots_stack.push(sep) }
+            vm.roots_stack.push(piece)
             count += 1
             cur = c.cdr
-            if cur == tort { return sig_circular(seq) }
+            if cur == tort {
+                vm.roots_stack.truncate(rmark)
+                return sig_circular(seq)
+            }
             steps += 1
             if steps == limit {
                 tort = cur
@@ -3167,24 +3253,39 @@ priv fn subr_mapconcat(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> ru
                 steps = 0
             }
         }
-        if cur != runtime.value.V_NIL { return sig_type(cur) }
-        return concat_pieces(mut vm, pieces.view_of())
+        if cur != runtime.value.V_NIL {
+            vm.roots_stack.truncate(rmark)
+            return sig_type(cur)
+        }
+        let n_p = vm.roots_stack.len() - rmark
+        let pieces: Vec<u64> = Vec.with_capacity(n_p)
+        for k in 0..n_p { pieces.push(vm.roots_stack[rmark + k]) }
+        let ctrl = concat_pieces(mut vm, pieces.view_of())
+        vm.roots_stack.truncate(rmark)
+        return ctrl
     }
 
     if vec_len_opt(vm, seq) is .Some(vlen) {
         let vi = runtime.value.as_idx(seq)
-        let cap = if has_sep { vlen * 2 } else { vlen }
-        let pieces: Vec<u64> = Vec.with_capacity(cap)
+        let rmark = vm.roots_stack.len()
         for i in 0..vlen {
             let elem = vec_elem_at(vm, vi, i)
             let piece = match call1(mut vm, fun, elem) {
                 .Ok(v) => v,
-                other => return other,
+                other => {
+                    vm.roots_stack.truncate(rmark)
+                    return other
+                },
             }
-            if i > 0 && has_sep { pieces.push(sep) }
-            pieces.push(piece)
+            if i > 0 && has_sep { vm.roots_stack.push(sep) }
+            vm.roots_stack.push(piece)
         }
-        return concat_pieces(mut vm, pieces.view_of())
+        let n_p = vm.roots_stack.len() - rmark
+        let pieces: Vec<u64> = Vec.with_capacity(n_p)
+        for k in 0..n_p { pieces.push(vm.roots_stack[rmark + k]) }
+        let ctrl = concat_pieces(mut vm, pieces.view_of())
+        vm.roots_stack.truncate(rmark)
+        return ctrl
     }
 
     if runtime.value.is_str(seq) {
@@ -3192,22 +3293,29 @@ priv fn subr_mapconcat(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> ru
         if si >= vm.strings.len() || !vm.strings[si].alive { return sig_type(seq) }
         let byte_len = vm.strings[si].bytes.len()
         let mb = vm.strings[si].multibyte
-        let cap = if has_sep { byte_len * 2 } else { byte_len }
-        let pieces: Vec<u64> = Vec.with_capacity(cap)
+        let rmark = vm.roots_stack.len()
         let count: u64 = 0
         let pos: u64 = 0
         while pos < byte_len {
             let dec = str_decode_next(vm, si, pos, mb)
             let piece = match call1(mut vm, fun, runtime.value.mk_fix(dec.0.to_i64())) {
                 .Ok(v) => v,
-                other => return other,
+                other => {
+                    vm.roots_stack.truncate(rmark)
+                    return other
+                },
             }
-            if count > 0 && has_sep { pieces.push(sep) }
-            pieces.push(piece)
+            if count > 0 && has_sep { vm.roots_stack.push(sep) }
+            vm.roots_stack.push(piece)
             count += 1
             pos = dec.1
         }
-        return concat_pieces(mut vm, pieces.view_of())
+        let n_p = vm.roots_stack.len() - rmark
+        let pieces: Vec<u64> = Vec.with_capacity(n_p)
+        for k in 0..n_p { pieces.push(vm.roots_stack[rmark + k]) }
+        let ctrl = concat_pieces(mut vm, pieces.view_of())
+        vm.roots_stack.truncate(rmark)
+        return ctrl
     }
 
     sig_type(seq)
@@ -3221,7 +3329,8 @@ priv fn subr_mapcan(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runti
     if seq == runtime.value.V_NIL { return .Ok(runtime.value.V_NIL) }
 
     if runtime.value.is_cons(seq) {
-        let results: Vec<u64> = Vec.with_capacity(16)
+        // GC-root every mapped list directly on `vm.roots_stack` across `call1`!
+        let rmark = vm.roots_stack.len()
         let cur = seq
         let tort = seq
         let steps: u64 = 0
@@ -3230,11 +3339,17 @@ priv fn subr_mapcan(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runti
             let c = vm.cons_cell_fast(cur)
             let val = match call1(mut vm, fun, c.car) {
                 .Ok(v) => v,
-                other => return other,
+                other => {
+                    vm.roots_stack.truncate(rmark)
+                    return other
+                },
             }
-            results.push(val)
+            vm.roots_stack.push(val)
             cur = c.cdr
-            if cur == tort { return sig_circular(seq) }
+            if cur == tort {
+                vm.roots_stack.truncate(rmark)
+                return sig_circular(seq)
+            }
             steps += 1
             if steps == limit {
                 tort = cur
@@ -3242,22 +3357,38 @@ priv fn subr_mapcan(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runti
                 steps = 0
             }
         }
-        if cur != runtime.value.V_NIL { return sig_type(cur) }
-        return nconc_slice(mut vm, results.view_of())
+        if cur != runtime.value.V_NIL {
+            vm.roots_stack.truncate(rmark)
+            return sig_type(cur)
+        }
+        let n_r = vm.roots_stack.len() - rmark
+        let results: Vec<u64> = Vec.with_capacity(n_r)
+        for k in 0..n_r { results.push(vm.roots_stack[rmark + k]) }
+        let ctrl = nconc_slice(mut vm, results.view_of())
+        vm.roots_stack.truncate(rmark)
+        return ctrl
     }
 
     if vec_len_opt(vm, seq) is .Some(vlen) {
         let vi = runtime.value.as_idx(seq)
-        let results: Vec<u64> = Vec.with_capacity(vlen)
+        let rmark = vm.roots_stack.len()
         for i in 0..vlen {
             let elem = vec_elem_at(vm, vi, i)
             let val = match call1(mut vm, fun, elem) {
                 .Ok(v) => v,
-                other => return other,
+                other => {
+                    vm.roots_stack.truncate(rmark)
+                    return other
+                },
             }
-            results.push(val)
+            vm.roots_stack.push(val)
         }
-        return nconc_slice(mut vm, results.view_of())
+        let n_r = vm.roots_stack.len() - rmark
+        let results: Vec<u64> = Vec.with_capacity(n_r)
+        for k in 0..n_r { results.push(vm.roots_stack[rmark + k]) }
+        let ctrl = nconc_slice(mut vm, results.view_of())
+        vm.roots_stack.truncate(rmark)
+        return ctrl
     }
 
     if runtime.value.is_str(seq) {
@@ -3265,18 +3396,26 @@ priv fn subr_mapcan(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runti
         if si >= vm.strings.len() || !vm.strings[si].alive { return sig_type(seq) }
         let byte_len = vm.strings[si].bytes.len()
         let mb = vm.strings[si].multibyte
-        let results: Vec<u64> = Vec.with_capacity(byte_len)
+        let rmark = vm.roots_stack.len()
         let pos: u64 = 0
         while pos < byte_len {
             let dec = str_decode_next(vm, si, pos, mb)
             let val = match call1(mut vm, fun, runtime.value.mk_fix(dec.0.to_i64())) {
                 .Ok(v) => v,
-                other => return other,
+                other => {
+                    vm.roots_stack.truncate(rmark)
+                    return other
+                },
             }
-            results.push(val)
+            vm.roots_stack.push(val)
             pos = dec.1
         }
-        return nconc_slice(mut vm, results.view_of())
+        let n_r = vm.roots_stack.len() - rmark
+        let results: Vec<u64> = Vec.with_capacity(n_r)
+        for k in 0..n_r { results.push(vm.roots_stack[rmark + k]) }
+        let ctrl = nconc_slice(mut vm, results.view_of())
+        vm.roots_stack.truncate(rmark)
+        return ctrl
     }
 
     sig_type(seq)
