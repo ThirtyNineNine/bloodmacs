@@ -69,7 +69,7 @@
 - [x] 45 TUI live interactive bloodmacs -nw command-loop over Vm (remove cli/tty_app.blood stub) -- `tasks/45-tui-live-nw-command-loop.md` -- G44 -> G45 -- `scenarios/45-tui-live-nw-command-loop.feature`
 - [x] 46 TUI unmodified startup.el, package.el, use-package.el, straight.el & TUI emacs-lisp tests -- `tasks/46-tui-packages-and-remaining-elisp-tests.md` -- G45 -> G46 -- `scenarios/46-tui-packages-and-remaining-elisp-tests.feature`
 - [x] 47 TUI internal unmodified Doom Emacs -nw gate (doom sync/doctor/-nw & subprocess bench_gate) -- `tasks/47-tui-doom-emacs-nw-internal-gate.md` -- G46 -> G47 -- `scenarios/47-tui-doom-emacs-nw-internal-gate.feature`
-- [ ] 48 WAVE-EXIT TUI Checkpoint: 100% TUI src-tests, live -nw, packages, Doom -nw & bench_gate, owner demo -- `tasks/48-wave-exit-tui-checkpoint.md` -- G47 -> G48 -- `scenarios/48-wave-exit-tui-checkpoint.feature`
+- [x] 48 WAVE-EXIT TUI Checkpoint: 100% TUI src-tests, live -nw, packages, Doom -nw & bench_gate, owner demo -- `tasks/48-wave-exit-tui-checkpoint.md` -- G47 -> G48 -- `scenarios/48-wave-exit-tui-checkpoint.feature`
 
 ---
 

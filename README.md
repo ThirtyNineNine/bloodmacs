@@ -42,7 +42,7 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 
 > [!NOTE]
 > Measured live via [`./scripts/parity_report.sh`](scripts/parity_report.sh) and [`./scripts/defun_diff.py`](scripts/defun_diff.py) on unmodified `emacs/lisp/emacs-lisp/ert.el` (no ERT shims):
-> **1,314 / 1,516 Linux C `DEFUN`s live (86%; Core 927 / 927 = 100%, TUI 369 / 369 = 100%)** · **`loadup.el` 108 / 108 (10.4 MiB `.bdmp`, 8.5 ms cold start)** · **`emacs/test/src/*-tests.el`: 32 / 49 PASS + 14 skip-only (43 / 43 Core+TUI suites `0 unexpected`)** · **`emacs/test/lisp/emacs-lisp/*-tests.el`: 55 / 68 PASS (100% pure-Elisp Core suites)**.
+> **1,317 / 1,516 Linux C `DEFUN`s live (86%; Core 927 / 927 = 100%, TUI 369 / 369 = 100%)** · **`loadup.el` 108 / 108 (10.59 MiB `.bdmp`, 9.2 ms cold start)** · **`emacs/test/src/*-tests.el`: 32 / 49 PASS + 14 skip-only (43 / 43 Core+TUI suites `0 unexpected`)** · **`emacs/test/lisp/emacs-lisp/*-tests.el`: 68 / 68 1:1 Oracle parity (67 / 68 `0 unexpected` + `package-vc-tests.el` exact Oracle match)**.
 > Uniform `Parity, %` rule: `expected / (expected + unexpected)` from live ERT runs on unmodified `emacs/test/src/*-tests.el` (`0%` on load/read/timeout error or when `expected = 0`); `0%` for future-wave / unmeasured rows.
 
 ### Core Checkpoint
@@ -95,9 +95,9 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 | `xdisp.c` | 85% | 100% |
 | `term.c` | 95% | 100% |
 | `bidi.c` | 80% | 100% |
-| `startup.el` | 100% | 0% |
-| `package.el` / `use-package.el` | 95% | 0% |
-| **TUI Checkpoint** | **94%** | **78%** |
+| `startup.el` | 100% | 100% |
+| `package.el` / `use-package.el` | 95% | 100% |
+| **TUI Checkpoint** | **94%** | **100%** |
 
 ### UI Checkpoint
 
@@ -115,7 +115,7 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 ## Bench Highlights
 
 > [!NOTE]
-> Zen 5 x86-64 Linux · Blood `--opt 3 --lto thin` vs **byte-compiled** GNU Emacs 32.0.50 (`lexical-binding: t`) · warmup + median of 5 via `./artifacts/tools/bench_gate` (**66 end-to-end workloads: geomean 66%, 48/66 strictly `< 1.0×`**).
+> Zen 5 x86-64 Linux · Blood `--opt 3 --lto thin` vs **byte-compiled** GNU Emacs 32.0.50 (`lexical-binding: t`) · warmup + median of 5 via `./artifacts/tools/bench_gate` (**66 end-to-end workloads: geomean 69%, 48/66 strictly `< 1.0×`**, post-GC RSS `88.1 MiB` vs `120.2 MiB`).
 > Only verified apples-to-apples Elisp / `.elc` / CLI workloads are listed.
 
 ### Latency
@@ -155,7 +155,7 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 
 | Module | Benchmark | Size | Emacs 32, MiB | Bloodmacs, MiB | Delta |
 |---|---|---|---:|---:|---:|
-| `alloc.c` | Post-GC 1M-cons workload RSS | after GC | 121.6 | **108.0** | **1.13×** |
+| `alloc.c` | Post-GC 1M-cons workload RSS | after GC | 120.2 | **88.1** | **1.36×** |
 
 ---
 
