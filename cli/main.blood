@@ -803,48 +803,63 @@ priv fn run_cli_main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std
         }
     }
 
-    // Safe user `early-init.el` -> `init.el` loading (`--init-directory` / `--init-file`,
-    // skipped under `-Q`/`-q`/`--script`, never crashes batch or `-nw` TTY!)
+    // 1:1 GNU Emacs `startup.el:command-line`: record `before-init-time`, load `early-init.el`,
+    // run `before-init-hook`, load `init.el`, set `after-init-time`, run `after-init-hook`
+    // (skipped under `--batch`/`-Q`/`-q`/`--script`: `-batch` implies `-q`).
+    if loaded_from_dump {
+        let _ = eval_one_expr(mut vm, b"(setq before-init-time (current-time))")?
+    }
     let init_warn_for_tty: Option<str> = .None
-    if !opts.no_init {
-        if opts.init_directory is .Some(_) {
-            let early_p = "${ued}early-init.el"
-            if stat_is_file(early_p) {
-                let ep_bs: [u8] = early_p
-                if vm.alloc_bytes(ep_bs, true) is .Ok(ep_v) {
-                    bind_special_var(mut vm, "early-init-file", ep_v)
-                }
-                let early_res = bootstrap.loadup.load_init_file_safe(mut vm, early_p, opts.debug_init)
-                flush_stdio(mut vm)?
-                for w in early_res.warnings {
-                    if init_warn_for_tty is .None { init_warn_for_tty = .Some(w.clone()) }
-                    if opts.batch { std.sys.Stdio.eprintln(w) }
-                }
+    if !opts.no_init && !opts.batch {
+        let early_p = "${ued}early-init.el"
+        if stat_is_file(early_p) {
+            let ep_bs: [u8] = early_p
+            if vm.alloc_bytes(ep_bs, true) is .Ok(ep_v) {
+                bind_special_var(mut vm, "early-init-file", ep_v)
+            }
+            let early_res = bootstrap.loadup.load_init_file_safe(mut vm, early_p, opts.debug_init)
+            flush_stdio(mut vm)?
+            for w in early_res.warnings {
+                if init_warn_for_tty is .None { init_warn_for_tty = .Some(w.clone()) }
             }
         }
-        let target_init: Option<str> = match opts.init_file {
-            .Some(ip) => .Some(ip.clone()),
-            .None => match opts.init_directory {
-                .Some(_) => {
-                    let cand = "${ued}init.el"
-                    if stat_is_file(cand) { .Some(cand) } else { .None }
-                },
-                .None => .None,
-            },
+        if loaded_from_dump {
+            if eval_one_expr(mut vm, b"(run-hooks 'before-init-hook)")? is .Some(code) {
+                return code
+            }
+            flush_stdio(mut vm)?
         }
-        if target_init is .Some(init_p) {
-            let ip_bs: [u8] = init_p
+        // 1:1 GNU Emacs `startup.el:command-line`: invoke `startup--load-user-init-file`
+        // so both standard `init.el` and frameworks that advise `startup--load-user-init-file`
+        // (e.g. `:override` / `:around` advices installed during `early-init.el`) run natively!
+        let init_target_path: str = match opts.init_file {
+            .Some(ip) => ip.clone(),
+            .None => "${ued}init.el",
+        }
+        if loaded_from_dump {
+            let itp_bs: [u8] = init_target_path
+            if vm.alloc_bytes(itp_bs, true) is .Ok(itp_v) {
+                bind_special_var(mut vm, "bloodmacs--startup-init-file", itp_v)
+            }
+            let empty_u_bs: [u8] = b""
+            if vm.alloc_bytes(empty_u_bs, true) is .Ok(eu_v) {
+                bind_special_var(mut vm, "init-file-user", eu_v)
+            }
+            let call_init_expr: [u8] = b"(if (fboundp 'startup--load-user-init-file) (startup--load-user-init-file (lambda () bloodmacs--startup-init-file) nil nil) (when (file-exists-p bloodmacs--startup-init-file) (load bloodmacs--startup-init-file t t)))"
+            if eval_one_expr(mut vm, call_init_expr)? is .Some(code) {
+                return code
+            }
+            flush_stdio(mut vm)?
+        } else if stat_is_file(init_target_path) {
+            let ip_bs: [u8] = init_target_path
             if vm.alloc_bytes(ip_bs, true) is .Ok(ip_v) {
                 bind_special_var(mut vm, "user-init-file", ip_v)
             }
-            let init_res = bootstrap.loadup.load_init_file_safe(mut vm, init_p, opts.debug_init)
+            let init_res = bootstrap.loadup.load_init_file_safe(mut vm, init_target_path, opts.debug_init)
             flush_stdio(mut vm)?
             for w in init_res.warnings {
                 if init_warn_for_tty is .None {
                     init_warn_for_tty = .Some(w.clone())
-                }
-                if opts.batch {
-                    std.sys.Stdio.eprintln(w)
                 }
             }
         }
@@ -856,11 +871,12 @@ priv fn run_cli_main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std
     if loaded_from_dump {
         let post_init_expr: [u8] = b"(progn (let ((etc-with-doc (expand-file-name \"artifacts/oracle/install/share/emacs/32.0.50/etc/\"))) (when (and (boundp 'data-directory) (stringp data-directory) (not (file-name-absolute-p data-directory))) (setq data-directory (if (file-exists-p (expand-file-name \"DOC\" etc-with-doc)) etc-with-doc (file-name-as-directory (expand-file-name data-directory))))) (when (and (boundp 'doc-directory) (stringp doc-directory) (not (file-name-absolute-p doc-directory))) (setq doc-directory (if (file-exists-p (expand-file-name \"DOC\" etc-with-doc)) etc-with-doc data-directory)))) (setq after-init-time (current-time)))"
         let _ = eval_one_expr(mut vm, post_init_expr)?
-    }
-
-    // Live interactive TTY command-loop driven by `Vm` (`bloodmacs -nw [file]`)
-    if opts.no_window_system && !opts.batch {
-        return cli.nw_loop.run_nw(mut vm, opts, raw_args, init_warn_for_tty)
+        if !opts.no_init && !opts.batch {
+            if eval_one_expr(mut vm, b"(run-hooks 'after-init-hook)")? is .Some(code) {
+                return code
+            }
+            flush_stdio(mut vm)?
+        }
     }
 
     let args_left_val = match make_lisp_str_list(mut vm, opts.args_left) {
@@ -1026,6 +1042,24 @@ priv fn run_cli_main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std
     }
 
     flush_stdio(mut vm)?
+
+    // Live interactive TTY command-loop driven by `Vm` (`bloodmacs -nw [file]`)
+    // Runs after CLI actions (`--eval`/`-l`/`-f`) and fires `emacs-startup-hook` +
+    // `window-setup-hook` 1:1 with GNU Emacs `startup.el:command-line`.
+    if opts.no_window_system && !opts.batch {
+        if loaded_from_dump {
+            if eval_one_expr(mut vm, b"(run-hooks 'emacs-startup-hook)")? is .Some(code) {
+                return code
+            }
+            flush_stdio(mut vm)?
+            if eval_one_expr(mut vm, b"(run-hooks 'window-setup-hook)")? is .Some(code) {
+                return code
+            }
+            flush_stdio(mut vm)?
+        }
+        return cli.nw_loop.run_nw(mut vm, opts, raw_args, init_warn_for_tty)
+    }
+
     if opts.dump_out is .Some(outp) {
         core.host.pack_host_state_for_dump(mut vm)
         vm.compact_cons()

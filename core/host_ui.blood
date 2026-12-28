@@ -2284,6 +2284,16 @@ pub fn subr_current_window_configuration(mut vm: runtime.gc.Vm, arg_base: u64, a
         let head = match vm.alloc_cons(c1, vm.roots_stack[rmark + 2]) { .Ok(c) => c, .Err(he) => { vm.roots_stack.truncate(rmark); return runtime.control.sig_of_heap_err(he) } }
         vm.roots_stack[rmark + 2] = head
     }
+    let cur_bid = vm.host[0].buffers.current_buf
+    let cur_buf_h = if cur_bid != editor.buffer.BUF_NONE && vm.host[0].buffers.is_alive(cur_bid) {
+        match core.host.get_or_alloc_buf_handle(mut vm, cur_bid) {
+            .Ok(bh) => bh,
+            .Err(he) => { vm.roots_stack.truncate(rmark); return runtime.control.sig_of_heap_err(he) },
+        }
+    } else {
+        runtime.value.V_NIL
+    }
+    vm.roots_stack.push(cur_buf_h)
     let tree_vec = match encode_window_tree_vec(mut vm) {
         .Ok(v) => v,
         .Err(sig) => { vm.roots_stack.truncate(rmark); return sig },
@@ -2293,11 +2303,12 @@ pub fn subr_current_window_configuration(mut vm: runtime.gc.Vm, arg_base: u64, a
         .Ok(t) => t,
         .Err(sig) => { vm.roots_stack.truncate(rmark); return sig },
     }
-    let elems: Vec<u64> = Vec.with_capacity(5)
+    let elems: Vec<u64> = Vec.with_capacity(6)
     elems.push(tag)
     elems.push(vm.roots_stack[rmark])
     elems.push(vm.roots_stack[rmark + 1])
     elems.push(vm.roots_stack[rmark + 2])
+    elems.push(vm.roots_stack[rmark + 4])
     elems.push(vm.roots_stack[rmark + 3])
     vm.roots_stack.truncate(rmark)
     match vm.alloc_veclike(move runtime.pool.VecLikeData.Record(elems)) {
@@ -2307,7 +2318,8 @@ pub fn subr_current_window_configuration(mut vm: runtime.gc.Vm, arg_base: u64, a
 }
 
 /// 1:1 GNU Emacs `window.c:Fset_window_configuration` (restores full `WindowTree`
-/// topology, buffer, start, and point of every window, then re-selects the saved window).
+/// topology, buffer, start, and point of every window, re-selects the saved window,
+/// and restores `current_buffer` to the saved buffer when alive).
 pub fn subr_set_window_configuration(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len < 1 || arg_len > 3 { return core.host.wrong_arity() }
     let cfg = vm.arg_stack[arg_base]
@@ -2318,12 +2330,16 @@ pub fn subr_set_window_configuration(mut vm: runtime.gc.Vm, arg_base: u64, arg_l
     let sel_h = runtime.value.V_NIL
     let wins = runtime.value.V_NIL
     let tree_vec = runtime.value.V_NIL
+    let saved_buf_h = runtime.value.V_NIL
     match vm.veclikes[cvi] {
         .Record(elems) => {
             sel_h = elems[2]
             wins = elems[3]
             if elems.len() >= 5 {
                 tree_vec = elems[4]
+            }
+            if elems.len() >= 6 {
+                saved_buf_h = elems[5]
             }
         },
         _ => return core.host.wrong_type(cfg),
@@ -2360,11 +2376,23 @@ pub fn subr_set_window_configuration(mut vm: runtime.gc.Vm, arg_base: u64, arg_l
         vm.host[0].frame.windows.set_window_start(wid, if zs > 1 { (zs - 1).to_u64() } else { 0 })
         vm.host[0].frame.windows.set_window_point(wid, if zp > 1 { (zp - 1).to_u64() } else { 0 })
     }
-    // Re-select the saved window and make its buffer current (syncing buffer-local symbols!).
+    // Re-select the saved window, then restore `current_buffer` to the saved buffer
+    // (1:1 `window.c:Fset_window_configuration`: `data->current_buffer` if alive, else `sw.buf_id`).
+    let restored_buf = false
     if win_handle_id(vm, sel_h) is .Some(swid) {
         if vm.host[0].frame.windows.get_window(swid) is .Some(sw) {
             if sw.alive && !sw.is_minibuf && vm.host[0].frame.windows.select_window(swid) {
-                sync_current_buf_to(mut vm, sw.buf_id)
+                if saved_buf_h != runtime.value.V_NIL {
+                    if core.host.resolve_buf_id(mut vm, saved_buf_h) is .Some(sbid) {
+                        if vm.host[0].buffers.is_alive(sbid) {
+                            sync_current_buf_to(mut vm, sbid)
+                            restored_buf = true
+                        }
+                    }
+                }
+                if !restored_buf {
+                    sync_current_buf_to(mut vm, sw.buf_id)
+                }
             }
         }
     }
@@ -3093,7 +3121,8 @@ priv fn subr_window_size(
     .Ok(runtime.value.mk_fix(v))
 }
 
-/// 1:1 GNU Emacs `window.c:Fwindow_parameters` (&optional WINDOW): the parameter plist (a copy).
+/// 1:1 GNU Emacs `window.c:Fwindow_parameters` (&optional WINDOW): returns a fresh alist
+/// `((PARAM . VALUE) ...)` of all parameters on WINDOW (NOT a flat plist!).
 priv fn subr_window_parameters(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
     if arg_len > 1 { return core.host.wrong_arity() }
     let w_arg = if arg_len == 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
@@ -3102,7 +3131,35 @@ priv fn subr_window_parameters(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u6
         .Err(sig) => return sig,
     }
     core.host.ensure_host(mut vm)
-    .Ok(if vm.host[0].win_params.lookup(w.id) is .Some(p) { p } else { runtime.value.V_NIL })
+    let plist = if vm.host[0].win_params.lookup(w.id) is .Some(p) { p } else { runtime.value.V_NIL }
+    let rmark = vm.roots_stack.len()
+    vm.roots_stack.push(plist)
+    vm.roots_stack.push(runtime.value.V_NIL)
+    let cur = plist
+    let steps: u32 = 0
+    while runtime.value.is_cons(cur) && steps < 512 {
+        let k = vm.car_fast(cur)
+        let rest = vm.cdr_fast(cur)
+        if !runtime.value.is_cons(rest) { break }
+        let v = vm.car_fast(rest)
+        cur = vm.cdr_fast(rest)
+        vm.roots_stack[rmark] = cur
+        let pair = match vm.alloc_cons(k, v) {
+            .Ok(c) => c,
+            .Err(he) => { vm.roots_stack.truncate(rmark); return runtime.control.sig_of_heap_err(he) },
+        }
+        let acc = vm.roots_stack[rmark + 1]
+        let next_acc = match vm.alloc_cons(pair, acc) {
+            .Ok(c) => c,
+            .Err(he) => { vm.roots_stack.truncate(rmark); return runtime.control.sig_of_heap_err(he) },
+        }
+        vm.roots_stack[rmark + 1] = next_acc
+        cur = vm.roots_stack[rmark]
+        steps += 1
+    }
+    let out = vm.roots_stack[rmark + 1]
+    vm.roots_stack.truncate(rmark)
+    .Ok(out)
 }
 
 /// 1:1 GNU Emacs `window.c:Fwindow_old_buffer` (&optional WINDOW): the buffer last shown.

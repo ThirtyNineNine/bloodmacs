@@ -471,7 +471,14 @@ priv fn expand_file_path(vm: runtime.gc.Vm, name: str, dir_opt: Option<str>) -> 
     let slash_ch: u8 = '/'
     let tilde_ch: u8 = '~'
     let base_dir = match dir_opt {
-        .Some(d) => d,
+        .Some(d) => {
+            let dr: [u8] = d
+            if dr.len() == 0 || (dr[0] != slash_ch && dr[0] != tilde_ch) {
+                expand_file_path(vm, d, .None)
+            } else {
+                d
+            }
+        },
         .None => {
             let dv = if !vm.host.is_empty() && vm.host[0].sym_cache.inited {
                 core.host.fast_sym_val_or_nil(vm, vm.host[0].sym_cache.default_directory)
@@ -977,13 +984,18 @@ priv fn resolve_load_file(
 ) -> Option<str> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     let suffixes = collect_load_suffixes(vm, file_str, nosuffix, must_suffix)
     let prefer_newer = get_var_val(vm, "load-prefer-newer") != runtime.value.V_NIL
-    let is_direct = direct_only
+    let is_abs = direct_only
         || file_str.starts_with("/")
-        || file_str.starts_with("./")
-        || file_str.starts_with("../")
-    if is_direct {
+        || file_str.starts_with("~")
+    if is_abs {
         let exp_direct = expand_file_path(vm, file_str, .None)
         return find_candidate_in_base(exp_direct, suffixes.view_of(), prefer_newer)
+    }
+    if file_str.starts_with("./") || file_str.starts_with("../") {
+        let exp_rel = expand_file_path(vm, file_str, .None)
+        if find_candidate_in_base(exp_rel, suffixes.view_of(), prefer_newer) is .Some(found) {
+            return .Some(found)
+        }
     }
 
     let lp = get_var_val(vm, "load-path")
@@ -995,7 +1007,12 @@ priv fn resolve_load_file(
         let base_opt: Option<str> = if dir_v == runtime.value.V_NIL {
             .Some(expand_file_path(vm, file_str, .None))
         } else if extract_lisp_str(vm, dir_v) is .Some(dir) {
-            .Some(join_dir_file(dir, file_str))
+            let eff_dir = if dir.starts_with("~") {
+                expand_file_path(vm, dir, .None)
+            } else {
+                dir
+            }
+            .Some(join_dir_file(eff_dir, file_str))
         } else {
             .None
         }

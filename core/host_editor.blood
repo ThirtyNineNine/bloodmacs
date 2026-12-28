@@ -1259,22 +1259,16 @@ priv fn run_first_change_hook(mut vm: runtime.gc.Vm, cur: u32) -> runtime.contro
     if core.host.fast_sym_val_or_nil(vm, vm.host[0].sym_cache.inhibit_mod_hooks) != runtime.value.V_NIL {
         return .Ok(runtime.value.V_NIL)
     }
-    // Lock visited file & check supersession (`filelock.c:lock_file`).
+    // 1:1 GNU Emacs `insdel.c:prepare_to_modify_buffer_1`: lock ONLY `buffer-file-truename`
+    // (never fall back to `buffer-file-name` when `buffer-file-truename` is nil, e.g. `let`-bound
+    // `buffer-file-name` inside `with-temp-buffer`).
     let bft_v = match runtime.obarray.intern_soft_str(vm, "buffer-file-truename") {
         .Some(s) => match runtime.obarray.symbol_value(vm, s) { .Ok(v) => v, .Err(_) => runtime.value.V_NIL },
         .None => runtime.value.V_NIL,
     }
-    let target_v = if is_live_str(vm, bft_v) {
-        bft_v
-    } else {
-        match runtime.obarray.intern_soft_str(vm, "buffer-file-name") {
-            .Some(s) => match runtime.obarray.symbol_value(vm, s) { .Ok(v) => v, .Err(_) => runtime.value.V_NIL },
-            .None => runtime.value.V_NIL,
-        }
-    }
-    if is_live_str(vm, target_v) {
+    if is_live_str(vm, bft_v) {
         let ab = vm.arg_stack.len()
-        vm.arg_stack.push(target_v)
+        vm.arg_stack.push(bft_v)
         let lctrl = core.host_os_ext.dispatch(mut vm, 1451, ab, 1)
         vm.arg_stack.truncate(ab)
         match lctrl {
@@ -5197,7 +5191,16 @@ pub fn subr_string_match_impl(
     }
     let start_b = str_charpos_to_bytepos(vm.strings[si].bytes.view_of(), mb, start_c)
     let str_bytes = std.mem.take(mut vm.strings[si].bytes)
-    let stbl = vm.host[0].syntax_table
+    let stbl = std.mem.replace(
+        mut vm.host[0].syntax_table,
+        editor.syntax.SyntaxTable {
+            ascii: Vec.new(),
+            non_ascii_default: 0,
+            extra_keys: Vec.new(),
+            extra_vals: Vec.new(),
+            extra_ranges: Vec.new(),
+        },
+    )
     let res_raw = vm.host[0].regex_cache.exec_slot_forward(
         slot,
         str_bytes.view_of(),
@@ -5209,6 +5212,7 @@ pub fn subr_string_match_impl(
         mb,
         posix,
     )
+    vm.host[0].syntax_table = move stbl
     vm.strings[si].bytes = move str_bytes
     let res = match res_raw {
         .Ok(opt) => opt,
@@ -6126,6 +6130,9 @@ priv fn sync_syntax_table_from_lisp(vm: runtime.gc.Vm, ct: u64) -> editor.syntax
         extra_ranges: Vec.new(),
     }
     if runtime.tables.map_char_table_entries(vm, ct) is .Ok(runs) {
+        tbl.extra_keys.reserve(runs.len())
+        tbl.extra_vals.reserve(runs.len())
+        tbl.extra_ranges.reserve(runs.len())
         for i in 0..runs.len() {
             let lo = runs[i].0
             let hi = runs[i].1
@@ -6134,9 +6141,14 @@ priv fn sync_syntax_table_from_lisp(vm: runtime.gc.Vm, ct: u64) -> editor.syntax
             let eff_lo = if lo < 128 { 128i64 } else { lo }
             if unpack_syntax_entry_lisp(vm, val) is .Some(entry) {
                 if eff_lo == hi {
-                    tbl.set(eff_lo.to_u32(), entry)
+                    tbl.extra_keys.push(eff_lo.to_u32())
+                    tbl.extra_vals.push(entry)
                 } else {
-                    tbl.set_range(eff_lo.to_u32(), hi.to_u32(), entry)
+                    tbl.extra_ranges.push(editor.syntax.SyntaxRange {
+                        lo: eff_lo.to_u32(),
+                        hi: hi.to_u32(),
+                        entry: entry,
+                    })
                 }
             }
         }
@@ -6209,7 +6221,7 @@ priv fn subr_set_syntax_table(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64
     if !is_syntax_table_val(vm, ct) { return core.host.wrong_type(ct) }
     let cur = ensure_live_current_buf(mut vm)
     set_buf_syntax_table_lisp(mut vm, cur, ct)
-    vm.host[0].syntax_table = sync_syntax_table_from_lisp(vm, ct)
+    // Lazy sync: next syntax/regex reader calls `sync_active_syntax_table` if `ct != cached_syntax_ct`.
     .Ok(ct)
 }
 
@@ -6422,7 +6434,8 @@ priv fn subr_modify_syntax_entry(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: 
     if runtime.tables.set_char_table_range(mut vm, target_ct, ch_spec, cell) is .Err(he) {
         return runtime.control.sig_of_heap_err(he)
     }
-    sync_active_syntax_table(mut vm)
+    // Lazy invalidation: bump epoch in O(1); `sync_active_syntax_table` rebuilds on demand!
+    vm.host[0].syntax_chartab_epoch += 1
     .Ok(runtime.value.V_NIL)
 }
 

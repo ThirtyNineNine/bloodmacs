@@ -96,6 +96,7 @@ pub fn register(mut vm: runtime.gc.Vm) {
     runtime.obarray.register_subr(mut vm, "read-string", 2015)
     runtime.obarray.register_subr(mut vm, "face-attribute-relative-p", 2016)
     runtime.obarray.register_subr(mut vm, "merge-face-attribute", 2017)
+    runtime.obarray.register_subr(mut vm, "color-values-from-color-spec", 2018)
 }
 
 // =========================================================================
@@ -3082,14 +3083,21 @@ priv fn subr_message(
     let si = runtime.value.as_idx(sv)
     let msg_bs = vm.strings[si].bytes.clone()
     let nl_b: u8 = '\n'
-
-    if vm.capture_stdio {
-        append_bytes_to_vec(mut vm.stderr_buf, msg_bs.view_of())
-        vm.stderr_buf.push(nl_b)
+    let inhibit_msg = match get_sym_val_opt(vm, "inhibit-message") {
+        .Some(v) => v != runtime.value.V_NIL,
+        .None => false,
     }
 
-    core.host.ensure_host(mut vm)
-    vm.host[0].frame.set_echo(std.text.from_utf8_lossy(msg_bs.view_of()))
+    if !inhibit_msg {
+        if vm.capture_stdio {
+            append_bytes_to_vec(mut vm.stderr_buf, msg_bs.view_of())
+            vm.stderr_buf.push(nl_b)
+        }
+        core.host.ensure_host(mut vm)
+        vm.host[0].frame.set_echo(std.text.from_utf8_lossy(msg_bs.view_of()))
+    } else {
+        core.host.ensure_host(mut vm)
+    }
 
     // Respect `message-log-max` (nil or 0 disables logging; empty `(message "")` does NOT log or truncate!)
     let log_max_v = match get_sym_val_opt(vm, "message-log-max") {
@@ -3637,6 +3645,123 @@ priv fn subr_merge_face_attribute(
     .Ok(val1)
 }
 
+// 2018: (color-values-from-color-spec SPEC)
+// 1:1 GNU Emacs `xfaces.c:Fcolor_values_from_color_spec` / `parse_color_spec`.
+priv fn hex_digit_val(b: u8) -> i64 {
+    if b >= 48u8 && b <= 57u8 { return (b - 48u8).to_i64() }
+    if b >= 65u8 && b <= 70u8 { return (b - 65u8).to_i64() + 10 }
+    if b >= 97u8 && b <= 102u8 { return (b - 97u8).to_i64() + 10 }
+    -1
+}
+
+priv fn scale_hex_channel(val: i64, digits: u64) -> i64 {
+    if digits == 1 { return val * 4369 }
+    if digits == 2 { return val * 257 }
+    if digits == 3 { return (val << 4) | (val >> 8) }
+    val
+}
+
+priv fn parse_hex_run(bs: [u8], start: u64, end: u64) -> Option<i64> {
+    let n = end - start
+    if n < 1 || n > 4 { return .None }
+    let acc: i64 = 0
+    for i in start..end {
+        let d = hex_digit_val(bs[i])
+        if d < 0 { return .None }
+        acc = (acc << 4) | d
+    }
+    .Some(scale_hex_channel(acc, n))
+}
+
+priv fn parse_rgbi_channel(bs: [u8], start: u64, end: u64) -> Option<i64> {
+    if start >= end { return .None }
+    let s = std.text.from_utf8_lossy(bs[start..end])
+    match try std.num.parse_f64(s) {
+        .Ok(fv) => {
+            if fv < 0.0 || fv > 1.0 || fv != fv { return .None }
+            let scaled = (fv * 65535.0 + 0.5).to_i64()
+            let clamped = if scaled < 0 { 0 } else if scaled > 65535 { 65535 } else { scaled }
+            .Some(clamped)
+        },
+        .Err(_) => .None,
+    }
+}
+
+priv fn subr_color_values_from_color_spec(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+) -> runtime.control.Control {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let spec_v = vm.arg_stack[arg_base]
+    if !is_live_str(vm, spec_v) { return core.host.wrong_type(spec_v) }
+    let si = runtime.value.as_idx(spec_v)
+    let bs = vm.strings[si].bytes.clone()
+    let len = bs.len()
+    let rgb_opt: Option<(i64, i64, i64)> = if len >= 4 && bs[0] == 35u8 {
+        // `#RGB`, `#RRGGBB`, `#RRRGGGBBB`, `#RRRRGGGGBBBB`
+        let body = len - 1
+        if body == 3 || body == 6 || body == 9 || body == 12 {
+            let d = body / 3
+            match (parse_hex_run(bs.view_of(), 1, 1 + d), parse_hex_run(bs.view_of(), 1 + d, 1 + 2 * d), parse_hex_run(bs.view_of(), 1 + 2 * d, len)) {
+                (.Some(r), .Some(g), .Some(b)) => .Some((r, g, b)),
+                _ => .None,
+            }
+        } else {
+            .None
+        }
+    } else if len >= 9 && bs[0] == 114u8 && bs[1] == 103u8 && bs[2] == 98u8 && bs[3] == 58u8 {
+        // `rgb:R/G/B`
+        let s1: u64 = len
+        let s2: u64 = len
+        for i in 4..len {
+            if bs[i] == 47u8 {
+                if s1 == len { s1 = i } else if s2 == len { s2 = i } else { s2 = len + 1; break }
+            }
+        }
+        if s1 < len && s2 < len && s2 > s1 + 1 {
+            match (parse_hex_run(bs.view_of(), 4, s1), parse_hex_run(bs.view_of(), s1 + 1, s2), parse_hex_run(bs.view_of(), s2 + 1, len)) {
+                (.Some(r), .Some(g), .Some(b)) => .Some((r, g, b)),
+                _ => .None,
+            }
+        } else {
+            .None
+        }
+    } else if len >= 10 && bs[0] == 114u8 && bs[1] == 103u8 && bs[2] == 98u8 && bs[3] == 105u8 && bs[4] == 58u8 {
+        // `rgbi:R/G/B`
+        let s1: u64 = len
+        let s2: u64 = len
+        for i in 5..len {
+            if bs[i] == 47u8 {
+                if s1 == len { s1 = i } else if s2 == len { s2 = i } else { s2 = len + 1; break }
+            }
+        }
+        if s1 < len && s2 < len && s2 > s1 + 1 {
+            match (parse_rgbi_channel(bs.view_of(), 5, s1), parse_rgbi_channel(bs.view_of(), s1 + 1, s2), parse_rgbi_channel(bs.view_of(), s2 + 1, len)) {
+                (.Some(r), .Some(g), .Some(b)) => .Some((r, g, b)),
+                _ => .None,
+            }
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    let .Some(rgb) = rgb_opt else { return .Ok(runtime.value.V_NIL) }
+    let c3 = match vm.alloc_cons(runtime.value.mk_fix(rgb.2), runtime.value.V_NIL) {
+        .Ok(c) => c,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let c2 = match vm.alloc_cons(runtime.value.mk_fix(rgb.1), c3) {
+        .Ok(c) => c,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    match vm.alloc_cons(runtime.value.mk_fix(rgb.0), c2) {
+        .Ok(c) => .Ok(c),
+        .Err(he) => runtime.control.sig_of_heap_err(he),
+    }
+}
+
 // =========================================================================
 // Main Subr Dispatch (`sid` 1980..=2029)
 // =========================================================================
@@ -3686,6 +3811,7 @@ pub fn dispatch(
         2015 => subr_read_string_tui(mut vm, arg_base, arg_len),
         2016 => subr_face_attribute_relative_p(vm, arg_base, arg_len),
         2017 => subr_merge_face_attribute(mut vm, arg_base, arg_len),
+        2018 => subr_color_values_from_color_spec(mut vm, arg_base, arg_len),
         _ => .Signal { sym: runtime.symbol.SYM_VOID_FUNCTION, data: runtime.symbol.sym_val_of(sid.to_u32()) },
     }
 }
