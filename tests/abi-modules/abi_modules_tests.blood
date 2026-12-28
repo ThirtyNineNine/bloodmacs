@@ -111,7 +111,7 @@ priv fn build_test_elf64(include_gpl: bool, include_init: bool) -> Vec<u8> {
 // =========================================================================
 
 test "bad: missing GPL symbol, missing init symbol, corrupt/missing .so, and invalid ABI fail cleanly" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, abi.bridge.AbiBridge } {
     provide { std.sys.MemFs } {
         let vm = runtime.gc.Vm.new(8192)
         let reg = abi.module.ModuleRegistry.new(mut vm)
@@ -278,7 +278,7 @@ test "bad: freed/stale local refs, double-freed global refs, and null handles ar
 }
 
 test "bad: non-local exit signal/throw propagation, non-clobber invariant, and local-ref cleanup" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, abi.bridge.AbiBridge } {
     provide { std.sys.MemFs } {
         let vm = runtime.gc.Vm.new(8192)
         let reg = abi.module.ModuleRegistry.new(mut vm)
@@ -351,28 +351,18 @@ test "bad: non-local exit signal/throw propagation, non-clobber invariant, and l
         reg.env.non_local_exit_clear(mut vm)
         assert reg.env.non_local_exit_check() == .Return
 
-        // Without an active `catch`, Emacs `throw` signals `no-catch`; with an active `catch`,
-        // `funcall` catches `.Throw` cleanly into `ModuleEnv` without longjmping across FFI!
+        // `(throw nil 32)` signals `no-catch` (1:1 `eval.c:Fthrow`); `(throw 'abort-tag 32)` inside
+        // `env->funcall` is caught by `CATCHER_ALL` as `.Throw` (1:1 `emacs-module.c:module_funcall`
+        // & `mod-test-non-local-exit-funcall-throw`) without longjmping across FFI!
         let thr_sym = reg.env.intern(mut vm, "throw")
         let tag_h = reg.env.intern(mut vm, "abort-tag")
         let v32 = reg.env.make_integer(mut vm, 32)
-        let res_nc = reg.env.funcall(mut vm, thr_sym, [tag_h, v32])
+        let res_nc = reg.env.funcall(mut vm, thr_sym, [nil_h, v32])
         assert res_nc.is_null()
         assert reg.env.non_local_exit_check() == .Signal
         reg.env.non_local_exit_clear(mut vm)
 
-        let tag_raw = match reg.env.resolve_ref(tag_h) { .Ok(v) => v, .Err(_) => 0 }
-        let h_mark = vm.handlers.len()
-        vm.handlers.push(runtime.control.Handler {
-            tag_or_clauses: tag_raw,
-            specpdl_top: vm.specpdl.len().to_u32(),
-            lex_top: vm.lex_stack.len().to_u32(),
-            arg_top: vm.arg_stack.len().to_u32(),
-            eval_depth: 0,
-            kind: .Catch,
-        })
         let res_t = reg.env.funcall(mut vm, thr_sym, [tag_h, v32])
-        vm.handlers.truncate(h_mark)
         assert res_t.is_null()
         assert reg.env.non_local_exit_check() == .Throw
         let got_t = reg.env.non_local_exit_get(mut vm)
@@ -542,7 +532,7 @@ test "happy: user_ptr get/set, GC finalizer execution, and idempotent close fina
 }
 
 test "happy: ABI layout constants, value ops (int/bignum/float/vec/funcall), and module lifecycle" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, abi.bridge.AbiBridge } {
     provide { std.sys.MemFs } {
         // Exact Emacs 25..32 ABI sizes
         assert abi.env.EMACS_RUNTIME_SIZE == 24

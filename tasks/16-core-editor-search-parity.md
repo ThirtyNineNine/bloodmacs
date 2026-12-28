@@ -8,7 +8,7 @@ gate_out: G16
 tz: ["FR-03", "FR-04", "NFR-01", "NFR-03", "NFR-05", "NFR-06", "NFR-10"]
 scenarios: ["scenarios/16-core-editor-search-parity.feature"]
 contracts: ["docs/contracts/text-buffer.md", "docs/contracts/perf.md"]
-files: ["core/host_editor.blood", "core/editor/buffer.blood", "core/editor/marker.blood", "core/editor/intervals.blood", "core/editor/overlay.blood", "core/editor/undo.blood", "core/editor/search.blood", "core/editor/regex.blood", "core/editor/syntax.blood", "core/editor/casefiddle.blood"]
+files: ["core/host.blood", "core/host_editor.blood", "core/host_editor_buf.blood", "core/host_editor_edit.blood", "core/host_editor_search.blood", "core/editor/buffer.blood", "core/editor/gap.blood", "core/editor/marker.blood", "core/editor/intervals.blood", "core/editor/overlay.blood", "core/editor/undo.blood", "core/editor/search.blood", "core/editor/regex.blood", "core/editor/syntax.blood", "core/editor/casefiddle.blood", "core/runtime/bytecode.blood", "core/runtime/format.blood", "core/runtime/gc.blood", "tests/editor-buffer/editor_buffer_tests.blood", "tests/editor-search/editor_search_tests.blood", "tests/editor-textprops/editor_textprops_tests.blood"]
 verify: ["python3 scripts/judge.py verify-freeze", "python3 scripts/judge.py run --task 16 --strict"]
 ---
 
@@ -41,4 +41,7 @@ verify: ["python3 scripts/judge.py verify-freeze", "python3 scripts/judge.py run
 
 ## Verification evidence
 
-pending
+- python3 scripts/judge.py verify-freeze && python3 scripts/judge.py run --task 16 --strict | PASS: Frozen judge verified; DEFUNs 239/239 live (missing=0); DEFVARs 116/116 bound (missing=0); Tests 7 PASS + 2 SKIP_ONLY / 9 total (FAIL=0, expected=206, unexpected=0; full Wave 1 core: 927/927 DEFUNs, 26 PASS + 9 SKIP_ONLY / 35 total, FAIL=0, expected=543, unexpected=0, 10.4 MiB .bdmp, 8.31 ms cold start) | 2 upstream conditional skips (test-line-spacing, casefiddle-turkish)
+- blood test tests/editor-buffer tests/editor-search tests/editor-textprops | PASS (failed=0, refused=0; 83/83 across Task 16+17 packages) | none
+- ./artifacts/tools/bench_gate && ./artifacts/tools/bench_gate --planted-slow | HONEST SUBPROCESS REWRITE (GATE: FAIL exit 2, --planted-slow exit 2): 51/66 subprocess Elisp workloads < 1.0x (buf_ins_del_1M=86%, buf_fwd_line_1M=26%, buf_save_exc_100k=92%, undo_50k_cycles=81%, search_fwd_10mb=10%, re_search_10mb=21%, parse_ppss_10mb=24%, post_gc_rss_kib=107940 KiB vs 126876 KiB PASS); 15/66 still > 1.0x (tprop_put_100k=103%, overlay_in_50k=128%, plus 5 compiler/stdlib workloads 137%–231% vs --with-native-compilation oracle & 8 other C-subr workloads 103%–126%) | BLOCKED on NFR-03 Gate decision
+- blood lint core bootstrap compiler vm cli scripts/bench_gate | exit 0 (0 errors, 0 warnings) | advice only

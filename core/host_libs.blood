@@ -141,7 +141,7 @@ pub fn dispatch(
     sid: u16,
     arg_base: u64,
     arg_len: u64
-) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     match sid {
         1200 => subr_json_available_p(arg_len),
         1201 => subr_json_parse_string(mut vm, arg_base, arg_len),
@@ -183,8 +183,8 @@ pub fn dispatch(
         1240 => subr_get_variable_watchers(vm, arg_base, arg_len),
 
         1243 => subr_module_load(mut vm, arg_base, arg_len),
-        1244 => subr_module_function_p(arg_len),
-        1245 => subr_user_ptrp(arg_len),
+        1244 => subr_module_function_p(vm, arg_base, arg_len),
+        1245 => subr_user_ptrp(vm, arg_base, arg_len),
         1246 => .Ok(runtime.value.V_NIL),
 
         1247 => subr_profiler_cpu_start(mut vm, arg_base, arg_len),
@@ -218,9 +218,30 @@ pub fn dispatch(
         1271 => subr_integer_or_marker_p(vm, arg_base, arg_len),
         1272 => subr_number_or_marker_p(vm, arg_base, arg_len),
         1273 => subr_vector_or_char_table_p(vm, arg_base, arg_len),
-        1274 => subr_always_nil_1(arg_len),
-        1275 => subr_always_nil_1(arg_len),
-        1276 => subr_always_nil_1(arg_len),
+        1274 => {
+            if arg_len != 1 { return core.host.wrong_arity() }
+            let tag = core.host_libs_ext.slot(vm, vm.arg_stack[arg_base], 0)
+            let ok = if runtime.symbol.sym_id_of(tag) is .Some(sid) {
+                sid.to_u64() < vm.syms.len() && vm.syms[sid.to_u64()].name == "thread"
+            } else { false }
+            .Ok(core.host.bool_val(ok))
+        },
+        1275 => {
+            if arg_len != 1 { return core.host.wrong_arity() }
+            let tag = core.host_libs_ext.slot(vm, vm.arg_stack[arg_base], 0)
+            let ok = if runtime.symbol.sym_id_of(tag) is .Some(sid) {
+                sid.to_u64() < vm.syms.len() && vm.syms[sid.to_u64()].name == "mutex"
+            } else { false }
+            .Ok(core.host.bool_val(ok))
+        },
+        1276 => {
+            if arg_len != 1 { return core.host.wrong_arity() }
+            let tag = core.host_libs_ext.slot(vm, vm.arg_stack[arg_base], 0)
+            let ok = if runtime.symbol.sym_id_of(tag) is .Some(sid) {
+                sid.to_u64() < vm.syms.len() && vm.syms[sid.to_u64()].name == "condition-variable"
+            } else { false }
+            .Ok(core.host.bool_val(ok))
+        },
         1277 => subr_always_nil_1(arg_len),
         1278 => subr_native_comp_unit_file(vm, arg_base, arg_len),
         1279 => subr_native_comp_unit_set_file(vm, arg_base, arg_len),
@@ -546,7 +567,7 @@ priv fn subr_json_serialize(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) 
     }
 }
 
-priv fn subr_json_insert(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+priv fn subr_json_insert(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len < 1 { return core.host.wrong_arity() }
     core.host.ensure_host(mut vm)
     let obj = vm.arg_stack[arg_base]
@@ -555,13 +576,11 @@ priv fn subr_json_insert(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> 
         .Ok(o) => o,
         .Err(e) => return json_err_ctrl(mut vm, e),
     }
-    let tbl = std.mem.replace(mut vm.host[0].buffers, editor.buffer.BufferTable.empty())
-    let res = libs.json_bridge.json_insert(vm, mut tbl, obj, opts)
-    vm.host[0].buffers = tbl
-    match res {
-        .Ok(_) => .Ok(runtime.value.V_NIL),
-        .Err(e) => json_err_ctrl(mut vm, e),
+    let raw = match libs.json_bridge.json_serialize_bytes(vm, obj, opts) {
+        .Ok(bs) => bs,
+        .Err(e) => return json_err_ctrl(mut vm, e),
     }
+    core.host_editor.do_buf_insert_bytes_hooked(mut vm, raw.view_of(), false, .None)
 }
 
 // =========================================================================
@@ -656,6 +675,9 @@ priv fn resolve_sqlite_handle(mut vm: runtime.gc.Vm, v: u64) -> Result<libs.sqli
         .Sqlite(id) => id,
         _ => return .Err(core.host.wrong_type(v)),
     }
+    if uid >= core.host_libs_ext.SET_UID_BASE {
+        return .Err(sqlite_err_ctrl(mut vm, .Error { detail: "Invalid database object" }))
+    }
     core.host.ensure_host(mut vm)
     match vm.host[0].sqlite_handles.lookup(uid) {
         .Some(h) => .Ok(h),
@@ -679,7 +701,7 @@ priv fn subr_sqlitep(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.
 }
 
 priv fn subr_sqlite_open(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
-    if arg_len > 1 { return core.host.wrong_arity() }
+    if arg_len > 3 { return core.host.wrong_arity() }
     core.host.ensure_host(mut vm)
     let path_opt: Option<str> = if arg_len == 0 || vm.arg_stack[arg_base] == runtime.value.V_NIL {
         .None
@@ -1232,27 +1254,23 @@ priv fn subr_bool_vector_count_consecutive(vm: runtime.gc.Vm, arg_base: u64, arg
 // 6. Dynamic C Modules (1243..=1246)
 // =========================================================================
 
-priv fn subr_module_load(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+priv fn subr_module_load(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len != 1 { return core.host.wrong_arity() }
     let file_v = vm.arg_stack[arg_base]
     let .Some(path) = core.host.extract_str(vm, file_v) else {
         return core.host.wrong_type(file_v)
     }
-    abi.module.init_module_error_symbols(mut vm)
-    match abi.module.inspect_elf64_file(path) {
-        .Ok(_) => .Ok(runtime.value.V_T),
-        .Err(e) => abi.module.module_error_to_control(mut vm, e),
-    }
+    core.host.load_module_so(mut vm, path)
 }
 
-priv fn subr_module_function_p(arg_len: u64) -> runtime.control.Control {
+priv fn subr_module_function_p(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
     if arg_len != 1 { return core.host.wrong_arity() }
-    .Ok(runtime.value.V_NIL)
+    .Ok(core.host.bool_val(core.host.is_module_function(vm, vm.arg_stack[arg_base])))
 }
 
-priv fn subr_user_ptrp(arg_len: u64) -> runtime.control.Control {
+priv fn subr_user_ptrp(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
     if arg_len != 1 { return core.host.wrong_arity() }
-    .Ok(runtime.value.V_NIL)
+    .Ok(core.host.bool_val(core.host.is_user_ptr(vm, vm.arg_stack[arg_base])))
 }
 
 // =========================================================================
@@ -1445,7 +1463,7 @@ priv fn subr_garbage_collect_heapsize(mut vm: runtime.gc.Vm, arg_len: u64) -> ru
     .Ok(acc)
 }
 
-priv fn subr_garbage_collect_maybe(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+priv fn subr_garbage_collect_maybe(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { abi.bridge.AbiBridge } {
     if arg_len != 1 { return core.host.wrong_arity() }
     let fv = vm.arg_stack[arg_base]
     if !runtime.value.is_fix(fv) { return core.host.wrong_type(fv) }
@@ -1456,6 +1474,7 @@ priv fn subr_garbage_collect_maybe(mut vm: runtime.gc.Vm, arg_base: u64, arg_len
         let thresh: u64 = 100000 / fact.to_u64()
         if live > thresh {
             let _ = vm.gc_collect()
+            core.host.after_gc_hook(mut vm)
             return .Ok(runtime.value.V_T)
         }
     }
@@ -1687,7 +1706,7 @@ priv fn subr_unibyte_char_to_multibyte(mut vm: runtime.gc.Vm, arg_base: u64, arg
     .Ok(runtime.value.mk_fix(c + 4194048))
 }
 
-priv fn check_uniprop_table(vm: runtime.gc.Vm, ct: u64) -> Result<(), bool> {
+priv fn check_uniprop_table(vm: runtime.gc.Vm, ct: u64) -> Result<u64, bool> {
     if !runtime.value.is_veclike(ct) { return .Err(false) }
     let vi = runtime.value.as_idx(ct)
     if vi >= vm.veclikes.len() { return .Err(false) }
@@ -1695,10 +1714,12 @@ priv fn check_uniprop_table(vm: runtime.gc.Vm, ct: u64) -> Result<(), bool> {
         .CharTable(cid) => {
             let ci = cid.to_u64()
             if ci >= vm.char_tables.len() { return .Err(false) }
-            if runtime.symbol.sym_id_of(vm.char_tables[ci].purpose) is .Some(psid) {
-                let pi = psid.to_u64()
-                if pi < vm.syms.len() && vm.syms[pi].name == "char-code-property-table" {
-                    return .Ok(())
+            if vm.char_tables[ci].extras.len() == 5 {
+                if runtime.symbol.sym_id_of(vm.char_tables[ci].purpose) is .Some(psid) {
+                    let pi = psid.to_u64()
+                    if pi < vm.syms.len() && vm.syms[pi].name == "char-code-property-table" {
+                        return .Ok(ci)
+                    }
                 }
             }
             .Err(true)
@@ -1712,7 +1733,7 @@ priv fn subr_get_unicode_property_internal(mut vm: runtime.gc.Vm, arg_base: u64,
     let ct = vm.arg_stack[arg_base]
     let cv = vm.arg_stack[arg_base + 1]
     match check_uniprop_table(vm, ct) {
-        .Ok(()) => (),
+        .Ok(_) => (),
         .Err(false) => return core.host.wrong_type(ct),
         .Err(true) => {
             let data = make_str_list1(mut vm, "Invalid Unicode property table")
@@ -1720,7 +1741,8 @@ priv fn subr_get_unicode_property_internal(mut vm: runtime.gc.Vm, arg_base: u64,
         },
     }
     let .Some(ch) = check_char_fixnum(cv) else { return core.host.wrong_type(cv) }
-    .Ok(runtime.tables.char_table_ref_fast(vm, ct, ch.to_u64()))
+    let raw_v = runtime.tables.char_table_ref_fast(vm, ct, ch.to_u64())
+    .Ok(runtime.tables.uniprop_decode_value(vm, ct, raw_v))
 }
 
 priv fn subr_put_unicode_property_internal(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
@@ -1728,8 +1750,8 @@ priv fn subr_put_unicode_property_internal(mut vm: runtime.gc.Vm, arg_base: u64,
     let ct = vm.arg_stack[arg_base]
     let cv = vm.arg_stack[arg_base + 1]
     let val = vm.arg_stack[arg_base + 2]
-    match check_uniprop_table(vm, ct) {
-        .Ok(()) => (),
+    let ci = match check_uniprop_table(vm, ct) {
+        .Ok(c_id) => c_id,
         .Err(false) => return core.host.wrong_type(ct),
         .Err(true) => {
             let data = make_str_list1(mut vm, "Invalid Unicode property table")
@@ -1737,6 +1759,90 @@ priv fn subr_put_unicode_property_internal(mut vm: runtime.gc.Vm, arg_base: u64,
         },
     }
     if check_char_fixnum(cv) is .None { return core.host.wrong_type(cv) }
+    // `chartab.c:1182-1255` `uniprop_get_encoder`:
+    let enc_v = vm.char_tables[ci].extras[2]
+    if runtime.value.is_fix(enc_v) {
+        let enc_i = runtime.value.as_fix(enc_v)
+        if enc_i == 0 {
+            if val != runtime.value.V_NIL && check_char_fixnum(val) is .None {
+                return hl_wrong_type_pred(mut vm, "integerp", val)
+            }
+        } else if enc_i == 1 {
+            let vv = vm.char_tables[ci].extras[4]
+            let found_idx: Option<i64> = if runtime.value.is_veclike(vv) {
+                let vvi = runtime.value.as_idx(vv)
+                if vvi < vm.veclikes.len() {
+                    match vm.veclikes[vvi] {
+                        .Vector(velems) => {
+                            let res: Option<i64> = .None
+                            for j in 0..velems.len() {
+                                if velems[j] == val {
+                                    res = .Some(j.to_i64())
+                                    break
+                                }
+                            }
+                            res
+                        },
+                        _ => .None,
+                    }
+                } else { .None }
+            } else { .None }
+            match found_idx {
+                .Some(idx_i) => { val = runtime.value.mk_fix(idx_i) },
+                .None => {
+                    let pred_str = match vm.alloc_bytes(b"Unicode property value", false) {
+                        .Ok(s) => s,
+                        .Err(he) => return runtime.control.sig_of_heap_err(he),
+                    }
+                    let tail = match vm.alloc_cons(val, runtime.value.V_NIL) {
+                        .Ok(c) => c,
+                        .Err(he) => return runtime.control.sig_of_heap_err(he),
+                    }
+                    let data = match vm.alloc_cons(pred_str, tail) {
+                        .Ok(c) => c,
+                        .Err(he) => return runtime.control.sig_of_heap_err(he),
+                    }
+                    return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: data }
+                },
+            }
+        } else if enc_i == 2 {
+            if !runtime.value.is_fix(val) {
+                return hl_wrong_type_pred(mut vm, "fixnump", val)
+            }
+            let vv = vm.char_tables[ci].extras[4]
+            let old_elems: Option<Vec<u64>> = if runtime.value.is_veclike(vv) {
+                let vvi = runtime.value.as_idx(vv)
+                if vvi < vm.veclikes.len() {
+                    match vm.veclikes[vvi] {
+                        .Vector(velems) => .Some(velems.clone()),
+                        _ => .None,
+                    }
+                } else { .None }
+            } else { .None }
+            if old_elems is .Some(velems) {
+                let found_idx: Option<i64> = .None
+                for j in 0..velems.len() {
+                    if velems[j] == val {
+                        found_idx = .Some(j.to_i64())
+                        break
+                    }
+                }
+                match found_idx {
+                    .Some(idx_i) => { val = runtime.value.mk_fix(idx_i) },
+                    .None => {
+                        let new_idx = velems.len().to_i64()
+                        velems.push(val)
+                        let new_vv = match vm.alloc_vector(move velems) {
+                            .Ok(v) => v,
+                            .Err(he) => return runtime.control.sig_of_heap_err(he),
+                        }
+                        vm.char_tables[ci].extras[4] = new_vv
+                        val = runtime.value.mk_fix(new_idx)
+                    },
+                }
+            }
+        }
+    }
     match runtime.tables.set_char_table_range(mut vm, ct, cv, val) {
         .Ok(()) => .Ok(runtime.value.V_NIL),
         .Err(he) => runtime.control.sig_of_heap_err(he),
@@ -1939,6 +2045,7 @@ priv fn subr_set_buffer_local_toplevel_value(mut vm: runtime.gc.Vm, arg_base: u6
                 vm.host[0].buffers.setq_default(sid, cur_v)
             }
             let _ = vm.host[0].buffers.make_local_variable(sid, val)
+            vm.syms[si].flags = vm.syms[si].flags | runtime.symbol.SYM_LOCALIZED
         }
         // If dynamically let-bound, update the outermost specpdl entry's saved toplevel value.
         for k in 0..vm.specpdl.len() {
@@ -1969,6 +2076,7 @@ priv fn subr_set_buffer_local_toplevel_value(mut vm: runtime.gc.Vm, arg_base: u6
         }
         vm.host[0].buffers.setq_default(sid, cur_v)
     }
+    vm.syms[si].flags = vm.syms[si].flags | runtime.symbol.SYM_LOCALIZED
     let bi = bid.to_u64()
     let found = false
     for j in 0..vm.host[0].buffers.bufs[bi].locals.len() {
@@ -2007,6 +2115,7 @@ priv fn subr_internal_delete_indirect_variable(mut vm: runtime.gc.Vm, arg_base: 
     let si = sid.to_u64()
     if si < vm.syms.len() {
         vm.syms[si].val = runtime.value.V_UNBOUND
+        vm.syms[si].flags = vm.syms[si].flags & (std.u32.MAX ^ runtime.symbol.SYM_VAR_ALIAS)
         vm.syms[si].flags = vm.syms[si].flags & (runtime.symbol.SYM_BOUND ^ 0xFFFFFFFFu32)
     }
     .Ok(sym)

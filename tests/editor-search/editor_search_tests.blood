@@ -307,9 +307,9 @@ test "bad: invalid regex patterns produce invalid-regexp errors cleanly without 
     assert_invalid_regexp(r"foo\)")
     assert_invalid_regexp(r"\(a\)\)")
 
-    // Invalid intervals `\{...\}`
+    // Invalid intervals `\{...\}` (note: in GNU Emacs 32, unmatched `\}` is literal `}`!)
     assert_invalid_regexp(r"\{2\}")
-    assert_invalid_regexp(r"\}")
+    assert_match_span(editor.regex.string_match(sb(r"\}"), sb("}"), 0, false), 0, 0, 1)
     assert_invalid_regexp(r"a\{\}")
     assert_invalid_regexp(r"a\{5,2\}")
     assert_invalid_regexp(r"a\{2")
@@ -327,12 +327,10 @@ test "bad: invalid regex patterns produce invalid-regexp errors cleanly without 
         .Ok(_) => false,
     }
 
-    // Excessive bytecode expansion from nested intervals
+    // Nested intervals compile in O(1) via RepeatInit/RepeatNext (1:1 GNU Emacs 32), while > MAX_DUP_COUNT errors
     let huge = sb(r"\(a\{200\}\)\{400\}")
-    assert match editor.regex.compile_regex(huge, false) {
-        .Err(msg) => msg.starts_with("invalid-regexp:"),
-        .Ok(_) => false,
-    }
+    assert editor.regex.compile_regex(huge, false) is .Ok(_)
+    assert_invalid_regexp(r"\(a\{200\}\)\{65536\}")
 
     // `string_match` propagates compile errors cleanly
     assert match editor.regex.string_match(sb(r"\(unclosed"), sb("hello"), 0, false) {
@@ -1115,11 +1113,11 @@ test "bad & happy: scan-lists, scan-sexps, forward-comment, and scan-error edge 
         _ => false,
     }
 
-    // 3. `forward_comment` over line comments and nested 2-char comments
+    // 3. `forward_comment` over line comments and nested 2-char comments (1:1 `syntax.c:Fforward_comment`, skips trailing whitespace)
     let cmts = sb("  ; one\n  ; two\n  foo")
     assert editor.syntax.forward_comment(cmts, 0, 1, el) == 8
     assert editor.syntax.forward_comment(cmts, 0, 2, el) == 16
-    assert editor.syntax.forward_comment(cmts, 0, 10, el) == 16
+    assert editor.syntax.forward_comment(cmts, 0, 10, el) == 18
 
     let hs_tbl = editor.syntax.standard_syntax_table()
     assert hs_tbl.modify('{', sb("(}1nb")) is .Ok(_)
@@ -1228,7 +1226,7 @@ test "happy: Unicode casefiddle (upcase, downcase, capitalize, upcase-initials, 
 // =========================================================================
 
 test "parity: differential verification against frozen GNU Emacs 32.0.50 oracle (search, skip-chars, regex, replace-match)" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, abi.bridge.AbiBridge } {
         // 1. Literal search-forward / search-backward & skip-chars-forward / backward
         let em1 = run_emacs(
             r#"(with-temp-buffer
@@ -1360,7 +1358,7 @@ test "parity: differential verification against frozen GNU Emacs 32.0.50 oracle 
 // =========================================================================
 
 test "parity: differential verification against frozen GNU Emacs 32.0.50 oracle (parse-partial-sexp, scan-lists, scan-sexps, casefiddle)" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, abi.bridge.AbiBridge } {
         // 1. All 10 fields of `parse-partial-sexp` on Elisp code + nested Haskell-style `{- -}` comments
         let em_pps = run_emacs(
             r#"(let ((fmt10 (lambda (p) (list (nth 0 p) (nth 1 p) (nth 2 p) (nth 3 p) (nth 4 p) (nth 5 p) (nth 6 p) (nth 7 p) (nth 8 p) (nth 9 p))))
@@ -1607,7 +1605,7 @@ test "parity: review audit regressions vs GNU Emacs 32.0.50 (Latin-1 fastmap, C 
     assert_no_match(editor.regex.string_match(sb("[à]"), raw_e0, 0, false))
 
     // 10. Live differential oracle check against GNU Emacs 32.0.50 for full 0..127 elisp syntax table + C comments + regex edge cases
-    provide { std.sys.Host } {
+    provide { std.sys.Host, abi.bridge.AbiBridge } {
         let em_reg = run_emacs(
             r#"(let ((out nil))
                  (push (string-match "[é]" "café") out)

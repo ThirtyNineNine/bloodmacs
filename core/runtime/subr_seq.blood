@@ -72,7 +72,7 @@ pub fn register(mut vm: runtime.gc.Vm) {
     runtime.obarray.register_subr(mut vm, "string-to-multibyte", 439)
 }
 
-pub fn dispatch(mut vm: runtime.gc.Vm, id: u16, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+pub fn dispatch(mut vm: runtime.gc.Vm, id: u16, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     match id {
         400 => subr_aref(vm, arg_base, arg_len),
         401 => subr_aset(mut vm, arg_base, arg_len),
@@ -1197,7 +1197,7 @@ priv fn subr_set_char_table_parent(mut vm: runtime.gc.Vm, arg_base: u64, arg_len
     }
 }
 
-priv fn subr_map_char_table(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+priv fn subr_map_char_table(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len != 2 { return sig_wna() }
     let fun = vm.arg_stack[arg_base]
     let table = vm.arg_stack[arg_base + 1]
@@ -1208,7 +1208,7 @@ priv fn subr_map_char_table(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) 
     for i in 0..entries.len() {
         let lo = entries[i].0
         let hi = entries[i].1
-        let val = entries[i].2
+        let val = runtime.tables.uniprop_decode_value(vm, table, entries[i].2)
         let key = if lo == hi {
             runtime.value.mk_fix(lo)
         } else {
@@ -1298,10 +1298,33 @@ priv fn attach_concat_str_props(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u
         }
     }
     if !any_props { return }
+    let pieces: Vec<u64> = Vec.with_capacity(arg_len)
+    for i in 0..arg_len {
+        pieces.push(vm.arg_stack[arg_base + i])
+    }
+    attach_concat_slice_props(mut vm, pieces.view_of(), res_val)
+}
+
+pub fn attach_concat_slice_props(mut vm: runtime.gc.Vm, pieces: [u64], res_val: u64) {
+    if vm.str_props.is_empty() { return }
+    let any_props = false
+    for i in 0..pieces.len() {
+        let a = pieces[i]
+        if runtime.value.is_str(a) {
+            let si = runtime.value.as_idx(a).to_u32()
+            if vm.str_props.get_view(si) is .Some(rs) {
+                if !rs.is_empty() {
+                    any_props = true
+                    break
+                }
+            }
+        }
+    }
+    if !any_props { return }
     let merged: Vec<runtime.pool.StrPropRun> = Vec.with_capacity(8)
     let char_off: u64 = 0
-    for i in 0..arg_len {
-        let a = vm.arg_stack[arg_base + i]
+    for i in 0..pieces.len() {
+        let a = pieces[i]
         if a == runtime.value.V_NIL { continue }
         if runtime.value.is_str(a) {
             let si = runtime.value.as_idx(a)
@@ -2554,8 +2577,23 @@ priv fn subr_string_as_unibyte(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u6
     if !is_live_str(vm, v) { return sig_wta(v) }
     let si = runtime.value.as_idx(v)
     if !vm.strings[si].multibyte { return .Ok(v) }
-    let cp = vm.strings[si].bytes.clone()
-    match vm.alloc_vec_bytes(move cp, false) {
+    let out: Vec<u8> = Vec.with_capacity(vm.strings[si].bytes.len())
+    {
+        let bs = vm.strings[si].bytes.view_of()
+        let n = bs.len()
+        let i: u64 = 0
+        while i < n {
+            let b0 = bs[i]
+            if (b0 == 192u8 || b0 == 193u8) && i + 1 < n && (bs[i + 1] & 192u8) == 128u8 {
+                out.push(128u8 | ((b0 & 1u8) << 6) | (bs[i + 1] & 63u8))
+                i += 2
+            } else {
+                out.push(b0)
+                i += 1
+            }
+        }
+    }
+    match vm.alloc_vec_bytes(move out, false) {
         .Ok(s) => .Ok(s),
         .Err(he) => runtime.control.sig_of_heap_err(he),
     }
@@ -2567,8 +2605,8 @@ priv fn subr_string_as_multibyte(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: 
     if !is_live_str(vm, v) { return sig_wta(v) }
     let si = runtime.value.as_idx(v)
     if vm.strings[si].multibyte { return .Ok(v) }
-    let cp = vm.strings[si].bytes.clone()
-    match vm.alloc_vec_bytes(move cp, true) {
+    let decoded = text.coding_full.decode_coding_bytes(vm.strings[si].bytes.view_of(), .Utf8Unix)
+    match vm.alloc_vec_bytes(move decoded, true) {
         .Ok(s) => .Ok(s),
         .Err(he) => runtime.control.sig_of_heap_err(he),
     }

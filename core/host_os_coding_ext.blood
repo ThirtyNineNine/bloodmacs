@@ -73,7 +73,7 @@ pub fn dispatch(
     sid: u16,
     arg_base: u64,
     arg_len: u64
-) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     match sid {
         SUBR_CHECK_CODING_SYSTEMS_REGION => subr_check_coding_systems_region(mut vm, arg_base, arg_len),
         SUBR_DETECT_CODING_REGION => subr_detect_coding_region(mut vm, arg_base, arg_len),
@@ -540,10 +540,17 @@ priv fn coding_define_form(vm: runtime.gc.Vm, cs: u64) -> u64 {
 
 /// `Fcheck_coding_system`: evaluate a pending `coding-system-define-form` (`safe_eval`), then
 /// validate. `Err(signal)` propagates a pending `coding-system-error`.
+pub fn check_coding_system_pub(
+    mut vm: runtime.gc.Vm,
+    cs: u64
+) -> Result<(), runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    check_coding_system(mut vm, cs)
+}
+
 priv fn check_coding_system(
     mut vm: runtime.gc.Vm,
     cs: u64
-) -> Result<(), runtime.control.Control> needs { std.sys.Fs, std.sys.Process } {
+) -> Result<(), runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     let form = coding_define_form(vm, cs)
     if form != runtime.value.V_NIL {
         let kv = match intern_ctrl(mut vm, "coding-system-define-form") {
@@ -754,6 +761,7 @@ pub fn char_in_charset_p(c: u32, name: str) -> bool {
         "eight-bit-control" => raw && rb < 0xA0,
         "eight-bit-graphic" => raw && rb >= 0xA0,
         "control-1" => c >= 0x80 && c <= 0x9F,
+        "iso-8859-1" => c <= 0xFF,
         "latin-iso8859-1" => c >= 0xA0 && c <= 0xFF,
         "latin-jisx0201" => c >= 0x20 && c <= 0x7E,
         "katakana-jisx0201" | "katakana-sjis" => c >= 0xFF61 && c <= 0xFF9F,
@@ -780,6 +788,14 @@ pub fn char_in_charset_p(c: u32, name: str) -> bool {
 /// Built-in `:charset-list` of a named coding system (`coding.c` + `mule-conf.el` defaults).
 /// `None` = nothing encodable, `Some([])` = everything encodable.
 priv fn builtin_charset_list(name: str) -> Option<Vec<str>> {
+    if name == "us-ascii" || name == "us-ascii-unix" || name == "us-ascii-dos" || name == "us-ascii-mac"
+        || name == "ascii" || name == "ascii-unix" || name == "ascii-dos" || name == "ascii-mac"
+        || name == "iso-safe" || name == "iso-safe-unix" || name == "iso-safe-dos" || name == "iso-safe-mac"
+    {
+        let l: Vec<str> = Vec.with_capacity(1)
+        l.push("ascii")
+        return .Some(l)
+    }
     let cid = match text.coding_full.lookup_coding_system(name) {
         .Some(c) => c,
         .None => return .None,
@@ -824,8 +840,8 @@ priv fn builtin_charset_list(name: str) -> Option<Vec<str>> {
             l.push("eight-bit-graphic")
             .Some(l)
         },
-        .Iso20227Bit | .Iso20227BitUnix | .Iso20227BitDos | .Iso20227BitMac | .EucJp | .EucJpUnix | .EucJpDos => {
-            let l = Vec.with_capacity(4)
+        .Iso20227Bit | .Iso20227BitUnix | .Iso20227BitDos | .Iso20227BitMac | .EucJp | .EucJpUnix | .EucJpDos | .EucJpMac => {
+            let l = Vec.with_capacity(5)
             l.push("ascii")
             l.push("latin-jisx0201")
             l.push("katakana-jisx0201")
@@ -833,14 +849,14 @@ priv fn builtin_charset_list(name: str) -> Option<Vec<str>> {
             l.push("latin-jisx0208")
             .Some(l)
         },
-        .ShiftJis | .ShiftJisUnix | .ShiftJisDos => {
+        .ShiftJis | .ShiftJisUnix | .ShiftJisDos | .ShiftJisMac => {
             let l = Vec.with_capacity(3)
             l.push("ascii")
             l.push("katakana-sjis")
             l.push("japanese-jisx0208")
             .Some(l)
         },
-        .Gbk | .GbkUnix | .GbkDos => {
+        .Gbk | .GbkUnix | .GbkDos | .GbkMac => {
             let l = Vec.with_capacity(3)
             l.push("ascii")
             l.push("chinese-gb2312")
@@ -1317,7 +1333,7 @@ priv fn subr_find_operation_coding_system(
     mut vm: runtime.gc.Vm,
     arg_base: u64,
     arg_len: u64
-) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len < 2 { return sig_err_msg(mut vm, "Too few arguments") }
     let operation = vm.arg_stack[arg_base]
     let props = ensure_target_idx_props(mut vm)
@@ -1448,7 +1464,7 @@ priv fn subr_unencodable_char_position(
     mut vm: runtime.gc.Vm,
     arg_base: u64,
     arg_len: u64
-) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len < 3 || arg_len > 5 { return sig_wna() }
     let start = vm.arg_stack[arg_base]
     let end = vm.arg_stack[arg_base + 1]
@@ -2008,7 +2024,7 @@ priv fn subr_read_coding_system(
     arg_base: u64,
     arg_len: u64,
     non_nil: bool
-) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if non_nil {
         if arg_len != 1 { return sig_wna() }
     } else {
@@ -2069,7 +2085,7 @@ priv fn read_coding_system_once(
     hist: u64,
     default_v: u64,
     non_nil: bool
-) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     let val = runtime.value.V_NIL
     let tries: u64 = 0
     while true {

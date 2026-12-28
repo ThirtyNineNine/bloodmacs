@@ -171,7 +171,7 @@ priv fn sim_yes_or_no_p(
 // =========================================================================
 
 test "bad: set-keymap-parent rejects self-cycle, 2-cycle, deep N-cycle, and invalid ids (oracle parity)" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, abi.bridge.AbiBridge } {
         let em = run_emacs(r#"(let ((a (make-sparse-keymap)) (b (make-sparse-keymap)) (c (make-sparse-keymap))) (set-keymap-parent a b) (set-keymap-parent b c) (princ (list (condition-case e (set-keymap-parent a a) (error (cadr e))) (condition-case e (set-keymap-parent b a) (error (cadr e))) (condition-case e (set-keymap-parent c a) (error (cadr e))))))"#)
         assert em.code == 0
         assert em.stdout == "(Cyclic keymap inheritance Cyclic keymap inheritance Cyclic keymap inheritance)"
@@ -229,7 +229,7 @@ test "bad: set-keymap-parent rejects self-cycle, 2-cycle, deep N-cycle, and inva
 }
 
 test "bad: define-key rejects non-prefix intermediate keys, invalid ids, and lookup returns TooLong (oracle parity)" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, abi.bridge.AbiBridge } {
         let em = run_emacs(r#"(let ((m (make-keymap))) (define-key m (kbd "C-c f") 'foo) (princ (list (lookup-key m (kbd "C-c f x")) (condition-case e (progn (define-key m (kbd "C-c f y") 'bar) 'ok) (error (car e))))))"#)
         assert em.code == 0
         assert em.stdout == "(2 error)"
@@ -281,7 +281,7 @@ test "bad: define-key rejects non-prefix intermediate keys, invalid ids, and loo
 }
 
 test "bad: active keymap precedence conflicts (overriding -> minor[0..n] -> local -> global) vs Emacs 32" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, abi.bridge.AbiBridge } {
         let em = run_emacs(r#"(with-temp-buffer (let ((old-g (current-global-map)) (g (make-sparse-keymap)) (l (make-sparse-keymap)) (m1 (make-sparse-keymap)) (m2 (make-sparse-keymap)) (ov (make-sparse-keymap))) (define-key g "a" 'g-a) (define-key g "b" 'g-b) (define-key g "c" 'g-c) (define-key g "d" 'g-d) (define-key g "e" 'g-e) (define-key g (kbd "C-x C-f") 'g-find) (define-key l "b" 'l-b) (define-key l "c" 'l-c) (define-key l "d" 'l-d) (define-key l "e" 'l-e) (define-key l (kbd "C-x a") 'l-cxa) (define-key m2 "c" 'm2-c) (define-key m2 "d" 'm2-d) (define-key m2 "e" 'm2-e) (define-key m1 "d" 'm1-d) (define-key m1 "e" 'm1-e) (define-key ov "e" 'ov-e) (use-local-map l) (unwind-protect (progn (use-global-map g) (let ((minor-mode-map-alist (list (cons 't m1) (cons 't m2))) (overriding-terminal-local-map ov)) (princ (list (key-binding "a") (key-binding "b") (key-binding "c") (key-binding "d") (key-binding "e") (key-binding (kbd "C-x a")) (key-binding (kbd "C-x C-f")))))) (use-global-map old-g))))"#)
         assert em.code == 0
         assert em.stdout == "(g-a l-b m2-c m1-d ov-e l-cxa g-find)"
@@ -351,7 +351,7 @@ test "bad: active keymap precedence conflicts (overriding -> minor[0..n] -> loca
 }
 
 test "bad: copy-keymap must deep-copy prefix sub-keymaps without aliasing original (oracle parity)" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, abi.bridge.AbiBridge } {
         let em = run_emacs(r#"(let* ((orig (make-sparse-keymap)) (_ (define-key orig (kbd "C-x f") 'orig-f)) (_ (define-key orig (kbd "C-x b") 'orig-b)) (cp (copy-keymap orig))) (define-key cp (kbd "C-x f") 'copy-f) (define-key cp (kbd "C-x b") nil) (define-key cp (kbd "C-x k") 'copy-k) (princ (list (lookup-key orig (kbd "C-x f")) (lookup-key orig (kbd "C-x b")) (lookup-key orig (kbd "C-x k")) (lookup-key cp (kbd "C-x f")) (lookup-key cp (kbd "C-x b")) (lookup-key cp (kbd "C-x k")))))"#)
         assert em.code == 0
         assert em.stdout == "(orig-f orig-b nil copy-f nil copy-k)"
@@ -522,7 +522,7 @@ test "happy: multi-level prefix keymaps (C-x C-f, C-x 4 f, C-x 5 0, M-x), deep i
 }
 
 test "happy: command remapping ([remap old-cmd] -> new-cmd) across inheritance and active precedence (oracle parity)" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, abi.bridge.AbiBridge } {
         let em = run_emacs(r#"(with-temp-buffer (let ((old-g (current-global-map)) (g (make-sparse-keymap)) (p (make-sparse-keymap)) (l (make-sparse-keymap)) (m (make-sparse-keymap)) (ov (make-sparse-keymap))) (set-keymap-parent l p) (define-key g [remap cmd-a] 'g-a) (define-key p [remap cmd-b] 'p-b) (define-key l [remap cmd-c] 'l-c) (define-key m [remap cmd-c] 'm-c) (define-key m [remap cmd-d] 'm-d) (define-key ov [remap cmd-d] 'ov-d) (use-local-map l) (unwind-protect (progn (use-global-map g) (let ((minor-mode-map-alist (list (cons 't m))) (overriding-terminal-local-map ov)) (princ (list (command-remapping 'cmd-a) (command-remapping 'cmd-b) (command-remapping 'cmd-c) (command-remapping 'cmd-d) (command-remapping 'cmd-none))))) (use-global-map old-g))))"#)
         assert em.code == 0
         assert em.stdout == "(g-a p-b m-c ov-d nil)"
@@ -611,7 +611,7 @@ test "happy: free-function keymap wrappers with real runtime interned symbol bin
 // =========================================================================
 
 test "bad: KeyEvent encodings and modifier predicates (C-x C-f, M-x, C-M-a, RET, TAB, ESC, S-TAB, F1, UTF-8) vs Emacs 32" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, abi.bridge.AbiBridge } {
         let em = run_emacs(r#"(princ (list (aref (read-kbd-macro "C-g" t) 0) (aref (read-kbd-macro "C-x" t) 0) (aref (read-kbd-macro "C-f" t) 0) (aref (read-kbd-macro "M-x" t) 0) (aref (read-kbd-macro "C-M-a" t) 0) (aref (read-kbd-macro "RET" t) 0) (aref (read-kbd-macro "TAB" t) 0) (aref (read-kbd-macro "ESC" t) 0)))"#)
         assert em.code == 0
 
@@ -765,7 +765,7 @@ test "bad: read_key_sequence ESC x -> M-x translation both with and without ESC 
 }
 
 test "bad: parse_interactive_spec rejects invalid codes/empty lines and parses all flags + 29 codes (oracle parity)" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, abi.bridge.AbiBridge } {
         let em = run_emacs(r#"(with-temp-buffer (insert "hello") (let ((transient-mark-mode nil) (current-prefix-arg '(16))) (set-mark 2) (goto-char 5) (princ (list (call-interactively (lambda (a b c d e f g) (interactive "p\nP\nr\nd\nm\ni") (list a b c d e f g))) (condition-case e (call-interactively (lambda (x) (interactive "q") x)) (error (car e)))))))"#)
         assert em.code == 0
         assert em.stdout == "((16 (16) 2 5 5 2 nil) error)"
@@ -820,7 +820,7 @@ test "bad: parse_interactive_spec rejects invalid codes/empty lines and parses a
 }
 
 test "happy: prefix arguments lifecycle (C-u, C-u C-u, C-u 42, M--, M-3) and prefix-numeric-value (oracle parity)" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, abi.bridge.AbiBridge } {
         let em = run_emacs(r#"(princ (mapcar #'prefix-numeric-value '(nil - (4) (16) (64) 42 -3 0 3)))"#)
         assert em.code == 0
 
@@ -1094,7 +1094,7 @@ test "happy: keyboard macro recording and deterministic replay (start-kbd-macro 
 // =========================================================================
 
 test "bad: try-completion, all-completions, test-completion edge cases and UTF-8 boundaries (oracle parity)" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, abi.bridge.AbiBridge } {
         let em = run_emacs(r#"(let ((c1 '("abc" "abba" "def")) (c2 '("foo" "foobar")) (c3 '("foo" "foo")) (c4 '("café" "cafè"))) (princ (list (try-completion "a" c1) (try-completion "abc" c1) (try-completion "abcd" c1) (try-completion "foo" c2) (try-completion "foo" c3) (try-completion "ca" c4) (all-completions "a" c1) (test-completion "abc" c1) (test-completion "ab" c1) (let ((completion-ignore-case t)) (list (try-completion "FOO" '("Foo")) (try-completion "Foo" '("Foo")) (try-completion "FO" '("FooBar" "foobaz")) (test-completion "FOO" '("foo")))))))"#)
         assert em.code == 0
 
@@ -1438,7 +1438,7 @@ test "happy: completing-read multi-step TAB workflow (common prefix -> longer pr
 }
 
 test "happy: large-scale completion and keymap stress parity vs GNU Emacs 32" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, abi.bridge.AbiBridge } {
         // Build 120 deterministic symbol-like completion candidates
         let cands: Vec<str> = Vec.with_capacity(120)
         cands.reserve(120)

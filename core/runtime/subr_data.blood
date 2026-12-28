@@ -227,6 +227,7 @@ priv fn is_function(vm: runtime.gc.Vm, v0: u64) -> bool {
         return !((sid >= 560 && sid <= 576) || (sid >= 1329 && sid <= 1331))
     }
     if runtime.value.is_veclike(obj) {
+        if core.host.is_module_function(vm, obj) { return true }
         let i = runtime.value.as_idx(obj)
         if i < vm.veclikes.len() {
             return match vm.veclikes[i] {
@@ -598,7 +599,11 @@ pub fn check_fset_cycle(mut vm: runtime.gc.Vm, sym: u64, def: u64) -> Option<run
             }
             ensure_err_conditions(mut vm, csym)
             let csid = runtime.symbol.sym_id_of(csym) ?? runtime.symbol.SYM_ERROR
-            return .Some(.Signal { sym: csid, data: sym })
+            let data = match vm.alloc_cons(sym, runtime.value.V_NIL) {
+                .Ok(d) => d,
+                .Err(he) => return .Some(sig_heap_err(he)),
+            }
+            return .Some(.Signal { sym: csid, data: data })
         }
         let .Some(csid) = runtime.symbol.sym_id_of(cur) else { break }
         let csi = csid.to_u64()
@@ -609,6 +614,36 @@ pub fn check_fset_cycle(mut vm: runtime.gc.Vm, sym: u64, def: u64) -> Option<run
         hops += 1
     }
     .None
+}
+
+/// 1:1 GNU Emacs `lread.c:LOADHIST_ATTACH (Fcons (Qdefun, sym))` inside `Fdefalias`:
+/// When `load-in-progress` is non-nil (including inside `module-load` of a `.so` calling
+/// `(defalias 'mod-fn #<module function>)`), records `(defun . sym)` in `current-load-list`.
+pub fn record_defun_in_load_list(mut vm: runtime.gc.Vm, sym_arg: u64) {
+    let .Some(sym) = unwrap_sym_val(vm, sym_arg) else { return }
+    let .Some(lip_sym) = runtime.obarray.intern_soft_str(vm, "load-in-progress") else { return }
+    let lip = match runtime.obarray.symbol_value(vm, lip_sym) {
+        .Ok(v) => v,
+        .Err(_) => runtime.value.V_NIL,
+    }
+    if lip == runtime.value.V_NIL { return }
+    let .Some(cll_sym) = runtime.obarray.intern_soft_str(vm, "current-load-list") else { return }
+    let cur = match runtime.obarray.symbol_value(vm, cll_sym) {
+        .Ok(v) => v,
+        .Err(_) => runtime.value.V_NIL,
+    }
+    let defun_sym = runtime.symbol.sym_val_of(runtime.symbol.SYM_DEFUN)
+    if runtime.value.is_cons(cur) {
+        let head = vm.car_fast(cur)
+        if runtime.value.is_cons(head) && vm.car_fast(head) == defun_sym && vm.cdr_fast(head) == sym {
+            return
+        }
+    }
+    if vm.alloc_cons(defun_sym, sym) is .Ok(pair) {
+        if vm.alloc_cons(pair, cur) is .Ok(next) {
+            let _ = runtime.obarray.set_sym(mut vm, cll_sym, next)
+        }
+    }
 }
 
 priv fn subr_defalias(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
@@ -648,6 +683,7 @@ priv fn subr_defalias(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> run
             }
         }
     }
+    record_defun_in_load_list(mut vm, sym)
     .Ok(def)
 }
 
@@ -732,7 +768,7 @@ priv fn subr_makunbound(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> r
     if !vm.host.is_empty() && vm.host[0].var_aliases.lookup(sid) is .Some(_) {
         let _ = vm.host[0].var_aliases.remove(sid)
         vm.syms[si].val = runtime.value.V_UNBOUND
-        vm.syms[si].flags = vm.syms[si].flags & (std.u32.MAX ^ runtime.symbol.SYM_BOUND)
+        vm.syms[si].flags = vm.syms[si].flags & (std.u32.MAX ^ (runtime.symbol.SYM_BOUND | runtime.symbol.SYM_VAR_ALIAS))
         return .Ok(v)
     }
     // 1:1 GNU Emacs data.c:set_internal: forbid unbinding built-in C forwarded variables.
@@ -755,11 +791,11 @@ priv fn subr_makunbound(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> r
     }
 }
 
-priv fn subr_defvaralias(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+priv fn subr_defvaralias(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     runtime.eval.subr_defvaralias_live(mut vm, arg_base, arg_len)
 }
 
-priv fn subr_eval(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+priv fn subr_eval(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len < 1 || arg_len > 2 { return wrong_arity() }
     let form = vm.arg_stack[arg_base]
     let lex_arg = if arg_len >= 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
@@ -890,10 +926,11 @@ priv fn subr_read_from_string(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64
     if si >= vm.strings.len() || !vm.strings[si].alive {
         return .Signal { sym: runtime.symbol.SYM_ERROR, data: str_v }
     }
-    let raw_bytes = vm.strings[si].bytes.clone()
+    let raw_bytes = std.mem.take(mut vm.strings[si].bytes)
     let multibyte = vm.strings[si].multibyte
     let bs = raw_bytes.view_of()
-    let char_len = count_chars(bs, multibyte, 0, bs.len())
+    let is_one_to_one = !multibyte || text.unicode_props.is_all_ascii(bs)
+    let char_len = if is_one_to_one { bs.len() } else { count_chars(bs, true, 0, bs.len()) }
     let char_len_i = char_len.to_i64()
 
     let start_ch: u64 = 0
@@ -904,12 +941,15 @@ priv fn subr_read_from_string(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64
                 let raw_s = runtime.value.as_fix(sv)
                 let adj_s = if raw_s < 0 { char_len_i + raw_s } else { raw_s }
                 if adj_s < 0 || adj_s > char_len_i {
+                    vm.strings[si].bytes = move raw_bytes
                     return args_out_of_range(sv)
                 }
                 start_ch = adj_s.to_u64()
             } else if is_bignum(vm, sv) {
+                vm.strings[si].bytes = move raw_bytes
                 return args_out_of_range(sv)
             } else {
+                vm.strings[si].bytes = move raw_bytes
                 return wrong_type(sv)
             }
         }
@@ -923,32 +963,44 @@ priv fn subr_read_from_string(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64
                 let raw_e = runtime.value.as_fix(ev)
                 let adj_e = if raw_e < 0 { char_len_i + raw_e } else { raw_e }
                 if adj_e < 0 || adj_e > char_len_i {
+                    vm.strings[si].bytes = move raw_bytes
                     return args_out_of_range(ev)
                 }
                 end_ch = adj_e.to_u64()
             } else if is_bignum(vm, ev) {
+                vm.strings[si].bytes = move raw_bytes
                 return args_out_of_range(ev)
             } else {
+                vm.strings[si].bytes = move raw_bytes
                 return wrong_type(ev)
             }
         }
     }
     if start_ch > end_ch {
+        vm.strings[si].bytes = move raw_bytes
         return args_out_of_range(str_v)
     }
 
-    let start_byte = char_idx_to_byte(bs, multibyte, start_ch)
-    let end_byte = if end_ch == char_len { bs.len() } else { char_idx_to_byte(bs, multibyte, end_ch) }
-    let read_res = match runtime.reader.read_from_bytes(mut vm, bs[0..end_byte], start_byte) {
+    let start_byte = if is_one_to_one { start_ch } else { char_idx_to_byte(bs, true, start_ch) }
+    let end_byte = if end_ch == char_len { bs.len() } else if is_one_to_one { end_ch } else { char_idx_to_byte(bs, true, end_ch) }
+    let read_res_raw = runtime.reader.read_from_bytes(mut vm, bs[0..end_byte], start_byte)
+    let end_char_pos: u64 = match read_res_raw {
+        .Ok(pair) => if pair.1 >= start_byte {
+            if is_one_to_one { pair.1 } else { start_ch + count_chars(bs, true, start_byte, pair.1) }
+        } else {
+            start_ch
+        },
+        .Err(_) => start_ch,
+    }
+    vm.strings[si].bytes = move raw_bytes
+    let read_res = match read_res_raw {
         .Ok(pair) => pair,
         .Err(he) => return sig_heap_err(he),
     }
     let obj = read_res.0
-    let next_byte = read_res.1
-    let end_char_pos = if next_byte >= start_byte {
-        start_ch + count_chars(bs, multibyte, start_byte, next_byte)
-    } else {
-        start_ch
+    let c_fast = vm.alloc_cons_fast(obj, runtime.value.mk_fix(end_char_pos.to_i64()))
+    if c_fast != runtime.value.V_UNBOUND {
+        return .Ok(c_fast)
     }
     match vm.alloc_cons(obj, runtime.value.mk_fix(end_char_pos.to_i64())) {
         .Ok(cell) => .Ok(cell),
@@ -978,37 +1030,227 @@ priv fn prin1_to_bytes_with_vars(vm: runtime.gc.Vm, obj: u64, escape: bool) -> V
     std.bytes.Bytes.into_vec(move out)
 }
 
-priv fn subr_prin1_to_string(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+@inline(always)
+priv fn active_print_unreadable_fn(vm: runtime.gc.Vm) -> Option<(u32, u64)> {
+    if !vm.host.is_empty() && vm.host[0].sym_cache.inited {
+        let csid = vm.host[0].sym_cache.print_unreadable_fn
+        if csid != 0 {
+            let csi = csid.to_u64()
+            if csi < vm.syms.len() {
+                if (vm.syms[csi].flags & runtime.symbol.SYM_BOUND) == 0 { return .None }
+                let fv = vm.syms[csi].val
+                if fv == runtime.value.V_NIL { return .None }
+                if is_function(vm, fv) { return .Some((csid, fv)) }
+                return .None
+            }
+        }
+    }
+    if runtime.obarray.intern_soft_str(vm, "print-unreadable-function") is .Some(sv) {
+        if runtime.symbol.sym_id_of(sv) is .Some(sid) {
+            let si = sid.to_u64()
+            if si < vm.syms.len() && (vm.syms[si].flags & runtime.symbol.SYM_BOUND) != 0 {
+                let fv = vm.syms[si].val
+                if fv != runtime.value.V_NIL && is_function(vm, fv) {
+                    return .Some((sid, fv))
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn is_unreadable_print_leaf(vm: runtime.gc.Vm, v: u64) -> bool {
+    if runtime.value.is_subr(v) { return true }
+    if (v & 7) != runtime.value.TAG_VECLIKE { return false }
+    let idx = runtime.value.as_idx(v)
+    if idx >= vm.veclikes.len() { return false }
+    match vm.veclikes[idx] {
+        .Finalizer { .. } | .WeakTable { .. } | .CharTable(_) | .Subr(_)
+        | .Buffer(_) | .Marker(_) | .Overlay(_) | .Window(_)
+        | .Frame(_) | .Process(_) | .Timer(_) | .Sqlite(_) => true,
+        _ => false,
+    }
+}
+
+@inline(never)
+priv fn collect_unreadable_leaves(vm: runtime.gc.Vm, root: u64, mut found: Vec<u64>) {
+    let work: Vec<u64> = Vec.with_capacity(16)
+    let visited: Set<u64> = Set.new()
+    work.push(root)
+    while !work.is_empty() && visited.len() < 4096 {
+        let cur = work.pop() ?? break
+        if is_unreadable_print_leaf(vm, cur) {
+            let dup = false
+            for i in 0..found.len() {
+                if found[i] == cur { dup = true; break }
+            }
+            if !dup { found.push(cur) }
+            continue
+        }
+        if runtime.value.is_cons(cur) {
+            if visited.contains(cur) { continue }
+            visited.insert(cur)
+            let ci = runtime.value.as_cons_idx(cur)
+            if ci < vm.cons.len() {
+                work.push(vm.cons[ci].cdr)
+                work.push(vm.cons[ci].car)
+            }
+        } else if (cur & 7) == runtime.value.TAG_VECLIKE {
+            if visited.contains(cur) { continue }
+            visited.insert(cur)
+            let vi = runtime.value.as_idx(cur)
+            if vi < vm.veclikes.len() {
+                match vm.veclikes[vi] {
+                    .Vector(elems) | .Record(elems) => {
+                        for j in 0..elems.len() { work.push(elems[j]) }
+                    },
+                    _ => (),
+                }
+            }
+        }
+    }
+}
+
+@inline(never)
+priv fn eval_print_unreadable_for_roots(
+    mut vm: runtime.gc.Vm,
+    puf_sid: u32,
+    puf_fn: u64,
+    roots_in: [u64],
+    escape: bool,
+) -> Option<runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let targets: Vec<u64> = Vec.new()
+    for r in 0..roots_in.len() {
+        collect_unreadable_leaves(vm, roots_in[r], mut targets)
+    }
+    if targets.is_empty() { return .None }
+    let rbase = vm.roots_stack.len()
+    vm.roots_stack.push(puf_fn)
+    for k in 0..targets.len() { vm.roots_stack.push(targets[k]) }
+    let smark = vm.specpdl.len()
+    runtime.eval.spec_bind_dyn(mut vm, puf_sid, runtime.value.V_NIL)
+    let esc_v = if escape { runtime.value.V_T } else { runtime.value.V_NIL }
+    for k in 0..targets.len() {
+        let fn_now = vm.roots_stack[rbase]
+        let obj_now = vm.roots_stack[rbase + 1 + k]
+        let args: [u64; 2] = [obj_now, esc_v]
+        match runtime.eval.funcall(mut vm, fn_now, args) {
+            .Ok(rv) => {
+                if rv != runtime.value.V_NIL {
+                    if runtime.value.is_str(rv) {
+                        let si = runtime.value.as_idx(rv)
+                        if si < vm.strings.len() && vm.strings[si].alive {
+                            vm.print_unreadable_map.push((obj_now, .Some(vm.strings[si].bytes.clone())))
+                        } else {
+                            vm.print_unreadable_map.push((obj_now, .None))
+                        }
+                    } else {
+                        vm.print_unreadable_map.push((obj_now, .None))
+                    }
+                }
+            },
+            other => {
+                runtime.specpdl.specpdl_unwind_to(mut vm, smark.to_u32())
+                vm.roots_stack.truncate(rbase)
+                vm.print_unreadable_map.clear()
+                return .Some(other)
+            },
+        }
+    }
+    runtime.specpdl.specpdl_unwind_to(mut vm, smark.to_u32())
+    vm.roots_stack.truncate(rbase)
+    .None
+}
+
+priv fn prin1_to_bytes_with_vars_mut(
+    mut vm: runtime.gc.Vm,
+    obj: u64,
+    escape: bool,
+) -> Result<Vec<u8>, runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if active_print_unreadable_fn(vm) is .Some(puf) {
+        vm.print_unreadable_map.clear()
+        let rmark = vm.roots_stack.len()
+        vm.roots_stack.push(obj)
+        let one: [u64; 1] = [obj]
+        if eval_print_unreadable_for_roots(mut vm, puf.0, puf.1, one, escape) is .Some(sig) {
+            vm.roots_stack.truncate(rmark)
+            return .Err(sig)
+        }
+        let obj_after = vm.roots_stack[rmark]
+        vm.roots_stack.truncate(rmark)
+        let bs = prin1_to_bytes_with_vars(vm, obj_after, escape)
+        vm.print_unreadable_map.clear()
+        return .Ok(bs)
+    }
+    .Ok(prin1_to_bytes_with_vars(vm, obj, escape))
+}
+
+priv fn subr_prin1_to_string(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len < 1 || arg_len > 3 { return wrong_arity() }
     let obj = vm.arg_stack[arg_base]
     let escape = !(arg_len >= 2 && vm.arg_stack[arg_base + 1] != runtime.value.V_NIL)
-    let bytes = prin1_to_bytes_with_vars(vm, obj, escape)
+    let bytes = match prin1_to_bytes_with_vars_mut(mut vm, obj, escape) {
+        .Ok(bs) => bs,
+        .Err(sig) => return sig,
+    }
     match vm.alloc_vec_bytes(move bytes, true) {
         .Ok(sv) => .Ok(sv),
         .Err(he) => sig_heap_err(he),
     }
 }
 
-priv fn call_format_bytes(vm: runtime.gc.Vm, si: u64, arg_base: u64, arg_len: u64) -> Result<Vec<u8>, runtime.pool.HeapError> {
-    let fmt_bs = vm.strings[si].bytes.view_of()
-    let argv = vm.arg_stack.view_of()
-    runtime.format.format_bytes(vm, fmt_bs, argv[arg_base + 1..arg_base + arg_len])
-}
-
-priv fn format_to_lisp_str_inner(mut vm: runtime.gc.Vm, si: u64, arg_base: u64, arg_len: u64) -> Result<u64, runtime.pool.HeapError> {
-    let bytes = call_format_bytes(vm, si, arg_base, arg_len)?
-    vm.alloc_vec_bytes(move bytes, true)
-}
-
-priv fn format_args_to_lisp_str(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> Result<u64, runtime.control.Control> {
+priv fn format_args_to_lisp_str(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> Result<u64, runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     let fmt_v = vm.arg_stack[arg_base]
     if !runtime.value.is_str(fmt_v) { return .Err(wrong_type(fmt_v)) }
-    let si = runtime.value.as_idx(fmt_v)
-    if si >= vm.strings.len() || !vm.strings[si].alive {
+    let si0 = runtime.value.as_idx(fmt_v)
+    if si0 >= vm.strings.len() || !vm.strings[si0].alive {
         return .Err(.Signal { sym: runtime.symbol.SYM_ERROR, data: fmt_v })
     }
-    match format_to_lisp_str_inner(mut vm, si, arg_base, arg_len) {
-        .Ok(sv) => .Ok(sv),
+    let has_puf = active_print_unreadable_fn(vm)
+    if has_puf is .Some(puf) && arg_len > 1 {
+        vm.print_unreadable_map.clear()
+        // Determine whether `%S` appears in format string (else `%s` -> `escape = false`).
+        let has_upper_s = false
+        let fbs0 = vm.strings[si0].bytes.view_of()
+        for bi in 0..fbs0.len() {
+            if fbs0[bi] == 'S' { has_upper_s = true; break }
+        }
+        let args_copy: Vec<u64> = Vec.with_capacity(arg_len - 1)
+        for k in 1..arg_len { args_copy.push(vm.arg_stack[arg_base + k]) }
+        if eval_print_unreadable_for_roots(mut vm, puf.0, puf.1, args_copy.view_of(), has_upper_s) is .Some(sig) {
+            return .Err(sig)
+        }
+    }
+    // Re-read `fmt_v` from `vm.arg_stack` after any `print-unreadable-function` GC cycle!
+    let fmt_now = vm.arg_stack[arg_base]
+    let si = runtime.value.as_idx(fmt_now)
+    let fmt_bs = std.mem.take(mut vm.strings[si].bytes)
+    let nargs_fmt = if arg_len > 1 { arg_len - 1 } else { 0 }
+    let res_bs = if nargs_fmt <= 8 {
+        let stack_args: [u64; 8] = [0; 8]
+        for k in 0..nargs_fmt {
+            stack_args[k] = vm.arg_stack[arg_base + 1 + k]
+        }
+        runtime.format.format_bytes_or_signal(mut vm, fmt_bs.view_of(), stack_args[0..nargs_fmt])
+    } else {
+        let args_vec: Vec<u64> = Vec.with_capacity(nargs_fmt)
+        for k in 1..arg_len { args_vec.push(vm.arg_stack[arg_base + k]) }
+        runtime.format.format_bytes_or_signal(mut vm, fmt_bs.view_of(), args_vec.view_of())
+    }
+    vm.strings[si].bytes = move fmt_bs
+    if !vm.print_unreadable_map.is_empty() {
+        vm.print_unreadable_map.clear()
+    }
+    let bytes = match res_bs {
+        .Ok(bs) => bs,
+        .Err(sig) => return .Err(sig),
+    }
+    let is_mb = !text.unicode_props.is_all_ascii(bytes.view_of())
+    match vm.alloc_vec_bytes(move bytes, is_mb) {
+        .Ok(sv) => {
+            runtime.format.attach_format_props(mut vm, arg_base, arg_len, sv)
+            .Ok(sv)
+        },
         .Err(he) => .Err(sig_heap_err(he)),
     }
 }
@@ -1192,17 +1434,21 @@ priv fn subr_error_message_string(mut vm: runtime.gc.Vm, arg_base: u64, arg_len:
 priv fn subr_char_from_name(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
     if arg_len < 1 || arg_len > 2 { return wrong_arity() }
     let v = vm.arg_stack[arg_base]
-    let .Some(s) = extract_lisp_str(vm, v) else { return wrong_type(v) }
+    if !runtime.value.is_str(v) { return wrong_type(v) }
+    let si = runtime.value.as_idx(v)
+    if si >= vm.strings.len() || !vm.strings[si].alive { return wrong_type(v) }
+    let bs = vm.strings[si].bytes.view_of()
     let ignore_case = arg_len >= 2 && vm.arg_stack[arg_base + 1] != runtime.value.V_NIL
-    if !ignore_case {
-        for j in 0..s.len() {
-            let b = s.byte(j)
-            if b >= 'a' && b <= 'z' {
-                return .Ok(runtime.value.V_NIL)
-            }
+    let lc_a: u8 = 'a'
+    let lc_z: u8 = 'z'
+    for j in 0..bs.len() {
+        let b = bs[j]
+        if b >= 128u8 { return .Ok(runtime.value.V_NIL) }
+        if !ignore_case && b >= lc_a && b <= lc_z {
+            return .Ok(runtime.value.V_NIL)
         }
     }
-    match runtime.unicode.char_from_name(s) {
+    match runtime.unicode.char_from_name_bytes(bs) {
         .Some(cp) => .Ok(runtime.value.mk_fix(cp.to_i64())),
         .None => .Ok(runtime.value.V_NIL),
     }
@@ -1231,7 +1477,7 @@ priv fn resolve_output_stream(vm: runtime.gc.Vm, stream: u64) -> u64 {
     runtime.value.V_T
 }
 
-priv fn emit_print_bytes(mut vm: runtime.gc.Vm, bs: [u8], stream: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+priv fn emit_print_bytes(mut vm: runtime.gc.Vm, bs: [u8], stream: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     let eff = resolve_output_stream(vm, stream)
     if eff != runtime.value.V_NIL && eff != runtime.value.V_T {
         if !is_function(vm, eff) {
@@ -1307,7 +1553,7 @@ priv fn subr_kill_emacs(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> r
 // Flat u16 Subr Dispatcher (100..=161)
 // =========================================================================
 
-pub fn dispatch(mut vm: runtime.gc.Vm, id: u16, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+pub fn dispatch(mut vm: runtime.gc.Vm, id: u16, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     match id {
         // 100: atom
         100 => {
@@ -1421,7 +1667,7 @@ pub fn dispatch(mut vm: runtime.gc.Vm, id: u16, arg_base: u64, arg_len: u64) -> 
         115 => {
             if arg_len != 1 { return wrong_arity() }
             let v = vm.arg_stack[arg_base]
-            .Ok(bool_val(is_veclike_kind(vm, v, .Record)))
+            .Ok(bool_val(is_veclike_kind(vm, v, .Record) && !core.host.is_module_or_user_ptr(vm, v)))
         },
         // 116: subrp
         116 => {
@@ -1623,6 +1869,9 @@ pub fn dispatch(mut vm: runtime.gc.Vm, id: u16, arg_base: u64, arg_len: u64) -> 
                     .Err(he) => sig_heap_err(he),
                 }
             }
+            if runtime.obarray.intern_soft_bytes(vm, vm.strings[si].bytes.view_of()) is .Some(existing) {
+                return .Ok(existing)
+            }
             let s = std.text.from_utf8_lossy(vm.strings[si].bytes.view_of())
             intern_ok(mut vm, s)
         },
@@ -1756,7 +2005,10 @@ pub fn dispatch(mut vm: runtime.gc.Vm, id: u16, arg_base: u64, arg_len: u64) -> 
             let stream = if arg_len >= 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
             let eff = resolve_output_stream(vm, stream)
             if vm.capture_stdio || (eff != runtime.value.V_NIL && eff != runtime.value.V_T) {
-                let bs = prin1_to_bytes_with_vars(vm, obj, false)
+                let bs = match prin1_to_bytes_with_vars_mut(mut vm, obj, false) {
+                    .Ok(b) => b,
+                    .Err(sig) => return sig,
+                }
                 match emit_print_bytes(mut vm, bs.view_of(), stream) {
                     .Ok(_) => (),
                     other => return other,
@@ -1771,7 +2023,10 @@ pub fn dispatch(mut vm: runtime.gc.Vm, id: u16, arg_base: u64, arg_len: u64) -> 
             let stream = if arg_len >= 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
             let eff = resolve_output_stream(vm, stream)
             if vm.capture_stdio || (eff != runtime.value.V_NIL && eff != runtime.value.V_T) {
-                let bs = prin1_to_bytes_with_vars(vm, obj, true)
+                let bs = match prin1_to_bytes_with_vars_mut(mut vm, obj, true) {
+                    .Ok(b) => b,
+                    .Err(sig) => return sig,
+                }
                 match emit_print_bytes(mut vm, bs.view_of(), stream) {
                     .Ok(_) => (),
                     other => return other,
@@ -1786,7 +2041,10 @@ pub fn dispatch(mut vm: runtime.gc.Vm, id: u16, arg_base: u64, arg_len: u64) -> 
             let stream = if arg_len >= 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
             let eff = resolve_output_stream(vm, stream)
             if vm.capture_stdio || (eff != runtime.value.V_NIL && eff != runtime.value.V_T) {
-                let bs = prin1_to_bytes_with_vars(vm, obj, true)
+                let bs = match prin1_to_bytes_with_vars_mut(mut vm, obj, true) {
+                    .Ok(b) => b,
+                    .Err(sig) => return sig,
+                }
                 let nl: [u8; 1] = ['\n']
                 match emit_print_bytes(mut vm, nl, stream) {
                     .Ok(_) => (),
@@ -1874,6 +2132,7 @@ pub fn dispatch(mut vm: runtime.gc.Vm, id: u16, arg_base: u64, arg_len: u64) -> 
         165 => {
             if arg_len != 0 { return wrong_arity() }
             let _ = vm.gc_collect()
+            core.host.after_gc_hook(mut vm)
             .Ok(runtime.value.V_NIL)
         },
         // 166: defvar-1 (sym initvalue &optional docstring) -> marks SYM_SPECIAL, sets if unbound, returns sym

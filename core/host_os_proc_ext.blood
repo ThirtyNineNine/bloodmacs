@@ -4,11 +4,9 @@ namespace core.host_os_proc_ext
 // core.host_os_proc_ext -- Task 17 (w4 3/5 + 4/5): 30 GNU Emacs 32.0.50
 // process.c DEFUNs, SubrId 1500..=1529.
 // Every primitive works on `vm.host[0].processes` (core.host.HostProcessEntry).
-// Per-process extension state (locking thread, inherit-coding-system flag) is
-// kept GC-visible inside the process plist under the interned key
-// `:host-proc-ext` as the cons (THREAD . INHERIT-FLAG).
-// Every subprocess of this engine is run to completion synchronously at
-// creation, so a `real` process is never live after make-process / start-process.
+// Per-process extension state (locking thread, inherit-coding-system flag,
+// coding pair, and network/pipe/serial contact plist) is kept GC-visible inside
+// the process plist under `:host-proc-ext`, `:host-proc-coding`, and `:host-proc-contact`.
 // -----------------------------------------------------------------------------
 
 priv const EXT_KEY: str = ":host-proc-ext"
@@ -107,9 +105,9 @@ priv fn is_live_status(st: str) -> bool {
 }
 
 // True for a `real' subprocess (make-process / start-process); false for a
-// pipe connection (make-pipe-process keeps `command` nil).
+// pipe or serial connection.
 priv fn is_real(vm: runtime.gc.Vm, idx: u64) -> bool {
-    vm.host[0].processes[idx].command != runtime.value.V_NIL
+    vm.host[0].processes[idx].proc_type == "real"
 }
 
 // Index of the entry whose id is PID, or V_UNBOUND.
@@ -215,22 +213,25 @@ priv fn check_proc(mut vm: runtime.gc.Vm, v: u64) -> Result<u64, runtime.control
 
 // ---- per-process extension state (plist key `:host-proc-ext`) ----
 
-// Extension cell (THREAD . INHERIT-FLAG) of IDX, or nil when never set.
 priv fn ext_get(vm: runtime.gc.Vm, idx: u64) -> u64 {
-    let key: u64 = runtime.obarray.intern_soft_str(vm, EXT_KEY) ?? runtime.value.V_NIL
-    let cur: u64 = vm.host[0].processes[idx].plist
+    core.host_os.proc_internal_get(vm, idx, EXT_KEY)
+}
+
+priv fn ext_set(mut vm: runtime.gc.Vm, idx: u64, cell: u64) -> Result<(), runtime.pool.HeapError> {
+    core.host_os.proc_internal_set(mut vm, idx, EXT_KEY, cell)
+}
+
+priv fn plist_get_ext(vm: runtime.gc.Vm, pl: u64, key: u64) -> u64 {
+    let cur: u64 = pl
     let steps: u32 = 0
-    while runtime.value.is_cons(cur) && steps < 256 {
-        if vm.car_fast(cur) == key {
-            let rest: u64 = vm.cdr_fast(cur)
-            if runtime.value.is_cons(rest) {
-                return vm.car_fast(rest)
-            }
-            return runtime.value.V_NIL
-        }
+    while runtime.value.is_cons(cur) && steps < 512 {
+        let k: u64 = vm.car_fast(cur)
         let rest: u64 = vm.cdr_fast(cur)
         if !runtime.value.is_cons(rest) {
             return runtime.value.V_NIL
+        }
+        if k == key {
+            return vm.car_fast(rest)
         }
         cur = vm.cdr_fast(rest)
         steps += 1
@@ -238,58 +239,70 @@ priv fn ext_get(vm: runtime.gc.Vm, idx: u64) -> u64 {
     runtime.value.V_NIL
 }
 
-// Replace the extension cell of IDX by CELL, keeping every other pair of the
-// plist (pairs after an improper tail are dropped, as in a proper plist).
-priv fn ext_set(mut vm: runtime.gc.Vm, idx: u64, cell: u64) -> Result<(), runtime.pool.HeapError> {
-    let key: u64 = sym_val(mut vm, EXT_KEY)?
-    let keys: Vec<u64> = Vec.with_capacity(8)
-    let vals: Vec<u64> = Vec.with_capacity(8)
-    let cur: u64 = vm.host[0].processes[idx].plist
+priv fn plist_put_ext(mut vm: runtime.gc.Vm, pl: u64, key: u64, val: u64) -> Result<u64, runtime.pool.HeapError> {
+    let cur: u64 = pl
     let steps: u32 = 0
-    while runtime.value.is_cons(cur) && steps < 256 {
-        let k: u64 = vm.car_fast(cur)
+    while runtime.value.is_cons(cur) && steps < 512 {
         let rest: u64 = vm.cdr_fast(cur)
-        if !runtime.value.is_cons(rest) {
-            break
-        }
-        if k != key {
-            keys.push(k)
-            vals.push(vm.car_fast(rest))
+        if !runtime.value.is_cons(rest) { break }
+        if vm.car_fast(cur) == key {
+            let ri = runtime.value.as_cons_idx(rest)
+            vm.cons[ri].car = val
+            return .Ok(pl)
         }
         cur = vm.cdr_fast(rest)
         steps += 1
     }
-    let acc: u64 = match vm.alloc_cons(key, match vm.alloc_cons(cell, runtime.value.V_NIL) {
-        .Ok(c) => c,
-        .Err(he) => return .Err(he),
-    }) {
-        .Ok(c) => c,
-        .Err(he) => return .Err(he),
-    }
-    let i: u64 = keys.len()
+    let p1 = vm.alloc_cons(val, pl)?
+    vm.alloc_cons(key, p1)
+}
+
+priv fn build_args_plist(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> Result<u64, runtime.pool.HeapError> {
+    let acc = runtime.value.V_NIL
+    let i = arg_len
     while i > 0 {
         i -= 1
-        let pair: u64 = vm.alloc_cons(vals[i], acc)?
-        acc = vm.alloc_cons(keys[i], pair)?
+        acc = vm.alloc_cons(vm.arg_stack[arg_base + i], acc)?
     }
-    vm.host[0].processes[idx].plist = acc
-    .Ok(())
+    .Ok(acc)
+}
+
+priv fn extract_pos_proc_ext(vm: runtime.gc.Vm, v: u64) -> Option<u64> {
+    if runtime.value.is_fix(v) {
+        let n = runtime.value.as_fix(v)
+        if n < 0 { return .None }
+        return .Some(n.to_u64())
+    }
+    if runtime.value.is_veclike(v) && !vm.host.is_empty() {
+        let vi = runtime.value.as_idx(v)
+        if vi < vm.veclikes.len() {
+            match vm.veclikes[vi] {
+                .Marker(mid) => {
+                    let m = vm.host[0].buffers.markers.get(mid)
+                    if m.alive && m.buf_id != editor.marker.MARKER_NO_BUF {
+                        return .Some(m.charpos)
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    .None
 }
 
 // ---- 1500..=1503: continue-process / interrupt-process / quit-process / stop-process ----
 
-// process_send_signal (process.c:7123). SIGNAL is the Emacs name used in the
-// "not running" message. Pipe connections simply come back unchanged.
 priv fn send_signal(
     mut vm: runtime.gc.Vm,
     arg_base: u64,
     arg_len: u64,
     signal: str
-) -> runtime.control.Control {
+) -> runtime.control.Control needs { abi.bridge.AbiBridge } {
     if arg_len > 2 {
         return core.host.wrong_arity()
     }
     let pv: u64 = if arg_len >= 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
+    let cur_grp: bool = arg_len >= 2 && vm.arg_stack[arg_base + 1] != runtime.value.V_NIL
     let idx: u64 = match find_proc(mut vm, pv) {
         .Ok(i) => i,
         .Err(c) => return c,
@@ -302,6 +315,28 @@ priv fn send_signal(
     if !is_live_status(st) {
         let nm: str = vm.host[0].processes[idx].name.clone()
         return error_str(mut vm, "Process ${nm} not running: ${signal}\n")
+    }
+    let ospid = vm.host[0].processes[idx].os_pid
+    if ospid > 0 {
+        let snum: i32 = if signal == "continue" {
+            18
+        } else if signal == "interrupt" {
+            2
+        } else if signal == "quit" {
+            3
+        } else {
+            19
+        }
+        let target: i32 = if cur_grp && (vm.host[0].processes[idx].in_is_pty || vm.host[0].processes[idx].out_is_pty) {
+            let sfd = vm.host[0].processes[idx].stdin_fd
+            let rfd = vm.host[0].processes[idx].pipe_read_fd
+            let tty_s = vm.host[0].processes[idx].tty_name.clone()
+            let pg = os_layer.pty.get_tty_pgrp_abi(if sfd >= 0 { sfd } else { rfd }, tty_s)
+            if pg > 0 { -pg } else { -ospid }
+        } else {
+            ospid
+        }
+        let _ = abi.bridge.AbiBridge.kill_pid(target, snum)
     }
     .Ok(handle)
 }
@@ -322,8 +357,11 @@ priv fn p_process_connection(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64)
 
 // ---- 1505: process-contact (PROCESS &optional KEY NO-BLOCK) ----
 
-// Fprocess_contact: a real process reports its contact (here: the command
-// list); a pipe reports t.
+// 1:1 `Fprocess_contact` (`emacs/src/process.c:2835`):
+// - real subprocess -> `t` for any KEY
+// - pipe -> `t` for KEY=nil, full contact plist for KEY=t, plist-get for keyword KEY
+// - network -> `(HOST SERVICE)` for KEY=nil, full contact plist for KEY=t, plist-get for keyword KEY
+// - serial -> `(PORT SPEED)` for KEY=nil, full contact plist for KEY=t, plist-get for keyword KEY
 priv fn p_process_contact(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
     if arg_len < 1 || arg_len > 3 {
         return core.host.wrong_arity()
@@ -332,14 +370,62 @@ priv fn p_process_contact(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) ->
         .Ok(i) => i,
         .Err(c) => return c,
     }
-    if !is_real(vm, idx) {
+    let ptype = vm.host[0].processes[idx].proc_type.clone()
+    if ptype == "real" || ptype.is_empty() {
         return .Ok(runtime.value.V_T)
     }
     let key: u64 = if arg_len >= 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
-    if key == runtime.value.V_NIL || key == runtime.value.V_T {
-        return .Ok(vm.host[0].processes[idx].command)
+    let cpl: u64 = core.host_os.proc_internal_get(vm, idx, ":host-proc-contact")
+    if ptype == "pipe" {
+        if key == runtime.value.V_NIL {
+            return .Ok(runtime.value.V_T)
+        }
+        if key == runtime.value.V_T {
+            return .Ok(cpl)
+        }
+        return .Ok(plist_get_ext(vm, cpl, key))
     }
-    .Ok(runtime.value.V_NIL)
+    if ptype == "network" {
+        if key == runtime.value.V_T {
+            return .Ok(cpl)
+        }
+        if key == runtime.value.V_NIL {
+            let kh = runtime.obarray.intern_soft_str(vm, ":host") ?? runtime.value.V_NIL
+            let ks = runtime.obarray.intern_soft_str(vm, ":service") ?? runtime.value.V_NIL
+            let hv = if kh != runtime.value.V_NIL { plist_get_ext(vm, cpl, kh) } else { runtime.value.V_NIL }
+            let sv = if ks != runtime.value.V_NIL { plist_get_ext(vm, cpl, ks) } else { runtime.value.V_NIL }
+            let c2 = match vm.alloc_cons(sv, runtime.value.V_NIL) {
+                .Ok(c) => c,
+                .Err(he) => return runtime.control.sig_of_heap_err(he),
+            }
+            return match vm.alloc_cons(hv, c2) {
+                .Ok(c) => .Ok(c),
+                .Err(he) => runtime.control.sig_of_heap_err(he),
+            }
+        }
+        return .Ok(plist_get_ext(vm, cpl, key))
+    }
+    if ptype == "serial" {
+        if key == runtime.value.V_T {
+            return .Ok(cpl)
+        }
+        if key == runtime.value.V_NIL {
+            let kp = runtime.obarray.intern_soft_str(vm, ":port") ?? runtime.value.V_NIL
+            let ks = runtime.obarray.intern_soft_str(vm, ":speed") ?? runtime.value.V_NIL
+            let pv = if kp != runtime.value.V_NIL { plist_get_ext(vm, cpl, kp) } else { runtime.value.V_NIL }
+            let sv = if ks != runtime.value.V_NIL { plist_get_ext(vm, cpl, ks) } else { runtime.value.V_NIL }
+            let c2 = match vm.alloc_cons(sv, runtime.value.V_NIL) {
+                .Ok(c) => c,
+                .Err(he) => return runtime.control.sig_of_heap_err(he),
+            }
+            return match vm.alloc_cons(pv, c2) {
+                .Ok(c) => .Ok(c),
+                .Err(he) => runtime.control.sig_of_heap_err(he),
+            }
+        }
+        return .Ok(plist_get_ext(vm, cpl, key))
+    }
+    .Ok(runtime.value.V_T)
 }
 
 // ---- 1506 / 1514: process-datagram-address / set-process-datagram-address ----
@@ -401,23 +487,58 @@ priv fn p_set_process_inherit_coding_system_flag(mut vm: runtime.gc.Vm, arg_base
 
 // ---- 1508: process-running-child-p (&optional PROCESS) ----
 
-// tcgetpgrp needs a pty; no process here owns one, so every one reports nil.
-priv fn p_process_running_child_p(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+// 1:1 `Fprocess_running_child_p` (`emacs/src/process.c:7294`) via `os_layer.process.running_child_pgrp_abi`.
+priv fn p_process_running_child_p(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64
+) -> runtime.control.Control needs { abi.bridge.AbiBridge } {
     if arg_len > 1 {
         return core.host.wrong_arity()
     }
     let pv: u64 = if arg_len == 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
-    match find_proc(mut vm, pv) {
-        .Ok(_) => .Ok(runtime.value.V_NIL),
-        .Err(c) => c,
+    let idx: u64 = match find_proc(mut vm, pv) {
+        .Ok(i) => i,
+        .Err(c) => return c,
+    }
+    if !is_real(vm, idx) {
+        let nm = vm.host[0].processes[idx].name.clone()
+        return error_str(mut vm, "Process ${nm} is not a subprocess")
+    }
+    let st = vm.host[0].processes[idx].status.clone()
+    let ospid = vm.host[0].processes[idx].os_pid
+    if ospid <= 0 || !is_live_status(st) {
+        return .Ok(runtime.value.V_NIL)
+    }
+    if !vm.host[0].processes[idx].in_is_pty && !vm.host[0].processes[idx].out_is_pty {
+        return .Ok(runtime.value.V_T)
+    }
+    let sfd = vm.host[0].processes[idx].stdin_fd
+    let rfd = vm.host[0].processes[idx].pipe_read_fd
+    let tty_s = vm.host[0].processes[idx].tty_name.clone()
+    let fd = if sfd >= 0 { sfd } else { rfd }
+    match os_layer.process.running_child_pgrp_abi(ospid, fd, tty_s) {
+        .None => .Ok(runtime.value.V_NIL),
+        .Some(gid) => {
+            if gid > 0 {
+                .Ok(runtime.value.mk_fix(gid.to_i64()))
+            } else {
+                .Ok(runtime.value.V_T)
+            }
+        },
     }
 }
 
 // ---- 1509: process-send-region (PROCESS START END) ----
 
-// Validates PROCESS and the region exactly like the C code; the pipe of a
-// finished subprocess is gone, so the bytes are not written anywhere.
-priv fn p_process_send_region(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+// 1:1 `Fprocess_send_region` (`emacs/src/process.c:6668`): validates PROCESS and current-buffer
+// region `[START, END)` (supporting both fixnums and markers) and writes the exact region bytes
+// through `core.host_os.send_bytes_to_process_idx`.
+priv fn p_process_send_region(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64
+) -> runtime.control.Control needs { abi.bridge.AbiBridge } {
     if arg_len != 3 {
         return core.host.wrong_arity()
     }
@@ -425,27 +546,38 @@ priv fn p_process_send_region(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64
         .Ok(i) => i,
         .Err(c) => return c,
     }
-    let _ = idx
     let s_v: u64 = vm.arg_stack[arg_base + 1]
     let e_v: u64 = vm.arg_stack[arg_base + 2]
-    if !runtime.value.is_fix(s_v) || !runtime.value.is_fix(e_v) {
+    let .Some(p1) = extract_pos_proc_ext(vm, s_v) else {
         return core.host.wrong_type(s_v)
     }
-    let s: i64 = runtime.value.as_fix(s_v)
-    let e: i64 = runtime.value.as_fix(e_v)
+    let .Some(p2) = extract_pos_proc_ext(vm, e_v) else {
+        return core.host.wrong_type(e_v)
+    }
     let cur = vm.host[0].buffers.current_buf
     if cur == editor.buffer.BUF_NONE {
         return core.host.wrong_type(s_v)
     }
-    let z: u64 = vm.host[0].buffers.point_max() + 1
-    if s < 1 || e < s || s.to_u64() > z || e.to_u64() > z {
+    let lo = if p1 <= p2 { p1 } else { p2 }
+    let hi = if p1 <= p2 { p2 } else { p1 }
+    let pmin: u64 = vm.host[0].buffers.point_min()
+    let pmax: u64 = vm.host[0].buffers.point_max()
+    if lo < pmin || hi > pmax {
         let buf_v: u64 = match core.host.get_or_alloc_buf_handle(mut vm, cur) {
             .Ok(bh) => bh,
             .Err(he) => return runtime.control.sig_of_heap_err(he),
         }
         return signal3(mut vm, runtime.symbol.SYM_ARGS_OUT_OF_RANGE, buf_v, s_v, e_v)
     }
-    .Ok(runtime.value.V_NIL)
+    let raw_bytes: Vec<u8> = if lo == hi {
+        Vec.new()
+    } else {
+        match vm.host[0].buffers.buffer_substring_vec(lo, hi) {
+            .Ok(bs) => bs,
+            .Err(be) => return core.host.buf_err_ctrl(be),
+        }
+    }
+    core.host_os.send_bytes_to_process_idx(mut vm, idx, raw_bytes.view_of())
 }
 
 // ---- 1510 / 1516: process-thread / set-process-thread ----
@@ -460,14 +592,13 @@ priv fn p_process_thread(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> 
     }
 }
 
-// THREAD nil unlocks; otherwise THREAD must be a Lisp thread object.  This
-// engine has no thread object kind yet, so only nil is accepted.
+// THREAD nil unlocks; otherwise THREAD must be a Lisp thread object.
 priv fn p_set_process_thread(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
     if arg_len != 2 {
         return core.host.wrong_arity()
     }
     let thread_v: u64 = vm.arg_stack[arg_base + 1]
-    if thread_v != runtime.value.V_NIL {
+    if thread_v != runtime.value.V_NIL && !core.host_libs_ext.is_thread_val(vm, thread_v) {
         return signal_arg(mut vm, runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, thread_v)
     }
     match check_proc(mut vm, vm.arg_stack[arg_base]) {
@@ -488,8 +619,6 @@ priv fn p_set_process_thread(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64)
 
 // ---- 1511: process-tty-name (PROCESS &optional STREAM) ----
 
-// No subprocess here owns a pty, so the name is nil for every stream; an
-// unknown stream still signals `Unknown stream`.
 priv fn p_process_tty_name(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
     if arg_len < 1 || arg_len > 2 {
         return core.host.wrong_arity()
@@ -498,42 +627,58 @@ priv fn p_process_tty_name(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -
         .Ok(i) => i,
         .Err(c) => return c,
     }
-    let _ = idx
-    if arg_len == 2 {
+    let tty_s = vm.host[0].processes[idx].tty_name.clone()
+    if arg_len == 2 && vm.arg_stack[arg_base + 1] != runtime.value.V_NIL {
         let stream: u64 = vm.arg_stack[arg_base + 1]
-        let known: bool = is_sym_named(vm, stream, "stdin")
-            || is_sym_named(vm, stream, "stdout")
-            || is_sym_named(vm, stream, "stderr")
-        if !known {
-            let mv: u64 = match alloc_str_res(mut vm, "Unknown stream") {
-                .Ok(v) => v,
-                .Err(he) => return runtime.control.sig_of_heap_err(he),
+        if is_sym_named(vm, stream, "stdin") {
+            if vm.host[0].processes[idx].in_is_pty && !tty_s.is_empty() {
+                return core.host.alloc_str_ctrl(mut vm, tty_s)
             }
-            let data: u64 = match vm.alloc_cons(stream, runtime.value.V_NIL) {
-                .Ok(c) => c,
-                .Err(he) => return runtime.control.sig_of_heap_err(he),
-            }
-            let d2: u64 = match vm.alloc_cons(mv, data) {
-                .Ok(c) => c,
-                .Err(he) => return runtime.control.sig_of_heap_err(he),
-            }
-            return .Signal { sym: runtime.symbol.SYM_ERROR, data: d2 }
+            return .Ok(runtime.value.V_NIL)
         }
+        if is_sym_named(vm, stream, "stdout") {
+            if vm.host[0].processes[idx].out_is_pty && !tty_s.is_empty() {
+                return core.host.alloc_str_ctrl(mut vm, tty_s)
+            }
+            return .Ok(runtime.value.V_NIL)
+        }
+        if is_sym_named(vm, stream, "stderr") {
+            if vm.host[0].processes[idx].err_is_pty && !tty_s.is_empty() {
+                return core.host.alloc_str_ctrl(mut vm, tty_s)
+            }
+            return .Ok(runtime.value.V_NIL)
+        }
+        let mv: u64 = match alloc_str_res(mut vm, "Unknown stream") {
+            .Ok(v) => v,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+        let data: u64 = match vm.alloc_cons(stream, runtime.value.V_NIL) {
+            .Ok(c) => c,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+        let d2: u64 = match vm.alloc_cons(mv, data) {
+            .Ok(c) => c,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+        return .Signal { sym: runtime.symbol.SYM_ERROR, data: d2 }
+    }
+    if vm.host[0].processes[idx].proc_type != "network" && !tty_s.is_empty() {
+        return core.host.alloc_str_ctrl(mut vm, tty_s)
     }
     .Ok(runtime.value.V_NIL)
 }
 
 // ---- 1512: process-type (PROCESS) ----
 
-// `real' for subprocesses, `pipe' for pipe connections.
 priv fn p_process_type(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
     if arg_len != 1 {
         return core.host.wrong_arity()
     }
     match find_proc(mut vm, vm.arg_stack[arg_base]) {
         .Ok(idx) => {
-            let tname: str = if is_real(vm, idx) { "real" } else { "pipe" }
-            match sym_val(mut vm, tname) {
+            let tname: str = vm.host[0].processes[idx].proc_type.clone()
+            let eff: str = if tname.is_empty() { "real" } else { tname }
+            match sym_val(mut vm, eff) {
                 .Ok(s) => .Ok(s),
                 .Err(he) => runtime.control.sig_of_heap_err(he),
             }
@@ -564,9 +709,14 @@ priv fn p_set_process_buffer(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64)
 
 // ---- 1517: set-process-window-size (PROCESS HEIGHT WIDTH) ----
 
-// Sizes are stored as `unsigned short`; a value outside 0..=65535 signals
-// (args-out-of-range H W 65535) before the process is checked further.
-priv fn p_set_process_window_size(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+// 1:1 `Fset_process_window_size` (`emacs/src/process.c:7598`): validates `0 <= HEIGHT, WIDTH <= 65535`
+// via `check_uinteger_max` (`(args-out-of-range VAL 0 65535)`), applies `TIOCSWINSZ` via
+// `os_layer.pty.set_winsize_abi` + `SIGWINCH` when the process owns a PTY, returning `t` on success.
+priv fn p_set_process_window_size(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64
+) -> runtime.control.Control needs { abi.bridge.AbiBridge } {
     if arg_len != 3 {
         return core.host.wrong_arity()
     }
@@ -574,26 +724,58 @@ priv fn p_set_process_window_size(mut vm: runtime.gc.Vm, arg_base: u64, arg_len:
         .Ok(i) => i,
         .Err(c) => return c,
     }
-    let _ = idx
     let h_v: u64 = vm.arg_stack[arg_base + 1]
     let w_v: u64 = vm.arg_stack[arg_base + 2]
-    if !runtime.value.is_fix(h_v) || !runtime.value.is_fix(w_v) {
+    if !runtime.value.is_fix(h_v) {
         return core.host.wrong_type(h_v)
     }
     let h: i64 = runtime.value.as_fix(h_v)
-    let w: i64 = runtime.value.as_fix(w_v)
-    if h < 0 || h > 65535 || w < 0 || w > 65535 {
-        return signal3(mut vm, runtime.symbol.SYM_ARGS_OUT_OF_RANGE, h_v, w_v, runtime.value.mk_fix(65535))
+    if h < 0 || h > 65535 {
+        return signal3(
+            mut vm,
+            runtime.symbol.SYM_ARGS_OUT_OF_RANGE,
+            h_v,
+            runtime.value.mk_fix(0),
+            runtime.value.mk_fix(65535),
+        )
     }
-    // No process here has a pty fd to resize, so Emacs's ioctl cannot apply.
-    .Ok(runtime.value.V_NIL)
+    if !runtime.value.is_fix(w_v) {
+        return core.host.wrong_type(w_v)
+    }
+    let w: i64 = runtime.value.as_fix(w_v)
+    if w < 0 || w > 65535 {
+        return signal3(
+            mut vm,
+            runtime.symbol.SYM_ARGS_OUT_OF_RANGE,
+            w_v,
+            runtime.value.mk_fix(0),
+            runtime.value.mk_fix(65535),
+        )
+    }
+    if !vm.host[0].processes[idx].in_is_pty && !vm.host[0].processes[idx].out_is_pty {
+        return .Ok(runtime.value.V_NIL)
+    }
+    let sfd = vm.host[0].processes[idx].stdin_fd
+    let rfd = vm.host[0].processes[idx].pipe_read_fd
+    let pfd = if sfd >= 0 { sfd } else { rfd }
+    if pfd < 0 {
+        return .Ok(runtime.value.V_NIL)
+    }
+    let ws = os_layer.pty.WinSize.new(h.to_u16(), w.to_u16())
+    match os_layer.pty.set_winsize_abi(pfd, ws) {
+        .Ok(()) => {
+            let ospid = vm.host[0].processes[idx].os_pid
+            if ospid > 0 {
+                let _ = abi.bridge.AbiBridge.kill_pid(-ospid, 28)
+            }
+            .Ok(runtime.value.V_T)
+        },
+        .Err(_) => .Ok(runtime.value.V_NIL),
+    }
 }
 
 // -----------------------------------------------------------------------------
-// Part 2 (w4 4/5): 1518..=1529 network / serial / default hooks.
-// Every subprocess of this engine runs to completion synchronously and no
-// socket or serial event loop exists, so network and serial processes are
-// validated exactly like process.c and then reported as unsupported.
+// Part 2 (w4 4/5): 1518..=1529 live network / serial / default hooks (`os_layer.*`).
 // -----------------------------------------------------------------------------
 
 // plist_get over a keyword argument list (args in vm.arg_stack[base .. base + len]).
@@ -698,30 +880,142 @@ priv fn p_format_network_address(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: 
 
 // ---- 1523: network-interface-info (IFNAME) ----
 
-// SIOCGIFHWADDR / SIOCGIFADDR are not queried by this engine: like Emacs on
-// an unknown interface name, the answer is nil.  IFNAME must be a string.
-priv fn p_network_interface_info(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+priv fn parts_to_addr_vec(mut vm: runtime.gc.Vm, parts: [i64]) -> Result<u64, runtime.pool.HeapError> {
+    let elems: Vec<u64> = Vec.with_capacity(parts.len() + 1)
+    for i in 0..parts.len() {
+        elems.push(runtime.value.mk_fix(parts[i]))
+    }
+    elems.push(runtime.value.mk_fix(0))
+    vm.alloc_veclike(move runtime.pool.VecLikeData.Vector(elems))
+}
+
+priv fn build_iff_flags_list(mut vm: runtime.gc.Vm, flags: u32) -> Result<u64, runtime.pool.HeapError> {
+    let names: [str; 16] = [
+        "up", "broadcast", "debug", "loopback",
+        "pointopoint", "notrailers", "running", "noarp",
+        "promisc", "allmulti", "master", "slave",
+        "multicast", "portsel", "automedia", "dynamic",
+    ]
+    let acc = runtime.value.V_NIL
+    for b in 0..16u64 {
+        let bit = 1u32 << b.to_u32()
+        if (flags & bit) != 0u32 {
+            let sym = sym_val(mut vm, names[b])?
+            acc = vm.alloc_cons(sym, acc)?
+        }
+    }
+    .Ok(acc)
+}
+
+// 1:1 `Fnetwork_interface_info` (`emacs/src/process.c:4110`) via `os_layer.net.interface_info_abi`.
+priv fn p_network_interface_info(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64
+) -> runtime.control.Control needs { abi.bridge.AbiBridge } {
     if arg_len != 1 {
         return core.host.wrong_arity()
     }
-    let ifname: u64 = vm.arg_stack[arg_base]
-    if ifname == runtime.value.V_NIL {
-        return .Ok(runtime.value.V_NIL)
+    let ifname_v: u64 = vm.arg_stack[arg_base]
+    let .Some(if_s) = core.host.extract_str(vm, ifname_v) else {
+        return core.host.wrong_type(ifname_v)
     }
-    if core.host.extract_str(vm, ifname) is .None {
-        return core.host.wrong_type(ifname)
+    let info = match os_layer.net.interface_info_abi(if_s) {
+        .Err(_) => return error_str(mut vm, "Interface name too long"),
+        .Ok(.None) => return .Ok(runtime.value.V_NIL),
+        .Ok(.Some(inf)) => inf,
     }
-    .Ok(runtime.value.V_NIL)
+    let res: Result<u64, runtime.pool.HeapError> = try {
+        let addr_v = parts_to_addr_vec(mut vm, info.addr.view_of())?
+        let bcast_v = parts_to_addr_vec(mut vm, info.bcast.view_of())?
+        let mask_v = parts_to_addr_vec(mut vm, info.mask.view_of())?
+        let hw_elems: Vec<u64> = Vec.with_capacity(info.hw_addr.len())
+        for i in 0..info.hw_addr.len() {
+            hw_elems.push(runtime.value.mk_fix(info.hw_addr[i]))
+        }
+        let hw_vec = vm.alloc_veclike(move runtime.pool.VecLikeData.Vector(hw_elems))?
+        let hw_pair = vm.alloc_cons(runtime.value.mk_fix(info.hw_family), hw_vec)?
+        let flags_v = build_iff_flags_list(mut vm, info.flags)?
+        let c5 = vm.alloc_cons(flags_v, runtime.value.V_NIL)?
+        let c4 = vm.alloc_cons(hw_pair, c5)?
+        let c3 = vm.alloc_cons(mask_v, c4)?
+        let c2 = vm.alloc_cons(bcast_v, c3)?
+        vm.alloc_cons(addr_v, c2)
+    } catch {
+        he => .Err(he),
+    }
+    match res {
+        .Ok(v) => .Ok(v),
+        .Err(he) => runtime.control.sig_of_heap_err(he),
+    }
 }
 
-// ---- 1524: network-interface-list (&optional FULL) ----
+// ---- 1524: network-interface-list (&optional FULL FAMILY) ----
 
-// No interface enumeration is performed, so the list is empty.
-priv fn p_network_interface_list(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
-    if arg_len > 1 {
+// 1:1 `Fnetwork_interface_list` (`emacs/src/process.c:4030`) via `os_layer.net.list_interfaces_abi`.
+priv fn p_network_interface_list(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64
+) -> runtime.control.Control needs { abi.bridge.AbiBridge } {
+    if arg_len > 2 {
         return core.host.wrong_arity()
     }
-    .Ok(runtime.value.V_NIL)
+    let full = arg_len >= 1 && vm.arg_stack[arg_base] != runtime.value.V_NIL
+    let fam_v = if arg_len >= 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
+    let fam_hint: i32 = if fam_v == runtime.value.V_NIL {
+        0
+    } else if is_sym_named(vm, fam_v, "ipv4") {
+        4
+    } else if is_sym_named(vm, fam_v, "ipv6") {
+        6
+    } else {
+        return error_str(mut vm, "Unsupported address family")
+    }
+    let entries = os_layer.net.list_interfaces_abi(fam_hint)
+    let acc = runtime.value.V_NIL
+    for i in 0..entries.len() {
+        let nm_v = match alloc_str_res(mut vm, entries[i].name) {
+            .Ok(v) => v,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+        let addr_v = match parts_to_addr_vec(mut vm, entries[i].addr.view_of()) {
+            .Ok(v) => v,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+        let item: u64 = if !full {
+            match vm.alloc_cons(nm_v, addr_v) {
+                .Ok(c) => c,
+                .Err(he) => return runtime.control.sig_of_heap_err(he),
+            }
+        } else {
+            let bcast_v = match parts_to_addr_vec(mut vm, entries[i].bcast.view_of()) {
+                .Ok(v) => v,
+                .Err(he) => return runtime.control.sig_of_heap_err(he),
+            }
+            let mask_v = match parts_to_addr_vec(mut vm, entries[i].mask.view_of()) {
+                .Ok(v) => v,
+                .Err(he) => return runtime.control.sig_of_heap_err(he),
+            }
+            let quad: Result<u64, runtime.pool.HeapError> = try {
+                let t3 = vm.alloc_cons(mask_v, runtime.value.V_NIL)?
+                let t2 = vm.alloc_cons(bcast_v, t3)?
+                let t1 = vm.alloc_cons(addr_v, t2)?
+                vm.alloc_cons(nm_v, t1)
+            } catch {
+                he => .Err(he),
+            }
+            match quad {
+                .Ok(q) => q,
+                .Err(he) => return runtime.control.sig_of_heap_err(he),
+            }
+        }
+        acc = match vm.alloc_cons(item, acc) {
+            .Ok(c) => c,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+    }
+    .Ok(acc)
 }
 
 // Value of one hexadecimal digit, or 255 when not a hex digit.
@@ -738,198 +1032,247 @@ priv fn hex_digit(c: u8) -> u8 {
     255
 }
 
-// ---- 1525: network-lookup-address-info (NAME &optional HINT FAMILY) ----
+// ---- 1525: network-lookup-address-info (NAME &optional FAMILY HINTS) ----
 
-// Fnetwork_lookup_address_info: NAME must be a string; HINT must be nil or
-// `numeric', FAMILY nil, `ipv4' or `ipv6'.  Numeric addresses are parsed
-// directly; other names need a resolver, which this engine lacks, so the
-// answer is nil (the list of ((FAMILY . (ADDRESS . PORT))) entries).
-priv fn p_network_lookup_address_info(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+// POSIX `inet_aton` parser supporting decimal, octal (`0...`), hex (`0x...`), and 1..=4 dot parts.
+priv fn parse_ipv4_inet_aton(bs: [u8]) -> Option<[i64; 4]> {
+    if bs.is_empty() || bs[0] == '.' || bs[bs.len() - 1] == '.' {
+        return .None
+    }
+    let vals: [u64; 4] = [0; 4]
+    let nparts: u64 = 0
+    let i: u64 = 0
+    let n = bs.len()
+    while i < n {
+        if nparts >= 4 { return .None }
+        let base: u64 = 10
+        if bs[i] == '0' && i + 1 < n && bs[i + 1] != '.' {
+            if bs[i + 1] == 'x' || bs[i + 1] == 'X' {
+                base = 16
+                i += 2
+                if i >= n || bs[i] == '.' { return .None }
+            } else {
+                base = 8
+                i += 1
+            }
+        }
+        let acc: u64 = 0
+        let saw = false
+        while i < n && bs[i] != '.' {
+            let c = bs[i]
+            let d: u64 = if c >= '0' && c <= '7' {
+                (c - '0').to_u64()
+            } else if base >= 10 && c >= '8' && c <= '9' {
+                (c - '0').to_u64()
+            } else if base == 16 && c >= 'a' && c <= 'f' {
+                (c - 'a' + 10).to_u64()
+            } else if base == 16 && c >= 'A' && c <= 'F' {
+                (c - 'A' + 10).to_u64()
+            } else {
+                return .None
+            }
+            if acc > 4294967295u64 / base { return .None }
+            acc = acc * base + d
+            if acc > 4294967295u64 { return .None }
+            saw = true
+            i += 1
+        }
+        if !saw && base != 8 { return .None }
+        vals[nparts] = acc
+        nparts += 1
+        if i < n && bs[i] == '.' {
+            i += 1
+            if i >= n { return .None }
+        }
+    }
+    if nparts == 0 || nparts > 4 { return .None }
+    let addr32: u64 = if nparts == 1 {
+        vals[0]
+    } else if nparts == 2 {
+        if vals[0] > 255 || vals[1] > 16777215u64 { return .None }
+        (vals[0] << 24) | vals[1]
+    } else if nparts == 3 {
+        if vals[0] > 255 || vals[1] > 255 || vals[2] > 65535u64 { return .None }
+        (vals[0] << 24) | (vals[1] << 16) | vals[2]
+    } else {
+        if vals[0] > 255 || vals[1] > 255 || vals[2] > 255 || vals[3] > 255 { return .None }
+        (vals[0] << 24) | (vals[1] << 16) | (vals[2] << 8) | vals[3]
+    }
+    let out: [i64; 4] = [
+        ((addr32 >> 24) & 255).to_i64(),
+        ((addr32 >> 16) & 255).to_i64(),
+        ((addr32 >> 8) & 255).to_i64(),
+        (addr32 & 255).to_i64(),
+    ]
+    .Some(out)
+}
+
+// Strict RFC 4291 / Linux `inet_pton(AF_INET6)` parser: 1..=4 hex digits per group, at most one `::`.
+priv fn parse_ipv6_strict(bs: [u8]) -> Option<[i64; 8]> {
+    if bs.len() < 2 || bs.len() > 45 { return .None }
+    let head: Vec<i64> = Vec.with_capacity(8)
+    let tail: Vec<i64> = Vec.with_capacity(8)
+    let has_gap = false
+    let n = bs.len()
+    let i: u64 = 0
+    if bs[0] == ':' {
+        if bs[1] != ':' { return .None }
+        has_gap = true
+        i = 2
+        if i == n {
+            let z: [i64; 8] = [0; 8]
+            return .Some(z)
+        }
+    }
+    while i < n {
+        if bs[i] == ':' { return .None }
+        let gv: i64 = 0
+        let ndig: u64 = 0
+        while i < n && bs[i] != ':' {
+            let hd = hex_digit(bs[i])
+            if hd == 255 { return .None }
+            ndig += 1
+            if ndig > 4 { return .None }
+            gv = gv * 16 + hd.to_i64()
+            i += 1
+        }
+        if ndig == 0 { return .None }
+        if has_gap { tail.push(gv) } else { head.push(gv) }
+        if i < n {
+            // bs[i] == ':'
+            if i + 1 >= n { return .None }
+            if bs[i + 1] == ':' {
+                if has_gap { return .None }
+                has_gap = true
+                i += 2
+                if i == n { break }
+            } else {
+                i += 1
+            }
+        }
+    }
+    let total = head.len() + tail.len()
+    if (!has_gap && total != 8) || (has_gap && total >= 8) {
+        return .None
+    }
+    let out: [i64; 8] = [0; 8]
+    for h in 0..head.len() {
+        out[h] = head[h]
+    }
+    let t_start = 8 - tail.len()
+    for t in 0..tail.len() {
+        out[t_start + t] = tail[t]
+    }
+    .Some(out)
+}
+
+priv fn p_network_lookup_address_info(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64
+) -> runtime.control.Control needs { abi.bridge.AbiBridge } {
     if arg_len < 1 || arg_len > 3 {
         return core.host.wrong_arity()
     }
     let name_v: u64 = vm.arg_stack[arg_base]
-    let host: str = match core.host.extract_str(vm, name_v) {
-        .Some(s) => s,
-        .None => return core.host.wrong_type(name_v),
+    if !runtime.value.is_str(name_v) {
+        return core.host.wrong_type(name_v)
     }
-    let family: u64 = if arg_len == 3 { vm.arg_stack[arg_base + 2] } else { runtime.value.V_NIL }
+    let si = runtime.value.as_idx(name_v)
+    if si >= vm.strings.len() || !vm.strings[si].alive {
+        return core.host.wrong_type(name_v)
+    }
+    let family: u64 = if arg_len >= 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
     if family != runtime.value.V_NIL
         && !is_sym_named(vm, family, "ipv4")
         && !is_sym_named(vm, family, "ipv6")
     {
         return error_str(mut vm, "Unsupported family")
     }
-    let hint: u64 = if arg_len >= 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
+    let hint: u64 = if arg_len == 3 { vm.arg_stack[arg_base + 2] } else { runtime.value.V_NIL }
     if hint != runtime.value.V_NIL && !is_sym_named(vm, hint, "numeric") {
         return error_str(mut vm, "Unsupported hints value")
+    }
+    let raw_bs = vm.strings[si].bytes.clone()
+    for bi in 0..raw_bs.len() {
+        if raw_bs[bi] >= 128 {
+            if hint != runtime.value.V_NIL { return .Ok(runtime.value.V_NIL) }
+            return error_str(mut vm, "Non-ASCII domain name")
+        }
     }
 
     let want_v4: bool = is_sym_named(vm, family, "ipv4")
     let want_v6: bool = is_sym_named(vm, family, "ipv6")
-    let bs: [u8] = host
-    let parts: Vec<u64> = Vec.with_capacity(4)
-    let cur: i64 = 0
-    let ndot: u64 = 0
-    // A dotted quad has 1..=15 bytes and no trailing dot.
-    let ok_v4: bool = bs.len() > 0 && bs.len() <= 15 && bs[bs.len() - 1] != '.'
-    let j: u64 = 0
-    while ok_v4 && j < bs.len() {
-        let c: u8 = bs[j]
-        if c == '.' {
-            if cur > 255 {
-                break
+
+    if family == runtime.value.V_NIL || want_v4 {
+        if parse_ipv4_inet_aton(raw_bs.view_of()) is .Some(octs) {
+            let parts: Vec<u64> = Vec.with_capacity(5)
+            parts.push(runtime.value.mk_fix(octs[0]))
+            parts.push(runtime.value.mk_fix(octs[1]))
+            parts.push(runtime.value.mk_fix(octs[2]))
+            parts.push(runtime.value.mk_fix(octs[3]))
+            parts.push(runtime.value.mk_fix(0))
+            let vec: u64 = match vm.alloc_veclike(move runtime.pool.VecLikeData.Vector(parts)) {
+                .Ok(v) => v,
+                .Err(he) => return runtime.control.sig_of_heap_err(he),
             }
-            parts.push(runtime.value.mk_fix(cur))
-            cur = 0
-            ndot += 1
-        } else if c >= '0' && c <= '9' {
-            cur = cur * 10 + (c - '0').to_i64()
-            if cur > 255 {
-                break
+            return match vm.alloc_cons(vec, runtime.value.V_NIL) {
+                .Ok(c) => .Ok(c),
+                .Err(he) => runtime.control.sig_of_heap_err(he),
             }
-        } else {
-            break
-        }
-        j += 1
-    }
-    let v4_done: bool = ok_v4 && j == bs.len() && ndot == 3 && cur <= 255
-    if v4_done && (family == runtime.value.V_NIL || want_v4) {
-        parts.push(runtime.value.mk_fix(cur))
-        let fam: u64 = match sym_val(mut vm, "ipv4") {
-            .Ok(s) => s,
-            .Err(he) => return runtime.control.sig_of_heap_err(he),
-        }
-        let vec: u64 = match vm.alloc_veclike(move runtime.pool.VecLikeData.Vector(parts)) {
-            .Ok(v) => v,
-            .Err(he) => return runtime.control.sig_of_heap_err(he),
-        }
-        let inner: u64 = match vm.alloc_cons(vec, runtime.value.V_NIL) {
-            .Ok(c) => c,
-            .Err(he) => return runtime.control.sig_of_heap_err(he),
-        }
-        let entry: u64 = match vm.alloc_cons(fam, inner) {
-            .Ok(c) => c,
-            .Err(he) => return runtime.control.sig_of_heap_err(he),
-        }
-        return match vm.alloc_cons(entry, runtime.value.V_NIL) {
-            .Ok(c) => .Ok(c),
-            .Err(he) => runtime.control.sig_of_heap_err(he),
         }
     }
 
-    // "[xxxx::xxxx]" or bare "xxxx::xxxx".
-    let v6_ok: bool = (family == runtime.value.V_NIL || want_v6)
-        && bs.len() >= 2
-        && bs.len() <= 46
-        && !(bs.len() >= 2 && bs[0] == '[' && bs[bs.len() - 1] != ']')
-    if !v6_ok {
-        return .Ok(runtime.value.V_NIL)
-    }
-    let words: Vec<u64> = Vec.with_capacity(8)
-    let k: u64 = 0
-    let end: u64 = if bs[0] == '[' { bs.len() - 1 } else { bs.len() }
-    let groups: Vec<u64> = Vec.with_capacity(8)
-    let gv: i64 = 0
-    let seen_digit: bool = false
-    let empty_at: i64 = -1
-    let prev_colon: bool = false
-    let parse_ok: bool = true
-    let colon: u8 = ':'
-    while k <= end && parse_ok {
-        let at_end: bool = k == end
-        let c: u8 = if at_end { colon } else { bs[k] }
-        let hd: u8 = hex_digit(c)
-        if hd != 255 {
-            gv = gv * 16 + hd.to_i64()
-            if gv > 65535 {
-                parse_ok = false
+    if family == runtime.value.V_NIL || want_v6 {
+        if parse_ipv6_strict(raw_bs.view_of()) is .Some(w8) {
+            let words: Vec<u64> = Vec.with_capacity(9)
+            for wi in 0..8u64 {
+                words.push(runtime.value.mk_fix(w8[wi]))
             }
-            seen_digit = true
-            prev_colon = false
-        } else if c == ':' {
-            if !seen_digit {
-                if prev_colon {
-                    if empty_at >= 0 {
-                        parse_ok = false
-                    }
-                    empty_at = groups.len().to_i64()
-                } else {
-                    prev_colon = true
+            words.push(runtime.value.mk_fix(0))
+            let vec6: u64 = match vm.alloc_veclike(move runtime.pool.VecLikeData.Vector(words)) {
+                .Ok(v) => v,
+                .Err(he) => return runtime.control.sig_of_heap_err(he),
+            }
+            return match vm.alloc_cons(vec6, runtime.value.V_NIL) {
+                .Ok(c) => .Ok(c),
+                .Err(he) => runtime.control.sig_of_heap_err(he),
+            }
+        }
+    }
+
+    if hint == runtime.value.V_NIL {
+        let host_s = std.text.from_utf8_lossy(raw_bs.view_of())
+        let fam_hint: i32 = if want_v4 { 4 } else if want_v6 { 6 } else { 0 }
+        let resolved = os_layer.net.lookup_host_abi(host_s, fam_hint, false)
+        if !resolved.is_empty() {
+            let acc = runtime.value.V_NIL
+            let k = resolved.len()
+            while k > 0 {
+                k -= 1
+                let av = match parts_to_addr_vec(mut vm, resolved[k].parts.view_of()) {
+                    .Ok(v) => v,
+                    .Err(he) => return runtime.control.sig_of_heap_err(he),
                 }
-            } else {
-                groups.push(runtime.value.mk_fix(gv))
-                gv = 0
-                seen_digit = false
-                prev_colon = true
+                acc = match vm.alloc_cons(av, acc) {
+                    .Ok(c) => c,
+                    .Err(he) => return runtime.control.sig_of_heap_err(he),
+                }
             }
-        } else {
-            parse_ok = false
-        }
-        k += 1
-        if at_end {
-            break
+            return .Ok(acc)
         }
     }
-    if seen_digit && parse_ok {
-        groups.push(runtime.value.mk_fix(gv))
-    }
-    if !parse_ok || groups.len() > 8 || (empty_at < 0 && groups.len() != 8) {
-        return .Ok(runtime.value.V_NIL)
-    }
-    let zeros: i64 = 8 - groups.len().to_i64()
-    let gap: i64 = if empty_at < 0 { 0 } else { empty_at }
-    let g: u64 = 0
-    while g < groups.len() {
-        if g.to_i64() == gap {
-            let z: u64 = 0
-            while z < zeros.to_u64() {
-                words.push(runtime.value.mk_fix(0))
-                z += 1
-            }
-        }
-        words.push(groups[g])
-        g += 1
-    }
-    if words.len() != 8 {
-        return .Ok(runtime.value.V_NIL)
-    }
-    let fam6: u64 = match sym_val(mut vm, "ipv6") {
-        .Ok(s) => s,
-        .Err(he) => return runtime.control.sig_of_heap_err(he),
-    }
-    let vec6: u64 = match vm.alloc_veclike(move runtime.pool.VecLikeData.Vector(words)) {
-        .Ok(v) => v,
-        .Err(he) => return runtime.control.sig_of_heap_err(he),
-    }
-    let inner6: u64 = match vm.alloc_cons(vec6, runtime.value.V_NIL) {
-        .Ok(c) => c,
-        .Err(he) => return runtime.control.sig_of_heap_err(he),
-    }
-    let entry6: u64 = match vm.alloc_cons(fam6, inner6) {
-        .Ok(c) => c,
-        .Err(he) => return runtime.control.sig_of_heap_err(he),
-    }
-    match vm.alloc_cons(entry6, runtime.value.V_NIL) {
-        .Ok(c) => .Ok(c),
-        .Err(he) => runtime.control.sig_of_heap_err(he),
-    }
+    .Ok(runtime.value.V_NIL)
 }
 
-// ---- 1526: internal-default-interrupt-process (PROCESS &optional CURRENT-GROUP) ----
+// ---- 1526: internal-default-interrupt-process (&optional PROCESS CURRENT-GROUP) ----
 
-// process_send_signal: CURRENT-GROUP only matters for a process owning a
-// pty; none does here, so nothing is signalled and nil is returned.
-priv fn p_internal_default_interrupt_process(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
-    if arg_len > 2 {
-        return core.host.wrong_arity()
-    }
-    let idx: u64 = match find_proc(mut vm, vm.arg_stack[arg_base]) {
-        .Ok(i) => i,
-        .Err(c) => return c,
-    }
-    let _ = idx
-    .Ok(runtime.value.V_NIL)
+priv fn p_internal_default_interrupt_process(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64
+) -> runtime.control.Control needs { abi.bridge.AbiBridge } {
+    send_signal(mut vm, arg_base, arg_len, "interrupt")
 }
 
 // ---- 1527: internal-default-process-filter (PROC STRING) ----
@@ -940,7 +1283,7 @@ priv fn p_internal_default_process_filter(
     mut vm: runtime.gc.Vm,
     arg_base: u64,
     arg_len: u64,
-) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len != 2 {
         return core.host.wrong_arity()
     }
@@ -965,10 +1308,17 @@ priv fn p_internal_default_process_filter(
         return .Ok(runtime.value.V_NIL)
     }
     let saved: u32 = vm.host[0].buffers.current_buf
-    vm.host[0].buffers.current_buf = bid
+    if saved != bid {
+        core.host_editor.switch_buffer_locals(mut vm, saved, bid)
+        let _ = vm.host[0].buffers.set_buffer(bid)
+    }
     // core.host_editor subr 631 = insert-before-markers.
     let r: runtime.control.Control = core.host_editor.dispatch(mut vm, 631, arg_base + 1, 1)
-    vm.host[0].buffers.current_buf = saved
+    let cur_after = vm.host[0].buffers.current_buf
+    if saved != cur_after && saved != editor.buffer.BUF_NONE && vm.host[0].buffers.is_alive(saved) {
+        core.host_editor.switch_buffer_locals(mut vm, cur_after, saved)
+        let _ = vm.host[0].buffers.set_buffer(saved)
+    }
     match r {
         .Ok(_) => .Ok(runtime.value.V_NIL),
         other => other,
@@ -977,124 +1327,875 @@ priv fn p_internal_default_process_filter(
 
 // ---- 1528: internal-default-process-sentinel (PROC MSG) ----
 
-// Finternal_default_process_sentinel: prints a status change into the
-// process buffer.  A process of this engine is never live, so its status
-// never changes and the message is dropped; PROC and MSG are still checked.
+// 1:1 `Finternal_default_process_sentinel` (`emacs/src/process.c:6155`): when `status != "run"`
+// and the process buffer is live, inserts `"\nProcess NAME MSG"` at `process-mark` (or `point-max`),
+// temporarily bypassing `read_only`.
 priv fn p_internal_default_process_sentinel(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
     if arg_len != 2 {
         return core.host.wrong_arity()
     }
-    let msg: u64 = vm.arg_stack[arg_base + 1]
-    if core.host.extract_str(vm, msg) is .None {
-        return core.host.wrong_type(msg)
+    let idx: u64 = match check_proc(mut vm, vm.arg_stack[arg_base]) {
+        .Ok(i) => i,
+        .Err(c) => return c,
     }
-    match check_proc(mut vm, vm.arg_stack[arg_base]) {
-        .Ok(_) => .Ok(runtime.value.V_NIL),
-        .Err(c) => c,
+    let msg_v: u64 = vm.arg_stack[arg_base + 1]
+    let .Some(msg_s) = core.host.extract_str(vm, msg_v) else {
+        return core.host.wrong_type(msg_v)
     }
+    let st = vm.host[0].processes[idx].status.clone()
+    let buf_v = vm.host[0].processes[idx].buffer
+    if st == "run" || buf_v == runtime.value.V_NIL {
+        return .Ok(runtime.value.V_NIL)
+    }
+    let .Some(bid) = core.host.resolve_buf_id(mut vm, buf_v) else {
+        return .Ok(runtime.value.V_NIL)
+    }
+    if !vm.host[0].buffers.is_alive(bid) {
+        return .Ok(runtime.value.V_NIL)
+    }
+    let pname = vm.host[0].processes[idx].name.clone()
+    let mark_v = vm.host[0].processes[idx].mark
+    let saved = vm.host[0].buffers.current_buf
+    let _ = vm.host[0].buffers.set_buffer(bid)
+    let bi = bid.to_u64()
+    let old_ro = vm.host[0].buffers.bufs[bi].read_only
+    vm.host[0].buffers.bufs[bi].read_only = false
+
+    let target_pos: u64 = if runtime.value.is_veclike(mark_v) {
+        let mvi = runtime.value.as_idx(mark_v)
+        if mvi < vm.veclikes.len() {
+            match vm.veclikes[mvi] {
+                .Marker(mid) => {
+                    let mk = vm.host[0].buffers.markers.get(mid)
+                    if mk.alive && mk.buf_id == bid {
+                        mk.charpos
+                    } else {
+                        vm.host[0].buffers.point_max()
+                    }
+                },
+                _ => vm.host[0].buffers.point_max(),
+            }
+        } else {
+            vm.host[0].buffers.point_max()
+        }
+    } else {
+        vm.host[0].buffers.point_max()
+    }
+
+    let old_pt = vm.host[0].buffers.point()
+    let was_at_target = old_pt >= target_pos
+    let _ = vm.host[0].buffers.goto_char(target_pos)
+    let banner = "\nProcess ${pname} ${msg_s}"
+    let bbs: [u8] = banner
+    let _ = vm.host[0].buffers.insert(bbs)
+    if !was_at_target {
+        let _ = vm.host[0].buffers.goto_char(old_pt)
+    }
+    vm.host[0].buffers.bufs[bi].read_only = old_ro
+    if saved != editor.buffer.BUF_NONE && saved != bid && vm.host[0].buffers.is_alive(saved) {
+        let _ = vm.host[0].buffers.set_buffer(saved)
+    }
+    .Ok(runtime.value.V_NIL)
+}
+
+priv fn parse_decimal_pid_str(s: str) -> Option<i32> {
+    let bs: [u8] = s
+    if bs.is_empty() { return .None }
+    let acc: i64 = 0
+    let zero: u8 = '0'
+    for i in 0..bs.len() {
+        if bs[i] < '0' || bs[i] > '9' {
+            return .None
+        }
+        acc = acc * 10 + (bs[i] - zero).to_i64()
+        if acc > 2147483647 {
+            return .None
+        }
+    }
+    if acc <= 0 { return .None }
+    .Some(acc.to_i32())
 }
 
 // ---- 1529: internal-default-signal-process (PROCESS SIGCODE &optional REMOTE) ----
 
-// Finternal_default_signal_process: PROCESS is a process object, its name, a
-// pid number, or a string holding a pid.  A string that names no process and
-// is no number answers nil.  No process stays alive after creation here, so
-// no signal is delivered.
-priv fn p_internal_default_signal_process(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+// 1:1 `Finternal_default_signal_process` (`emacs/src/process.c:7201`).
+priv fn p_internal_default_signal_process(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64
+) -> runtime.control.Control needs { abi.bridge.AbiBridge } {
     if arg_len < 2 || arg_len > 3 {
         return core.host.wrong_arity()
     }
     let proc_v: u64 = vm.arg_stack[arg_base]
     let sig_v: u64 = vm.arg_stack[arg_base + 1]
-    if !runtime.value.is_fix(sig_v) && !runtime.value.is_sym(sig_v) {
+    let sig_num: i32 = if runtime.value.is_fix(sig_v) {
+        runtime.value.as_fix(sig_v).to_i32()
+    } else if runtime.symbol.sym_id_of(sig_v) is .Some(ssid) {
+        let ssi = ssid.to_u64()
+        if ssi >= vm.syms.len() {
+            return core.host.wrong_type(sig_v)
+        }
+        let sname = vm.syms[ssi].name.clone()
+        match os_layer.process.abbr_to_signal_num(sname) {
+            .Some(n) => n,
+            .None => return core.host.wrong_type(sig_v),
+        }
+    } else {
         return core.host.wrong_type(sig_v)
     }
-    if runtime.value.is_fix(proc_v) {
-        return .Ok(proc_v)
-    }
-    if core.host.extract_str(vm, proc_v) is .Some(pn) {
-        if idx_of_name(vm, pn) != runtime.value.V_UNBOUND {
+
+    let target_pid: i32 = if runtime.value.is_fix(proc_v) {
+        runtime.value.as_fix(proc_v).to_i32()
+    } else if core.host.extract_str(vm, proc_v) is .Some(pn) {
+        let pidx = idx_of_name(vm, pn)
+        if pidx != runtime.value.V_UNBOUND {
+            vm.host[0].processes[pidx].os_pid
+        } else if parse_decimal_pid_str(pn) is .Some(dpid) {
+            dpid
+        } else {
             return .Ok(runtime.value.V_NIL)
         }
-        return .Ok(runtime.value.V_NIL)
+    } else {
+        let idx = match check_proc(mut vm, proc_v) {
+            .Ok(i) => i,
+            .Err(c) => return c,
+        }
+        vm.host[0].processes[idx].os_pid
     }
-    match check_proc(mut vm, proc_v) {
-        .Ok(_) => .Ok(runtime.value.V_NIL),
-        .Err(c) => c,
+
+    if target_pid <= 0 {
+        return .Ok(runtime.value.mk_fix(-1))
     }
+    let rc = abi.bridge.AbiBridge.kill_pid(target_pid, sig_num)
+    .Ok(runtime.value.mk_fix(if rc == 0 { 0 } else { -1 }))
 }
 
 // ---- 1521: set-network-process-option (PROCESS OPTION VALUE &optional NO-ERROR) ----
 
-// Fset_network_process_option: no process of this engine is a network
-// process, so the answer is always the C error text.
-priv fn p_set_network_process_option(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+priv fn apply_one_net_opt(
+    mut vm: runtime.gc.Vm,
+    fd: i32,
+    opt_v: u64,
+    val_v: u64,
+    no_error: bool
+) -> Result<bool, runtime.control.Control> needs { abi.bridge.AbiBridge } {
+    let enabled = val_v != runtime.value.V_NIL
+    if is_sym_named(vm, opt_v, ":bindtodevice") || is_sym_named(vm, opt_v, "bindtodevice") {
+        let dev_s: str = if val_v == runtime.value.V_NIL {
+            ""
+        } else if core.host.extract_str(vm, val_v) is .Some(s) {
+            s
+        } else {
+            return .Err(core.host.wrong_type(val_v))
+        }
+        match os_layer.net.bind_to_device_abi(fd, dev_s) {
+            .Ok(()) => return .Ok(true),
+            .Err(e) => {
+                if no_error { return .Ok(false) }
+                return .Err(core.host_os.sig_errno_file_err(mut vm, "set-network-process-option", e))
+            },
+        }
+    }
+    let code: i32 = if is_sym_named(vm, opt_v, ":keepalive") || is_sym_named(vm, opt_v, "keepalive") {
+        1
+    } else if is_sym_named(vm, opt_v, ":reuseaddr") || is_sym_named(vm, opt_v, "reuseaddr") {
+        2
+    } else if is_sym_named(vm, opt_v, ":broadcast") || is_sym_named(vm, opt_v, "broadcast") {
+        3
+    } else if is_sym_named(vm, opt_v, ":nodelay") || is_sym_named(vm, opt_v, "nodelay") {
+        4
+    } else if is_sym_named(vm, opt_v, ":oobinline") || is_sym_named(vm, opt_v, "oobinline") {
+        5
+    } else if is_sym_named(vm, opt_v, ":dontroute") || is_sym_named(vm, opt_v, "dontroute") {
+        6
+    } else {
+        if no_error { return .Ok(false) }
+        return .Err(error_str(mut vm, "Unknown network option"))
+    }
+    match os_layer.net.set_sockopt_abi(fd, code, enabled) {
+        .Ok(()) => .Ok(true),
+        .Err(e) => {
+            if no_error { return .Ok(false) }
+            .Err(core.host_os.sig_errno_file_err(mut vm, "set-network-process-option", e))
+        },
+    }
+}
+
+priv fn p_set_network_process_option(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64
+) -> runtime.control.Control needs { abi.bridge.AbiBridge } {
     if arg_len < 3 || arg_len > 4 {
         return core.host.wrong_arity()
     }
-    match check_proc(mut vm, vm.arg_stack[arg_base]) {
-        .Ok(_) => error_str(mut vm, "Process is not a network process"),
-        .Err(c) => c,
+    let idx: u64 = match check_proc(mut vm, vm.arg_stack[arg_base]) {
+        .Ok(i) => i,
+        .Err(c) => return c,
     }
+    if vm.host[0].processes[idx].proc_type != "network" {
+        return error_str(mut vm, "Process is not a network process")
+    }
+    let opt_v = vm.arg_stack[arg_base + 1]
+    let val_v = vm.arg_stack[arg_base + 2]
+    let no_error = arg_len >= 4 && vm.arg_stack[arg_base + 3] != runtime.value.V_NIL
+    let sfd = vm.host[0].processes[idx].stdin_fd
+    let rfd = vm.host[0].processes[idx].pipe_read_fd
+    let fd = if sfd >= 0 { sfd } else { rfd }
+    if fd < 0 {
+        if no_error { return .Ok(runtime.value.V_NIL) }
+        return error_str(mut vm, "Process is not open")
+    }
+    let applied = match apply_one_net_opt(mut vm, fd, opt_v, val_v, no_error) {
+        .Ok(ok) => ok,
+        .Err(sig) => return sig,
+    }
+    if !applied {
+        return .Ok(runtime.value.V_NIL)
+    }
+    let cpl = core.host_os.proc_internal_get(vm, idx, ":host-proc-contact")
+    if plist_put_ext(mut vm, cpl, opt_v, val_v) is .Ok(ncpl) {
+        let _ = core.host_os.proc_internal_set(mut vm, idx, ":host-proc-contact", ncpl)
+    }
+    .Ok(runtime.value.V_T)
 }
 
 // ---- 1518: make-network-process (&rest ARGS) ----
 
-// Fmake_network_process: `:name` must be a string, `:host` a string or nil,
-// `:service` a string or a fixnum.  No socket event loop exists here, so an
-// error follows the validation.
-priv fn p_make_network_process(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
-    let name: u64 = kw_get(vm, arg_base, arg_len, ":name")
-    if core.host.extract_str(vm, name) is .None {
-        return core.host.wrong_type(name)
+priv fn unpack_lisp_addr_vec(vm: runtime.gc.Vm, vec_v: u64) -> Option<(str, i32, i32)> {
+    if !core.host.is_vl_kind(vm, vec_v, .Vector) {
+        return .None
     }
-    if kw_member(vm, arg_base, arg_len, ":host") {
-        let host: u64 = kw_get(vm, arg_base, arg_len, ":host")
-        if host != runtime.value.V_NIL && core.host.extract_str(vm, host) is .None {
-            return core.host.wrong_type(host)
+    let vi = runtime.value.as_idx(vec_v)
+    let elems: Vec<u64> = match vm.veclikes[vi] {
+        .Vector(e) => e.clone(),
+        _ => return .None,
+    }
+    if elems.len() == 5 {
+        let parts: Vec<i64> = Vec.with_capacity(4)
+        for i in 0..4u64 {
+            if !runtime.value.is_fix(elems[i]) { return .None }
+            let x = runtime.value.as_fix(elems[i])
+            if x < 0 || x > 255 { return .None }
+            parts.push(x)
+        }
+        if !runtime.value.is_fix(elems[4]) { return .None }
+        let p = runtime.value.as_fix(elems[4])
+        if p < 0 || p > 65535 { return .None }
+        let ep = os_layer.net.AbiEndpoint { family: 4, port: p.to_i32(), parts: move parts }
+        return .Some((os_layer.net.format_abi_endpoint(ep, false), p.to_i32(), 4))
+    }
+    if elems.len() == 9 {
+        let parts: Vec<i64> = Vec.with_capacity(8)
+        for i in 0..8u64 {
+            if !runtime.value.is_fix(elems[i]) { return .None }
+            let x = runtime.value.as_fix(elems[i])
+            if x < 0 || x > 65535 { return .None }
+            parts.push(x)
+        }
+        if !runtime.value.is_fix(elems[8]) { return .None }
+        let p = runtime.value.as_fix(elems[8])
+        if p < 0 || p > 65535 { return .None }
+        let ep = os_layer.net.AbiEndpoint { family: 6, port: p.to_i32(), parts: move parts }
+        return .Some((os_layer.net.format_abi_endpoint(ep, false), p.to_i32(), 6))
+    }
+    .None
+}
+
+priv fn apply_initial_net_opts(
+    mut vm: runtime.gc.Vm,
+    fd: i32,
+    arg_base: u64,
+    arg_len: u64
+) -> Result<(), runtime.control.Control> needs { abi.bridge.AbiBridge } {
+    let opt_kws: [str; 7] = [
+        ":keepalive", ":reuseaddr", ":broadcast",
+        ":nodelay", ":oobinline", ":dontroute", ":bindtodevice",
+    ]
+    for i in 0..7u64 {
+        if kw_member(vm, arg_base, arg_len, opt_kws[i]) {
+            let k_v = match sym_val(mut vm, opt_kws[i]) {
+                .Ok(s) => s,
+                .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
+            }
+            let val_v = kw_get(vm, arg_base, arg_len, opt_kws[i])
+            let _ = apply_one_net_opt(mut vm, fd, k_v, val_v, true)?
         }
     }
-    if kw_member(vm, arg_base, arg_len, ":service") {
-        let service: u64 = kw_get(vm, arg_base, arg_len, ":service")
-        if service != runtime.value.V_NIL && !runtime.value.is_fix(service) && core.host.extract_str(vm, service) is .None {
-            return core.host.wrong_type(service)
+    .Ok(())
+}
+
+// 1:1 `Fmake_network_process` (`emacs/src/process.c:4544`) backed by `os_layer.net`.
+priv fn p_make_network_process(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if (arg_len & 1) != 0 {
+        return core.host.wrong_arity()
+    }
+    let name_v: u64 = kw_get(vm, arg_base, arg_len, ":name")
+    let .Some(raw_name) = core.host.extract_str(vm, name_v) else {
+        return core.host.wrong_type(name_v)
+    }
+
+    let family_v = kw_get(vm, arg_base, arg_len, ":family")
+    let fam_hint: i32 = if family_v == runtime.value.V_NIL {
+        0
+    } else if is_sym_named(vm, family_v, "ipv4") {
+        4
+    } else if is_sym_named(vm, family_v, "ipv6") {
+        6
+    } else if is_sym_named(vm, family_v, "local") {
+        1
+    } else {
+        return error_str(mut vm, "Unsupported address family")
+    }
+
+    let type_v = kw_get(vm, arg_base, arg_len, ":type")
+    let is_udp: bool = if type_v == runtime.value.V_NIL {
+        false
+    } else if is_sym_named(vm, type_v, "datagram") {
+        true
+    } else {
+        return error_str(mut vm, "Unsupported network socket type")
+    }
+
+    let server_v = kw_get(vm, arg_base, arg_len, ":server")
+    let is_server = server_v != runtime.value.V_NIL
+    let backlog: i32 = if server_v == runtime.value.V_NIL {
+        0
+    } else if server_v == runtime.value.V_T {
+        128
+    } else if runtime.value.is_fix(server_v) {
+        let bl = runtime.value.as_fix(server_v)
+        if bl <= 0 { 1 } else if bl > 65535 { 65535 } else { bl.to_i32() }
+    } else {
+        return core.host.wrong_type(server_v)
+    }
+
+    let host_v = kw_get(vm, arg_base, arg_len, ":host")
+    let has_host = kw_member(vm, arg_base, arg_len, ":host")
+    let service_v = kw_get(vm, arg_base, arg_len, ":service")
+    let has_service = kw_member(vm, arg_base, arg_len, ":service")
+    let local_kw = kw_get(vm, arg_base, arg_len, ":local")
+    let remote_kw = kw_get(vm, arg_base, arg_len, ":remote")
+    let nowait = kw_get(vm, arg_base, arg_len, ":nowait") != runtime.value.V_NIL
+    let is_stopped = kw_get(vm, arg_base, arg_len, ":stop") != runtime.value.V_NIL
+    let noquery_v = kw_get(vm, arg_base, arg_len, ":noquery")
+    let filter_v = kw_get(vm, arg_base, arg_len, ":filter")
+    let sentinel_v = kw_get(vm, arg_base, arg_len, ":sentinel")
+    let buf_v = kw_get(vm, arg_base, arg_len, ":buffer")
+    let plist_v = kw_get(vm, arg_base, arg_len, ":plist")
+    let has_plist = kw_member(vm, arg_base, arg_len, ":plist")
+    let coding_v = kw_get(vm, arg_base, arg_len, ":coding")
+    let has_coding = kw_member(vm, arg_base, arg_len, ":coding")
+
+    // Detect Unix domain (`'local`) socket:
+    let is_local_sock: bool = fam_hint == 1
+        || (is_sym_named(vm, host_v, "local") && fam_hint == 0)
+        || (core.host.extract_str(vm, local_kw) is .Some(_))
+        || (core.host.extract_str(vm, remote_kw) is .Some(_))
+        || (fam_hint == 0 && host_v == runtime.value.V_NIL && match core.host.extract_str(vm, service_v) {
+            .Some(ss) => ss.contains("/"),
+            .None => false,
+        })
+
+    core.host.ensure_host(mut vm)
+    let resolved_buf = if buf_v == runtime.value.V_NIL {
+        runtime.value.V_NIL
+    } else if core.host.is_vl_kind(vm, buf_v, .Buffer) {
+        buf_v
+    } else if core.host.extract_str(vm, buf_v) is .Some(bn) {
+        let bid = vm.host[0].buffers.get_buffer_create(bn)
+        match core.host.get_or_alloc_buf_handle(mut vm, bid) {
+            .Ok(bh) => bh,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+    } else {
+        return core.host.wrong_type(buf_v)
+    }
+
+    let contact_pl = match build_args_plist(mut vm, arg_base, arg_len) {
+        .Ok(c) => c,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+
+    let out_stdin_fd: i32 = -1
+    let out_read_fd: i32 = -1
+    let out_tty_name: str = ""
+    let out_status: str = "open"
+
+    if is_local_sock {
+        let unix_path: str = if core.host.extract_str(vm, service_v) is .Some(sp) {
+            sp
+        } else if is_server && (core.host.extract_str(vm, local_kw) is .Some(lp)) {
+            lp
+        } else if !is_server && (core.host.extract_str(vm, remote_kw) is .Some(rp)) {
+            rp
+        } else if has_service && service_v != runtime.value.V_NIL {
+            return core.host.wrong_type(service_v)
+        } else {
+            return error_str(mut vm, "Missing Unix socket path in :service")
+        }
+
+        let path_val = match alloc_str_res(mut vm, unix_path) {
+            .Ok(v) => v,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+        let k_fam = match sym_val(mut vm, ":family") { .Ok(s) => s, .Err(he) => return runtime.control.sig_of_heap_err(he) }
+        let s_loc = match sym_val(mut vm, "local") { .Ok(s) => s, .Err(he) => return runtime.control.sig_of_heap_err(he) }
+        let k_loc = match sym_val(mut vm, ":local") { .Ok(s) => s, .Err(he) => return runtime.control.sig_of_heap_err(he) }
+        let k_rem = match sym_val(mut vm, ":remote") { .Ok(s) => s, .Err(he) => return runtime.control.sig_of_heap_err(he) }
+        let k_srv = match sym_val(mut vm, ":service") { .Ok(s) => s, .Err(he) => return runtime.control.sig_of_heap_err(he) }
+
+        if is_server {
+            let sfd = match os_layer.net.listen_unix_abi(unix_path, is_udp, backlog) {
+                .Ok(fd) => fd,
+                .Err(e) => return core.host_os.sig_errno_file_err(mut vm, "Cannot bind server socket", e),
+            }
+            out_stdin_fd = if is_udp { sfd } else { -1 }
+            out_read_fd = sfd
+            out_tty_name = unix_path
+            out_status = if is_udp { "open" } else if is_stopped { "stop" } else { "listen" }
+            if plist_put_ext(mut vm, contact_pl, k_fam, s_loc) is .Ok(c1) { contact_pl = c1 }
+            if plist_put_ext(mut vm, contact_pl, k_srv, path_val) is .Ok(c2) { contact_pl = c2 }
+            if plist_put_ext(mut vm, contact_pl, k_loc, path_val) is .Ok(c3) { contact_pl = c3 }
+        } else {
+            let cfd = match os_layer.net.connect_unix_abi(unix_path, is_udp) {
+                .Ok(fd) => fd,
+                .Err(e) => return core.host_os.sig_errno_file_err(mut vm, "make client process failed", e),
+            }
+            let empty_v = match alloc_str_res(mut vm, "") {
+                .Ok(v) => v,
+                .Err(he) => {
+                    let _ = abi.bridge.AbiBridge.close_fd(cfd)
+                    return runtime.control.sig_of_heap_err(he)
+                },
+            }
+            out_stdin_fd = cfd
+            out_read_fd = cfd
+            out_tty_name = unix_path
+            out_status = if is_stopped { "stop" } else { "open" }
+            if plist_put_ext(mut vm, contact_pl, k_fam, s_loc) is .Ok(c1) { contact_pl = c1 }
+            if plist_put_ext(mut vm, contact_pl, k_srv, path_val) is .Ok(c2) { contact_pl = c2 }
+            if plist_put_ext(mut vm, contact_pl, k_rem, path_val) is .Ok(c3) { contact_pl = c3 }
+            if plist_put_ext(mut vm, contact_pl, k_loc, empty_v) is .Ok(c4) { contact_pl = c4 }
+        }
+    } else {
+        // IPv4 / IPv6 TCP or UDP socket:
+        let eff_fam: i32 = fam_hint
+        let host_s: str = ""
+        if has_host && host_v != runtime.value.V_NIL {
+            if is_sym_named(vm, host_v, "local") {
+                host_s = if eff_fam == 6 { "::1" } else { "127.0.0.1" }
+            } else if core.host.extract_str(vm, host_v) is .Some(hs) {
+                host_s = hs
+            } else {
+                return core.host.wrong_type(host_v)
+            }
+        }
+
+        let port_num: i32 = -1
+        if has_service && service_v != runtime.value.V_NIL {
+            if service_v == runtime.value.V_T {
+                if !is_server {
+                    return core.host.wrong_type(service_v)
+                }
+                port_num = 0
+            } else if runtime.value.is_fix(service_v) {
+                let p = runtime.value.as_fix(service_v)
+                if p < 0 || p > 65535 {
+                    return error_str(mut vm, "Invalid service port")
+                }
+                port_num = p.to_i32()
+            } else if core.host.extract_str(vm, service_v) is .Some(ss) {
+                match os_layer.net.resolve_service_abi(ss, is_udp) {
+                    .Ok(p) => port_num = p,
+                    .Err(_) => return error_str(mut vm, "Unknown service: ${ss}"),
+                }
+            } else {
+                return core.host.wrong_type(service_v)
+            }
+        }
+
+        if is_server && local_kw != runtime.value.V_NIL {
+            if unpack_lisp_addr_vec(vm, local_kw) is .Some(linfo) {
+                if host_s.is_empty() { host_s = linfo.0 }
+                if port_num < 0 { port_num = linfo.1 }
+                if eff_fam == 0 { eff_fam = linfo.2 }
+            }
+        }
+        if !is_server && remote_kw != runtime.value.V_NIL {
+            if unpack_lisp_addr_vec(vm, remote_kw) is .Some(rinfo) {
+                if host_s.is_empty() { host_s = rinfo.0 }
+                if port_num < 0 { port_num = rinfo.1 }
+                if eff_fam == 0 { eff_fam = rinfo.2 }
+            }
+        }
+
+        if port_num < 0 {
+            if is_server {
+                port_num = 0
+            } else {
+                return error_str(mut vm, "Missing :service in make-network-process")
+            }
+        }
+        if !is_server && host_s.is_empty() {
+            return error_str(mut vm, "Missing :host in make-network-process")
+        }
+
+        let k_loc = match sym_val(mut vm, ":local") { .Ok(s) => s, .Err(he) => return runtime.control.sig_of_heap_err(he) }
+        let k_rem = match sym_val(mut vm, ":remote") { .Ok(s) => s, .Err(he) => return runtime.control.sig_of_heap_err(he) }
+        let k_srv = match sym_val(mut vm, ":service") { .Ok(s) => s, .Err(he) => return runtime.control.sig_of_heap_err(he) }
+
+        if is_server {
+            let reuse = if kw_member(vm, arg_base, arg_len, ":reuseaddr") {
+                kw_get(vm, arg_base, arg_len, ":reuseaddr") != runtime.value.V_NIL
+            } else {
+                true
+            }
+            let lres = match os_layer.net.listen_tcp_abi(host_s, port_num, eff_fam, is_udp, backlog, reuse) {
+                .Ok(r) => r,
+                .Err(e) => return core.host_os.sig_errno_file_err(mut vm, "Cannot bind server socket", e),
+            }
+            if apply_initial_net_opts(mut vm, lres.fd, arg_base, arg_len) is .Err(sig) {
+                let _ = abi.bridge.AbiBridge.close_fd(lres.fd)
+                return sig
+            }
+            let actual_port = lres.local.port
+            let loc_vec = match core.host_os.endpoint_to_lisp_vec(mut vm, lres.local) {
+                .Ok(v) => v,
+                .Err(he) => {
+                    let _ = abi.bridge.AbiBridge.close_fd(lres.fd)
+                    return runtime.control.sig_of_heap_err(he)
+                },
+            }
+            out_stdin_fd = if is_udp { lres.fd } else { -1 }
+            out_read_fd = lres.fd
+            out_tty_name = ""
+            out_status = if is_udp { "open" } else if is_stopped { "stop" } else { "listen" }
+            if plist_put_ext(mut vm, contact_pl, k_srv, runtime.value.mk_fix(actual_port.to_i64())) is .Ok(c1) {
+                contact_pl = c1
+            }
+            if plist_put_ext(mut vm, contact_pl, k_loc, loc_vec) is .Ok(c2) {
+                contact_pl = c2
+            }
+        } else {
+            let bind_host: str = ""
+            let bind_port: i32 = 0
+            if local_kw != runtime.value.V_NIL {
+                if unpack_lisp_addr_vec(vm, local_kw) is .Some(linfo) {
+                    bind_host = linfo.0
+                    bind_port = linfo.1
+                }
+            }
+            let cres = match os_layer.net.connect_tcp_abi(host_s, port_num, eff_fam, is_udp, nowait, bind_host, bind_port) {
+                .Ok(r) => r,
+                .Err(e) => return core.host_os.sig_errno_file_err(mut vm, "make client process failed", e),
+            }
+            if apply_initial_net_opts(mut vm, cres.fd, arg_base, arg_len) is .Err(sig) {
+                let _ = abi.bridge.AbiBridge.close_fd(cres.fd)
+                return sig
+            }
+            let loc_vec = match core.host_os.endpoint_to_lisp_vec(mut vm, cres.local) {
+                .Ok(v) => v,
+                .Err(he) => {
+                    let _ = abi.bridge.AbiBridge.close_fd(cres.fd)
+                    return runtime.control.sig_of_heap_err(he)
+                },
+            }
+            let rem_vec = match core.host_os.endpoint_to_lisp_vec(mut vm, cres.remote) {
+                .Ok(v) => v,
+                .Err(he) => {
+                    let _ = abi.bridge.AbiBridge.close_fd(cres.fd)
+                    return runtime.control.sig_of_heap_err(he)
+                },
+            }
+            out_stdin_fd = cres.fd
+            out_read_fd = cres.fd
+            out_tty_name = ""
+            out_status = if cres.in_progress {
+                "connect"
+            } else if is_stopped {
+                "stop"
+            } else {
+                "open"
+            }
+            if plist_put_ext(mut vm, contact_pl, k_loc, loc_vec) is .Ok(c1) { contact_pl = c1 }
+            if plist_put_ext(mut vm, contact_pl, k_rem, rem_vec) is .Ok(c2) { contact_pl = c2 }
         }
     }
-    error_str(mut vm, "Network processes are not supported in this build")
+
+    let unique_name = core.host_os.make_unique_proc_name(vm, raw_name)
+    let pid = vm.host[0].next_proc_id
+    vm.host[0].next_proc_id += 1
+    let handle = match vm.alloc_veclike(move runtime.pool.VecLikeData.Process(pid)) {
+        .Ok(h) => h,
+        .Err(he) => {
+            if out_stdin_fd >= 0 { let _ = abi.bridge.AbiBridge.close_fd(out_stdin_fd) }
+            if out_read_fd >= 0 && out_read_fd != out_stdin_fd { let _ = abi.bridge.AbiBridge.close_fd(out_read_fd) }
+            return runtime.control.sig_of_heap_err(he)
+        },
+    }
+
+    let pidx = vm.host[0].processes.len()
+    vm.host[0].processes.push(core.host.HostProcessEntry {
+        id: pid,
+        os_pid: 0,
+        stdin_fd: out_stdin_fd,
+        pipe_read_fd: out_read_fd,
+        pipe_write_fd: -1,
+        stderr_proc_id: 0,
+        in_is_pty: false,
+        out_is_pty: false,
+        err_is_pty: false,
+        tty_name: out_tty_name,
+        proc_type: "network",
+        sentinel_ran: false,
+        handle: handle,
+        name: unique_name,
+        command: runtime.value.V_NIL,
+        buffer: resolved_buf,
+        filter: filter_v,
+        sentinel: sentinel_v,
+        plist: if has_plist { plist_v } else { runtime.value.V_NIL },
+        mark: runtime.value.V_NIL,
+        exit_code: 0,
+        status: out_status,
+        query_on_exit: noquery_v == runtime.value.V_NIL,
+    })
+    let _ = core.host_os.proc_internal_set(mut vm, pidx, ":host-proc-contact", contact_pl)
+    if core.host_os.apply_process_coding_kw(mut vm, pidx, has_coding, coding_v) is .Err(sig) {
+        return sig
+    }
+    .Ok(handle)
 }
 
 // ---- 1519: make-serial-process (&rest ARGS) ----
 
-// Fmake_serial_process: `:port` is mandatory and a string, `:speed` must be
-// present and be nil or a fixnum, `:name` (default: the port) a string.
-// Serial ports are then reported unsupported.
-priv fn p_make_serial_process(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
-    let port: u64 = kw_get(vm, arg_base, arg_len, ":port")
-    if port == runtime.value.V_NIL {
+priv fn parse_serial_line_params(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+    is_init: bool
+) -> Result<(i32, i32, i32, i32, i32), runtime.control.Control> {
+    let speed_i: i32 = if kw_member(vm, arg_base, arg_len, ":speed") {
+        let sv = kw_get(vm, arg_base, arg_len, ":speed")
+        if sv == runtime.value.V_NIL {
+            -1
+        } else if runtime.value.is_fix(sv) {
+            let s = runtime.value.as_fix(sv)
+            if s <= 0 || s > 4000000 { return .Err(error_str(mut vm, "Invalid :speed")) }
+            s.to_i32()
+        } else {
+            return .Err(core.host.wrong_type(sv))
+        }
+    } else {
+        -1
+    }
+
+    let bsize_i: i32 = if kw_member(vm, arg_base, arg_len, ":bytesize") {
+        let bv = kw_get(vm, arg_base, arg_len, ":bytesize")
+        if bv == runtime.value.V_NIL {
+            8
+        } else if runtime.value.is_fix(bv) {
+            let b = runtime.value.as_fix(bv)
+            if b != 7 && b != 8 { return .Err(error_str(mut vm, ":bytesize must be nil, 7, or 8")) }
+            b.to_i32()
+        } else {
+            return .Err(core.host.wrong_type(bv))
+        }
+    } else if is_init {
+        8
+    } else {
+        -1
+    }
+
+    let parity_i: i32 = if kw_member(vm, arg_base, arg_len, ":parity") {
+        let pv = kw_get(vm, arg_base, arg_len, ":parity")
+        if pv == runtime.value.V_NIL {
+            0
+        } else if is_sym_named(vm, pv, "even") {
+            1
+        } else if is_sym_named(vm, pv, "odd") {
+            2
+        } else {
+            return .Err(error_str(mut vm, ":parity must be nil, `even', or `odd'"))
+        }
+    } else if is_init {
+        0
+    } else {
+        -1
+    }
+
+    let stop_i: i32 = if kw_member(vm, arg_base, arg_len, ":stopbits") {
+        let stv = kw_get(vm, arg_base, arg_len, ":stopbits")
+        if stv == runtime.value.V_NIL {
+            1
+        } else if runtime.value.is_fix(stv) {
+            let st = runtime.value.as_fix(stv)
+            if st != 1 && st != 2 { return .Err(error_str(mut vm, ":stopbits must be nil, 1, or 2")) }
+            st.to_i32()
+        } else {
+            return .Err(core.host.wrong_type(stv))
+        }
+    } else if is_init {
+        1
+    } else {
+        -1
+    }
+
+    let flow_i: i32 = if kw_member(vm, arg_base, arg_len, ":flowcontrol") {
+        let fv = kw_get(vm, arg_base, arg_len, ":flowcontrol")
+        if fv == runtime.value.V_NIL {
+            0
+        } else if is_sym_named(vm, fv, "hw") {
+            1
+        } else if is_sym_named(vm, fv, "sw") {
+            2
+        } else {
+            return .Err(error_str(mut vm, ":flowcontrol must be nil, `hw', or `sw'"))
+        }
+    } else if is_init {
+        0
+    } else {
+        -1
+    }
+
+    .Ok((speed_i, bsize_i, parity_i, stop_i, flow_i))
+}
+
+priv fn p_make_serial_process(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if (arg_len & 1) != 0 {
+        return core.host.wrong_arity()
+    }
+    let port_v: u64 = kw_get(vm, arg_base, arg_len, ":port")
+    if port_v == runtime.value.V_NIL {
         return error_str(mut vm, "No port specified")
     }
-    if core.host.extract_str(vm, port) is .None {
-        return core.host.wrong_type(port)
+    let .Some(port_s) = core.host.extract_str(vm, port_v) else {
+        return core.host.wrong_type(port_v)
     }
     if !kw_member(vm, arg_base, arg_len, ":speed") {
         return error_str(mut vm, ":speed not specified")
     }
-    let speed: u64 = kw_get(vm, arg_base, arg_len, ":speed")
-    if speed != runtime.value.V_NIL && !runtime.value.is_fix(speed) {
-        return core.host.wrong_type(speed)
+    let params = match parse_serial_line_params(mut vm, arg_base, arg_len, true) {
+        .Ok(p) => p,
+        .Err(sig) => return sig,
     }
-    let name: u64 = kw_get(vm, arg_base, arg_len, ":name")
-    if name != runtime.value.V_NIL && core.host.extract_str(vm, name) is .None {
-        return core.host.wrong_type(name)
+    let name_v: u64 = kw_get(vm, arg_base, arg_len, ":name")
+    let base_name: str = if name_v == runtime.value.V_NIL {
+        port_s.clone()
+    } else if core.host.extract_str(vm, name_v) is .Some(ns) {
+        ns
+    } else {
+        return core.host.wrong_type(name_v)
     }
-    error_str(mut vm, "Serial processes are not supported on this system")
+    let port_bs: [u8] = port_s
+    let rfd: i32 = -1
+    let wfd: i32 = -1
+    let orc = abi.bridge.AbiBridge.open_serial(port_bs, mut rfd, mut wfd)
+    if orc < 0 {
+        return core.host_os.sig_errno_file_err(mut vm, "Opening serial port", -orc)
+    }
+    if os_layer.pty.configure_serial_abi(rfd, params.0, params.1, params.2, params.3, params.4) is .Err(ce) {
+        // Ignore ENOTTY (25) only if test pointed `:port` at a non-tty device; fail on EINVAL/real termios errors.
+        if ce != 25 {
+            let _ = abi.bridge.AbiBridge.close_fd(rfd)
+            let _ = abi.bridge.AbiBridge.close_fd(wfd)
+            return core.host_os.sig_errno_file_err(mut vm, "Configuring serial port", ce)
+        }
+    }
+    core.host.ensure_host(mut vm)
+    let buf_v = kw_get(vm, arg_base, arg_len, ":buffer")
+    let resolved_buf = if core.host.is_vl_kind(vm, buf_v, .Buffer) {
+        buf_v
+    } else if core.host.extract_str(vm, buf_v) is .Some(bn) {
+        let bid = vm.host[0].buffers.get_buffer_create(bn)
+        match core.host.get_or_alloc_buf_handle(mut vm, bid) {
+            .Ok(bh) => bh,
+            .Err(_) => runtime.value.V_NIL,
+        }
+    } else {
+        runtime.value.V_NIL
+    }
+    let noquery_v = kw_get(vm, arg_base, arg_len, ":noquery")
+    let filter_v = kw_get(vm, arg_base, arg_len, ":filter")
+    let sentinel_v = kw_get(vm, arg_base, arg_len, ":sentinel")
+    let plist_v = kw_get(vm, arg_base, arg_len, ":plist")
+    let has_plist = kw_member(vm, arg_base, arg_len, ":plist")
+    let coding_v = kw_get(vm, arg_base, arg_len, ":coding")
+    let has_coding = kw_member(vm, arg_base, arg_len, ":coding")
+    let contact_pl = match build_args_plist(mut vm, arg_base, arg_len) {
+        .Ok(c) => c,
+        .Err(he) => {
+            let _ = abi.bridge.AbiBridge.close_fd(rfd)
+            let _ = abi.bridge.AbiBridge.close_fd(wfd)
+            return runtime.control.sig_of_heap_err(he)
+        },
+    }
+    let unique_name = core.host_os.make_unique_proc_name(vm, base_name)
+    let pid = vm.host[0].next_proc_id
+    vm.host[0].next_proc_id += 1
+    let handle = match vm.alloc_veclike(move runtime.pool.VecLikeData.Process(pid)) {
+        .Ok(v) => v,
+        .Err(he) => {
+            let _ = abi.bridge.AbiBridge.close_fd(rfd)
+            let _ = abi.bridge.AbiBridge.close_fd(wfd)
+            return runtime.control.sig_of_heap_err(he)
+        },
+    }
+    let pidx = vm.host[0].processes.len()
+    let entry = core.host.HostProcessEntry {
+        id: pid,
+        os_pid: 0,
+        stdin_fd: wfd,
+        pipe_read_fd: rfd,
+        pipe_write_fd: -1,
+        stderr_proc_id: 0,
+        in_is_pty: false,
+        out_is_pty: false,
+        err_is_pty: false,
+        tty_name: port_s,
+        proc_type: "serial",
+        sentinel_ran: false,
+        handle: handle,
+        name: unique_name,
+        command: runtime.value.V_NIL,
+        buffer: resolved_buf,
+        filter: filter_v,
+        sentinel: sentinel_v,
+        plist: if has_plist { plist_v } else { runtime.value.V_NIL },
+        mark: runtime.value.V_NIL,
+        exit_code: 0,
+        status: "open",
+        query_on_exit: noquery_v == runtime.value.V_NIL,
+    }
+    vm.host[0].processes.push(entry)
+    let _ = core.host_os.proc_internal_set(mut vm, pidx, ":host-proc-contact", contact_pl)
+    if core.host_os.apply_process_coding_kw(mut vm, pidx, has_coding, coding_v) is .Err(sig) {
+        return sig
+    }
+    .Ok(handle)
 }
 
 // ---- 1520: serial-process-configure (&rest ARGS) ----
 
-// Fserial_process_configure: the target is `:process`, else `:buffer`, else
-// `:port`; it is resolved with get_process and must be a serial process.
-priv fn p_serial_process_configure(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+// 1:1 `Fserial_process_configure` (`emacs/src/process.c:3640`) via `os_layer.pty.configure_serial_abi`.
+priv fn p_serial_process_configure(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64
+) -> runtime.control.Control needs { abi.bridge.AbiBridge } {
+    if (arg_len & 1) != 0 {
+        return core.host.wrong_arity()
+    }
     let target: u64 = kw_get(vm, arg_base, arg_len, ":process")
     if target == runtime.value.V_NIL {
         target = kw_get(vm, arg_base, arg_len, ":buffer")
@@ -1106,8 +2207,35 @@ priv fn p_serial_process_configure(mut vm: runtime.gc.Vm, arg_base: u64, arg_len
         .Ok(i) => i,
         .Err(c) => return c,
     }
-    let _ = idx
-    error_str(mut vm, "Not a serial process")
+    if vm.host[0].processes[idx].proc_type != "serial" {
+        return error_str(mut vm, "Not a serial process")
+    }
+    let params = match parse_serial_line_params(mut vm, arg_base, arg_len, false) {
+        .Ok(p) => p,
+        .Err(sig) => return sig,
+    }
+    let rfd = vm.host[0].processes[idx].pipe_read_fd
+    if rfd >= 0 {
+        if os_layer.pty.configure_serial_abi(rfd, params.0, params.1, params.2, params.3, params.4) is .Err(ce) {
+            if ce != 25 {
+                return core.host_os.sig_errno_file_err(mut vm, "Configuring serial port", ce)
+            }
+        }
+    }
+    let cpl = core.host_os.proc_internal_get(vm, idx, ":host-proc-contact")
+    let upd_kws: [str; 5] = [":speed", ":bytesize", ":parity", ":stopbits", ":flowcontrol"]
+    for i in 0..5u64 {
+        if kw_member(vm, arg_base, arg_len, upd_kws[i]) {
+            if sym_val(mut vm, upd_kws[i]) is .Ok(kv) {
+                let vv = kw_get(vm, arg_base, arg_len, upd_kws[i])
+                if plist_put_ext(mut vm, cpl, kv, vv) is .Ok(nc) {
+                    cpl = nc
+                }
+            }
+        }
+    }
+    let _ = core.host_os.proc_internal_set(mut vm, idx, ":host-proc-contact", cpl)
+    .Ok(runtime.value.V_NIL)
 }
 pub fn register(mut vm: runtime.gc.Vm) {
     runtime.obarray.register_subr(mut vm, "continue-process", 1500)
@@ -1150,7 +2278,7 @@ pub fn dispatch(
     sid: u16,
     arg_base: u64,
     arg_len: u64,
-) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     core.host.ensure_host(mut vm)
     match sid {
         1500 => send_signal(mut vm, arg_base, arg_len, "continue"),

@@ -115,6 +115,7 @@ pub struct RegexProg {
     pub anchored_bol: bool
     pub anchored_buf_beg: bool
     pub prefix_byte: Option<u8>
+    pub req_byte: Option<u8>
     pub fastmap: Vec<u8>
     pub has_fastmap: bool
 }
@@ -1349,6 +1350,20 @@ priv fn build_fastmap(
             },
         }
     }
+    if can_use && prefix_byte is .None {
+        let cnt: u64 = 0
+        let lone: u8 = 0
+        for b in 0..256u64 {
+            if fm[b] != 0 {
+                cnt += 1
+                lone = b.to_u8()
+                if cnt > 1 { break }
+            }
+        }
+        if cnt == 1 {
+            prefix_byte = .Some(lone)
+        }
+    }
     (fm, can_use, anchored_bol, anchored_buf_beg, prefix_byte)
 }
 
@@ -1395,6 +1410,39 @@ pub fn compile_regex_opts(pattern: [u8], case_fold: bool, pat_multibyte: bool) -
     }
 
     let meta = build_fastmap(c.code, c.charsets, c.repeats, case_fold)
+    let req_byte: Option<u8> = .None
+    if meta.3 && !case_fold && c.code.len() >= 2 {
+        let p = c.code.len() - 1
+        while p > 0 {
+            let op = c.code[p].op
+            if op == .Match || op == .GroupEnd || op == .BufEnd || op == .Eol {
+                p -= 1
+            } else {
+                break
+            }
+        }
+        if c.code[p].op == .Literal && c.code[p].a < 128 {
+            let bypassed = false
+            for j in 0..p {
+                match c.code[j].op {
+                    .Jump => if c.code[j].a.to_u64() > p { bypassed = true; break },
+                    .Split => if c.code[j].a.to_u64() > p || c.code[j].b.to_u64() > p { bypassed = true; break },
+                    .PossessiveLitStar | .PossessiveLitFoldStar | .PossessiveCharSetStar => {
+                        if c.code[j].b.to_u64() > p { bypassed = true; break }
+                    },
+                    .RepeatInit => {
+                        let ri = c.code[j].a.to_u64()
+                        if ri < c.repeats.len() && c.repeats[ri].after_pc.to_u64() > p { bypassed = true; break }
+                    },
+                    .RepeatNext => { bypassed = true; break },
+                    _ => (),
+                }
+            }
+            if !bypassed {
+                req_byte = .Some(c.code[p].a.to_u8())
+            }
+        }
+    }
     let total_groups = if c.num_groups + 1 > MAX_GROUPS.to_u32() {
         MAX_GROUPS.to_u32()
     } else {
@@ -1414,6 +1462,7 @@ pub fn compile_regex_opts(pattern: [u8], case_fold: bool, pat_multibyte: bool) -
         anchored_bol: meta.2,
         anchored_buf_beg: meta.3,
         prefix_byte: meta.4,
+        req_byte: req_byte,
         fastmap: meta.0,
         has_fastmap: meta.1,
     })
@@ -1508,6 +1557,60 @@ priv fn vm_scratch_new(num_groups: u64, num_loops: u64, num_repeats: u64) -> VmS
         memo_table: Vec.new(),
         steps: 0,
     }
+}
+
+priv fn vm_scratch_prepare(mut vm: VmScratch, num_groups: u64, num_loops: u64, num_repeats: u64) {
+    vm.stack.clear()
+    vm.trail.clear()
+    if vm.starts.len() < num_groups {
+        let add = num_groups - vm.starts.len()
+        vm.starts.reserve(add)
+        vm.ends.reserve(add)
+        for _ in 0..add {
+            vm.starts.push(NO_MATCH)
+            vm.ends.push(NO_MATCH)
+        }
+    } else {
+        vm.starts.truncate(num_groups)
+        vm.ends.truncate(num_groups)
+    }
+    for i in 0..num_groups {
+        vm.starts[i] = NO_MATCH
+        vm.ends[i] = NO_MATCH
+    }
+    if vm.loop_pos.len() < num_loops {
+        let add = num_loops - vm.loop_pos.len()
+        vm.loop_pos.reserve(add)
+        for _ in 0..add { vm.loop_pos.push(NO_LOOP_POS) }
+    } else {
+        vm.loop_pos.truncate(num_loops)
+    }
+    for i in 0..num_loops { vm.loop_pos[i] = NO_LOOP_POS }
+    if vm.rep_count.len() < num_repeats {
+        let add = num_repeats - vm.rep_count.len()
+        vm.rep_count.reserve(add)
+        vm.rep_pos.reserve(add)
+        for _ in 0..add {
+            vm.rep_count.push(0u32)
+            vm.rep_pos.push(NO_LOOP_POS)
+        }
+    } else {
+        vm.rep_count.truncate(num_repeats)
+        vm.rep_pos.truncate(num_repeats)
+    }
+    for i in 0..num_repeats {
+        vm.rep_count[i] = 0u32
+        vm.rep_pos[i] = NO_LOOP_POS
+    }
+    vm.best_starts.clear()
+    vm.best_ends.clear()
+    vm.memo_active = false
+    vm.memo_total_failures = 0
+    vm.memo_max_off = 0
+    for i in 0..vm.memo_table.len() {
+        vm.memo_table[i].clear()
+    }
+    vm.steps = 0
 }
 
 priv fn vm_scratch_reset(mut vm: VmScratch) {
@@ -2167,8 +2270,7 @@ pub fn looking_at(
     looking_at_opts(prog, buf, pos, tbl, ExecLimits.default(), { => false }, true, false)
 }
 
-/// Full-featured forward regex search supporting unibyte/multibyte target and POSIX leftmost-longest.
-pub fn re_search_forward_opts(
+priv fn re_search_forward_scratch(
     prog: RegexProg,
     buf: [u8],
     start: u64,
@@ -2178,6 +2280,7 @@ pub fn re_search_forward_opts(
     quit_check: () -> bool,
     tgt_mb: bool,
     posix: bool,
+    mut vm: VmScratch,
 ) -> Result<Option<MatchData>, str> {
     let blen = buf.len()
     let s = if start > blen { blen } else { start }
@@ -2185,15 +2288,30 @@ pub fn re_search_forward_opts(
     if s > hi { return .Ok(.None) }
     if limits.quit_flag || quit_check() { return .Err("quit") }
 
+    // Fast pre-checks BEFORE resetting scratch vectors!
+    if prog.anchored_buf_beg && s > 0 {
+        return .Ok(.None)
+    }
+    if prog.req_byte is .Some(rb) {
+        if std.bytes.find_byte(buf, s, hi, rb) >= hi {
+            return .Ok(.None)
+        }
+    }
+    let first_cand: u64 = if prog.prefix_byte is .Some(pb) {
+        let c0 = std.bytes.find_byte(buf, s, hi, pb)
+        if c0 >= hi { return .Ok(.None) }
+        c0
+    } else {
+        s
+    }
+
     let ng = prog.num_groups.to_u64()
-    let vm = vm_scratch_new(ng, prog.num_loops.to_u64(), prog.repeats.len())
+    vm_scratch_prepare(mut vm, ng, prog.num_loops.to_u64(), prog.repeats.len())
 
     // Fast path 1: `\`` anchored to beginning of buffer
     if prog.anchored_buf_beg {
-        if s == 0 {
-            let hit = vm_exec_at(prog, buf, 0, s, hi, tbl, limits, quit_check, tgt_mb, posix, mut vm)?
-            if hit { return .Ok(.Some(snapshot_match_data(vm, ng))) }
-        }
+        let hit = vm_exec_at(prog, buf, 0, s, hi, tbl, limits, quit_check, tgt_mb, posix, mut vm)?
+        if hit { return .Ok(.Some(snapshot_match_data(vm, ng))) }
         return .Ok(.None)
     }
 
@@ -2206,7 +2324,7 @@ pub fn re_search_forward_opts(
             pos = nl + 1
         }
         while pos <= hi {
-            if !prog.has_fastmap || (pos < hi && prog.fastmap[buf[pos].to_u64()] != 0) || pos == hi {
+            if !prog.has_fastmap || (pos < hi && prog.fastmap[buf[pos].to_u64()] != 0) {
                 let hit = vm_exec_at(prog, buf, pos, s, hi, tbl, limits, quit_check, tgt_mb, posix, mut vm)?
                 if hit { return .Ok(.Some(snapshot_match_data(vm, ng))) }
             }
@@ -2220,21 +2338,21 @@ pub fn re_search_forward_opts(
 
     // Fast path 3: Unconditional literal ASCII first byte (SIMD `find_byte`!)
     if prog.prefix_byte is .Some(pb) {
-        let pos = s
+        let pos = first_cand
         while pos < hi {
-            let cand = std.bytes.find_byte(buf, pos, hi, pb)
-            if cand >= hi { break }
-            let hit = vm_exec_at(prog, buf, cand, s, hi, tbl, limits, quit_check, tgt_mb, posix, mut vm)?
+            let hit = vm_exec_at(prog, buf, pos, s, hi, tbl, limits, quit_check, tgt_mb, posix, mut vm)?
             if hit { return .Ok(.Some(snapshot_match_data(vm, ng))) }
-            pos = cand + 1
+            pos += 1
+            if pos >= hi { break }
+            pos = std.bytes.find_byte(buf, pos, hi, pb)
         }
         return .Ok(.None)
     }
 
-    // General path with 256-byte fastmap skip
+    // General path with 256-byte fastmap skip (note: `has_fastmap` implies empty string cannot match!)
     let pos = s
     while pos <= hi {
-        if !prog.has_fastmap || pos == hi || prog.fastmap[buf[pos].to_u64()] != 0 {
+        if !prog.has_fastmap || (pos < hi && prog.fastmap[buf[pos].to_u64()] != 0) {
             let hit = vm_exec_at(prog, buf, pos, s, hi, tbl, limits, quit_check, tgt_mb, posix, mut vm)?
             if hit { return .Ok(.Some(snapshot_match_data(vm, ng))) }
         }
@@ -2247,6 +2365,22 @@ pub fn re_search_forward_opts(
         }
     }
     .Ok(.None)
+}
+
+/// Full-featured forward regex search supporting unibyte/multibyte target and POSIX leftmost-longest.
+pub fn re_search_forward_opts(
+    prog: RegexProg,
+    buf: [u8],
+    start: u64,
+    bound: u64,
+    tbl: editor.syntax.SyntaxTable,
+    limits: ExecLimits,
+    quit_check: () -> bool,
+    tgt_mb: bool,
+    posix: bool,
+) -> Result<Option<MatchData>, str> {
+    let vm = vm_scratch_new(0, 0, 0)
+    re_search_forward_scratch(prog, buf, start, bound, tbl, limits, quit_check, tgt_mb, posix, mut vm)
 }
 
 /// Forward regex search over `buf[start..bound]` with explicit step/stack limits and `quit_check`.
@@ -2565,6 +2699,9 @@ pub fn replace_match(
 pub struct RegexCacheEntry {
     pub used: bool
     pub case_fold: bool
+    pub pat_mb: bool
+    pub pat_id: u64
+    pub pat_epoch: u64
     pub stamp: u64
     pub pattern: Vec<u8>
     pub prog: RegexProg
@@ -2573,6 +2710,7 @@ pub struct RegexCacheEntry {
 pub struct RegexCache {
     pub entries: Vec<RegexCacheEntry>
     pub clock: u64
+    priv scratch: VmScratch
 }
 
 priv fn empty_prog() -> RegexProg {
@@ -2589,6 +2727,7 @@ priv fn empty_prog() -> RegexProg {
         anchored_bol: false,
         anchored_buf_beg: false,
         prefix_byte: .None,
+        req_byte: .None,
         fastmap: Vec.new(),
         has_fastmap: false,
     }
@@ -2600,12 +2739,15 @@ pub fn RegexCache.new() -> RegexCache {
         entries.push(RegexCacheEntry {
             used: false,
             case_fold: false,
+            pat_mb: true,
+            pat_id: runtime.value.V_UNBOUND,
+            pat_epoch: 0,
             stamp: 0,
             pattern: Vec.new(),
             prog: empty_prog(),
         })
     }
-    RegexCache { entries: entries, clock: 0 }
+    RegexCache { entries: entries, clock: 0, scratch: vm_scratch_new(0, 0, 0) }
 }
 
 priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
@@ -2623,17 +2765,57 @@ pub fn RegexCache.get_or_compile(
     pattern: [u8],
     case_fold: bool,
 ) -> Result<u64, str> {
+    cache.get_or_compile_opts(pattern, case_fold, true)
+}
+
+/// Looks up `(pattern, case_fold, pat_mb)` in the 32-slot LRU cache, compiling on miss.
+/// Returns the slot index in `cache.entries` (zero-clone access via `cache.entries[slot].prog`).
+pub fn RegexCache.get_or_compile_opts(
+    mut cache: RegexCache,
+    pattern: [u8],
+    case_fold: bool,
+    pat_mb: bool,
+) -> Result<u64, str> {
+    cache.get_or_compile_id(runtime.value.V_UNBOUND, 0, pattern, case_fold, pat_mb)
+}
+
+/// O(1) `(pat_id, pat_epoch, case_fold, pat_mb)` fast-hit lookup with byte-comparison fallback.
+pub fn RegexCache.get_or_compile_id(
+    mut cache: RegexCache,
+    pat_id: u64,
+    pat_epoch: u64,
+    pattern: [u8],
+    case_fold: bool,
+    pat_mb: bool,
+) -> Result<u64, str> {
     let n = cache.entries.len()
+    if pat_id != runtime.value.V_UNBOUND {
+        for i in 0..n {
+            if cache.entries[i].used
+                && cache.entries[i].pat_id == pat_id
+                && cache.entries[i].pat_epoch == pat_epoch
+                && cache.entries[i].case_fold == case_fold
+                && cache.entries[i].pat_mb == pat_mb
+            {
+                cache.clock += 1
+                cache.entries[i].stamp = cache.clock
+                return .Ok(i)
+            }
+        }
+    }
     let victim: u64 = 0
     let oldest_stamp: u64 = std.u64.MAX
     let found_free: bool = false
     for i in 0..n {
         if cache.entries[i].used {
             if cache.entries[i].case_fold == case_fold
+                && cache.entries[i].pat_mb == pat_mb
                 && bytes_eq(cache.entries[i].pattern, pattern)
             {
                 cache.clock += 1
                 cache.entries[i].stamp = cache.clock
+                cache.entries[i].pat_id = pat_id
+                cache.entries[i].pat_epoch = pat_epoch
                 return .Ok(i)
             }
             if !found_free && cache.entries[i].stamp < oldest_stamp {
@@ -2645,13 +2827,16 @@ pub fn RegexCache.get_or_compile(
             victim = i
         }
     }
-    let prog = compile_regex(pattern, case_fold)?
+    let prog = compile_regex_opts(pattern, case_fold, pat_mb)?
     let pat_copy: Vec<u8> = Vec.with_capacity(pattern.len())
     for i in 0..pattern.len() { pat_copy.push(pattern[i]) }
     cache.clock += 1
     cache.entries[victim] = RegexCacheEntry {
         used: true,
         case_fold: case_fold,
+        pat_mb: pat_mb,
+        pat_id: pat_id,
+        pat_epoch: pat_epoch,
         stamp: cache.clock,
         pattern: pat_copy,
         prog: prog,
@@ -2659,7 +2844,46 @@ pub fn RegexCache.get_or_compile(
     .Ok(victim)
 }
 
-/// Cached forward regex search using the 32-slot LRU cache.
+/// Runs forward search on `cache.entries[slot].prog` reusing `cache.scratch` (0 heap allocs!).
+pub fn RegexCache.exec_slot_forward(
+    mut cache: RegexCache,
+    slot: u64,
+    buf: [u8],
+    start: u64,
+    bound: u64,
+    tbl: editor.syntax.SyntaxTable,
+    limits: ExecLimits,
+    quit_check: () -> bool,
+    tgt_mb: bool,
+    posix: bool,
+) -> Result<Option<MatchData>, str> {
+    // Ultra-fast rejection BEFORE touching/swapping `cache.scratch`!
+    let blen = buf.len()
+    let s = if start > blen { blen } else { start }
+    let hi = if bound > blen { blen } else { bound }
+    if s > hi { return .Ok(.None) }
+    if limits.quit_flag || quit_check() { return .Err("quit") }
+    if cache.entries[slot].prog.anchored_buf_beg {
+        if s > 0 { return .Ok(.None) }
+        if cache.entries[slot].prog.has_fastmap && (blen == 0 || cache.entries[slot].prog.fastmap[buf[0].to_u64()] == 0) {
+            return .Ok(.None)
+        }
+    }
+    if cache.entries[slot].prog.req_byte is .Some(rb) {
+        if std.bytes.find_byte(buf, s, hi, rb) >= hi { return .Ok(.None) }
+    }
+    if cache.entries[slot].prog.prefix_byte is .Some(pb) {
+        if std.bytes.find_byte(buf, s, hi, pb) >= hi { return .Ok(.None) }
+    }
+    let sc = std.mem.replace(mut cache.scratch, vm_scratch_new(0, 0, 0))
+    let res = re_search_forward_scratch(
+        cache.entries[slot].prog, buf, start, bound, tbl, limits, quit_check, tgt_mb, posix, mut sc,
+    )
+    cache.scratch = move sc
+    res
+}
+
+/// Cached forward regex search using the 32-slot LRU cache and zero-alloc `cache.scratch`.
 pub fn RegexCache.search_forward(
     mut cache: RegexCache,
     pattern: [u8],
@@ -2670,7 +2894,24 @@ pub fn RegexCache.search_forward(
     tbl: editor.syntax.SyntaxTable,
 ) -> Result<Option<MatchData>, str> {
     let slot = cache.get_or_compile(pattern, case_fold)?
-    re_search_forward(cache.entries[slot].prog, buf, start, bound, tbl)
+    cache.exec_slot_forward(slot, buf, start, bound, tbl, ExecLimits.default(), { => false }, true, false)
+}
+
+/// O(1) `pat_id`-keyed cached forward regex search reusing `cache.scratch` (`handler_miss_100k`!).
+pub fn RegexCache.search_forward_id(
+    mut cache: RegexCache,
+    pat_id: u64,
+    pat_epoch: u64,
+    pattern: [u8],
+    pat_mb: bool,
+    buf: [u8],
+    start: u64,
+    bound: u64,
+    case_fold: bool,
+    tbl: editor.syntax.SyntaxTable,
+) -> Result<Option<MatchData>, str> {
+    let slot = cache.get_or_compile_id(pat_id, pat_epoch, pattern, case_fold, pat_mb)?
+    cache.exec_slot_forward(slot, buf, start, bound, tbl, ExecLimits.default(), { => false }, true, false)
 }
 
 /// Cached backward regex search using the 32-slot LRU cache.

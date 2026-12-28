@@ -92,6 +92,12 @@ pub struct Vm {
     pub signal_dirty: bool
     // Fast 1-byte guard: true iff any `.SymWithPos` has been created in this VM (0 overhead on eq/memq/assq/hash-table when false!)
     pub has_sympos: bool
+    // Active `print-unreadable-function` renders (empty unless `print-unreadable-function` is non-nil; 0-alloc at `Vm.new`)
+    pub print_unreadable_map: Vec<(u64, Option<Vec<u8>>)>
+    // Reusable re-entrant `BcCache` pool so `eval -> bytecode` calls never re-decode `.elc` closures (0-alloc at `Vm.new`)
+    pub bc_caches: Vec<runtime.bytecode.BcCache>
+    // Nesting depth of active `exec_bytecode_loop` frames lending the shared `BcCache` (guards `can_clear`)
+    pub bc_active_depth: u32
 
     // Unified Emacs host state (buffers, overlays, windows, frames, timers, file handlers) — len 0 until first host subr
     pub host: Vec<core.host.HostState>
@@ -155,6 +161,9 @@ pub fn Vm.new(capacity: u64) -> Vm {
         sym_raw_names: Map.new(),
         signal_dirty: false,
         has_sympos: false,
+        print_unreadable_map: Vec.new(),
+        bc_caches: Vec.new(),
+        bc_active_depth: 0,
         host: Vec.new(),
     }
     runtime.obarray.init_core_symbols(mut vm)
@@ -283,6 +292,20 @@ pub fn Vm.root_get(vm: Vm, kind: RootKind, i: u64) -> u64 {
     match kind {
         .Globals => if i < vm.roots_globals.len() { vm.roots_globals[i] } else { runtime.value.V_NIL },
         .Stack => if i < vm.roots_stack.len() { vm.roots_stack[i] } else { runtime.value.V_NIL },
+    }
+}
+
+pub fn Vm.root_len(vm: Vm, kind: RootKind) -> u64 {
+    match kind {
+        .Globals => vm.roots_globals.len(),
+        .Stack => vm.roots_stack.len(),
+    }
+}
+
+pub fn Vm.root_set(mut vm: Vm, kind: RootKind, i: u64, v: u64) {
+    match kind {
+        .Globals => if i < vm.roots_globals.len() { vm.roots_globals[i] = v },
+        .Stack => if i < vm.roots_stack.len() { vm.roots_stack[i] = v },
     }
 }
 
@@ -1858,7 +1881,7 @@ pub fn Vm.gc_collect(mut vm: Vm) -> GcStats {
                 live_strings += 1
             } else {
                 vm.strings[i].alive = false
-                vm.strings[i].bytes.clear()
+                vm.strings[i].bytes = Vec.new()
                 vm.bc_watched_str.clear_bit(i)
                 if !vm.str_props.is_empty() {
                     let _ = vm.str_props.remove(i.to_u32())
@@ -1878,22 +1901,23 @@ pub fn Vm.gc_collect(mut vm: Vm) -> GcStats {
                 match vm.veclikes[i] {
                     .HashTable(hid) => {
                         let hi = hid.to_u64()
-                        vm.hash_tables[hi].ctrl.clear()
-                        vm.hash_tables[hi].keys.clear()
-                        vm.hash_tables[hi].vals.clear()
-                        vm.hash_tables[hi].hashes.clear()
+                        vm.hash_tables[hi].ctrl = Vec.new()
+                        vm.hash_tables[hi].keys = Vec.new()
+                        vm.hash_tables[hi].vals = Vec.new()
+                        vm.hash_tables[hi].hashes = Vec.new()
+                        vm.hash_tables[hi].seq = Vec.new()
                         vm.hash_tables[hi].count = 0
                         vm.hash_tables[hi].tombstones = 0
                         vm.free_hash_tables.push(hid)
                     },
                     .CharTable(cid) => {
                         let ci = cid.to_u64()
-                        vm.char_tables[ci].blocks.clear()
-                        vm.char_tables[ci].leaves.clear()
-                        vm.char_tables[ci].extras.clear()
-                        vm.char_tables[ci].ascii.clear()
-                        vm.char_tables[ci].super_vals.clear()
-                        vm.char_tables[ci].super_sub.clear()
+                        vm.char_tables[ci].blocks = Vec.new()
+                        vm.char_tables[ci].leaves = Vec.new()
+                        vm.char_tables[ci].extras = Vec.new()
+                        vm.char_tables[ci].ascii = Vec.new()
+                        vm.char_tables[ci].super_vals = Vec.new()
+                        vm.char_tables[ci].super_sub = Vec.new()
                         vm.free_char_tables.push(cid)
                     },
                     _ => (),

@@ -403,7 +403,7 @@ priv fn owner_host(target: str) -> str {
 // conflict; a non-nil answer takes the lock over, otherwise nothing changes.
 // Unbound (batch C-level callers), it is (file-locked FILE "USER@HOST (pid PID)"
 // "Cannot resolve lock conflict in batch mode").
-priv fn resolve_lock_conflict(mut vm: runtime.gc.Vm, lock: str, symlink: bool, target: str, file: str) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+priv fn resolve_lock_conflict(mut vm: runtime.gc.Vm, lock: str, symlink: bool, target: str, file: str) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     let ask_opt: Option<u64> = runtime.obarray.intern_soft_str(vm, "ask-user-about-lock")
     if ask_opt is .Some(ask) {
         if runtime.obarray.symbol_function(vm, ask) is .Ok(_) {
@@ -454,10 +454,39 @@ priv fn resolve_lock_conflict(mut vm: runtime.gc.Vm, lock: str, symlink: bool, t
     .Signal { sym: file_locked_sym(vm), data: data }
 }
 
-// lock_file: honour create-lockfiles; lock_if_free via symlink(2); a lock owned
-// by us is success; an empty or malformed regular lock is taken over; a
-// directory in place of the lock is ignored; a foreign lock is resolved.
-priv fn lock_file_impl(mut vm: runtime.gc.Vm, file: str) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+// check_supersession: if current buffer visits FILE and disk mtime differs from `visited_mod_ns`,
+// invoke `userlock--ask-user-about-supersession-threat` (which verifies content mismatch first).
+priv fn check_supersession_for_lock(mut vm: runtime.gc.Vm, file: str) -> Option<runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let cur = vm.host[0].buffers.current_buf
+    if cur == editor.buffer.BUF_NONE { return .None }
+    let ci = cur.to_u64()
+    if ci >= vm.host[0].buffers.bufs.len() { return .None }
+    let rec_ns = vm.host[0].buffers.bufs[ci].visited_mod_ns
+    if rec_ns == 0 { return .None }
+    let bft = current_buffer_file(vm)
+    if bft.len() == 0 { return .None }
+    if bft != file && expand_path(vm, bft) != file { return .None }
+    let .Ok(st) = os_layer.fileio.file_stat(file) else { return .None }
+    if st.modified.ns == rec_ns { return .None }
+    let .Some(fn_sym) = runtime.obarray.intern_soft_str(vm, "userlock--ask-user-about-supersession-threat") else {
+        return .None
+    }
+    let .Ok(fv) = alloc_str_res(mut vm, file) else { return .None }
+    let args: [u64; 1] = [fv]
+    match runtime.eval.funcall(mut vm, fn_sym, args) {
+        .Ok(_) => .None,
+        sig => .Some(sig),
+    }
+}
+
+// lock_file: check supersession first (even when `create-lockfiles` is nil, per `filelock.c:677-680`!),
+// then honour `create-lockfiles`; lock_if_free via symlink(2); a lock owned by us is success;
+// an empty or malformed regular lock is taken over; a directory in place of the lock is ignored;
+// a foreign lock is resolved.
+priv fn lock_file_impl(mut vm: runtime.gc.Vm, file: str) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if check_supersession_for_lock(mut vm, file) is .Some(sig) {
+        return sig
+    }
     if !bool_symbol(vm, "create-lockfiles", true) {
         return .Ok(runtime.value.V_NIL)
     }
@@ -483,7 +512,7 @@ priv fn lock_file_impl(mut vm: runtime.gc.Vm, file: str) -> runtime.control.Cont
 }
 
 // Lock state for an entry that already exists at LOCK.
-priv fn lock_existing(mut vm: runtime.gc.Vm, lock: str, info: LockInfo, target: str, file: str) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+priv fn lock_existing(mut vm: runtime.gc.Vm, lock: str, info: LockInfo, target: str, file: str) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if !info.symlink && info.err == "Is a directory" {
         return .Ok(runtime.value.V_NIL)
     }
@@ -520,12 +549,43 @@ priv fn unlock_file_impl(mut vm: runtime.gc.Vm, file: str) -> runtime.control.Co
     }
 }
 
-// BVAR (current_buffer, filename); empty when the buffer is not visiting a file.
+// BVAR (current_buffer, file_truename) / filename; empty when the buffer is not visiting a file.
 priv fn current_buffer_file(vm: runtime.gc.Vm) -> str {
+    let bft = var_str(vm, "buffer-file-truename")
+    if bft.len() > 0 {
+        return bft
+    }
+    let bfn = var_str(vm, "buffer-file-name")
+    if bfn.len() > 0 {
+        return bfn
+    }
     let cur: u32 = vm.host[0].buffers.current_buf
     match vm.host[0].buf_file_names.get_view(cur) {
         .Some(f) => f.to_owned(),
         .None => "",
+    }
+}
+
+/// `unlock_file_handle_error` (`filelock.c:653-658`): passes `(cons sym data)` to
+/// `userlock--handle-unlock-error` and continues unless the handler itself signals.
+priv fn route_unlock_error(mut vm: runtime.gc.Vm, ctrl: runtime.control.Control) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    match ctrl {
+        .Signal { sym, data } => {
+            if sym == runtime.symbol.SYM_FILE_ERROR || sym == runtime.symbol.SYM_FILE_MISSING {
+                if runtime.obarray.intern_soft_str(vm, "userlock--handle-unlock-error") is .Some(hsym) {
+                    let sym_v = runtime.symbol.sym_val_of(sym)
+                    if vm.alloc_cons(sym_v, data) is .Ok(err_obj) {
+                        let hargs: [u64; 1] = [err_obj]
+                        return match runtime.eval.funcall(mut vm, hsym, hargs) {
+                            .Ok(_) => .Ok(runtime.value.V_NIL),
+                            other => other,
+                        }
+                    }
+                }
+            }
+            .Signal { sym: sym, data: data }
+        },
+        other => other,
     }
 }
 
@@ -786,58 +846,296 @@ priv fn file_attributes_list(mut vm: runtime.gc.Vm, path: str, id_as_str: bool) 
     list_from_vals(mut vm, items)
 }
 
-// ---- inotify.c helpers ----
+// ---- Real Linux kernel `inotify.c` helpers (1:1 GNU Emacs 32.0.50) ----
 
-// Position of a live watch descriptor in active_watches, -1 when absent.
-// Slot 0 marks a removed watch (table shared with file-notify-rm-watch).
-priv fn watches_find(vm: runtime.gc.Vm, w: u32) -> i64 {
-    let n: u64 = vm.host[0].active_watches.len()
-    let i: u64 = 0
-    while i < n {
-        if w != 0 && vm.host[0].active_watches[i] == w {
-            return i.to_i64()
-        }
-        i += 1
+priv const IN_ALL_EVENTS_MASK: u32 = 0x00000fffu32
+priv const IN_MOVE_MASK: u32 = 0x000000c0u32
+priv const IN_CLOSE_MASK: u32 = 0x00000018u32
+priv const IN_ALWAYS_REPORT: u32 = 0x4000e000u32 // IN_IGNORED | IN_Q_OVERFLOW | IN_ISDIR | IN_UNMOUNT
+
+priv fn file_notify_err(mut vm: runtime.gc.Vm, msg: str, obj: u64) -> runtime.control.Control {
+    let fns = match runtime.obarray.intern_str(mut vm, "file-notify-error") {
+        .Ok(v) => v,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
     }
-    -1
-}
-
-// Live descriptors as a list of fixnums, or as a list of (DESC . t).
-priv fn watches_list(mut vm: runtime.gc.Vm, as_entries: bool) -> runtime.control.Control {
-    let ws: Vec<u32> = vm.host[0].active_watches.clone()
-    let acc: u64 = runtime.value.V_NIL
-    let i: u64 = ws.len()
-    while i > 0 {
-        i -= 1
-        if ws[i] == 0 {
-            continue
-        }
-        let item: u64 = runtime.value.mk_fix(ws[i].to_i64())
-        if as_entries {
-            item = match vm.alloc_cons(item, runtime.value.V_T) {
-                .Ok(c) => c,
-                .Err(he) => return runtime.control.sig_of_heap_err(he),
-            }
-        }
-        acc = match vm.alloc_cons(item, acc) {
+    let .Some(fsid) = runtime.symbol.sym_id_of(fns) else {
+        return .Signal { sym: runtime.symbol.SYM_FILE_ERROR, data: runtime.value.V_NIL }
+    }
+    let mbs: [u8] = msg
+    let ms = match vm.alloc_bytes(mbs, true) {
+        .Ok(v) => v,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let tail = if obj == runtime.value.V_NIL {
+        runtime.value.V_NIL
+    } else {
+        match vm.alloc_cons(obj, runtime.value.V_NIL) {
             .Ok(c) => c,
             .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+    }
+    let data = match vm.alloc_cons(ms, tail) {
+        .Ok(c) => c,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    .Signal { sym: fsid, data: data }
+}
+
+priv fn symbol_to_inotifymask(vm: runtime.gc.Vm, sym: u64) -> Option<u32> {
+    if sym == runtime.value.V_T { return .Some(IN_ALL_EVENTS_MASK) }
+    let .Some(sid) = runtime.symbol.sym_id_of(sym) else { return .None }
+    let si = sid.to_u64()
+    if si >= vm.syms.len() { return .None }
+    let nm = vm.syms[si].name.clone()
+    if nm == "access" { return .Some(os_layer.notify.IN_ACCESS) }
+    if nm == "attrib" { return .Some(os_layer.notify.IN_ATTRIB) }
+    if nm == "close-write" { return .Some(os_layer.notify.IN_CLOSE_WRITE) }
+    if nm == "close-nowrite" { return .Some(os_layer.notify.IN_CLOSE_NOWRITE) }
+    if nm == "create" { return .Some(os_layer.notify.IN_CREATE) }
+    if nm == "delete" { return .Some(os_layer.notify.IN_DELETE) }
+    if nm == "delete-self" { return .Some(os_layer.notify.IN_DELETE_SELF) }
+    if nm == "modify" { return .Some(os_layer.notify.IN_MODIFY) }
+    if nm == "move-self" { return .Some(os_layer.notify.IN_MOVE_SELF) }
+    if nm == "moved-from" { return .Some(os_layer.notify.IN_MOVED_FROM) }
+    if nm == "moved-to" { return .Some(os_layer.notify.IN_MOVED_TO) }
+    if nm == "open" { return .Some(os_layer.notify.IN_OPEN) }
+    if nm == "move" { return .Some(IN_MOVE_MASK) }
+    if nm == "close" { return .Some(IN_CLOSE_MASK) }
+    if nm == "dont-follow" { return .Some(os_layer.notify.IN_DONT_FOLLOW) }
+    if nm == "onlydir" { return .Some(os_layer.notify.IN_ONLYDIR) }
+    if nm == "ignored" { return .Some(os_layer.notify.IN_IGNORED) }
+    if nm == "unmount" { return .Some(os_layer.notify.IN_UNMOUNT) }
+    if nm == "all-events" { return .Some(IN_ALL_EVENTS_MASK) }
+    .None
+}
+
+priv fn aspect_to_inotifymask(mut vm: runtime.gc.Vm, aspect: u64) -> Result<u32, runtime.control.Control> {
+    if aspect == runtime.value.V_NIL || runtime.value.is_cons(aspect) {
+        let mask: u32 = 0
+        let cur = aspect
+        let tort = aspect
+        let steps: u64 = 0
+        while runtime.value.is_cons(cur) {
+            let item = vm.car_fast(cur)
+            let .Some(bits) = symbol_to_inotifymask(vm, item) else {
+                return .Err(file_notify_err(mut vm, "Unknown aspect", item))
+            }
+            mask = mask | bits
+            cur = vm.cdr_fast(cur)
+            steps += 1
+            if cur == tort {
+                return .Err(.Signal { sym: runtime.symbol.SYM_CIRCULAR_LIST, data: aspect })
+            }
+            if (steps & (steps - 1)) == 0 {
+                tort = cur
+            }
+        }
+        if cur != runtime.value.V_NIL {
+            return .Err(core.host.wrong_type(aspect))
+        }
+        return .Ok(mask)
+    }
+    match symbol_to_inotifymask(vm, aspect) {
+        .Some(bits) => .Ok(bits),
+        .None => .Err(file_notify_err(mut vm, "Unknown aspect", aspect)),
+    }
+}
+
+priv fn mask_to_aspects_list(mut vm: runtime.gc.Vm, mask: u32) -> Result<u64, runtime.pool.HeapError> {
+    // Exact order from `emacs/src/inotify.c:mask_to_aspects` (pushes onto `aspects` in forward C order)
+    let pairs: [(u32, str); 16] = [
+        (os_layer.notify.IN_ACCESS, "access"),
+        (os_layer.notify.IN_ATTRIB, "attrib"),
+        (os_layer.notify.IN_CLOSE_WRITE, "close-write"),
+        (os_layer.notify.IN_CLOSE_NOWRITE, "close-nowrite"),
+        (os_layer.notify.IN_CREATE, "create"),
+        (os_layer.notify.IN_DELETE, "delete"),
+        (os_layer.notify.IN_DELETE_SELF, "delete-self"),
+        (os_layer.notify.IN_MODIFY, "modify"),
+        (os_layer.notify.IN_MOVE_SELF, "move-self"),
+        (os_layer.notify.IN_MOVED_FROM, "moved-from"),
+        (os_layer.notify.IN_MOVED_TO, "moved-to"),
+        (os_layer.notify.IN_OPEN, "open"),
+        (os_layer.notify.IN_IGNORED, "ignored"),
+        (os_layer.notify.IN_ISDIR, "isdir"),
+        (os_layer.notify.IN_Q_OVERFLOW, "q-overflow"),
+        (os_layer.notify.IN_UNMOUNT, "unmount"),
+    ]
+    let acc = runtime.value.V_NIL
+    for i in 0..pairs.len() {
+        if (mask & pairs[i].0) != 0 {
+            let sv = runtime.obarray.intern_str(mut vm, pairs[i].1)?
+            acc = vm.alloc_cons(sv, acc)?
         }
     }
     .Ok(acc)
 }
 
-// Watches share one inotify descriptor: allocated once any watch is live.
-priv fn any_live_watch(vm: runtime.gc.Vm) -> bool {
-    let n: u64 = vm.host[0].active_watches.len()
-    let i: u64 = 0
-    while i < n {
-        if vm.host[0].active_watches[i] != 0 {
-            return true
-        }
-        i += 1
+priv fn valid_inotify_desc(vm: runtime.gc.Vm, v: u64) -> Option<(i32, u32)> {
+    if !runtime.value.is_cons(v) { return .None }
+    let a = vm.car_fast(v)
+    let d = vm.cdr_fast(v)
+    if !runtime.value.is_fix(a) || !runtime.value.is_fix(d) { return .None }
+    let wd_i = runtime.value.as_fix(a)
+    let id_i = runtime.value.as_fix(d)
+    if wd_i < 0 || wd_i > 2147483647 || id_i < 0 || id_i > 2147483647 {
+        return .None
     }
-    false
+    .Some((wd_i.to_i32(), id_i.to_u32()))
+}
+
+priv fn close_inotify_if_empty(mut vm: runtime.gc.Vm) needs { std.sys.Fs } {
+    if vm.host[0].inotify_watches.is_empty() && vm.host[0].inotify_ifd >= 0 {
+        std.sys.pal_watch_linux_close(vm.host[0].inotify_ifd, vm.host[0].inotify_ep)
+        vm.host[0].inotify_ifd = -1
+        vm.host[0].inotify_ep = -1
+    }
+}
+
+priv struct PendingInotifyDispatch {
+    wd: i32
+    sub_id: u32
+    ev_mask: u32
+    cookie: u32
+    ev_name: str
+    filename: u64
+    callback: u64
+}
+
+/// Polls ready Linux kernel `inotify` events (waiting up to `wait_ms` via `epoll`) and invokes
+/// registered Lisp `CALLBACK`s with `((WD . SUB_ID) ASPECTS NAME COOKIE)`.
+pub fn poll_and_dispatch_inotify(
+    mut vm: runtime.gc.Vm,
+    wait_ms: i32
+) -> Result<u64, runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if vm.host.is_empty() || vm.host[0].inotify_ifd < 0 {
+        return .Ok(0)
+    }
+    if wait_ms > 0 {
+        let _ = try std.sys.pal_watch_linux_wait(vm.host[0].inotify_ep, wait_ms)
+    }
+    let buf = std.mem.replace(mut vm.host[0].inotify_buf, std.bytes.Bytes.new())
+    if buf.len() < 16384 {
+        buf.resize(16384, 0u8)
+    }
+    let pending: Vec<PendingInotifyDispatch> = Vec.new()
+    let reads: u32 = 0
+    while vm.host[0].inotify_ifd >= 0 && reads < 64 {
+        let cap = buf.len()
+        let slice = buf.slice_mut(0, cap)
+        let n = std.sys.pal_watch_linux_read(vm.host[0].inotify_ifd, mut slice)
+        if n <= 0 { break }
+        reads += 1
+        let raws = os_layer.notify.parse_raw_inotify_events(buf.view_of()[0..n.to_u64()])
+        for ri in 0..raws.len() {
+            let ev_wd = raws[ri].wd
+            let ev_mask = raws[ri].mask
+            let ev_cookie = raws[ri].cookie
+            let ev_name = raws[ri].name.clone()
+            let wlen = vm.host[0].inotify_watches.len()
+            pending.reserve(wlen)
+            for wi in 0..wlen {
+                let w_wd = vm.host[0].inotify_watches[wi].wd
+                if w_wd == ev_wd {
+                    let w_mask = vm.host[0].inotify_watches[wi].mask
+                    if (w_mask & ev_mask) != 0 || (ev_mask & IN_ALWAYS_REPORT) != 0 {
+                        pending.push(PendingInotifyDispatch {
+                            wd: w_wd,
+                            sub_id: vm.host[0].inotify_watches[wi].sub_id,
+                            ev_mask: ev_mask,
+                            cookie: ev_cookie,
+                            ev_name: ev_name.clone(),
+                            filename: vm.host[0].inotify_watches[wi].filename,
+                            callback: vm.host[0].inotify_watches[wi].callback,
+                        })
+                    }
+                }
+            }
+            if (ev_mask & os_layer.notify.IN_IGNORED) != 0 {
+                let kept: Vec<core.host.HostInotifyWatch> = Vec.with_capacity(vm.host[0].inotify_watches.len())
+                for wi in 0..vm.host[0].inotify_watches.len() {
+                    if vm.host[0].inotify_watches[wi].wd != ev_wd {
+                        kept.push(core.host.HostInotifyWatch {
+                            wd: vm.host[0].inotify_watches[wi].wd,
+                            sub_id: vm.host[0].inotify_watches[wi].sub_id,
+                            mask: vm.host[0].inotify_watches[wi].mask,
+                            filename: vm.host[0].inotify_watches[wi].filename,
+                            callback: vm.host[0].inotify_watches[wi].callback,
+                        })
+                    }
+                }
+                vm.host[0].inotify_watches = move kept
+                close_inotify_if_empty(mut vm)
+            }
+        }
+    }
+    vm.host[0].inotify_buf = buf
+    if pending.is_empty() {
+        return .Ok(0)
+    }
+
+    let rmark = vm.root_len(.Stack)
+    for pi in 0..pending.len() {
+        vm.root_push(.Stack, pending[pi].filename)
+        vm.root_push(.Stack, pending[pi].callback)
+    }
+
+    let dispatched: u64 = 0
+    for pi in 0..pending.len() {
+        let desc = match vm.alloc_cons(
+            runtime.value.mk_fix(pending[pi].wd.to_i64()),
+            runtime.value.mk_fix(pending[pi].sub_id.to_i64())
+        ) {
+            .Ok(c) => c,
+            .Err(he) => {
+                while vm.root_len(.Stack) > rmark { let _ = vm.root_pop(.Stack) }
+                return .Err(runtime.control.sig_of_heap_err(he))
+            },
+        }
+        let aspects = match mask_to_aspects_list(mut vm, pending[pi].ev_mask) {
+            .Ok(a) => a,
+            .Err(he) => {
+                while vm.root_len(.Stack) > rmark { let _ = vm.root_pop(.Stack) }
+                return .Err(runtime.control.sig_of_heap_err(he))
+            },
+        }
+        let name_v: u64 = if !pending[pi].ev_name.is_empty() {
+            let nbs: [u8] = pending[pi].ev_name.clone()
+            let has_hi = for bi in 0..nbs.len() {
+                if nbs[bi] >= 128u8 { break true }
+            } else {
+                false
+            }
+            match vm.alloc_bytes(nbs, has_hi) {
+                .Ok(sv) => sv,
+                .Err(he) => {
+                    while vm.root_len(.Stack) > rmark { let _ = vm.root_pop(.Stack) }
+                    return .Err(runtime.control.sig_of_heap_err(he))
+                },
+            }
+        } else {
+            pending[pi].filename
+        }
+        let cookie_v = runtime.value.mk_fix(pending[pi].cookie.to_i64())
+        let ev_items: [u64; 4] = [desc, aspects, name_v, cookie_v]
+        let ev_obj = match list_from_vals(mut vm, ev_items) {
+            .Ok(lv) => lv,
+            .Err(he) => {
+                while vm.root_len(.Stack) > rmark { let _ = vm.root_pop(.Stack) }
+                return .Err(runtime.control.sig_of_heap_err(he))
+            },
+        }
+        let call_args: [u64; 1] = [ev_obj]
+        match runtime.eval.funcall(mut vm, pending[pi].callback, call_args) {
+            .Ok(_) => { dispatched += 1 },
+            other => {
+                while vm.root_len(.Stack) > rmark { let _ = vm.root_pop(.Stack) }
+                return .Err(other)
+            },
+        }
+    }
+    while vm.root_len(.Stack) > rmark { let _ = vm.root_pop(.Stack) }
+    .Ok(dispatched)
 }
 
 // ---- 1450: file-locked-p (FILENAME) ----
@@ -873,7 +1171,7 @@ priv fn p_file_locked_p(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> r
 }
 
 // ---- 1451: lock-file (FILE) ----
-priv fn p_lock_file(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+priv fn p_lock_file(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len != 1 {
         return core.host.wrong_arity()
     }
@@ -886,7 +1184,7 @@ priv fn p_lock_file(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runti
 }
 
 // ---- 1452: unlock-file (FILE) ----
-priv fn p_unlock_file(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
+priv fn p_unlock_file(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len != 1 {
         return core.host.wrong_arity()
     }
@@ -895,12 +1193,13 @@ priv fn p_unlock_file(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> run
         .Some(s) => s,
         .None => return core.host.wrong_type(a0),
     }
-    unlock_file_impl(mut vm, expand_path(vm, file))
+    let c = unlock_file_impl(mut vm, expand_path(vm, file))
+    route_unlock_error(mut vm, c)
 }
 
 // ---- 1453: lock-buffer (&optional FILE) ----
 // Lock FILE when the current buffer is modified; FILE defaults to the visited file.
-priv fn p_lock_buffer(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+priv fn p_lock_buffer(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len > 1 {
         return core.host.wrong_arity()
     }
@@ -908,7 +1207,7 @@ priv fn p_lock_buffer(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> run
     let file: str = ""
     if a0 != runtime.value.V_NIL {
         match core.host.extract_str(vm, a0) {
-            .Some(s) => { file = s },
+            .Some(s) => { file = expand_path(vm, s) },
             .None => return core.host.wrong_type(a0),
         }
     }
@@ -921,12 +1220,12 @@ priv fn p_lock_buffer(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> run
     if file.len() == 0 {
         return .Ok(runtime.value.V_NIL)
     }
-    lock_file_impl(mut vm, file)
+    lock_file_impl(mut vm, expand_path(vm, file))
 }
 
 // ---- 1454: unlock-buffer () ----
 // Errors of `unlock-file' propagate to `userlock--handle-unlock-error'.
-priv fn p_unlock_buffer(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
+priv fn p_unlock_buffer(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len != 0 {
         return core.host.wrong_arity()
     }
@@ -937,7 +1236,8 @@ priv fn p_unlock_buffer(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> r
     if file.len() == 0 {
         return .Ok(runtime.value.V_NIL)
     }
-    unlock_file_impl(mut vm, file)
+    let c = unlock_file_impl(mut vm, expand_path(vm, file))
+    route_unlock_error(mut vm, c)
 }
 
 // ---- 1455: file-attributes-lessp (F1 F2) ----
@@ -1092,81 +1392,184 @@ priv fn p_directory_files_and_attributes(mut vm: runtime.gc.Vm, arg_base: u64, a
 }
 
 // ---- 1459: inotify-add-watch (FILE ASPECT CALLBACK) ----
-// ASPECT and CALLBACK are consumed by inotify.el; the descriptor is shared
-// with file-notify. A missing path fails inotify_add_watch(2) with ENOENT.
 priv fn p_inotify_add_watch(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
     if arg_len != 3 {
         return core.host.wrong_arity()
     }
     let a0: u64 = vm.arg_stack[arg_base]
+    let a1: u64 = vm.arg_stack[arg_base + 1]
+    let a2: u64 = vm.arg_stack[arg_base + 2]
     let file: str = match core.host.extract_str(vm, a0) {
         .Some(s) => s,
         .None => return core.host.wrong_type(a0),
     }
-    let expanded: str = expand_path(vm, file)
-    let stres: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(expanded)
-    if stres is .Err(e) {
-        return io_err_ctrl(mut vm, e, "Adding watch", file)
+    let imask = match aspect_to_inotifymask(mut vm, a1) {
+        .Ok(m) => m,
+        .Err(sig) => return sig,
     }
-    let id: u32 = vm.host[0].next_watch_id
-    vm.host[0].next_watch_id = id + 1
-    vm.host[0].active_watches.push(id)
-    .Ok(runtime.value.mk_fix(id.to_i64()))
+    let expanded: str = os_layer.file_handlers.file_name_unquote_ext(expand_path(vm, file), true)
+    if vm.host[0].inotify_ifd < 0 {
+        match try std.sys.pal_watch_linux_open() {
+            .Ok(h) => {
+                vm.host[0].inotify_ifd = h.ifd
+                vm.host[0].inotify_ep = h.ep
+            },
+            .Err(_) => return file_notify_err(mut vm, "File watching is not available", runtime.value.V_NIL),
+        }
+    }
+    let kernel_mask = imask | os_layer.notify.IN_MASK_ADD | os_layer.notify.IN_EXCL_UNLINK
+    let path_bs: [u8] = expanded
+    let wd = std.sys.pal_watch_linux_add_watch(vm.host[0].inotify_ifd, path_bs, kernel_mask)
+    if wd < 0 {
+        close_inotify_if_empty(mut vm)
+        return file_notify_err(mut vm, "Could not add watch for file", a0)
+    }
+
+    // Find smallest unused `sub_id` for `wd` (1:1 `inotify.c:add_watch`)
+    let sub_id: u32 = 0
+    while true {
+        let taken = for i in 0..vm.host[0].inotify_watches.len() {
+            if vm.host[0].inotify_watches[i].wd == wd && vm.host[0].inotify_watches[i].sub_id == sub_id {
+                break true
+            }
+        } else {
+            false
+        }
+        if !taken { break }
+        sub_id += 1
+    }
+    vm.host[0].inotify_watches.push(core.host.HostInotifyWatch {
+        wd: wd,
+        sub_id: sub_id,
+        mask: imask,
+        filename: a0,
+        callback: a2,
+    })
+    match vm.alloc_cons(runtime.value.mk_fix(wd.to_i64()), runtime.value.mk_fix(sub_id.to_i64())) {
+        .Ok(c) => .Ok(c),
+        .Err(he) => runtime.control.sig_of_heap_err(he),
+    }
 }
 
 // ---- 1460: inotify-rm-watch (WATCH-DESCRIPTOR) ----
-priv fn p_inotify_rm_watch(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+priv fn p_inotify_rm_watch(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
     if arg_len != 1 {
         return core.host.wrong_arity()
     }
     let a0: u64 = vm.arg_stack[arg_base]
-    if !runtime.value.is_fix(a0) {
-        return core.host.wrong_type(a0)
+    let .Some(pair) = valid_inotify_desc(vm, a0) else {
+        return file_notify_err(mut vm, "Invalid descriptor ", a0)
     }
-    let w: i64 = runtime.value.as_fix(a0)
-    let pos: i64 = -1
-    if w >= 0 && w <= 4294967295 {
-        pos = watches_find(vm, w.to_u32())
+    let target_wd = pair.0
+    let target_sub = pair.1
+    let removed = false
+    let still_uses_wd = false
+    let n = vm.host[0].inotify_watches.len()
+    let rem_idx: u64 = n
+    for i in 0..n {
+        let w_wd = vm.host[0].inotify_watches[i].wd
+        let w_sub = vm.host[0].inotify_watches[i].sub_id
+        if !removed && w_wd == target_wd && w_sub == target_sub {
+            removed = true
+            rem_idx = i
+        } else if w_wd == target_wd {
+            still_uses_wd = true
+        }
     }
-    if pos < 0 {
-        return error_str(mut vm, "Could not remove watch: Invalid argument")
+    if removed {
+        let last = n - 1
+        if rem_idx != last {
+            let lw = vm.host[0].inotify_watches[last]
+            vm.host[0].inotify_watches[rem_idx] = lw
+        }
+        let _ = try vm.host[0].inotify_watches.pop()
     }
-    let pi: u64 = pos.to_u64()
-    vm.host[0].active_watches[pi] = 0
-    .Ok(runtime.value.V_NIL)
+    if removed && !still_uses_wd && vm.host[0].inotify_ifd >= 0 {
+        let _ = std.sys.pal_watch_linux_rm_watch(vm.host[0].inotify_ifd, target_wd)
+    }
+    close_inotify_if_empty(mut vm)
+    .Ok(runtime.value.V_T)
 }
 
 // ---- 1461: inotify-valid-p (WATCH-DESCRIPTOR) ----
-priv fn p_inotify_valid_p(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+priv fn p_inotify_valid_p(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
     if arg_len != 1 {
         return core.host.wrong_arity()
     }
     let a0: u64 = vm.arg_stack[arg_base]
-    if !runtime.value.is_fix(a0) {
-        return core.host.wrong_type(a0)
+    let .Some(pair) = valid_inotify_desc(vm, a0) else {
+        return .Ok(runtime.value.V_NIL)
     }
-    let w: i64 = runtime.value.as_fix(a0)
-    let r: bool = false
-    if w >= 0 && w <= 4294967295 {
-        r = watches_find(vm, w.to_u32()) >= 0
+    let found = for i in 0..vm.host[0].inotify_watches.len() {
+        if vm.host[0].inotify_watches[i].wd == pair.0 && vm.host[0].inotify_watches[i].sub_id == pair.1 {
+            break true
+        }
+    } else {
+        false
     }
-    .Ok(core.host.bool_val(r))
+    .Ok(core.host.bool_val(found))
 }
 
 // ---- 1462: inotify-allocated-p () ----
-priv fn p_inotify_allocated_p(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+priv fn p_inotify_allocated_p(vm: runtime.gc.Vm, arg_len: u64) -> runtime.control.Control {
     if arg_len != 0 {
         return core.host.wrong_arity()
     }
-    .Ok(core.host.bool_val(any_live_watch(vm)))
+    .Ok(core.host.bool_val(vm.host[0].inotify_ifd >= 0))
 }
 
 // ---- 1463: inotify-watch-list () ----
-priv fn p_inotify_watch_list(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+priv fn p_inotify_watch_list(mut vm: runtime.gc.Vm, arg_len: u64) -> runtime.control.Control {
     if arg_len != 0 {
         return core.host.wrong_arity()
     }
-    watches_list(mut vm, true)
+    let uniq_wds: Vec<i32> = Vec.new()
+    uniq_wds.reserve(vm.host[0].inotify_watches.len())
+    for i in 0..vm.host[0].inotify_watches.len() {
+        let w_wd = vm.host[0].inotify_watches[i].wd
+        let seen = for j in 0..uniq_wds.len() {
+            if uniq_wds[j] == w_wd { break true }
+        } else {
+            false
+        }
+        if !seen { uniq_wds.push(w_wd) }
+    }
+    let acc = runtime.value.V_NIL
+    let u = uniq_wds.len()
+    while u > 0 {
+        u -= 1
+        let target_wd = uniq_wds[u]
+        let sub_list = runtime.value.V_NIL
+        let k = vm.host[0].inotify_watches.len()
+        while k > 0 {
+            k -= 1
+            if vm.host[0].inotify_watches[k].wd == target_wd {
+                let items: [u64; 4] = [
+                    runtime.value.mk_fix(vm.host[0].inotify_watches[k].sub_id.to_i64()),
+                    vm.host[0].inotify_watches[k].filename,
+                    vm.host[0].inotify_watches[k].callback,
+                    runtime.value.mk_fix(vm.host[0].inotify_watches[k].mask.to_i64()),
+                ]
+                let entry = match list_from_vals(mut vm, items) {
+                    .Ok(lv) => lv,
+                    .Err(he) => return runtime.control.sig_of_heap_err(he),
+                }
+                sub_list = match vm.alloc_cons(entry, sub_list) {
+                    .Ok(c) => c,
+                    .Err(he) => return runtime.control.sig_of_heap_err(he),
+                }
+            }
+        }
+        let group = match vm.alloc_cons(runtime.value.mk_fix(target_wd.to_i64()), sub_list) {
+            .Ok(c) => c,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+        acc = match vm.alloc_cons(group, acc) {
+            .Ok(c) => c,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+    }
+    .Ok(acc)
 }
 
 // ---- 1464: debug-timer-check () ----
@@ -1370,7 +1773,7 @@ pub fn register(mut vm: runtime.gc.Vm) {
 // -----------------------------------------------------------------------------
 // Dispatch: args live in vm.arg_stack[arg_base .. arg_base + arg_len].
 // -----------------------------------------------------------------------------
-pub fn dispatch(mut vm: runtime.gc.Vm, sid: u16, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+pub fn dispatch(mut vm: runtime.gc.Vm, sid: u16, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     core.host.ensure_host(mut vm)
     match sid {
         1450 => p_file_locked_p(mut vm, arg_base, arg_len),
@@ -1384,9 +1787,9 @@ pub fn dispatch(mut vm: runtime.gc.Vm, sid: u16, arg_base: u64, arg_len: u64) ->
         1458 => p_directory_files_and_attributes(mut vm, arg_base, arg_len),
         1459 => p_inotify_add_watch(mut vm, arg_base, arg_len),
         1460 => p_inotify_rm_watch(mut vm, arg_base, arg_len),
-        1461 => p_inotify_valid_p(mut vm, arg_base, arg_len),
-        1462 => p_inotify_allocated_p(mut vm, arg_base, arg_len),
-        1463 => p_inotify_watch_list(mut vm, arg_base, arg_len),
+        1461 => p_inotify_valid_p(vm, arg_base, arg_len),
+        1462 => p_inotify_allocated_p(vm, arg_len),
+        1463 => p_inotify_watch_list(mut vm, arg_len),
         1464 => p_debug_timer_check(mut vm, arg_base, arg_len),
         1465 => p_num_processors(mut vm, arg_base, arg_len),
         1466 => p_unix_sync(mut vm, arg_base, arg_len),

@@ -121,15 +121,15 @@ pub fn register(mut vm: runtime.gc.Vm) {
 
 pub fn dispatch(mut vm: runtime.gc.Vm, id: u16, arg_base: u64, arg_len: u64) -> runtime.control.Control {
     match id {
-        200 => subr_minmax(vm, arg_base, arg_len, true),
-        201 => subr_minmax(vm, arg_base, arg_len, false),
+        200 => subr_minmax(mut vm, arg_base, arg_len, true),
+        201 => subr_minmax(mut vm, arg_base, arg_len, false),
         202 => subr_abs(mut vm, arg_base, arg_len),
         203 => subr_rem(mut vm, arg_base, arg_len),
         204 => subr_mod(mut vm, arg_base, arg_len),
-        205 => subr_num_neq(vm, arg_base, arg_len),
-        206 => subr_zerop(vm, arg_base, arg_len),
-        207 => subr_plusp(vm, arg_base, arg_len),
-        208 => subr_minusp(vm, arg_base, arg_len),
+        205 => subr_num_neq(mut vm, arg_base, arg_len),
+        206 => subr_zerop(mut vm, arg_base, arg_len),
+        207 => subr_plusp(mut vm, arg_base, arg_len),
+        208 => subr_minusp(mut vm, arg_base, arg_len),
         216 => subr_ash(mut vm, arg_base, arg_len),
         217 => subr_lsh(mut vm, arg_base, arg_len),
         218 => subr_logbitop(mut vm, arg_base, arg_len, 0),
@@ -658,7 +658,24 @@ priv fn coerce_marker_arith(vm: runtime.gc.Vm, v: u64) -> u64 {
     v
 }
 
-priv fn subr_minmax(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64, is_max: bool) -> runtime.control.Control {
+@inline(never)
+priv fn sig_wta_pred_arith(mut vm: runtime.gc.Vm, pred_name: str, arg: u64) -> runtime.control.Control {
+    let psym = match runtime.obarray.intern_str(mut vm, pred_name) {
+        .Ok(s) => s,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let tail = match vm.alloc_cons(arg, runtime.value.V_NIL) {
+        .Ok(c) => c,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let data = match vm.alloc_cons(psym, tail) {
+        .Ok(c) => c,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: data }
+}
+
+priv fn subr_minmax(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64, is_max: bool) -> runtime.control.Control {
     if arg_len < 1 {
         return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
     }
@@ -675,15 +692,17 @@ priv fn subr_minmax(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64, is_max: bool
             return .Ok(if y < x { b } else { a })
         }
     }
-    let acc = coerce_marker_arith(vm, vm.arg_stack[arg_base])
+    let a0 = vm.arg_stack[arg_base]
+    let acc = coerce_marker_arith(vm, a0)
     if !is_number(vm, acc) {
-        return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: acc }
+        return sig_wta_pred_arith(mut vm, "number-or-marker-p", a0)
     }
     let acc_nan = is_nan_val(vm, acc)
     for i in 1..arg_len {
-        let cur = coerce_marker_arith(vm, vm.arg_stack[arg_base + i])
+        let c0 = vm.arg_stack[arg_base + i]
+        let cur = coerce_marker_arith(vm, c0)
         if !is_number(vm, cur) {
-            return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: cur }
+            return sig_wta_pred_arith(mut vm, "number-or-marker-p", c0)
         }
         if acc_nan { continue }
         if is_nan_val(vm, cur) {
@@ -723,7 +742,7 @@ priv fn subr_abs(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.
     }
     if runtime.value.is_float(a) {
         let .Some(f) = val_to_f64(vm, a) else {
-            return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: a }
+            return sig_wta_pred_arith(mut vm, "numberp", a)
         }
         return match vm.alloc_float(std.f64.abs(f)) {
             .Ok(v) => .Ok(v),
@@ -731,7 +750,7 @@ priv fn subr_abs(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.
         }
     }
     let .Some(b) = val_to_bigint(vm, a) else {
-        return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: a }
+        return sig_wta_pred_arith(mut vm, "numberp", a)
     }
     if !b.neg { return .Ok(a) }
     match vm.alloc_big(move runtime.value.big_neg(b)) {
@@ -744,8 +763,10 @@ priv fn subr_rem(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.
     if arg_len != 2 {
         return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
     }
-    let a = vm.arg_stack[arg_base]
-    let b = vm.arg_stack[arg_base + 1]
+    let a0 = vm.arg_stack[arg_base]
+    let b0 = vm.arg_stack[arg_base + 1]
+    let a = coerce_marker_arith(vm, a0)
+    let b = coerce_marker_arith(vm, b0)
     if runtime.value.is_fix(a) && runtime.value.is_fix(b) {
         let y = runtime.value.as_fix(b)
         if y == 0 {
@@ -755,10 +776,10 @@ priv fn subr_rem(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.
         return .Ok(runtime.value.mk_fix(x % y))
     }
     let .Some(ba) = val_to_bigint(vm, a) else {
-        return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: a }
+        return sig_wta_pred_arith(mut vm, "integer-or-marker-p", a0)
     }
     let .Some(bb) = val_to_bigint(vm, b) else {
-        return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: b }
+        return sig_wta_pred_arith(mut vm, "integer-or-marker-p", b0)
     }
     if bb.limbs.is_empty() {
         return .Signal { sym: runtime.symbol.SYM_ARITH_ERROR, data: runtime.value.V_NIL }
@@ -775,8 +796,10 @@ priv fn subr_mod(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.
     if arg_len != 2 {
         return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
     }
-    let a = vm.arg_stack[arg_base]
-    let b = vm.arg_stack[arg_base + 1]
+    let a0 = vm.arg_stack[arg_base]
+    let b0 = vm.arg_stack[arg_base + 1]
+    let a = coerce_marker_arith(vm, a0)
+    let b = coerce_marker_arith(vm, b0)
     if runtime.value.is_fix(a) && runtime.value.is_fix(b) {
         let y = runtime.value.as_fix(b)
         if y == 0 {
@@ -791,10 +814,10 @@ priv fn subr_mod(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.
     }
     if runtime.value.is_float(a) || runtime.value.is_float(b) {
         let .Some(fa) = val_to_f64(vm, a) else {
-            return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: a }
+            return sig_wta_pred_arith(mut vm, "number-or-marker-p", a0)
         }
         let .Some(fb) = val_to_f64(vm, b) else {
-            return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: b }
+            return sig_wta_pred_arith(mut vm, "number-or-marker-p", b0)
         }
         if fb == 0.0 {
             return match vm.alloc_float(std.f64.copysign(std.f64.NAN, -1.0)) {
@@ -812,10 +835,10 @@ priv fn subr_mod(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.
         }
     }
     let .Some(ba) = val_to_bigint(vm, a) else {
-        return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: a }
+        return sig_wta_pred_arith(mut vm, "number-or-marker-p", a0)
     }
     let .Some(bb) = val_to_bigint(vm, b) else {
-        return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: b }
+        return sig_wta_pred_arith(mut vm, "number-or-marker-p", b0)
     }
     if bb.limbs.is_empty() {
         return .Signal { sym: runtime.symbol.SYM_ARITH_ERROR, data: runtime.value.V_NIL }
@@ -831,14 +854,22 @@ priv fn subr_mod(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.
     }
 }
 
-priv fn subr_num_neq(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+priv fn subr_num_neq(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
     if arg_len != 2 {
         return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
     }
-    let a = vm.arg_stack[arg_base]
-    let b = vm.arg_stack[arg_base + 1]
-    if runtime.value.is_fix(a) && runtime.value.is_fix(b) {
-        return .Ok(if a != b { runtime.value.V_T } else { runtime.value.V_NIL })
+    let a0 = vm.arg_stack[arg_base]
+    let b0 = vm.arg_stack[arg_base + 1]
+    if runtime.value.is_fix(a0) && runtime.value.is_fix(b0) {
+        return .Ok(if a0 != b0 { runtime.value.V_T } else { runtime.value.V_NIL })
+    }
+    let a = coerce_marker_arith(vm, a0)
+    if !is_number(vm, a) {
+        return sig_wta_pred_arith(mut vm, "number-or-marker-p", a0)
+    }
+    let b = coerce_marker_arith(vm, b0)
+    if !is_number(vm, b) {
+        return sig_wta_pred_arith(mut vm, "number-or-marker-p", b0)
     }
     match vm.num_eq(a, b) {
         .Ok(eq) => .Ok(if eq { runtime.value.V_NIL } else { runtime.value.V_T }),
@@ -846,7 +877,7 @@ priv fn subr_num_neq(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.
     }
 }
 
-priv fn subr_zerop(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+priv fn subr_zerop(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
     if arg_len != 1 {
         return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
     }
@@ -856,17 +887,17 @@ priv fn subr_zerop(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.co
     }
     if runtime.value.is_float(a) {
         let .Some(f) = val_to_f64(vm, a) else {
-            return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: a }
+            return sig_wta_pred_arith(mut vm, "numberp", a)
         }
         return .Ok(if f == 0.0 { runtime.value.V_T } else { runtime.value.V_NIL })
     }
     let .Some(b) = val_to_bigint(vm, a) else {
-        return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: a }
+        return sig_wta_pred_arith(mut vm, "numberp", a)
     }
     .Ok(if b.limbs.is_empty() { runtime.value.V_T } else { runtime.value.V_NIL })
 }
 
-priv fn subr_plusp(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+priv fn subr_plusp(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
     if arg_len != 1 {
         return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
     }
@@ -876,17 +907,17 @@ priv fn subr_plusp(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.co
     }
     if runtime.value.is_float(a) {
         let .Some(f) = val_to_f64(vm, a) else {
-            return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: a }
+            return sig_wta_pred_arith(mut vm, "numberp", a)
         }
         return .Ok(if f > 0.0 { runtime.value.V_T } else { runtime.value.V_NIL })
     }
     let .Some(b) = val_to_bigint(vm, a) else {
-        return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: a }
+        return sig_wta_pred_arith(mut vm, "numberp", a)
     }
     .Ok(if !b.neg && !b.limbs.is_empty() { runtime.value.V_T } else { runtime.value.V_NIL })
 }
 
-priv fn subr_minusp(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+priv fn subr_minusp(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
     if arg_len != 1 {
         return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
     }
@@ -896,12 +927,12 @@ priv fn subr_minusp(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.c
     }
     if runtime.value.is_float(a) {
         let .Some(f) = val_to_f64(vm, a) else {
-            return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: a }
+            return sig_wta_pred_arith(mut vm, "numberp", a)
         }
         return .Ok(if f < 0.0 { runtime.value.V_T } else { runtime.value.V_NIL })
     }
     let .Some(b) = val_to_bigint(vm, a) else {
-        return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: a }
+        return sig_wta_pred_arith(mut vm, "numberp", a)
     }
     .Ok(if b.neg && !b.limbs.is_empty() { runtime.value.V_T } else { runtime.value.V_NIL })
 }
@@ -915,8 +946,10 @@ priv fn subr_ash(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.
     if arg_len != 2 {
         return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
     }
-    let val = vm.arg_stack[arg_base]
-    let cnt = vm.arg_stack[arg_base + 1]
+    let val0 = vm.arg_stack[arg_base]
+    let cnt0 = vm.arg_stack[arg_base + 1]
+    let val = coerce_marker_arith(vm, val0)
+    let cnt = coerce_marker_arith(vm, cnt0)
     if runtime.value.is_fix(val) && runtime.value.is_fix(cnt) {
         let x = runtime.value.as_fix(val)
         let c = runtime.value.as_fix(cnt)
@@ -945,11 +978,11 @@ priv fn subr_ash(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.
         }
     }
     let .Some(ba) = val_to_bigint(vm, val) else {
-        return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: val }
+        return sig_wta_pred_arith(mut vm, "integer-or-marker-p", val0)
     }
     if !runtime.value.is_fix(cnt) {
         let .Some(bc) = val_to_bigint(vm, cnt) else {
-            return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: cnt }
+            return sig_wta_pred_arith(mut vm, "integer-or-marker-p", cnt0)
         }
         if ba.limbs.is_empty() || bc.limbs.is_empty() { return .Ok(val) }
         if bc.neg {
@@ -1060,7 +1093,7 @@ priv fn subr_logbitop(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64, op: u8
     let all_fix = true
     let big_idx: u64 = 0
     for i in 0..arg_len {
-        let v = vm.arg_stack[arg_base + i]
+        let v = coerce_marker_arith(vm, vm.arg_stack[arg_base + i])
         if runtime.value.is_fix(v) {
             let x = runtime.value.as_fix(v)
             if op == 0 { acc_fix = acc_fix & x }
@@ -1078,9 +1111,10 @@ priv fn subr_logbitop(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64, op: u8
     // Promote running accumulator to BigInt and process remaining args
     let acc_big = runtime.value.big_from_i64(acc_fix)
     for i in big_idx..arg_len {
-        let v = vm.arg_stack[arg_base + i]
+        let v0 = vm.arg_stack[arg_base + i]
+        let v = coerce_marker_arith(vm, v0)
         let .Some(bv) = val_to_bigint(vm, v) else {
-            return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: v }
+            return sig_wta_pred_arith(mut vm, "integer-or-marker-p", v0)
         }
         acc_big = big_bitop(acc_big, bv, op)
     }
@@ -1095,13 +1129,14 @@ priv fn subr_lognot(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runti
     if arg_len != 1 {
         return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
     }
-    let a = vm.arg_stack[arg_base]
+    let a0 = vm.arg_stack[arg_base]
+    let a = coerce_marker_arith(vm, a0)
     if runtime.value.is_fix(a) {
         let x = runtime.value.as_fix(a)
         return .Ok(runtime.value.mk_fix(x ^ (-1i64)))
     }
     let .Some(b) = val_to_bigint(vm, a) else {
-        return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: a }
+        return sig_wta_pred_arith(mut vm, "integer-or-marker-p", a0)
     }
     let res = runtime.value.big_neg(runtime.value.big_add(b, runtime.value.big_from_u64(1, false)))
     match vm.alloc_big(move res) {

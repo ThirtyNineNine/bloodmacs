@@ -10,6 +10,17 @@ namespace core.host
 
 pub struct HostProcessEntry {
     pub id: u32
+    pub os_pid: i32
+    pub stdin_fd: i32
+    pub pipe_read_fd: i32
+    pub pipe_write_fd: i32
+    pub stderr_proc_id: u32
+    pub in_is_pty: bool
+    pub out_is_pty: bool
+    pub err_is_pty: bool
+    pub tty_name: str
+    pub proc_type: str
+    pub sentinel_ran: bool
     pub handle: u64
     pub name: str
     pub command: u64
@@ -21,6 +32,69 @@ pub struct HostProcessEntry {
     pub exit_code: i32
     pub status: str
     pub query_on_exit: bool
+}
+
+@derive(Copy)
+pub struct HostInotifyWatch {
+    pub wd: i32
+    pub sub_id: u32
+    pub mask: u32
+    pub filename: u64
+    pub callback: u64
+}
+
+pub struct HostSymCache {
+    pub inited: bool
+    pub buffer_undo_list: u32
+    pub inhibit_read_only: u32
+    pub buffer_read_only: u32
+    pub inhibit_mod_hooks: u32
+    pub before_change_fns: u32
+    pub after_change_fns: u32
+    pub first_change_hook: u32
+    pub undo_last_pt: u32
+    pub undo_last_buf: u32
+    pub undo_auto_cause: u32
+    pub sym_explicit: u32
+    pub undo_auto_change: u32
+    pub file_name_handler_alist: u32
+    pub inhibit_fn_op: u32
+    pub inhibit_fn_handlers: u32
+    pub sym_operations: u32
+    pub default_directory: u32
+    pub process_environment: u32
+    pub completion_ignore_case: u32
+    pub case_fold_search: u32
+    pub inhibit_changing_match_data: u32
+    pub print_unreadable_fn: u32
+}
+
+pub fn HostSymCache.empty() -> HostSymCache {
+    HostSymCache {
+        inited: false,
+        buffer_undo_list: 0,
+        inhibit_read_only: 0,
+        buffer_read_only: 0,
+        inhibit_mod_hooks: 0,
+        before_change_fns: 0,
+        after_change_fns: 0,
+        first_change_hook: 0,
+        undo_last_pt: 0,
+        undo_last_buf: 0,
+        undo_auto_cause: 0,
+        sym_explicit: 0,
+        undo_auto_change: 0,
+        file_name_handler_alist: 0,
+        inhibit_fn_op: 0,
+        inhibit_fn_handlers: 0,
+        sym_operations: 0,
+        default_directory: 0,
+        process_environment: 0,
+        completion_ignore_case: 0,
+        case_fold_search: 0,
+        inhibit_changing_match_data: 0,
+        print_unreadable_fn: 0,
+    }
 }
 
 pub struct HostState {
@@ -35,6 +109,10 @@ pub struct HostState {
     pub overlay_ids: Map<u32, u32>
     pub next_overlay_uid: u32
     pub syntax_table: editor.syntax.SyntaxTable
+    pub syntax_chartab_epoch: u64
+    pub cached_syntax_ct: u64
+    pub cached_syntax_epoch: u64
+    pub regex_cache: editor.regex.RegexCache
     pub match_data: Option<editor.regex.MatchData>
     pub last_match_str: u64
     pub last_match_buf: u32
@@ -55,8 +133,25 @@ pub struct HostState {
     pub win_params: Map<u32, u64>
     pub processes: Vec<HostProcessEntry>
     pub next_proc_id: u32
-    pub next_watch_id: u32
-    pub active_watches: Vec<u32>
+    pub inotify_ifd: i32
+    pub inotify_ep: i32
+    pub inotify_watches: Vec<HostInotifyWatch>
+    pub inotify_buf: std.bytes.Bytes
+    pub modules: Vec<abi.module.ModuleRegistry>
+    pub module_assertions: bool
+    pub active_module_calls: Vec<(u64, u32, u32)>
+    pub module_call_args: Vec<u64>
+    pub sym_cache: HostSymCache
+    pub per_buffer_vars_ready: bool
+    pub overlay_stk: Vec<editor.overlay.QueryFrame>
+    pub overlay_tids: Vec<u32>
+    pub coop_active_mask: u32
+    pub coop_current_slot: i32
+    pub coop_caller_buf: u32
+    pub coop_caller_thread: u64
+    pub coop_exit_code: i32
+    pub coop_uncaught_throw: Option<(u64, u64)>
+    pub coop_slot_roots: Vec<Vec<u64>>
     pub host_name: str
     pub user_name: str
     pub loaded_from_dump: bool
@@ -78,6 +173,10 @@ pub fn HostState.new() -> HostState {
         overlay_ids: Map.new(),
         next_overlay_uid: 1,
         syntax_table: editor.syntax.standard_syntax_table(),
+        syntax_chartab_epoch: 1,
+        cached_syntax_ct: runtime.value.V_NIL,
+        cached_syntax_epoch: 0,
+        regex_cache: editor.regex.RegexCache.new(),
         match_data: .None,
         last_match_str: runtime.value.V_NIL,
         last_match_buf: editor.buffer.BUF_NONE,
@@ -98,8 +197,25 @@ pub fn HostState.new() -> HostState {
         win_params: Map.new(),
         processes: Vec.new(),
         next_proc_id: 1,
-        next_watch_id: 1,
-        active_watches: Vec.new(),
+        inotify_ifd: -1,
+        inotify_ep: -1,
+        inotify_watches: Vec.new(),
+        inotify_buf: std.bytes.Bytes.new(),
+        modules: Vec.new(),
+        module_assertions: false,
+        active_module_calls: Vec.new(),
+        module_call_args: Vec.new(),
+        sym_cache: HostSymCache.empty(),
+        per_buffer_vars_ready: false,
+        overlay_stk: Vec.with_capacity(64),
+        overlay_tids: Vec.with_capacity(16),
+        coop_active_mask: 0,
+        coop_current_slot: -1,
+        coop_caller_buf: editor.buffer.BUF_NONE,
+        coop_caller_thread: runtime.value.V_NIL,
+        coop_exit_code: -1,
+        coop_uncaught_throw: .None,
+        coop_slot_roots: Vec.new(),
         host_name: "localhost",
         user_name: "user",
         loaded_from_dump: false,
@@ -117,11 +233,88 @@ pub fn ensure_host(mut vm: runtime.gc.Vm) {
     }
 }
 
+priv fn intern_sym_id(mut vm: runtime.gc.Vm, name: str) -> u32 {
+    if runtime.obarray.intern_str(mut vm, name) is .Ok(sv) {
+        if runtime.symbol.sym_id_of(sv) is .Some(sid) {
+            return sid
+        }
+    }
+    0
+}
+
+@inline(never)
+priv fn init_sym_cache_slow(mut vm: runtime.gc.Vm) {
+    ensure_host(mut vm)
+    let c = HostSymCache {
+        inited: true,
+        buffer_undo_list: intern_sym_id(mut vm, "buffer-undo-list"),
+        inhibit_read_only: intern_sym_id(mut vm, "inhibit-read-only"),
+        buffer_read_only: intern_sym_id(mut vm, "buffer-read-only"),
+        inhibit_mod_hooks: intern_sym_id(mut vm, "inhibit-modification-hooks"),
+        before_change_fns: intern_sym_id(mut vm, "before-change-functions"),
+        after_change_fns: intern_sym_id(mut vm, "after-change-functions"),
+        first_change_hook: intern_sym_id(mut vm, "first-change-hook"),
+        undo_last_pt: intern_sym_id(mut vm, "bloodmacs--undo-point-before-last-command"),
+        undo_last_buf: intern_sym_id(mut vm, "bloodmacs--undo-buffer-before-last-command"),
+        undo_auto_cause: intern_sym_id(mut vm, "undo-auto--last-boundary-cause"),
+        sym_explicit: intern_sym_id(mut vm, "explicit"),
+        undo_auto_change: intern_sym_id(mut vm, "undo-auto--undoable-change"),
+        file_name_handler_alist: intern_sym_id(mut vm, "file-name-handler-alist"),
+        inhibit_fn_op: intern_sym_id(mut vm, "inhibit-file-name-operation"),
+        inhibit_fn_handlers: intern_sym_id(mut vm, "inhibit-file-name-handlers"),
+        sym_operations: intern_sym_id(mut vm, "operations"),
+        default_directory: intern_sym_id(mut vm, "default-directory"),
+        process_environment: intern_sym_id(mut vm, "process-environment"),
+        completion_ignore_case: intern_sym_id(mut vm, "completion-ignore-case"),
+        case_fold_search: intern_sym_id(mut vm, "case-fold-search"),
+        inhibit_changing_match_data: intern_sym_id(mut vm, "inhibit-changing-match-data"),
+        print_unreadable_fn: intern_sym_id(mut vm, "print-unreadable-function"),
+    }
+    vm.host[0].sym_cache = c
+}
+
+@inline(always)
+pub fn ensure_sym_cache(mut vm: runtime.gc.Vm) {
+    ensure_host(mut vm)
+    if !vm.host[0].sym_cache.inited {
+        init_sym_cache_slow(mut vm)
+    }
+}
+
+@inline(always)
+pub fn fast_sym_val(vm: runtime.gc.Vm, sid: u32) -> u64 {
+    if sid != 0 {
+        let si = sid.to_u64()
+        if si < vm.syms.len() && (vm.syms[si].flags & runtime.symbol.SYM_BOUND) != 0 {
+            return vm.syms[si].val
+        }
+    }
+    runtime.value.V_UNBOUND
+}
+
+@inline(always)
+pub fn fast_sym_val_or_nil(vm: runtime.gc.Vm, sid: u32) -> u64 {
+    let v = fast_sym_val(vm, sid)
+    if v == runtime.value.V_UNBOUND { runtime.value.V_NIL } else { v }
+}
+
+@inline(always)
+pub fn fast_set_sym_id(mut vm: runtime.gc.Vm, sid: u32, val: u64) {
+    if sid != 0 {
+        let si = sid.to_u64()
+        if si < vm.syms.len() {
+            vm.syms[si].val = val
+            vm.syms[si].flags = vm.syms[si].flags | runtime.symbol.SYM_BOUND
+        }
+    }
+}
+
 /// Called from `runtime.gc.Vm.gc_collect()` Phase 1 to trace EVERY Lisp `Value` stored in `HostState`.
 pub fn push_host_gc_roots(mut vm: runtime.gc.Vm) {
     if vm.host.is_empty() { return }
     let roots: Vec<u64> = Vec.with_capacity(128)
     roots.push(vm.host[0].last_match_str)
+    roots.push(vm.host[0].cached_syntax_ct)
     roots.push(vm.host[0].global_map)
     roots.push(vm.host[0].standard_case_table)
     roots.push(vm.host[0].frame_params)
@@ -154,6 +347,39 @@ pub fn push_host_gc_roots(mut vm: runtime.gc.Vm) {
         roots.push(vm.host[0].processes[i].sentinel)
         roots.push(vm.host[0].processes[i].plist)
         roots.push(vm.host[0].processes[i].mark)
+    }
+
+    let niw = vm.host[0].inotify_watches.len()
+    roots.reserve(niw * 2)
+    for i in 0..niw {
+        roots.push(vm.host[0].inotify_watches[i].filename)
+        roots.push(vm.host[0].inotify_watches[i].callback)
+    }
+
+    if !vm.host[0].modules.is_empty() {
+        vm.host[0].modules[0].env.collect_gc_roots(vm, mut roots)
+    }
+    let namc = vm.host[0].active_module_calls.len()
+    let nmca = vm.host[0].module_call_args.len()
+    roots.reserve(namc + nmca)
+    for i in 0..namc {
+        roots.push(vm.host[0].active_module_calls[i].0)
+    }
+    for i in 0..nmca {
+        roots.push(vm.host[0].module_call_args[i])
+    }
+    roots.push(vm.host[0].coop_caller_thread)
+    if vm.host[0].coop_uncaught_throw is .Some(pair) {
+        roots.push(pair.0)
+        roots.push(pair.1)
+    }
+    let ncsr = vm.host[0].coop_slot_roots.len()
+    for s in 0..ncsr {
+        let m = vm.host[0].coop_slot_roots[s].len()
+        roots.reserve(m)
+        for j in 0..m {
+            roots.push(vm.host[0].coop_slot_roots[s][j])
+        }
     }
 
     let bkeys = vm.host[0].buf_handles.keys_view()
@@ -200,10 +426,14 @@ pub fn push_host_gc_roots(mut vm: runtime.gc.Vm) {
     let okeys = vm.host[0].buf_overlays.keys_view()
     for i in 0..okeys.len() {
         if vm.host[0].buf_overlays.get_view(okeys[i]) is .Some(otree) {
-            roots.reserve(otree.nodes.len())
+            roots.reserve(otree.nodes.len() * 2)
             for j in 0..otree.nodes.len() {
                 if otree.nodes[j].alive {
                     roots.push(otree.nodes[j].props)
+                    let hv = otree.nodes[j].handle_vidx
+                    if hv != editor.overlay.NONE {
+                        roots.push(runtime.value.mk_veclike(hv))
+                    }
                 }
             }
         }
@@ -275,6 +505,39 @@ pub fn remap_host_cons(mut vm: runtime.gc.Vm, remap: [u32]) {
         vm.host[0].processes[i].sentinel = remap_cval(vm.host[0].processes[i].sentinel, remap)
         vm.host[0].processes[i].plist = remap_cval(vm.host[0].processes[i].plist, remap)
         vm.host[0].processes[i].mark = remap_cval(vm.host[0].processes[i].mark, remap)
+    }
+
+    let niw = vm.host[0].inotify_watches.len()
+    for i in 0..niw {
+        vm.host[0].inotify_watches[i].filename = remap_cval(vm.host[0].inotify_watches[i].filename, remap)
+        vm.host[0].inotify_watches[i].callback = remap_cval(vm.host[0].inotify_watches[i].callback, remap)
+    }
+
+    if !vm.host[0].modules.is_empty() {
+        vm.host[0].modules[0].env.remap_cons(remap)
+    }
+    let namc = vm.host[0].active_module_calls.len()
+    for i in 0..namc {
+        let entry = vm.host[0].active_module_calls[i]
+        let c0 = remap_cval(entry.0, remap)
+        vm.host[0].active_module_calls[i] = (c0, entry.1, entry.2)
+    }
+    let nmca = vm.host[0].module_call_args.len()
+    for i in 0..nmca {
+        let old_a = vm.host[0].module_call_args[i]
+        vm.host[0].module_call_args[i] = remap_cval(old_a, remap)
+    }
+    vm.host[0].coop_caller_thread = remap_cval(vm.host[0].coop_caller_thread, remap)
+    if vm.host[0].coop_uncaught_throw is .Some(pair) {
+        vm.host[0].coop_uncaught_throw = .Some((remap_cval(pair.0, remap), remap_cval(pair.1, remap)))
+    }
+    let ncsr = vm.host[0].coop_slot_roots.len()
+    for s in 0..ncsr {
+        let m = vm.host[0].coop_slot_roots[s].len()
+        for j in 0..m {
+            let old_v = vm.host[0].coop_slot_roots[s][j]
+            vm.host[0].coop_slot_roots[s][j] = remap_cval(old_v, remap)
+        }
     }
 
     let lmkeys = vm.host[0].buf_local_maps.keys_view()
@@ -429,6 +692,303 @@ pub fn buf_err_ctrl(e: editor.buffer.BufferError) -> runtime.control.Control {
         .ArgsOutOfRange { .. } => .Signal { sym: runtime.symbol.SYM_ARGS_OUT_OF_RANGE, data: runtime.value.V_NIL },
         _ => .Signal { sym: runtime.symbol.SYM_ERROR, data: runtime.value.V_NIL },
     }
+}
+
+// =========================================================================
+// Dynamic Module & Pipe Channel Host Bridge (`provide { abi.bridge.AbiBridge }`)
+// =========================================================================
+
+pub fn enable_module_assertions(mut vm: runtime.gc.Vm) needs { abi.bridge.AbiBridge } {
+    ensure_host(mut vm)
+    vm.host[0].module_assertions = true
+    if !vm.host[0].modules.is_empty() {
+        vm.host[0].modules[0].env.assertions_enabled = true
+    }
+    abi.bridge.AbiBridge.set_assertions(1)
+}
+
+pub fn ensure_modules(mut vm: runtime.gc.Vm) {
+    ensure_host(mut vm)
+    if vm.host[0].modules.is_empty() {
+        abi.module.init_module_error_symbols(mut vm)
+        let reg = abi.module.ModuleRegistry.new(mut vm)
+        reg.hosted_on_vm = true
+        reg.env.assertions_enabled = vm.host[0].module_assertions
+        vm.host[0].modules.push(move reg)
+    }
+}
+
+@inline(always)
+pub fn is_module_function(vm: runtime.gc.Vm, v: u64) -> bool {
+    if vm.host.is_empty() || vm.host[0].modules.is_empty() { return false }
+    vm.host[0].modules[0].env.is_module_function_val(vm, v)
+}
+
+@inline(always)
+pub fn is_user_ptr(vm: runtime.gc.Vm, v: u64) -> bool {
+    if vm.host.is_empty() || vm.host[0].modules.is_empty() { return false }
+    vm.host[0].modules[0].env.is_user_ptr_val(vm, v)
+}
+
+@inline(always)
+pub fn is_module_or_user_ptr(vm: runtime.gc.Vm, v: u64) -> bool {
+    if vm.host.is_empty() || vm.host[0].modules.is_empty() { return false }
+    vm.host[0].modules[0].env.is_module_function_val(vm, v) || vm.host[0].modules[0].env.is_user_ptr_val(vm, v)
+}
+
+pub fn module_function_arity(vm: runtime.gc.Vm, v: u64) -> Option<(i64, i64)> {
+    if vm.host.is_empty() || vm.host[0].modules.is_empty() { return .None }
+    if vm.host[0].modules[0].env.module_function_id(vm, v) is .Some(id) {
+        let e = vm.host[0].modules[0].env.functions[id]
+        return .Some((e.min_arity, e.max_arity))
+    }
+    .None
+}
+
+pub fn module_function_doc(vm: runtime.gc.Vm, v: u64) -> Option<u64> {
+    if vm.host.is_empty() || vm.host[0].modules.is_empty() { return .None }
+    vm.host[0].modules[0].env.module_function_doc(vm, v)
+}
+
+pub fn module_function_interactive(vm: runtime.gc.Vm, v: u64) -> Option<u64> {
+    if vm.host.is_empty() || vm.host[0].modules.is_empty() { return .None }
+    vm.host[0].modules[0].env.module_function_interactive(vm, v)
+}
+
+pub fn module_function_print_info(vm: runtime.gc.Vm, v: u64) -> (u64, u64, str) {
+    if vm.host.is_empty() || vm.host[0].modules.is_empty() { return (0, 0, "") }
+    if vm.host[0].modules[0].env.module_function_id(vm, v) is .Some(id) {
+        let e = vm.host[0].modules[0].env.functions[id]
+        let mid = e.module_id
+        let mpath: str = if mid < vm.host[0].modules[0].modules.len() {
+            vm.host[0].modules[0].modules[mid].path.clone()
+        } else {
+            ""
+        }
+        return (e.fn_id, e.data, mpath)
+    }
+    (0, 0, "")
+}
+
+pub fn user_ptr_print_info(vm: runtime.gc.Vm, v: u64) -> (u64, u64) {
+    if vm.host.is_empty() || vm.host[0].modules.is_empty() { return (0, 0) }
+    if !runtime.value.is_veclike(v) { return (0, 0) }
+    let vi = runtime.value.as_idx(v)
+    if vi >= vm.veclikes.len() { return (0, 0) }
+    let id_opt: Option<u64> = match vm.veclikes[vi] {
+        .Record(elems) => if elems.len() >= 2 && runtime.value.is_fix(elems[1]) {
+            let id_i = runtime.value.as_fix(elems[1])
+            if id_i >= 0 { .Some(id_i.to_u64()) } else { .None }
+        } else { .None },
+        _ => .None,
+    }
+    if id_opt is .Some(uid) {
+        if uid < vm.host[0].modules[0].env.user_ptrs.len() {
+            let u = vm.host[0].modules[0].env.user_ptrs[uid]
+            return (u.ptr, u.finalizer_id)
+        }
+    }
+    (0, 0)
+}
+
+pub fn load_module_so(mut vm: runtime.gc.Vm, path: str) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    ensure_modules(mut vm)
+    match try vm.host[0].modules.pop() {
+        .Ok(reg) => {
+            let pair = abi.module.load_so_owned(move reg, mut vm, path)
+            let r = pair.0
+            let ctrl = pair.1
+            if vm.host[0].modules.is_empty() {
+                vm.host[0].modules.push(move r)
+            }
+            ctrl
+        },
+        .Err(_) => .Signal { sym: runtime.symbol.SYM_ERROR, data: runtime.value.V_NIL },
+    }
+}
+
+/// Ultra-fast zero-move immediate C-module call for `QOP_CALL`: runs in place on
+/// `vm.host[0].modules[0]` without popping `ModuleRegistry` or moving the 4 bytecode hot `Vec`s!
+pub fn try_call_module_fast_imm(
+    mut vm: runtime.gc.Vm,
+    call_head: u64,
+    fn_val: u64,
+    args: [u64],
+) -> Option<runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if vm.host.is_empty() || vm.host[0].modules.is_empty() { return .None }
+    let n = args.len()
+    if n > 8 { return .None }
+    for i in 0..n {
+        let v = args[i]
+        if (v & 3) != 2 && (v & 7) >= 3 { return .None }
+    }
+    if vm.host[0].modules[0].active_fibers_mask != 0
+        || vm.host[0].modules[0].env.pending_exit != .Return
+    {
+        return .None
+    }
+    let .Some(slot_id) = vm.host[0].modules[0].env.module_function_id(vm, fn_val) else {
+        return .None
+    }
+    let entry = vm.host[0].modules[0].env.functions[slot_id]
+    let nargs = n.to_i64()
+    if !(entry.min_arity <= nargs && (entry.max_arity < 0 || nargs <= entry.max_arity)) {
+        return .None
+    }
+    if vm.syms[runtime.symbol.SYM_QUIT_FLAG.to_u64()].val != runtime.value.V_NIL {
+        return .None
+    }
+    let mid = entry.module_id
+    if mid < vm.host[0].modules[0].modules.len() {
+        vm.host[0].modules[0].modules[mid].call_count += 1
+    }
+    vm.host[0].modules[0].active_fibers_mask = 1u64
+    let base = vm.host[0].modules[0].env.refs.local_active_len
+    if base + n + 64 > vm.host[0].modules[0].env.refs.locals.len() {
+        vm.host[0].modules[0].env.refs.ensure_local_slack(n + 64)
+    }
+    let stack_args: [u64; 8] = [0; 8]
+    for i in 0..n {
+        stack_args[i] = vm.host[0].modules[0].env.refs.alloc_local_imm_raw(args[i])
+    }
+    vm.host[0].modules[0].rpc_slot.op = 0
+    vm.host[0].modules[0].rpc_slot.locals_len = vm.host[0].modules[0].env.refs.local_active_len
+    vm.host[0].modules[0].rpc_slot.locals_cap = vm.host[0].modules[0].env.refs.locals.len()
+    vm.host[0].modules[0].rpc_slot.pending_exit = 0
+    vm.host[0].modules[0].rpc_slot.quit_pending = 0
+    let start_rc = abi.bridge.AbiBridge.fiber_call_start(
+        0u32,
+        entry.fn_id,
+        entry.data,
+        stack_args,
+        nargs,
+        mut vm.host[0].modules[0].rpc_slot,
+        mut vm.host[0].modules[0].env.refs.locals.view_of_mut(),
+    )
+    if start_rc == 0 && vm.host[0].modules[0].rpc_slot.op == abi.bridge.BM_RPC_DONE {
+        vm.host[0].modules[0].env.refs.local_active_len = vm.host[0].modules[0].rpc_slot.locals_len
+        let ret_raw = vm.host[0].modules[0].rpc_slot.r0
+        if vm.host[0].modules[0].env.pending_exit == .Return
+            && ret_raw != 0
+            && vm.syms[runtime.symbol.SYM_QUIT_FLAG.to_u64()].val == runtime.value.V_NIL
+        {
+            let rv = vm.host[0].modules[0].env.refs.resolve_fast(abi.env.EmacsValue { raw: ret_raw })
+            if rv != runtime.value.V_UNBOUND {
+                vm.host[0].modules[0].env.refs.pop_locals_fast(base)
+                vm.host[0].modules[0].active_fibers_mask = 0u64
+                return .Some(.Ok(rv))
+            }
+        }
+    }
+    // Cold fallback: complete the started fiber once via `finish_promoted_c_call_owned`!
+    let arg_off = vm.host[0].module_call_args.len()
+    vm.host[0].module_call_args.reserve(n)
+    for k in 0..n {
+        vm.host[0].module_call_args.push(args[k])
+    }
+    let frame_head = if call_head != runtime.value.V_NIL { call_head } else { fn_val }
+    vm.host[0].active_module_calls.push((frame_head, arg_off.to_u32(), n.to_u32()))
+    let ctrl0: runtime.control.Control = match try vm.host[0].modules.pop() {
+        .Ok(reg) => {
+            let r = reg
+            let res = abi.module.finish_promoted_c_call(mut r, mut vm, 0u32, base, start_rc)
+            if vm.host[0].modules.is_empty() {
+                vm.host[0].modules.push(move r)
+            }
+            res
+        },
+        .Err(_) => .Signal { sym: runtime.symbol.SYM_ERROR, data: runtime.value.V_NIL },
+    }
+    let ctrl = match ctrl0 {
+        .Signal { sym, data } => runtime.eval.maybe_run_handler_binds(mut vm, sym, data),
+        other => other,
+    }
+    if !vm.host[0].active_module_calls.is_empty() {
+        let _ = try vm.host[0].active_module_calls.pop()
+    }
+    vm.host[0].module_call_args.truncate(arg_off)
+    .Some(ctrl)
+}
+
+pub fn call_module_function(
+    mut vm: runtime.gc.Vm,
+    call_head: u64,
+    fn_val: u64,
+    args: [u64]
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    ensure_modules(mut vm)
+    let arg_off = vm.host[0].module_call_args.len()
+    let arg_cnt = args.len()
+    vm.host[0].module_call_args.reserve(arg_cnt)
+    for k in 0..arg_cnt {
+        vm.host[0].module_call_args.push(args[k])
+    }
+    let frame_head = if call_head != runtime.value.V_NIL { call_head } else { fn_val }
+    vm.host[0].active_module_calls.push((frame_head, arg_off.to_u32(), arg_cnt.to_u32()))
+    let ctrl0: runtime.control.Control = match try vm.host[0].modules.pop() {
+        .Ok(reg) => {
+            let pair = abi.module.call_c_module_fn_owned(move reg, mut vm, fn_val, args)
+            let r = pair.0
+            let res = pair.1
+            if vm.host[0].modules.is_empty() {
+                vm.host[0].modules.push(move r)
+            }
+            res
+        },
+        .Err(_) => .Signal { sym: runtime.symbol.SYM_INVALID_FUNCTION, data: fn_val },
+    }
+    let ctrl = match ctrl0 {
+        .Signal { sym, data } => runtime.eval.maybe_run_handler_binds(mut vm, sym, data),
+        other => other,
+    }
+    if !vm.host[0].active_module_calls.is_empty() {
+        let _ = try vm.host[0].active_module_calls.pop()
+    }
+    vm.host[0].module_call_args.truncate(arg_off)
+    ctrl
+}
+
+pub fn after_gc_hook(mut vm: runtime.gc.Vm) needs { abi.bridge.AbiBridge } {
+    if !vm.bc_caches.is_empty() && vm.bc_active_depth == 0 {
+        vm.bc_caches = Vec.new()
+    }
+    if !vm.host.is_empty() && !vm.host[0].modules.is_empty() {
+        match try vm.host[0].modules.pop() {
+            .Ok(reg) => {
+                let r = reg
+                let _ = r.env.drain_finalizers_native(mut vm)
+                if vm.host[0].modules.is_empty() {
+                    vm.host[0].modules.push(move r)
+                }
+            },
+            .Err(_) => (),
+        }
+    }
+    let _ = abi.bridge.AbiBridge.malloc_trim(0)
+}
+
+/// Transfers ownership of a `make-pipe-process` write descriptor to `env->open_channel`.
+/// Returns `.Ok(fd)` on success, `.Err(1)` if not a pipe process, `.Err(2)` if already closed/taken.
+pub fn take_pipe_process_write_fd(mut vm: runtime.gc.Vm, pid: u32) -> Result<i32, i32> {
+    if vm.host.is_empty() { return .Err(1) }
+    for i in 0..vm.host[0].processes.len() {
+        if vm.host[0].processes[i].id == pid {
+            if vm.host[0].processes[i].proc_type != "pipe" {
+                return .Err(1)
+            }
+            let st = vm.host[0].processes[i].status.clone()
+            if st != "open" && st != "stop" && st != "run" {
+                return .Err(2)
+            }
+            let wfd = vm.host[0].processes[i].pipe_write_fd
+            if wfd >= 0 {
+                vm.host[0].processes[i].pipe_write_fd = -1
+                return .Ok(wfd)
+            }
+            return .Err(2)
+        }
+    }
+    .Err(1)
 }
 
 /// Registers ALL host C-primitives (`sid >= 600`) and standard GNU Emacs 32.0.50 core variables
@@ -846,6 +1406,127 @@ pub fn register_core_host_subrs(mut vm: runtime.gc.Vm) {
     if runtime.obarray.intern_str(mut vm, "tty") is .Ok(sv) { bind_special(mut vm, "recenter-redisplay", sv) }
     if runtime.obarray.intern_str(mut vm, "window-size") is .Ok(sv) { bind_special(mut vm, "window-combination-limit", sv) }
     if runtime.obarray.intern_str(mut vm, "arrow") is .Ok(sv) { bind_special(mut vm, "void-text-area-pointer", sv) }
+
+    // Whole-class GNU Emacs 32.0.50 C `DEFVAR_*` special-variable sweep across `emacs/src/*.c`
+    // (0 heap allocations! Ensures `(let ((VAR ...)))` under `lexical-binding: t` binds dynamically!)
+    let extra_nil_defvars: [str; 210] = [
+        "after-delete-frame-functions", "after-insert-file-functions",
+        "auto-composition-emoji-eligible-codepoints", "auto-composition-emoji-tty-eligible-codepoints",
+        "auto-composition-emoji-unqualified-tail-initials", "auto-composition-function",
+        "auto-save-include-big-deletions", "auto-save-list-file-name", "bidi-inhibit-bpa",
+        "buffer-access-fontified-property", "buffer-access-fontify-functions", "buffer-file-name",
+        "cannot-suspend", "change-major-mode-hook", "char-property-alias-alist",
+        "charset-revision-table", "clear-message-function", "code-conversion-map-vector",
+        "coding-system-require-warning", "column-ignore-props", "combine-after-change-calls",
+        "command-debug-status", "command-history", "command-line-args", "comp-ctxt",
+        "comp-deferred-pending-h", "comp-eln-to-el-h", "comp-file-preloaded-p",
+        "comp-installed-trampolines-h", "comp-loaded-comp-units-h", "comp-no-native-file-h",
+        "comp-sanitizer-active", "comp-subr-arities-h", "comp-subr-list",
+        "completion-ignored-extensions", "completion-regexp-list", "compose-chars-after-function",
+        "current-key-remap-sequence", "current-load-list", "current-minibuffer-command",
+        "current-time-list", "dbus-debug", "dbus-registered-objects-table", "debug-on-message",
+        "default-frame-scroll-bars", "default-minibuffer-frame", "default-text-properties",
+        "delayed-warnings-list", "delete-frame-functions", "delete-terminal-functions",
+        "describe-bindings-check-shadowing-in-ranges", "disable-ascii-optimization",
+        "disable-inhibit-text-conversion", "disable-point-adjustment",
+        "display-monitors-changed-functions", "echo-area-clear-hook",
+        "enable-disabled-menus-and-buttons", "exec-suffixes", "face-filters-always-match",
+        "features", "file-coding-system-alist", "find-word-boundary-function-table",
+        "font-encoding-alist", "font-slant-table", "font-weight-table", "font-width-table",
+        "frame-size-history", "global-disable-point-adjustment", "global-mode-string",
+        "glyph-table", "help-form", "ignore-relative-composition", "inherit-process-coding-system",
+        "inhibit--record-char", "inhibit-bidi-mirroring", "inhibit-compacting-font-caches",
+        "inhibit-eval-during-redisplay", "inhibit-file-name-handlers",
+        "inhibit-file-name-operation", "inhibit-free-realized-faces", "inhibit-interaction",
+        "inhibit-iso-escape-detection", "inhibit-menubar-update", "inhibit-mouse-event-check",
+        "inhibit-null-byte-detection", "input-method-function", "input-method-previous-message",
+        "internal--daemon-sockname", "interrupt-process-functions", "kbd-macro-termination-hook",
+        "keyboard-translate-table", "last-code-conversion-error", "last-coding-system-used",
+        "last-event-device", "last-event-frame", "last-kbd-macro", "last-nonmenu-event",
+        "last-prefix-arg", "last-repeatable-command", "load-file-name", "load-history",
+        "load-in-progress", "load-path", "load-suffixes", "local-function-key-map",
+        "main-thread", "menu-bar-final-items", "menu-bar-update-hook", "menu-updating-frame",
+        "message-truncate-lines", "minibuffer-completing-file-name",
+        "minibuffer-completion-confirm", "minibuffer-completion-predicate",
+        "minibuffer-completion-table", "minibuffer-exit-hook", "minibuffer-help-form",
+        "minibuffer-history-position", "minibuffer-history-variable", "minibuffer-scroll-window",
+        "minibuffer-setup-hook", "mouse-fine-grained-tracking", "mouse-leave-buffer-hook",
+        "mouse-position-function", "move-frame-functions", "multiple-frames",
+        "native-comp-eln-load-path", "network-coding-system-alist", "next-selection-coding-system",
+        "nobreak-char-ascii-display", "other-window-scroll-buffer", "other-window-scroll-default",
+        "overline-line-scaling-flag", "overriding-local-map-menu-flag", "overwrite-mode",
+        "post-select-region-hook", "post-self-insert-hook", "prefix-arg", "prefix-help-command",
+        "process-adaptive-read-buffering", "process-coding-system-alist",
+        "process-prioritize-lower-fds", "query-all-font-backends", "read-expression-history",
+        "read-hide-char", "real-last-command", "real-this-command", "redisplay--all-windows-cause",
+        "redisplay--mode-lines-cause", "redisplay-skip-fontification-on-input",
+        "resume-tty-functions", "saved-region-selection", "search-spaces-regexp",
+        "select-safe-coding-system-function", "selection-converter-alist",
+        "selection-inhibit-update-commands", "set-auto-coding-function", "set-message-function",
+        "show-help-function", "signal-process-functions", "standard-translation-table-for-decode",
+        "standard-translation-table-for-encode", "strike-through-line-scaling-flag",
+        "suspend-tty-functions", "system-key-alist", "tab-bar--dragging-in-progress",
+        "tab-bar-border", "tab-bar-mode", "tab-bar-position", "tab-bar-separator-image-expression",
+        "tab-bar-truncate", "terminal-frame", "this-command-keys-shift-translated",
+        "this-original-command", "throw-on-input", "timer-idle-list", "timer-list",
+        "tool-bar-border", "tool-bar-mode", "tool-bar-separator-image-expression",
+        "tool-bar-style", "toolkit-theme", "top-level", "track-mouse",
+        "translation-hash-table-vector", "treesit-extra-load-path",
+        "treesit-languages-require-line-column-tracking", "treesit-load-name-override-list",
+        "treesit-major-mode-remap-alist", "treesit-thing-settings",
+        "tty-cursor-movement-use-TAB-BS", "tty-erase-char",
+        "tty-menu-calls-mouse-position-function", "underline-line-scaling-flag",
+        "undo-inhibit-record-point", "undo-outer-limit-function", "unread-input-method-events",
+        "unread-post-input-method-events", "use-default-ascent", "where-is-preferred-modifier",
+        "while-no-input-ignore-events", "window-dead-windows-table",
+        "window-restore-killed-buffer-windows", "window-state-change-functions",
+        "window-state-change-hook", "word-combining-categories", "word-separating-categories",
+        "write-region-annotate-functions", "write-region-annotations-so-far",
+        "write-region-post-annotation-function", "x-popup-menu-function",
+    ]
+    for i in 0..extra_nil_defvars.len() {
+        bind_special(mut vm, extra_nil_defvars[i], runtime.value.V_NIL)
+    }
+    bind_special(mut vm, "x-pre-popup-menu-hook", runtime.value.V_NIL)
+
+    let extra_t_defvars: [str; 33] = [
+        "attempt-orderly-shutdown-on-fatal-signal", "attempt-stack-overflow-recovery",
+        "auto-composition-mode", "auto-raise-tab-bar-buttons", "auto-raise-tool-bar-buttons",
+        "auto-resize-tab-bars", "auto-resize-tool-bars", "auto-window-vscroll",
+        "comment-use-syntax-ppss", "face-font-lax-matched-attributes", "fast-read-process-output",
+        "font-log", "history-add-new-input", "input-pending-p-filter-events",
+        "kill-emacs-on-sigint", "multibyte-syntax-as-symbol", "mwheel-coalesce-scroll-events",
+        "native-comp-enable-subr-trampolines", "native-comp-jit-compilation",
+        "nobreak-char-display", "parse-sexp-lookup-properties", "process-connection-type",
+        "redisplay-adhoc-scroll-in-resize-mini-windows", "redisplay-skip-initial-frame",
+        "scroll-bar-adjust-thumb-portion", "scroll-minibuffer-conservatively",
+        "system-uses-terminfo", "tty-cursor-movement-use-TAB", "tty-display-emoji-force-wide",
+        "vertical-scroll-bar", "window-auto-redraw-on-parameter-change",
+        "write-region-inhibit-fsync", "xft-ignore-color-fonts",
+    ]
+    for i in 0..extra_t_defvars.len() {
+        bind_special(mut vm, extra_t_defvars[i], runtime.value.V_T)
+    }
+
+    let extra_int_defvars: [(str, i64); 27] = [
+        ("command-line-max-length", 626432), ("dbus-message-type-error", 3),
+        ("dbus-message-type-invalid", 0), ("dbus-message-type-method-call", 1),
+        ("dbus-message-type-method-return", 2), ("dbus-message-type-signal", 4),
+        ("executing-kbd-macro-index", 0), ("extra-keyboard-modifiers", 0),
+        ("face-near-same-color-threshold", 30000), ("gnutls-log-level", 0),
+        ("large-hscroll-threshold", 10000), ("libgnutls-version", 30814),
+        ("long-line-optimizations-bol-search-limit", 128),
+        ("long-line-optimizations-region-size", 500000), ("long-line-threshold", 50000),
+        ("max-redisplay-ticks", 0), ("menu-prompt-more-char", 32),
+        ("minibuffer-message-timeout", 2), ("num-input-keys", 0),
+        ("num-nonmacro-input-events", 0), ("read-process-output-max", 65536),
+        ("tab-bar-button-margin", 1), ("tab-bar-button-relief", 1),
+        ("tool-bar-button-margin", 4), ("tool-bar-button-relief", 1),
+        ("tool-bar-max-label-size", 14), ("x-show-tooltip-timeout", 5),
+    ]
+    for i in 0..extra_int_defvars.len() {
+        bind_special(mut vm, extra_int_defvars[i].0, runtime.value.mk_fix(extra_int_defvars[i].1))
+    }
 }
 
 priv fn make_empty_keymap_cons(mut vm: runtime.gc.Vm) -> u64 {
@@ -898,6 +1579,10 @@ pub fn init_session_vars(mut vm: runtime.gc.Vm) {
     if runtime.obarray.intern_str(mut vm, "window-point-insertion-type") is .Ok(wp_sym) {
         if runtime.symbol.sym_id_of(wp_sym) is .Some(wp_sid) {
             vm.host[0].buffers.setq_default(wp_sid, runtime.value.V_NIL)
+            let wsi = wp_sid.to_u64()
+            if wsi < vm.syms.len() {
+                vm.syms[wsi].flags = vm.syms[wsi].flags | runtime.symbol.SYM_LOCALIZED
+            }
         }
     }
     if vm.alloc_bytes(b"~/.emacs.d/", false) is .Ok(v) { bind_special(mut vm, "user-emacs-directory", v) }
@@ -907,6 +1592,24 @@ pub fn init_session_vars(mut vm: runtime.gc.Vm) {
     if vm.alloc_bytes(b"bloodmacs-pdumper-32.0.50", false) is .Ok(v) { bind_special(mut vm, "pdumper-fingerprint", v) }
     if vm.alloc_bytes(b"/bin/sh", false) is .Ok(v) { bind_special(mut vm, "shell-file-name", v) }
     if vm.alloc_bytes(b"", false) is .Ok(v) { bind_special(mut vm, "user-full-name", v) }
+    if vm.alloc_bytes(b"user", false) is .Ok(v) { bind_special(mut vm, "user-login-name", v) }
+    if vm.alloc_bytes(b"user", false) is .Ok(v) { bind_special(mut vm, "user-real-login-name", v) }
+    if vm.alloc_bytes(b"localhost", false) is .Ok(v) { bind_special(mut vm, "system-name", v) }
+    if vm.alloc_bytes(b".so", false) is .Ok(v) { bind_special(mut vm, "module-file-suffix", v) }
+    if vm.alloc_bytes(b"*Messages*", false) is .Ok(v) { bind_special(mut vm, "messages-buffer-name", v) }
+    if vm.alloc_bytes(b"Back to top level", false) is .Ok(v) { bind_special(mut vm, "internal--top-level-message", v) }
+    if vm.alloc_bytes(b"ctags", false) is .Ok(v) { bind_special(mut vm, "ctags-program-name", v) }
+    if vm.alloc_bytes(b"etags", false) is .Ok(v) { bind_special(mut vm, "etags-program-name", v) }
+    if vm.alloc_bytes(b"hexl", false) is .Ok(v) { bind_special(mut vm, "hexl-program-name", v) }
+    if vm.alloc_bytes(b"emacsclient", false) is .Ok(v) { bind_special(mut vm, "emacsclient-program-name", v) }
+    if vm.alloc_bytes(b"ebrowse", false) is .Ok(v) { bind_special(mut vm, "ebrowse-program-name", v) }
+    if vm.alloc_bytes(b"movemail", false) is .Ok(v) { bind_special(mut vm, "movemail-program-name", v) }
+    if vm.alloc_bytes(b"rcs2log", false) is .Ok(v) { bind_special(mut vm, "rcs2log-program-name", v) }
+    if vm.alloc_bytes(b"gray3", false) is .Ok(v) { bind_special(mut vm, "face-default-stipple", v) }
+    if vm.alloc_bytes(b"emacs/info", false) is .Ok(v) { bind_special(mut vm, "configure-info-directory", v) }
+    if vm.alloc_bytes(b"abc02232", false) is .Ok(v) { bind_special(mut vm, "comp-abi-hash", v) }
+    if vm.alloc_bytes(b"32.0.50-abc02232", false) is .Ok(v) { bind_special(mut vm, "comp-native-version-dir", v) }
+    if vm.alloc_float(72.0) is .Ok(v) { bind_special(mut vm, "display-pixels-per-inch", v) }
     if vm.alloc_bytes(b"(yes or no) ", false) is .Ok(v) { bind_special(mut vm, "yes-or-no-prompt", v) }
     if vm.alloc_bytes(b"DOC", false) is .Ok(v) { bind_special(mut vm, "internal-doc-file-name", v) }
     if vm.alloc_bytes(b"^;;;.\\(in Emacs version\\|bytecomp version FSF\\)", false) is .Ok(v) {
@@ -1015,41 +1718,181 @@ pub fn init_session_vars(mut vm: runtime.gc.Vm) {
         bind_special(mut vm, km_vars[i], km)
     }
 
-    // Standard GNU Emacs C `error-conditions` plists (`data.c:syms_of_data`)
-    let err_sym = runtime.symbol.sym_val_of(runtime.symbol.SYM_ERROR)
+    // Whole-class GNU Emacs 32.0.50 C `error-conditions` plists (`data.c`, `fileio.c`, `regex-emacs.c`,
+    // `syntax.c`, `keyboard.c`, `coding.c`, `json.c`, `sqlite.c`, `decompress.c`, `gnutls.c`, `thread.c`)
     let ec_key = runtime.symbol.sym_val_of(runtime.symbol.SYM_ERROR_CONDITIONS)
-    let err_names: [str; 25] = [
+    let base_errs: [str; 33] = [
         "error", "quit", "user-error", "void-variable", "void-function",
-        "wrong-type-argument", "wrong-number-of-arguments", "args-out-of-range",
-        "arith-error", "end-of-file", "invalid-read-syntax", "file-error",
-        "file-missing", "invalid-function", "setting-constant", "circular-list",
-        "range-error", "no-catch", "search-failed", "beginning-of-buffer",
-        "end-of-buffer", "buffer-read-only", "cyclic-variable-indirection",
-        "cyclic-function-indirection", "type-mismatch"
+        "wrong-type-argument", "wrong-number-of-arguments", "wrong-length-argument",
+        "args-out-of-range", "arith-error", "end-of-file", "invalid-read-syntax",
+        "invalid-regexp", "invalid-arity", "file-error", "invalid-function",
+        "setting-constant", "circular-list", "no-catch", "search-failed",
+        "scan-error", "mark-inactive", "beginning-of-buffer", "end-of-buffer",
+        "buffer-read-only", "cyclic-variable-indirection", "cyclic-function-indirection",
+        "type-mismatch", "coding-system-error", "json-error", "sqlite-error",
+        "zlib-decompress-error", "gnutls-error",
     ]
-    for i in 0..err_names.len() {
-        let nm = err_names[i]
-        if runtime.obarray.intern_str(mut vm, nm) is .Ok(sv) {
+    for i in 0..base_errs.len() {
+        set_error_conds_2(mut vm, ec_key, base_errs[i], if base_errs[i] == "error" || base_errs[i] == "quit" { "" } else { "error" })
+    }
+    let more_base_errs: [str; 6] = [
+        "recursion-error", "inhibited-interaction", "inhibit-interaction",
+        "thread-buffer-killed", "malformed-keyword-arg-list", "memory-buffer-too-small",
+    ]
+    for i in 0..more_base_errs.len() {
+        set_error_conds_2(mut vm, ec_key, more_base_errs[i], "error")
+    }
+    set_error_conds_2(mut vm, ec_key, "minibuffer-quit", "quit")
+
+    // Multi-level C error hierarchies (`(CHILD PARENT ... error)`)
+    let hier3: [(str, str); 18] = [
+        ("file-missing", "file-error"),
+        ("file-already-exists", "file-error"),
+        ("file-date-error", "file-error"),
+        ("file-notify-error", "file-error"),
+        ("permission-denied", "file-error"),
+        ("remote-file-error", "file-error"),
+        ("domain-error", "arith-error"),
+        ("range-error", "arith-error"),
+        ("excessive-lisp-nesting", "recursion-error"),
+        ("excessive-variable-binding", "recursion-error"),
+        ("text-read-only", "buffer-read-only"),
+        ("sqlite-locked-error", "sqlite-error"),
+        ("json-parse-error", "json-error"),
+        ("json-invalid-surrogate-error", "json-error"),
+        ("json-number-out-of-range-error", "json-error"),
+        ("json-object-too-deep", "json-error"),
+        ("json-out-of-memory", "json-error"),
+        ("json-utf8-decode-error", "json-error"),
+    ]
+    for i in 0..hier3.len() {
+        set_error_conds_3(mut vm, ec_key, hier3[i].0, hier3[i].1, "error")
+    }
+    let hier4: [(str, str, str); 6] = [
+        ("overflow-error", "range-error", "arith-error"),
+        ("underflow-error", "range-error", "arith-error"),
+        ("singularity-error", "domain-error", "arith-error"),
+        ("json-end-of-file", "json-parse-error", "json-error"),
+        ("json-escape-sequence-error", "json-parse-error", "json-error"),
+        ("json-trailing-content", "json-parse-error", "json-error"),
+    ]
+    for i in 0..hier4.len() {
+        set_error_conds_4(mut vm, ec_key, hier4[i].0, hier4[i].1, hier4[i].2, "error")
+    }
+    abi.module.init_module_error_symbols(mut vm)
+
+    // `process.c:9142`: `(provide 'make-network-process SUBFEATURES)`
+    init_network_subfeatures(mut vm)
+
+    // Built-in C `Fprovide` features (`inotify.c`, `process.c`, `thread.c`, `lread.c`, `emacs.c`)
+    let c_feats: [str; 5] = ["emacs", "make-network-process", "inotify", "threads", "hashtable-print-readable"]
+    let feat_list = runtime.value.V_NIL
+    for i in 0..c_feats.len() {
+        if runtime.obarray.intern_str(mut vm, c_feats[i]) is .Ok(fsv) {
+            if vm.alloc_cons(fsv, feat_list) is .Ok(nc) {
+                feat_list = nc
+            }
+        }
+    }
+    bind_special(mut vm, "features", feat_list)
+    mark_c_validated_var_flags(mut vm)
+    core.host_libs_ext.init_main_thread(mut vm)
+}
+
+/// Marks O(1) `SYM_DEFVAR_BOOL`, `SYM_DEFVAR_INT`, and `SYM_C_VALIDATED` flags on C-validated
+/// variables so `spec_bind_dyn` / `set_dynamic_var` never compare symbol name strings on hot paths.
+pub fn mark_c_validated_var_flags(mut vm: runtime.gc.Vm) {
+    let bool_vars: [str; 16] = [
+        "display-hourglass", "noninteractive", "visible-cursor", "indent-tabs-mode",
+        "delete-auto-save-files", "use-short-answers", "frame-resize-pixelwise",
+        "force-load-messages", "backtrace-on-error-noninteractive", "debug-on-quit",
+        "symbols-with-pos-enabled", "load-prefer-newer", "load-dangerous-libraries",
+        "load-force-doc-strings", "inverse-video", "visible-bell",
+    ]
+    for i in 0..bool_vars.len() {
+        if runtime.obarray.intern_str(mut vm, bool_vars[i]) is .Ok(sv) {
             if runtime.symbol.sym_id_of(sv) is .Some(sid) {
                 let si = sid.to_u64()
-                let conds = if nm == "error" || nm == "quit" {
-                    match vm.alloc_cons(sv, runtime.value.V_NIL) {
-                        .Ok(c) => c,
-                        .Err(_) => runtime.value.V_NIL,
-                    }
-                } else {
-                    match vm.alloc_cons(err_sym, runtime.value.V_NIL) {
-                        .Ok(c1) => match vm.alloc_cons(sv, c1) {
-                            .Ok(c2) => c2,
-                            .Err(_) => runtime.value.V_NIL,
-                        },
-                        .Err(_) => runtime.value.V_NIL,
-                    }
+                if si < vm.syms.len() {
+                    vm.syms[si].flags = vm.syms[si].flags | runtime.symbol.SYM_DEFVAR_BOOL
                 }
-                if conds != runtime.value.V_NIL {
-                    if vm.alloc_cons(conds, vm.syms[si].plist) is .Ok(p1) {
-                        if vm.alloc_cons(ec_key, p1) is .Ok(p2) {
-                            vm.syms[si].plist = p2
+            }
+        }
+    }
+    let int_vars: [str; 15] = [
+        "gc-cons-threshold", "max-lisp-eval-depth", "scroll-margin", "scroll-step",
+        "scroll-conservatively", "hscroll-margin", "double-click-fuzz", "undo-limit",
+        "undo-strong-limit", "integer-width", "profiler-log-size", "profiler-max-stack-depth",
+        "lisp-eval-depth-reserve", "auto-save-interval", "baud-rate",
+    ]
+    for i in 0..int_vars.len() {
+        if runtime.obarray.intern_str(mut vm, int_vars[i]) is .Ok(sv) {
+            if runtime.symbol.sym_id_of(sv) is .Some(sid) {
+                let si = sid.to_u64()
+                if si < vm.syms.len() {
+                    vm.syms[si].flags = vm.syms[si].flags | runtime.symbol.SYM_DEFVAR_INT
+                }
+            }
+        }
+    }
+    let range_vars: [str; 4] = [
+        "scroll-up-aggressively",
+        "scroll-down-aggressively",
+        "vertical-scroll-bar",
+        "overwrite-mode",
+    ]
+    for i in 0..range_vars.len() {
+        if runtime.obarray.intern_str(mut vm, range_vars[i]) is .Ok(sv) {
+            if runtime.symbol.sym_id_of(sv) is .Some(sid) {
+                let si = sid.to_u64()
+                if si < vm.syms.len() {
+                    vm.syms[si].flags = vm.syms[si].flags | runtime.symbol.SYM_C_VALIDATED
+                }
+            }
+        }
+    }
+}
+
+priv fn put_sym_prop_raw(mut vm: runtime.gc.Vm, sym_name: str, key: u64, val: u64) {
+    if runtime.obarray.intern_str(mut vm, sym_name) is .Ok(sv) {
+        if runtime.symbol.sym_id_of(sv) is .Some(sid) {
+            let si = sid.to_u64()
+            if vm.alloc_cons(val, vm.syms[si].plist) is .Ok(p1) {
+                if vm.alloc_cons(key, p1) is .Ok(p2) {
+                    vm.syms[si].plist = p2
+                }
+            }
+        }
+    }
+}
+
+priv fn set_error_conds_2(mut vm: runtime.gc.Vm, ec_key: u64, nm: str, parent: str) {
+    if runtime.obarray.intern_str(mut vm, nm) is .Ok(s0) {
+        let tail = if parent.is_empty() {
+            runtime.value.V_NIL
+        } else {
+            match runtime.obarray.intern_str(mut vm, parent) {
+                .Ok(p0) => match vm.alloc_cons(p0, runtime.value.V_NIL) {
+                    .Ok(c) => c,
+                    .Err(_) => runtime.value.V_NIL,
+                },
+                .Err(_) => runtime.value.V_NIL,
+            }
+        }
+        if vm.alloc_cons(s0, tail) is .Ok(conds) {
+            put_sym_prop_raw(mut vm, nm, ec_key, conds)
+        }
+    }
+}
+
+priv fn set_error_conds_3(mut vm: runtime.gc.Vm, ec_key: u64, nm: str, p1_nm: str, p2_nm: str) {
+    if runtime.obarray.intern_str(mut vm, nm) is .Ok(s0) {
+        if runtime.obarray.intern_str(mut vm, p1_nm) is .Ok(s1) {
+            if runtime.obarray.intern_str(mut vm, p2_nm) is .Ok(s2) {
+                if vm.alloc_cons(s2, runtime.value.V_NIL) is .Ok(c0) {
+                    if vm.alloc_cons(s1, c0) is .Ok(c1) {
+                        if vm.alloc_cons(s0, c1) is .Ok(c2) {
+                            put_sym_prop_raw(mut vm, nm, ec_key, c2)
                         }
                     }
                 }
@@ -1058,8 +1901,161 @@ pub fn init_session_vars(mut vm: runtime.gc.Vm) {
     }
 }
 
-/// Restores live `HostState` links (`global_map`, `*scratch*`, dump stats) after loading a dumped `.bdmp` image
-/// without clobbering any dumped Lisp definitions or variables.
+priv fn set_error_conds_4(mut vm: runtime.gc.Vm, ec_key: u64, nm: str, p1_nm: str, p2_nm: str, p3_nm: str) {
+    if runtime.obarray.intern_str(mut vm, nm) is .Ok(s0) {
+        if runtime.obarray.intern_str(mut vm, p1_nm) is .Ok(s1) {
+            if runtime.obarray.intern_str(mut vm, p2_nm) is .Ok(s2) {
+                if runtime.obarray.intern_str(mut vm, p3_nm) is .Ok(s3) {
+                    if vm.alloc_cons(s3, runtime.value.V_NIL) is .Ok(c0) {
+                        if vm.alloc_cons(s2, c0) is .Ok(c1) {
+                            if vm.alloc_cons(s1, c1) is .Ok(c2) {
+                                if vm.alloc_cons(s0, c2) is .Ok(c3) {
+                                    put_sym_prop_raw(mut vm, nm, ec_key, c3)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn init_network_subfeatures(mut vm: runtime.gc.Vm) {
+    let .Ok(sf_key) = runtime.obarray.intern_str(mut vm, "subfeatures") else { return }
+    let acc = runtime.value.V_NIL
+    let pairs: [(str, str); 8] = [
+        (":nowait", "t"),
+        (":type", "datagram"),
+        (":type", "seqpacket"),
+        (":family", "local"),
+        (":family", "ipv4"),
+        (":family", "ipv6"),
+        (":service", "t"),
+        (":server", "t"),
+    ]
+    for i in 0..pairs.len() {
+        if runtime.obarray.intern_str(mut vm, pairs[i].0) is .Ok(k) {
+            let v = if pairs[i].1 == "t" {
+                runtime.value.V_T
+            } else {
+                match runtime.obarray.intern_str(mut vm, pairs[i].1) {
+                    .Ok(sv) => sv,
+                    .Err(_) => runtime.value.V_NIL,
+                }
+            }
+            if vm.alloc_cons(v, runtime.value.V_NIL) is .Ok(c0) {
+                if vm.alloc_cons(k, c0) is .Ok(c1) {
+                    if vm.alloc_cons(c1, acc) is .Ok(nc) {
+                        acc = nc
+                    }
+                }
+            }
+        }
+    }
+    let kws: [str; 12] = [
+        ":bindtodevice", ":broadcast", ":dontroute", ":keepalive",
+        ":keepalive-idle", ":keepalive-interval", ":keepalive-count",
+        ":linger", ":oobinline", ":priority", ":reuseaddr", ":nodelay",
+    ]
+    for i in 0..kws.len() {
+        if runtime.obarray.intern_str(mut vm, kws[i]) is .Ok(kw) {
+            if vm.alloc_cons(kw, acc) is .Ok(nc) {
+                acc = nc
+            }
+        }
+    }
+    put_sym_prop_raw(mut vm, "make-network-process", sf_key, acc)
+}
+
+priv const HOST_DUMP_MAGIC: i64 = 0x424D48535432i64
+
+priv fn is_host_dump_vec(vm: runtime.gc.Vm, v: u64) -> bool {
+    if !runtime.value.is_veclike(v) { return false }
+    let vi = runtime.value.as_idx(v)
+    if vi >= vm.veclikes.len() { return false }
+    match vm.veclikes[vi] {
+        .Vector(elems) => elems.len() == 4
+            && runtime.value.is_fix(elems[0])
+            && runtime.value.as_fix(elems[0]) == HOST_DUMP_MAGIC,
+        _ => false,
+    }
+}
+
+/// Serializes `loadup.el`-populated `HostState` tables (`coding_plists`, `charset_plists`,
+/// `var_aliases`) into a rooted Lisp vector inside `vm.roots_globals` so `.bdmp` images
+/// preserve 100% of coding/charset/alias registrations without disturbing `SYM_AUTO_LOCAL`!
+pub fn pack_host_state_for_dump(mut vm: runtime.gc.Vm) {
+    if vm.host.is_empty() { return }
+
+    let cdk = vm.host[0].coding_plists.keys_view()
+    let cd_elems: Vec<u64> = Vec.with_capacity(cdk.len() * 2)
+    for i in 0..cdk.len() {
+        let k = cdk[i]
+        if vm.host[0].coding_plists.lookup(k) is .Some(pv) {
+            cd_elems.push(runtime.value.mk_fix(k.to_i64()))
+            cd_elems.push(pv)
+        }
+    }
+    let cd_vec = match vm.alloc_vector(move cd_elems) { .Ok(v) => v, .Err(_) => runtime.value.V_NIL }
+
+    let csk = vm.host[0].charset_plists.keys_view()
+    let cs_elems: Vec<u64> = Vec.with_capacity(csk.len() * 2)
+    for i in 0..csk.len() {
+        let k = csk[i]
+        if vm.host[0].charset_plists.lookup(k) is .Some(pv) {
+            cs_elems.push(runtime.value.mk_fix(k.to_i64()))
+            cs_elems.push(pv)
+        }
+    }
+    let cs_vec = match vm.alloc_vector(move cs_elems) { .Ok(v) => v, .Err(_) => runtime.value.V_NIL }
+
+    let vak = vm.host[0].var_aliases.keys_view()
+    let va_elems: Vec<u64> = Vec.with_capacity(vak.len() * 2)
+    for i in 0..vak.len() {
+        let k = vak[i]
+        if vm.host[0].var_aliases.lookup(k) is .Some(target) {
+            va_elems.push(runtime.value.mk_fix(k.to_i64()))
+            va_elems.push(runtime.value.mk_fix(target.to_i64()))
+        }
+    }
+    let va_vec = match vm.alloc_vector(move va_elems) { .Ok(v) => v, .Err(_) => runtime.value.V_NIL }
+
+    let top: Vec<u64> = Vec.with_capacity(4)
+    top.push(runtime.value.mk_fix(HOST_DUMP_MAGIC))
+    top.push(cd_vec)
+    top.push(cs_vec)
+    top.push(va_vec)
+    let .Ok(top_v) = vm.alloc_vector(move top) else { return }
+
+    let n = vm.root_len(.Globals)
+    for i in 0..n {
+        if is_host_dump_vec(vm, vm.root_get(.Globals, i)) {
+            vm.root_set(.Globals, i, top_v)
+            return
+        }
+    }
+    vm.root_push(.Globals, top_v)
+}
+
+priv fn extract_vec_elems(vm: runtime.gc.Vm, v: u64) -> Vec<u64> {
+    if !runtime.value.is_veclike(v) { return Vec.new() }
+    let vi = runtime.value.as_idx(v)
+    if vi >= vm.veclikes.len() { return Vec.new() }
+    match vm.veclikes[vi] {
+        .Vector(elems) => {
+            let out: Vec<u64> = Vec.with_capacity(elems.len())
+            for i in 0..elems.len() {
+                out.push(elems[i])
+            }
+            out
+        },
+        _ => Vec.new(),
+    }
+}
+
+/// Restores live `HostState` links (`global_map`, `*scratch*`, dump stats, and all `loadup.el`-populated
+/// coding/charset/alias tables) after loading a dumped `.bdmp` image.
 pub fn sync_host_after_dump_load(mut vm: runtime.gc.Vm, dump_path: str, load_secs: f64) {
     ensure_host(mut vm)
     vm.host[0].loaded_from_dump = true
@@ -1071,6 +2067,59 @@ pub fn sync_host_after_dump_load(mut vm: runtime.gc.Vm, dump_path: str, load_sec
             vm.host[0].global_map = gv
         }
     }
+    let n = vm.root_len(.Globals)
+    for i in 0..n {
+        let rv = vm.root_get(.Globals, i)
+        if is_host_dump_vec(vm, rv) {
+            let top = extract_vec_elems(vm, rv)
+            if top.len() == 4 {
+                let cd = extract_vec_elems(vm, top[1])
+                let j: u64 = 0
+                while j + 1 < cd.len() {
+                    if runtime.value.is_fix(cd[j]) {
+                        let sid = runtime.value.as_fix(cd[j])
+                        if sid >= 0 { vm.host[0].coding_plists.insert(sid.to_u32(), cd[j + 1]) }
+                    }
+                    j += 2
+                }
+                let cs = extract_vec_elems(vm, top[2])
+                j = 0
+                while j + 1 < cs.len() {
+                    if runtime.value.is_fix(cs[j]) {
+                        let sid = runtime.value.as_fix(cs[j])
+                        if sid >= 0 { vm.host[0].charset_plists.insert(sid.to_u32(), cs[j + 1]) }
+                    }
+                    j += 2
+                }
+                let va = extract_vec_elems(vm, top[3])
+                j = 0
+                while j + 1 < va.len() {
+                    if runtime.value.is_fix(va[j]) && runtime.value.is_fix(va[j + 1]) {
+                        let nsid = runtime.value.as_fix(va[j])
+                        let bsid = runtime.value.as_fix(va[j + 1])
+                        if nsid >= 0 && bsid >= 0 {
+                            let nu = nsid.to_u32()
+                            vm.host[0].var_aliases.insert(nu, bsid.to_u32())
+                            let nui = nu.to_u64()
+                            if nui < vm.syms.len() {
+                                vm.syms[nui].flags = vm.syms[nui].flags | runtime.symbol.SYM_VAR_ALIAS
+                            }
+                        }
+                    }
+                    j += 2
+                }
+            }
+            break
+        }
+    }
+    bind_special(mut vm, "redisplay--inhibit-bidi", runtime.value.V_NIL)
+    if !vm.host.is_empty() {
+        vm.host[0].sym_cache.inited = false
+        vm.host[0].per_buffer_vars_ready = false
+    }
+    mark_c_validated_var_flags(mut vm)
+    ensure_sym_cache(mut vm)
+    core.host_libs_ext.init_main_thread(mut vm)
 }
 
 /// Cold-path host subr router (`sid >= 600`), called directly by `runtime.eval.eval_builtin`.
@@ -1080,7 +2129,7 @@ pub fn dispatch_host_subr(
     sid: u16,
     arg_base: u64,
     arg_len: u64
-) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if sid < 800 {
         return core.host_editor.dispatch(mut vm, sid, arg_base, arg_len)
     }
@@ -1102,7 +2151,7 @@ pub fn dispatch_host_subr(
     if sid == 1436 {
         return core.host_os.subr_recent_auto_save_p(vm, arg_len)
     }
-    if (sid >= 1430 && sid <= 1442) || (sid >= 1650 && sid <= 1682) {
+    if (sid >= 1430 && sid <= 1445) || (sid >= 1650 && sid <= 1687) {
         return core.host_ui.dispatch_ext(mut vm, sid, arg_base, arg_len)
     }
     if sid < 1450 {

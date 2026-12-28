@@ -9,8 +9,10 @@ namespace core.host_libs_ext
 // beginning of its function once its condition variable is notified.
 //
 // Objects are `Record` Lisp values (GC-traced, `type-of` returns slot 0):
-//   thread:  [thread NAME STATE ERROR DISPOSITION BUFFER BLOCKER RESULT FUNCTION MAIN]
-//     STATE: 0 pending, 1 running, 2 parked, 3 done
+//   thread:  [thread TID]  (2-slot immutable identity `#s(thread 0)`, `#s(thread 1)`, ...;
+//             mutable 11-slot state vector lives at `thread--states[TID]` so printing a thread
+//             never embeds regex metacharacters or reference cycles!)
+//     STATE: 0 pending, 1 running, 2 parked, 3 done, 4 waiting-stack, 5 waiting-mutex
 //   mutex:   [mutex NAME LOCKED OWNER COUNT]
 //   condvar: [condition-variable MUTEX NAME NOTIFY]   NOTIFY: nil | fixnum count | t
 //
@@ -19,19 +21,24 @@ namespace core.host_libs_ext
 // `vm.host[0].sqlite_handles` (never removed, so a stale set value never aliases a reused cursor slot).
 // `sqlite-select` is re-registered under 1594 with `set` support, replacing the 1222 binding.
 //
-// GnuTLS (`gnutls.c` IDs 1600..=1618, "Part 3" below): digests, MACs, symmetric ciphers, error
-// predicates, certificate printing and the process-bound TLS primitives; registered by `register_gnutls`
-// and dispatched by `dispatch_gnutls` (the integrator routes both from `core.host`).
+// GnuTLS (`gnutls.c` IDs 1600..=1618, "Part 3" below): real `libgnutls` CSPRNG (`gnutls_rnd`) &
+// client/server TLS sessions (`gnutls_session_t`, `gnutls_certificate_credentials_t`, `gnutls_anon_*`),
+// digests, MACs, symmetric ciphers, error predicates, and certificate printing.
 
-priv const THR_NAME: u64 = 1
-priv const THR_STATE: u64 = 2
-priv const THR_ERROR: u64 = 3
-priv const THR_DISPO: u64 = 4
-priv const THR_BUFFER: u64 = 5
-priv const THR_BLOCKER: u64 = 6
-priv const THR_RESULT: u64 = 7
-priv const THR_FUNCTION: u64 = 8
-priv const THR_MAIN: u64 = 9
+priv const THR_TID_SLOT: u64 = 1
+
+priv const TS_NAME: u64 = 0
+priv const TS_STATE: u64 = 1
+priv const TS_ERROR: u64 = 2
+priv const TS_DISPO: u64 = 3
+priv const TS_BUFFER: u64 = 4
+priv const TS_BLOCKER: u64 = 5
+priv const TS_RESULT: u64 = 6
+priv const TS_FUNCTION: u64 = 7
+priv const TS_MAIN: u64 = 8
+priv const TS_COOP_SLOT: u64 = 9
+priv const TS_PEND_SIG: u64 = 10
+priv const TS_LEN: u64 = 11
 
 priv const MTX_NAME: u64 = 1
 priv const MTX_LOCKED: u64 = 2
@@ -57,6 +64,8 @@ priv const ST_PENDING: u64 = 0
 priv const ST_RUNNING: u64 = 1
 priv const ST_PARKED: u64 = 2
 priv const ST_DONE: u64 = 3
+priv const ST_WAITING_STACK: u64 = 4
+priv const ST_WAITING_MUTEX: u64 = 5
 
 /// Registers the 21 `thread.c` C-primitives (`1570..=1590`) with ZERO VM heap allocations.
 pub fn register(mut vm: runtime.gc.Vm) {
@@ -94,7 +103,7 @@ pub fn dispatch(
     sid: u16,
     arg_base: u64,
     arg_len: u64
-) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     match sid {
         1570 => subr_all_threads(mut vm, arg_len),
         1571 => subr_current_thread(mut vm, arg_len),
@@ -173,8 +182,84 @@ pub fn is_thread(vm: runtime.gc.Vm, v: u64) -> bool { is_kind(vm, v, "thread") }
 pub fn is_mutex(vm: runtime.gc.Vm, v: u64) -> bool { is_kind(vm, v, "mutex") }
 pub fn is_condvar(vm: runtime.gc.Vm, v: u64) -> bool { is_kind(vm, v, "condition-variable") }
 
+priv fn vec_len(vm: runtime.gc.Vm, vec_v: u64) -> u64 {
+    if !runtime.value.is_veclike(vec_v) { return 0 }
+    let vi = runtime.value.as_idx(vec_v)
+    if vi >= vm.veclikes.len() { return 0 }
+    match vm.veclikes[vi] {
+        .Vector(e) => e.len(),
+        _ => 0,
+    }
+}
+
+priv fn vec_get(vm: runtime.gc.Vm, vec_v: u64, k: u64) -> u64 {
+    if !runtime.value.is_veclike(vec_v) { return runtime.value.V_NIL }
+    let vi = runtime.value.as_idx(vec_v)
+    if vi >= vm.veclikes.len() { return runtime.value.V_NIL }
+    match vm.veclikes[vi] {
+        .Vector(e) => if k < e.len() { e[k] } else { runtime.value.V_NIL },
+        _ => runtime.value.V_NIL,
+    }
+}
+
+priv fn vec_set(mut vm: runtime.gc.Vm, vec_v: u64, k: u64, x: u64) {
+    if !runtime.value.is_veclike(vec_v) { return }
+    let vi = runtime.value.as_idx(vec_v)
+    if vi >= vm.veclikes.len() { return }
+    let old = std.Vec.replace(mut vm.veclikes, vi, move runtime.pool.VecLikeData.Free) ?? runtime.pool.VecLikeData.Free
+    match move old {
+        .Vector(elems) => {
+            if k < elems.len() { elems[k] = x }
+            let _ = std.Vec.replace(mut vm.veclikes, vi, move runtime.pool.VecLikeData.Vector(elems)) ?? runtime.pool.VecLikeData.Free
+        },
+        other => {
+            let _ = std.Vec.replace(mut vm.veclikes, vi, move other) ?? runtime.pool.VecLikeData.Free
+        },
+    }
+}
+
+priv fn vec_push_grow(mut vm: runtime.gc.Vm, vec_v: u64, elem: u64) -> Result<(u64, u64), runtime.pool.HeapError> {
+    vm.root_push(.Stack, elem)
+    let cur_len = vec_len(vm, vec_v)
+    let out: Vec<u64> = Vec.with_capacity(cur_len + 1)
+    for i in 0..cur_len {
+        out.push(vec_get(vm, vec_v, i))
+    }
+    let elem_r = vm.root_pop(.Stack)
+    out.push(elem_r)
+    let nv = vm.alloc_vector(move out)?
+    .Ok((nv, cur_len))
+}
+
+priv fn thread_id_of(vm: runtime.gc.Vm, th: u64) -> Option<u64> {
+    if !is_thread(vm, th) { return .None }
+    let tid_v = slot(vm, th, THR_TID_SLOT)
+    if !runtime.value.is_fix(tid_v) { return .None }
+    let tid_i = runtime.value.as_fix(tid_v)
+    if tid_i < 0 { return .None }
+    .Some(tid_i.to_u64())
+}
+
+priv fn tstate_get(vm: runtime.gc.Vm, th: u64, k: u64) -> u64 {
+    let .Some(tid) = thread_id_of(vm, th) else { return runtime.value.V_NIL }
+    let states = var_val(vm, "thread--states")
+    let row = vec_get(vm, states, tid)
+    vec_get(vm, row, k)
+}
+
+priv fn tstate_set(mut vm: runtime.gc.Vm, th: u64, k: u64, x: u64) {
+    let .Some(tid) = thread_id_of(vm, th) else { return }
+    let states = var_val(vm, "thread--states")
+    let row = vec_get(vm, states, tid)
+    vec_set(mut vm, row, k, x)
+}
+
+priv fn is_main_thread(vm: runtime.gc.Vm, th: u64) -> bool {
+    tstate_get(vm, th, TS_MAIN) == runtime.value.V_T
+}
+
 priv fn state_of(vm: runtime.gc.Vm, th: u64) -> u64 {
-    let s = slot(vm, th, THR_STATE)
+    let s = tstate_get(vm, th, TS_STATE)
     if runtime.value.is_fix(s) { runtime.value.as_fix(s).to_u64() } else { ST_DONE }
 }
 
@@ -182,7 +267,12 @@ priv fn mk_state(st: u64) -> u64 { runtime.value.mk_fix(st.to_i64()) }
 
 priv fn var_val(vm: runtime.gc.Vm, name: str) -> u64 {
     if runtime.obarray.intern_soft_str(vm, name) is .Some(sv) {
-        if runtime.obarray.symbol_value(vm, sv) is .Ok(v) { return v }
+        if runtime.symbol.sym_id_of(sv) is .Some(sid) {
+            let si = sid.to_u64()
+            if si < vm.syms.len() && (vm.syms[si].flags & runtime.symbol.SYM_BOUND) != 0 {
+                return vm.syms[si].val
+            }
+        }
     }
     runtime.value.V_NIL
 }
@@ -192,10 +282,12 @@ priv fn var_set(mut vm: runtime.gc.Vm, name: str, v: u64) -> bool {
         .Ok(s) => s,
         .Err(_) => return false,
     }
-    match runtime.obarray.set_sym(mut vm, sv, v) {
-        .Ok(_) => true,
-        .Err(_) => false,
-    }
+    let .Some(sid) = runtime.symbol.sym_id_of(sv) else { return false }
+    let si = sid.to_u64()
+    if si >= vm.syms.len() { return false }
+    vm.syms[si].val = v
+    vm.syms[si].flags = vm.syms[si].flags | runtime.symbol.SYM_SPECIAL | runtime.symbol.SYM_BOUND
+    true
 }
 
 priv fn intern_val(mut vm: runtime.gc.Vm, name: str) -> u64 {
@@ -241,10 +333,11 @@ priv fn sqlite_cond(mut vm: runtime.gc.Vm, name: str) -> u32 {
 /// `xsignal1 (Qsqlite_error, build_string (MSG))` 1:1 with `emacs/src/sqlite.c`.
 priv fn sqlite_error(mut vm: runtime.gc.Vm, msg: str) -> runtime.control.Control {
     let si = sqlite_cond(mut vm, "sqlite-error")
-    let data = match core.host.alloc_str_ctrl(mut vm, msg) {
+    let str_v = match core.host.alloc_str_ctrl(mut vm, msg) {
         .Ok(v) => v,
         other => return other,
     }
+    let data = cons2(mut vm, str_v, runtime.value.V_NIL)
     .Signal { sym: si, data: data }
 }
 
@@ -254,10 +347,11 @@ priv fn sqlite_err_ctrl(mut vm: runtime.gc.Vm, err: libs.sqlite_bridge.SqliteErr
         .Error { detail } => sqlite_error(mut vm, detail),
         .Locked { detail } => {
             let si = sqlite_cond(mut vm, "sqlite-locked-error")
-            let data = match core.host.alloc_str_ctrl(mut vm, detail) {
+            let str_v = match core.host.alloc_str_ctrl(mut vm, detail) {
                 .Ok(v) => v,
                 other => return other,
             }
+            let data = cons2(mut vm, str_v, runtime.value.V_NIL)
             .Signal { sym: si, data: data }
         },
         .WrongTypeArgument { .. } => core.host.wrong_type(runtime.value.V_NIL),
@@ -273,11 +367,6 @@ priv fn cons2(mut vm: runtime.gc.Vm, a: u64, b: u64) -> u64 {
     }
 }
 
-/// Builds `(a b)`; degrades to `nil` on allocation failure.
-priv fn list2(mut vm: runtime.gc.Vm, a: u64, b: u64) -> u64 {
-    cons2(mut vm, a, cons2(mut vm, b, runtime.value.V_NIL))
-}
-
 /// Signals `(error MESSAGE)` as an `error` condition.
 priv fn ctrl_error(mut vm: runtime.gc.Vm, msg: str) -> runtime.control.Control {
     let s = match core.host.alloc_str_ctrl(mut vm, msg) {
@@ -287,82 +376,201 @@ priv fn ctrl_error(mut vm: runtime.gc.Vm, msg: str) -> runtime.control.Control {
     .Signal { sym: runtime.symbol.SYM_ERROR, data: cons2(mut vm, s, runtime.value.V_NIL) }
 }
 
-/// Signals the error condition named `name` with no data.
-priv fn ctrl_named_error(mut vm: runtime.gc.Vm, name: str) -> runtime.control.Control {
-    let sv = match runtime.obarray.intern_str(mut vm, name) {
-        .Ok(v) => v,
-        .Err(he) => return runtime.control.sig_of_heap_err(he),
-    }
-    let .Some(sid) = runtime.symbol.sym_id_of(sv) else { return ctrl_error(mut vm, name) }
-    // Attach `error` as the parent condition once, so `condition-case` handlers for `error` match.
-    let si = sid.to_u64()
-    if si < vm.syms.len() {
-        let ec_key = runtime.symbol.sym_val_of(runtime.symbol.SYM_ERROR_CONDITIONS)
-        let err_sym = runtime.symbol.sym_val_of(runtime.symbol.SYM_ERROR)
-        let has: bool = false
-        let cur = vm.syms[si].plist
-        let steps: u32 = 0
-        while runtime.value.is_cons(cur) && steps < 256 {
-            if vm.car_fast(cur) == ec_key { has = true }
-            let rest = vm.cdr_fast(cur)
-            if !runtime.value.is_cons(rest) { break }
-            cur = vm.cdr_fast(rest)
-            steps += 1
-        }
-        if !has {
-            let conds = cons2(mut vm, sv, cons2(mut vm, err_sym, runtime.value.V_NIL))
-            let p = cons2(mut vm, ec_key, cons2(mut vm, conds, vm.syms[si].plist))
-            if p != runtime.value.V_NIL { vm.syms[si].plist = p }
-        }
-        .Signal { sym: sid, data: runtime.value.V_NIL }
-    } else {
-        ctrl_error(mut vm, name)
-    }
-}
-
 // =========================================================================
 // Main Thread & Thread List
 // =========================================================================
 
-/// Creates the main thread object (and the `threads` feature) on first use.
+priv fn set_sym_plist_prop(mut vm: runtime.gc.Vm, sym: u64, key: u64, val: u64) {
+    let .Some(sid) = runtime.symbol.sym_id_of(sym) else { return }
+    let si = sid.to_u64()
+    if si >= vm.syms.len() { return }
+    let cur = vm.syms[si].plist
+    let steps: u32 = 0
+    while runtime.value.is_cons(cur) && steps < 512 {
+        let rest = vm.cdr_fast(cur)
+        if !runtime.value.is_cons(rest) { break }
+        if vm.car_fast(cur) == key {
+            let _ = vm.setcar(rest, val)
+            return
+        }
+        cur = vm.cdr_fast(rest)
+        steps += 1
+    }
+    let tail = cons2(mut vm, val, vm.syms[si].plist)
+    let head = cons2(mut vm, key, tail)
+    if head != runtime.value.V_NIL {
+        let si2 = sid.to_u64()
+        vm.syms[si2].plist = head
+    }
+}
+
+priv fn ensure_thread_error_syms(mut vm: runtime.gc.Vm) {
+    let tbk = intern_val(mut vm, "thread-buffer-killed")
+    if tbk == runtime.value.V_NIL { return }
+    let ec_key = runtime.symbol.sym_val_of(runtime.symbol.SYM_ERROR_CONDITIONS)
+    let err_sym = runtime.symbol.sym_val_of(runtime.symbol.SYM_ERROR)
+    if symbol_prop(vm, tbk, ec_key) == runtime.value.V_NIL {
+        let conds = cons2(mut vm, tbk, cons2(mut vm, err_sym, runtime.value.V_NIL))
+        set_sym_plist_prop(mut vm, tbk, ec_key, conds)
+    }
+    let em_key = intern_val(mut vm, "error-message")
+    if em_key != runtime.value.V_NIL && symbol_prop(vm, tbk, em_key) == runtime.value.V_NIL {
+        if core.host.alloc_str_ctrl(mut vm, "Thread's current buffer killed") is .Ok(msg_v) {
+            set_sym_plist_prop(mut vm, tbk, em_key, msg_v)
+        }
+    }
+}
+
+priv fn ensure_gnutls_error_syms(mut vm: runtime.gc.Vm) {
+    let gcode = intern_val(mut vm, "gnutls-code")
+    if gcode == runtime.value.V_NIL { return }
+    let s_inter = intern_val(mut vm, "gnutls-e-interrupted")
+    if !runtime.value.is_fix(symbol_prop(vm, s_inter, gcode)) {
+        set_sym_plist_prop(mut vm, s_inter, gcode, runtime.value.mk_fix(-52))
+    }
+    let s_again = intern_val(mut vm, "gnutls-e-again")
+    if !runtime.value.is_fix(symbol_prop(vm, s_again, gcode)) {
+        set_sym_plist_prop(mut vm, s_again, gcode, runtime.value.mk_fix(-28))
+    }
+    let s_invsess = intern_val(mut vm, "gnutls-e-invalid-session")
+    if !runtime.value.is_fix(symbol_prop(vm, s_invsess, gcode)) {
+        set_sym_plist_prop(mut vm, s_invsess, gcode, runtime.value.mk_fix(-10))
+    }
+    let s_notready = intern_val(mut vm, "gnutls-e-not-ready-for-handshake")
+    if !runtime.value.is_fix(symbol_prop(vm, s_notready, gcode)) {
+        set_sym_plist_prop(mut vm, s_notready, gcode, runtime.value.mk_fix(-65500))
+    }
+    if var_val(vm, "libgnutls-version") == runtime.value.V_NIL {
+        let _ = var_set(mut vm, "libgnutls-version", runtime.value.mk_fix(30809))
+    }
+    if var_val(vm, "gnutls-log-level") == runtime.value.V_NIL {
+        let _ = var_set(mut vm, "gnutls-log-level", runtime.value.mk_fix(0))
+    }
+}
+
+priv fn ensure_threads_feature(mut vm: runtime.gc.Vm) {
+    let fsym = intern_val(mut vm, "threads")
+    if fsym == runtime.value.V_NIL { return }
+    let feats = var_val(vm, "features")
+    let cur = feats
+    let steps: u32 = 0
+    while runtime.value.is_cons(cur) && steps < 65536 {
+        if vm.car_fast(cur) == fsym { return }
+        cur = vm.cdr_fast(cur)
+        steps += 1
+    }
+    let _ = var_set(mut vm, "features", cons2(mut vm, fsym, feats))
+}
+
+priv fn alloc_thread_with_state(
+    mut vm: runtime.gc.Vm,
+    name: u64,
+    st: u64,
+    dispo: u64,
+    buf: u64,
+    fun: u64,
+    is_main: bool
+) -> runtime.control.Control {
+    vm.root_push(.Stack, name)
+    vm.root_push(.Stack, dispo)
+    vm.root_push(.Stack, buf)
+    vm.root_push(.Stack, fun)
+    let r_fun = vm.root_get(.Stack, vm.root_len(.Stack) - 1)
+    let r_buf = vm.root_get(.Stack, vm.root_len(.Stack) - 2)
+    let r_dispo = vm.root_get(.Stack, vm.root_len(.Stack) - 3)
+    let r_name = vm.root_get(.Stack, vm.root_len(.Stack) - 4)
+    let row: Vec<u64> = Vec.with_capacity(TS_LEN)
+    row.push(r_name)
+    row.push(mk_state(st))
+    row.push(runtime.value.V_NIL)
+    row.push(r_dispo)
+    row.push(r_buf)
+    row.push(runtime.value.V_NIL)
+    row.push(runtime.value.V_NIL)
+    row.push(r_fun)
+    row.push(if is_main { runtime.value.V_T } else { runtime.value.V_NIL })
+    row.push(runtime.value.V_NIL)
+    row.push(runtime.value.V_NIL)
+    let row_v = match vm.alloc_vector(move row) {
+        .Ok(v) => v,
+        .Err(he) => {
+            for _ in 0..4 { let _ = vm.root_pop(.Stack) }
+            return runtime.control.sig_of_heap_err(he)
+        },
+    }
+    for _ in 0..4 { let _ = vm.root_pop(.Stack) }
+    let states = var_val(vm, "thread--states")
+    let (new_states, tid) = match vec_push_grow(mut vm, states, row_v) {
+        .Ok(pair) => pair,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let _ = var_set(mut vm, "thread--states", new_states)
+    let tsym = intern_val(mut vm, "thread")
+    let rec: Vec<u64> = Vec.with_capacity(2)
+    rec.push(tsym)
+    rec.push(runtime.value.mk_fix(tid.to_i64()))
+    alloc_record(mut vm, move rec)
+}
+
+/// Binds `main-thread` (`DEFVAR_LISP`), `(provide 'threads)`, `thread-buffer-killed`, and GnuTLS error plists at session startup and post-dump restore.
+pub fn init_main_thread(mut vm: runtime.gc.Vm) {
+    let _ = var_set(mut vm, "gnutls--sessions", runtime.value.V_NIL)
+    ensure_thread_error_syms(mut vm)
+    ensure_gnutls_error_syms(mut vm)
+    ensure_threads_feature(mut vm)
+    let existing = var_val(vm, "main-thread")
+    if is_thread(vm, existing) && vec_len(vm, var_val(vm, "thread--states")) > 0 {
+        tstate_set(mut vm, existing, TS_STATE, mk_state(ST_RUNNING))
+        tstate_set(mut vm, existing, TS_ERROR, runtime.value.V_NIL)
+        tstate_set(mut vm, existing, TS_BLOCKER, runtime.value.V_NIL)
+        tstate_set(mut vm, existing, TS_COOP_SLOT, runtime.value.V_NIL)
+        tstate_set(mut vm, existing, TS_PEND_SIG, runtime.value.V_NIL)
+        tstate_set(mut vm, existing, TS_MAIN, runtime.value.V_T)
+        let _ = var_set(mut vm, "main-thread", existing)
+        let _ = var_set(mut vm, "thread--current-thread", runtime.value.V_NIL)
+        let _ = var_set(mut vm, "thread--pending-main-events", runtime.value.V_NIL)
+        let _ = var_set(mut vm, "thread--all-threads", cons2(mut vm, existing, runtime.value.V_NIL))
+        return
+    }
+    let _ = var_set(mut vm, "thread--states", runtime.value.V_NIL)
+    let th = match alloc_thread_with_state(
+        mut vm,
+        runtime.value.V_NIL,
+        ST_RUNNING,
+        runtime.value.V_NIL,
+        runtime.value.V_NIL,
+        runtime.value.V_NIL,
+        true
+    ) {
+        .Ok(r) => r,
+        _ => return,
+    }
+    let _ = var_set(mut vm, "main-thread", th)
+    let _ = var_set(mut vm, "thread--current-thread", runtime.value.V_NIL)
+    let _ = var_set(mut vm, "thread--pending-main-events", runtime.value.V_NIL)
+    let _ = var_set(mut vm, "thread--all-threads", cons2(mut vm, th, runtime.value.V_NIL))
+}
+
+/// Creates the main thread object (and the `threads` feature) on first use if `init_main_thread` has not run yet.
 priv fn ensure_main(mut vm: runtime.gc.Vm) -> u64 {
     let mt = var_val(vm, "main-thread")
-    if is_thread(vm, mt) { return mt }
-    let tsym = intern_val(mut vm, "thread")
-    if tsym == runtime.value.V_NIL { return runtime.value.V_NIL }
-    let v: Vec<u64> = Vec.with_capacity(10)
-    v.push(tsym)
-    v.push(runtime.value.V_NIL)
-    v.push(mk_state(ST_RUNNING))
-    v.push(runtime.value.V_NIL)
-    v.push(runtime.value.V_NIL)
-    v.push(runtime.value.V_NIL)
-    v.push(runtime.value.V_NIL)
-    v.push(runtime.value.V_NIL)
-    v.push(runtime.value.V_NIL)
-    v.push(runtime.value.V_T)
-    let th = match alloc_record(mut vm, move v) {
-        .Ok(r) => r,
-        _ => return runtime.value.V_NIL,
+    if is_thread(vm, mt) && vec_len(vm, var_val(vm, "thread--states")) > 0 {
+        return mt
     }
-    var_set(mut vm, "main-thread", th)
-    var_set(mut vm, "thread--all-threads", cons2(mut vm, th, runtime.value.V_NIL))
-    // `(provide 'threads)`
-    let fsym = intern_val(mut vm, "threads")
-    let feats = var_val(vm, "features")
-    var_set(mut vm, "features", cons2(mut vm, fsym, feats))
-    th
+    init_main_thread(mut vm)
+    var_val(vm, "main-thread")
 }
 
 /// Rebuilds the thread list (main thread first) dropping finished non-main threads.
 priv fn compact_threads(mut vm: runtime.gc.Vm) {
     let all = var_val(vm, "thread--all-threads")
     let items: Vec<u64> = Vec.with_capacity(8)
+    items.reserve(8)
     let walk = all
     let steps: u32 = 0
     while runtime.value.is_cons(walk) && steps < 65536 {
         let th = vm.car_fast(walk)
-        if slot(vm, th, THR_MAIN) == runtime.value.V_T || state_of(vm, th) != ST_DONE {
+        if is_main_thread(vm, th) || state_of(vm, th) != ST_DONE {
             items.push(th)
         }
         walk = vm.cdr_fast(walk)
@@ -383,120 +591,665 @@ priv fn current_thread_val(vm: runtime.gc.Vm) -> u64 {
     var_val(vm, "main-thread")
 }
 
+priv fn thread_uses_buffer(vm: runtime.gc.Vm, th: u64, buf_id: u32, buf_handle: u64) -> bool {
+    let tb = tstate_get(vm, th, TS_BUFFER)
+    if tb == runtime.value.V_NIL { return false }
+    if buf_handle != runtime.value.V_NIL && tb == buf_handle { return true }
+    if !runtime.value.is_veclike(tb) { return false }
+    let vi = runtime.value.as_idx(tb)
+    if vi >= vm.veclikes.len() { return false }
+    match vm.veclikes[vi] {
+        .Buffer(bid) => bid == buf_id,
+        _ => false,
+    }
+}
+
+priv fn pick_other_live_buf_handle(mut vm: runtime.gc.Vm, killed_bid: u32) -> Result<u64, runtime.control.Control> {
+    core.host.ensure_host(mut vm)
+    let nbufs = vm.host[0].buffers.bufs.len()
+    let chosen: u32 = editor.buffer.BUF_NONE
+    for i in 0..nbufs {
+        if i.to_u32() != killed_bid && vm.host[0].buffers.bufs[i].alive {
+            chosen = i.to_u32()
+            break
+        }
+    }
+    if chosen == editor.buffer.BUF_NONE {
+        let sc = vm.host[0].buffers.get_buffer_create("*scratch*")
+        chosen = if sc != killed_bid { sc } else { vm.host[0].buffers.get_buffer_create(" *thread-fallback*") }
+    }
+    match core.host.get_or_alloc_buf_handle(mut vm, chosen) {
+        .Ok(h) => .Ok(h),
+        .Err(he) => .Err(runtime.control.sig_of_heap_err(he)),
+    }
+}
+
+/// 1:1 with `thread_check_current_buffer` + `thread_all_before_buffer_killed` in `emacs/src/thread.c`:
+/// returns `.Ok(false)` when a live background thread with `buffer-disposition == t` vetoes `kill-buffer`;
+/// otherwise redirects affected background threads to a live buffer and queues `thread-buffer-killed` unless `'silently`.
+pub fn check_thread_buffer_disposition_on_kill(
+    mut vm: runtime.gc.Vm,
+    buf_id: u32,
+    buf_handle: u64
+) -> Result<bool, runtime.control.Control> {
+    let all = var_val(vm, "thread--all-threads")
+    if !runtime.value.is_cons(all) {
+        return .Ok(true)
+    }
+    let me = current_thread_val(vm)
+    let affected: Vec<u64> = Vec.with_capacity(4)
+    affected.reserve(4)
+    let walk = all
+    let steps: u32 = 0
+    while runtime.value.is_cons(walk) && steps < 65536 {
+        let th = vm.car_fast(walk)
+        if th != me && state_of(vm, th) != ST_DONE && thread_uses_buffer(vm, th, buf_id, buf_handle) {
+            if tstate_get(vm, th, TS_DISPO) == runtime.value.V_T {
+                return .Ok(false)
+            }
+            affected.push(th)
+        }
+        walk = vm.cdr_fast(walk)
+        steps += 1
+    }
+    if affected.is_empty() {
+        return .Ok(true)
+    }
+    ensure_thread_error_syms(mut vm)
+    let other_h = pick_other_live_buf_handle(mut vm, buf_id)?
+    vm.root_push(.Stack, other_h)
+    let silently_sym = intern_val(mut vm, "silently")
+    let tbk_sym = intern_val(mut vm, "thread-buffer-killed")
+    let other_hr = vm.root_pop(.Stack)
+    for i in 0..affected.len() {
+        let th = affected[i]
+        let dispo = tstate_get(vm, th, TS_DISPO)
+        tstate_set(mut vm, th, TS_BUFFER, other_hr)
+        if dispo != silently_sym {
+            tstate_set(mut vm, th, TS_PEND_SIG, cons2(mut vm, tbk_sym, runtime.value.V_NIL))
+        }
+    }
+    .Ok(true)
+}
+
 // =========================================================================
 // Cooperative Scheduler
 // =========================================================================
 
 /// Marks `th` finished with `err` (`nil` for a normal exit) and records the last thread error.
 priv fn finish_thread(mut vm: runtime.gc.Vm, th: u64, err: u64) {
-    set_slot(mut vm, th, THR_STATE, mk_state(ST_DONE))
-    set_slot(mut vm, th, THR_ERROR, err)
-    set_slot(mut vm, th, THR_BLOCKER, runtime.value.V_NIL)
-    if err != runtime.value.V_NIL { var_set(mut vm, "thread--last-error", err) }
-    if current_thread_val(vm) == th { var_set(mut vm, "thread--current-thread", runtime.value.V_NIL) }
+    tstate_set(mut vm, th, TS_STATE, mk_state(ST_DONE))
+    tstate_set(mut vm, th, TS_ERROR, err)
+    tstate_set(mut vm, th, TS_BLOCKER, runtime.value.V_NIL)
+    tstate_set(mut vm, th, TS_BUFFER, runtime.value.V_NIL)
+    tstate_set(mut vm, th, TS_FUNCTION, runtime.value.V_NIL)
+    tstate_set(mut vm, th, TS_COOP_SLOT, runtime.value.V_NIL)
+    tstate_set(mut vm, th, TS_PEND_SIG, runtime.value.V_NIL)
+    if err != runtime.value.V_NIL { let _ = var_set(mut vm, "thread--last-error", err) }
+    if current_thread_val(vm) == th { let _ = var_set(mut vm, "thread--current-thread", runtime.value.V_NIL) }
     compact_threads(mut vm)
 }
 
-/// Consumes a pending signal sent to the main thread; returns `V_UNBOUND` when there is none.
-priv fn take_main_signal(mut vm: runtime.gc.Vm) -> runtime.control.Control {
-    let pend = var_val(vm, "thread--pending-main-signal")
-    if !runtime.value.is_cons(pend) { return .Ok(runtime.value.V_UNBOUND) }
-    var_set(mut vm, "thread--pending-main-signal", runtime.value.V_NIL)
-    let esym = vm.car_fast(pend)
-    let data = vm.cdr_fast(pend)
-    let .Some(sid) = runtime.symbol.sym_id_of(esym) else { return .Ok(runtime.value.V_UNBOUND) }
-    if sid == runtime.symbol.SYM_QUIT { return .Quit }
-    .Signal { sym: sid, data: data }
+/// Drains queued `(thread-event SENDER ERROR-SYMBOL DATA)` events sent to `main-thread` via `thread-handle-event` / `message`.
+pub fn drain_main_thread_events(
+    mut vm: runtime.gc.Vm
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let pend = var_val(vm, "thread--pending-main-events")
+    if !runtime.value.is_cons(pend) {
+        return .Ok(runtime.value.V_NIL)
+    }
+    let me = current_thread_val(vm)
+    if is_thread(vm, me) && !is_main_thread(vm, me) {
+        return .Ok(runtime.value.V_NIL)
+    }
+    let _ = var_set(mut vm, "thread--pending-main-events", runtime.value.V_NIL)
+    core.host.ensure_host(mut vm)
+    let _ = vm.host[0].buffers.get_buffer_create("*Messages*")
+    let events: Vec<u64> = Vec.with_capacity(4)
+    events.reserve(4)
+    let cur = pend
+    let steps: u32 = 0
+    while runtime.value.is_cons(cur) && steps < 4096 {
+        events.push(vm.car_fast(cur))
+        cur = vm.cdr_fast(cur)
+        steps += 1
+    }
+    for i in 0..events.len() {
+        vm.root_push(.Stack, events[i])
+    }
+    let n = events.len()
+    for idx in 0..n {
+        let ev = vm.root_get(.Stack, vm.root_len(.Stack) - n + idx)
+        let handled = false
+        if runtime.obarray.intern_soft_str(vm, "thread-handle-event") is .Some(hsym) {
+            if runtime.symbol.sym_id_of(hsym) is .Some(hsid) {
+                let hsi = hsid.to_u64()
+                if hsi < vm.syms.len()
+                    && vm.syms[hsi].func != runtime.value.V_UNBOUND
+                    && vm.syms[hsi].func != runtime.value.V_NIL
+                {
+                    let args: Vec<u64> = [ev]
+                    let _ = runtime.eval.funcall(mut vm, hsym, args.view_of())
+                    handled = true
+                }
+            }
+        }
+        if !handled && runtime.value.is_cons(ev) {
+            let r1 = vm.cdr_fast(ev)
+            if runtime.value.is_cons(r1) {
+                let sender = vm.car_fast(r1)
+                let err_pair = vm.cdr_fast(r1)
+                if core.host.alloc_str_ctrl(mut vm, "Error %s: %S") is .Ok(fmt_v) {
+                    let margs: Vec<u64> = [fmt_v, sender, err_pair]
+                    let _ = runtime.eval.funcall(mut vm, runtime.value.mk_subr(159), margs.view_of())
+                }
+            }
+        }
+    }
+    for _ in 0..n {
+        let _ = vm.root_pop(.Stack)
+    }
+    .Ok(runtime.value.V_NIL)
 }
 
-/// True when the parked thread `th` has a pending notification on its condition variable.
+/// True when the parked/waiting thread `th` can advance on the next scheduler step.
 priv fn parked_runnable(vm: runtime.gc.Vm, th: u64) -> bool {
-    let n = slot(vm, slot(vm, th, THR_BLOCKER), CV_NOTIFY)
-    n == runtime.value.V_T || runtime.value.is_fix(n)
-}
-
-/// Runs thread `th` until it finishes or parks. Propagates `.Exit` untouched.
-priv fn run_thread(mut vm: runtime.gc.Vm, th: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+    if tstate_get(vm, th, TS_PEND_SIG) != runtime.value.V_NIL {
+        return true
+    }
     let st = state_of(vm, th)
-    if st == ST_DONE || st == ST_RUNNING { return .Ok(th) }
-    if st == ST_PARKED {
-        let cv = slot(vm, th, THR_BLOCKER)
-        if !is_condvar(vm, cv) || !parked_runnable(vm, th) { return .Ok(th) }
-        // Consume one notification (a `t` notification stays for every waiter).
-        let n = slot(vm, cv, CV_NOTIFY)
-        if n != runtime.value.V_T { set_slot(mut vm, cv, CV_NOTIFY, runtime.value.mk_fix(runtime.value.as_fix(n) - 1)) }
-        set_slot(mut vm, th, THR_STATE, mk_state(ST_PENDING))
+    if st == ST_WAITING_MUTEX {
+        let mx = tstate_get(vm, th, TS_BLOCKER)
+        return !is_mutex(vm, mx) || !mutex_held(vm, mx)
     }
-
-    let fun = slot(vm, th, THR_FUNCTION)
-    let prev_cur = var_val(vm, "thread--current-thread")
-    set_slot(mut vm, th, THR_STATE, mk_state(ST_RUNNING))
-    set_slot(mut vm, th, THR_BLOCKER, runtime.value.V_NIL)
-    var_set(mut vm, "thread--current-thread", th)
-
-    // `condition-wait` parks the thread by throwing to its own object as the catch tag.
-    let hmark = runtime.control.handler_push(mut vm, .Catch, th, 0)
-    let empty: Vec<u64> = Vec.new()
-    let res = runtime.eval.funcall(mut vm, fun, empty.view_of())
-    runtime.control.handler_pop_to(mut vm, hmark)
-    var_set(mut vm, "thread--current-thread", prev_cur)
-
-    if res is .Exit(_) { return res }
-    let parked: bool = match res {
-        .Throw { tag, .. } => tag == th,
-        _ => false,
-    }
-    if parked {
-        set_slot(mut vm, th, THR_STATE, mk_state(ST_PARKED))
-        return .Ok(th)
-    }
-    match res {
-        .Ok(v) => {
-            set_slot(mut vm, th, THR_RESULT, v)
-            finish_thread(mut vm, th, runtime.value.V_NIL)
-        },
-        .Quit => finish_thread(mut vm, th, list2(mut vm, runtime.symbol.sym_val_of(runtime.symbol.SYM_QUIT), runtime.value.V_NIL)),
-        .Signal { sym, data } => finish_thread(mut vm, th, cons2(mut vm, runtime.symbol.sym_val_of(sym), data)),
-        .Throw { tag, val } => return .Signal {
-            sym: runtime.symbol.SYM_NO_CATCH,
-            data: cons2(mut vm, tag, cons2(mut vm, val, runtime.value.V_NIL)),
-        },
-        .Exit(_) => (),
-    }
-    .Ok(th)
+    let cv = tstate_get(vm, th, TS_BLOCKER)
+    if !is_condvar(vm, cv) { return false }
+    let n = slot(vm, cv, CV_NOTIFY)
+    n == runtime.value.V_T || (runtime.value.is_fix(n) && runtime.value.as_fix(n) > 0)
 }
 
-/// Runs every other runnable thread (pending, or parked with a notification). True if any ran.
-priv fn run_others(mut vm: runtime.gc.Vm) -> bool needs { std.sys.Fs, std.sys.Process } {
-    let cur = current_thread_val(vm)
-    let todo: Vec<u64> = Vec.with_capacity(8)
+/// Counts threads currently parked or waiting on `cv`.
+priv fn count_cv_waiters(vm: runtime.gc.Vm, cv: u64) -> u64 {
+    let cnt: u64 = 0
     let walk = var_val(vm, "thread--all-threads")
     let steps: u32 = 0
     while runtime.value.is_cons(walk) && steps < 65536 {
         let th = vm.car_fast(walk)
         let st = state_of(vm, th)
-        if th != cur && (st == ST_PENDING || (st == ST_PARKED && parked_runnable(vm, th))) {
+        if (st == ST_PARKED || st == ST_WAITING_STACK) && tstate_get(vm, th, TS_BLOCKER) == cv {
+            cnt += 1
+        }
+        walk = vm.cdr_fast(walk)
+        steps += 1
+    }
+    cnt
+}
+
+/// Consumes one pending notification on `cv` if present, returning `true` iff consumed.
+priv fn consume_cv_notify(mut vm: runtime.gc.Vm, cv: u64) -> bool {
+    let n = slot(vm, cv, CV_NOTIFY)
+    if runtime.value.is_fix(n) {
+        let cur = runtime.value.as_fix(n)
+        if cur > 0 {
+            let rem = cur - 1
+            set_slot(mut vm, cv, CV_NOTIFY, if rem > 0 { runtime.value.mk_fix(rem) } else { runtime.value.V_NIL })
+            return true
+        }
+        set_slot(mut vm, cv, CV_NOTIFY, runtime.value.V_NIL)
+        return false
+    }
+    if n == runtime.value.V_T {
+        set_slot(mut vm, cv, CV_NOTIFY, runtime.value.V_NIL)
+        return true
+    }
+    false
+}
+
+pub fn is_thread_val(vm: runtime.gc.Vm, v: u64) -> bool {
+    is_thread(vm, v)
+}
+
+@derive(Copy)
+priv struct SavedThreadSpec {
+    entry: runtime.specpdl.SpecEntry
+    active_val: u64
+    active_bound: bool
+}
+
+priv fn read_active_spec_val(vm: runtime.gc.Vm, e: runtime.specpdl.SpecEntry) -> (u64, bool) {
+    let si = e.sym_id.to_u64()
+    if e.kind == runtime.specpdl.SPECPDL_KIND_LOCAL
+        && !vm.host.is_empty()
+        && e.bound_buf != editor.buffer.BUF_NONE
+        && vm.host[0].buffers.is_alive(e.bound_buf)
+    {
+        if e.bound_buf == vm.host[0].buffers.current_buf && si < vm.syms.len() {
+            let bnd = (vm.syms[si].flags & runtime.symbol.SYM_BOUND) != 0
+            return (vm.syms[si].val, bnd)
+        }
+        let bi = e.bound_buf.to_u64()
+        let nloc = vm.host[0].buffers.bufs[bi].locals.len()
+        for j in 0..nloc {
+            if vm.host[0].buffers.bufs[bi].locals[j].sym_id == e.sym_id {
+                let lv = vm.host[0].buffers.bufs[bi].locals[j].val
+                return (lv, lv != runtime.value.V_UNBOUND)
+            }
+        }
+    }
+    if si < vm.syms.len() {
+        let bnd = (vm.syms[si].flags & runtime.symbol.SYM_BOUND) != 0
+        return (vm.syms[si].val, bnd)
+    }
+    (runtime.value.V_UNBOUND, false)
+}
+
+priv fn reapply_saved_spec(mut vm: runtime.gc.Vm, s: SavedThreadSpec) {
+    let e = s.entry
+    let si = e.sym_id.to_u64()
+    if si >= vm.syms.len() { return }
+    if e.kind == runtime.specpdl.SPECPDL_KIND_LOCAL
+        && !vm.host.is_empty()
+        && e.bound_buf != editor.buffer.BUF_NONE
+        && vm.host[0].buffers.is_alive(e.bound_buf)
+    {
+        let bi = e.bound_buf.to_u64()
+        let cur_old = if e.bound_buf == vm.host[0].buffers.current_buf {
+            vm.syms[si].val
+        } else {
+            let found_v = runtime.value.V_UNBOUND
+            let nloc = vm.host[0].buffers.bufs[bi].locals.len()
+            for j in 0..nloc {
+                if vm.host[0].buffers.bufs[bi].locals[j].sym_id == e.sym_id {
+                    found_v = vm.host[0].buffers.bufs[bi].locals[j].val
+                    break
+                }
+            }
+            found_v
+        }
+        let old_f = if cur_old != runtime.value.V_UNBOUND {
+            e.old_flags | runtime.symbol.SYM_BOUND
+        } else {
+            e.old_flags & (runtime.symbol.SYM_BOUND ^ 0xFFFFFFFFu32)
+        }
+        vm.specpdl.push(runtime.specpdl.SpecEntry {
+            sym_id: e.sym_id,
+            old_val: cur_old,
+            old_flags: old_f,
+            bound_buf: e.bound_buf,
+            kind: e.kind,
+        })
+        let nloc2 = vm.host[0].buffers.bufs[bi].locals.len()
+        for j in 0..nloc2 {
+            if vm.host[0].buffers.bufs[bi].locals[j].sym_id == e.sym_id {
+                vm.host[0].buffers.bufs[bi].locals[j].val = s.active_val
+                break
+            }
+        }
+        if e.bound_buf == vm.host[0].buffers.current_buf {
+            vm.syms[si].val = s.active_val
+            if s.active_bound {
+                vm.syms[si].flags = vm.syms[si].flags | runtime.symbol.SYM_BOUND
+            } else {
+                vm.syms[si].flags = vm.syms[si].flags & (runtime.symbol.SYM_BOUND ^ 0xFFFFFFFFu32)
+            }
+        }
+        return
+    }
+    let cur_val = vm.syms[si].val
+    let cur_flags = vm.syms[si].flags | (e.old_flags & 0x80000000u32)
+    vm.specpdl.push(runtime.specpdl.SpecEntry {
+        sym_id: e.sym_id,
+        old_val: cur_val,
+        old_flags: cur_flags,
+        bound_buf: e.bound_buf,
+        kind: e.kind,
+    })
+    vm.syms[si].val = s.active_val
+    if s.active_bound {
+        vm.syms[si].flags = vm.syms[si].flags | runtime.symbol.SYM_BOUND
+    } else {
+        vm.syms[si].flags = vm.syms[si].flags & (runtime.symbol.SYM_BOUND ^ 0xFFFFFFFFu32)
+    }
+}
+
+priv struct SavedVmStacks {
+    lex: Vec<runtime.specpdl.LexSlot>
+    handlers: Vec<runtime.control.Handler>
+    args: Vec<u64>
+    bc: Vec<u64>
+    roots: Vec<u64>
+    specs: Vec<SavedThreadSpec>
+}
+
+priv fn ensure_coop_root_buckets(mut vm: runtime.gc.Vm) {
+    core.host.ensure_host(mut vm)
+    while vm.host[0].coop_slot_roots.len() < 18 {
+        vm.host[0].coop_slot_roots.push(Vec.new())
+    }
+}
+
+priv fn alloc_coop_slot(mut vm: runtime.gc.Vm) -> Option<u32> {
+    core.host.ensure_host(mut vm)
+    for s in 0..16u32 {
+        let bit = 1u32 << s
+        if (vm.host[0].coop_active_mask & bit) == 0 {
+            vm.host[0].coop_active_mask = vm.host[0].coop_active_mask | bit
+            return .Some(s)
+        }
+    }
+    .None
+}
+
+priv fn free_coop_slot(mut vm: runtime.gc.Vm, s: u32) {
+    if vm.host.is_empty() || s >= 16 { return }
+    let mask = (1u32 << s) ^ 0xFFFFFFFFu32
+    vm.host[0].coop_active_mask = vm.host[0].coop_active_mask & mask
+    let si = s.to_u64()
+    if si < vm.host[0].coop_slot_roots.len() {
+        vm.host[0].coop_slot_roots[si].clear()
+    }
+}
+
+priv fn save_vm_stacks_to_bucket(mut vm: runtime.gc.Vm, bucket: u64) -> SavedVmStacks {
+    ensure_coop_root_buckets(mut vm)
+    let saved_lex = std.mem.replace(mut vm.lex_stack, Vec.new())
+    let saved_handlers = std.mem.replace(mut vm.handlers, Vec.new())
+    let saved_args = std.mem.replace(mut vm.arg_stack, Vec.new())
+    let saved_bc = std.mem.replace(mut vm.bc_stack, Vec.new())
+    let saved_roots = std.mem.replace(mut vm.roots_stack, Vec.new())
+
+    let nspec = vm.specpdl.len()
+    let saved_specs: Vec<SavedThreadSpec> = Vec.with_capacity(nspec)
+    let k = nspec
+    while k > 0 {
+        k -= 1
+        let ent = vm.specpdl[k]
+        let act = read_active_spec_val(vm, ent)
+        saved_specs.push(SavedThreadSpec { entry: ent, active_val: act.0, active_bound: act.1 })
+        vm.specpdl.truncate(k)
+        runtime.specpdl.specpdl_unwind_one(mut vm, ent)
+    }
+
+    let r_out: Vec<u64> = Vec.with_capacity(
+        saved_lex.len() + saved_handlers.len() + saved_args.len() + saved_bc.len() + saved_roots.len() + saved_specs.len() * 2
+    )
+    for i in 0..saved_lex.len() { r_out.push(saved_lex[i].val) }
+    for i in 0..saved_handlers.len() { r_out.push(saved_handlers[i].tag_or_clauses) }
+    for i in 0..saved_args.len() { r_out.push(saved_args[i]) }
+    for i in 0..saved_bc.len() { r_out.push(saved_bc[i]) }
+    for i in 0..saved_roots.len() { r_out.push(saved_roots[i]) }
+    for i in 0..saved_specs.len() {
+        r_out.push(saved_specs[i].active_val)
+        r_out.push(saved_specs[i].entry.old_val)
+    }
+    vm.host[0].coop_slot_roots[bucket] = move r_out
+
+    SavedVmStacks {
+        lex: saved_lex,
+        handlers: saved_handlers,
+        args: saved_args,
+        bc: saved_bc,
+        roots: saved_roots,
+        specs: saved_specs,
+    }
+}
+
+priv fn restore_vm_stacks_from_bucket(mut vm: runtime.gc.Vm, bucket: u64, move saved: SavedVmStacks) {
+    runtime.specpdl.specpdl_unwind_to(mut vm, 0)
+    let r_idx = saved.specs.len()
+    while r_idx > 0 {
+        r_idx -= 1
+        reapply_saved_spec(mut vm, saved.specs[r_idx])
+    }
+    vm.lex_stack = saved.lex
+    vm.handlers = saved.handlers
+    vm.arg_stack = saved.args
+    vm.bc_stack = saved.bc
+    vm.roots_stack = saved.roots
+    if !vm.host.is_empty() && bucket < vm.host[0].coop_slot_roots.len() {
+        vm.host[0].coop_slot_roots[bucket].clear()
+    }
+}
+
+priv fn switch_current_buf_if_alive(mut vm: runtime.gc.Vm, target_bid: u32) {
+    let cur = vm.host[0].buffers.current_buf
+    if target_bid != editor.buffer.BUF_NONE && target_bid != cur && vm.host[0].buffers.is_alive(target_bid) {
+        if cur != editor.buffer.BUF_NONE && vm.host[0].buffers.is_alive(cur) {
+            core.host_editor.switch_buffer_locals(mut vm, cur, target_bid)
+        }
+        let _ = vm.host[0].buffers.set_buffer(target_bid)
+        core.host_editor.sync_enable_multibyte_var(mut vm)
+    }
+}
+
+priv fn take_pending_thread_signal(mut vm: runtime.gc.Vm, th: u64) -> Option<runtime.control.Control> {
+    let pend = tstate_get(vm, th, TS_PEND_SIG)
+    if !runtime.value.is_cons(pend) { return .None }
+    tstate_set(mut vm, th, TS_PEND_SIG, runtime.value.V_NIL)
+    let esym = vm.car_fast(pend)
+    let data = vm.cdr_fast(pend)
+    let .Some(sid) = runtime.symbol.sym_id_of(esym) else { return .None }
+    if sid == runtime.symbol.SYM_QUIT {
+        return .Some(.Quit)
+    }
+    .Some(.Signal { sym: sid, data: data })
+}
+
+@inline(never)
+priv fn yield_current_coop_fiber(
+    mut vm: runtime.gc.Vm,
+    cslot: u32,
+    th: u64,
+    park_state: u64,
+    blocker: u64
+) -> Option<runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if take_pending_thread_signal(mut vm, th) is .Some(sig) {
+        return .Some(sig)
+    }
+    let my_buf = vm.host[0].buffers.current_buf
+    if my_buf != editor.buffer.BUF_NONE && vm.host[0].buffers.is_alive(my_buf) {
+        if core.host.get_or_alloc_buf_handle(mut vm, my_buf) is .Ok(bh) {
+            tstate_set(mut vm, th, TS_BUFFER, bh)
+        }
+    }
+    let saved_my_stacks = save_vm_stacks_to_bucket(mut vm, cslot.to_u64())
+    let caller_buf = vm.host[0].coop_caller_buf
+    let caller_thr = vm.host[0].coop_caller_thread
+    switch_current_buf_if_alive(mut vm, caller_buf)
+    tstate_set(mut vm, th, TS_STATE, mk_state(park_state))
+    tstate_set(mut vm, th, TS_BLOCKER, blocker)
+    let _ = var_set(mut vm, "thread--current-thread", caller_thr)
+
+    abi.bridge.AbiBridge.coop_yield(cslot)
+
+    // Resumed by scheduler! Switch back into `th`'s (possibly redirected) buffer and restore `th`'s VM stacks.
+    let _ = var_set(mut vm, "thread--current-thread", th)
+    tstate_set(mut vm, th, TS_STATE, mk_state(ST_RUNNING))
+    tstate_set(mut vm, th, TS_BLOCKER, runtime.value.V_NIL)
+    let resumed_buf_v = tstate_get(vm, th, TS_BUFFER)
+    if core.host.resolve_buf_id(mut vm, resumed_buf_v) is .Some(rbid) {
+        if vm.host[0].buffers.is_alive(rbid) {
+            switch_current_buf_if_alive(mut vm, rbid)
+        } else {
+            switch_current_buf_if_alive(mut vm, my_buf)
+        }
+    } else {
+        switch_current_buf_if_alive(mut vm, my_buf)
+    }
+    restore_vm_stacks_from_bucket(mut vm, cslot.to_u64(), move saved_my_stacks)
+    take_pending_thread_signal(mut vm, th)
+}
+
+@inline(never)
+priv fn coop_fiber_body(cslot: u32, mut vm: runtime.gc.Vm, th: u64) needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let fun = tstate_get(vm, th, TS_FUNCTION)
+    let res: runtime.control.Control = if take_pending_thread_signal(mut vm, th) is .Some(sig) {
+        sig
+    } else {
+        let empty: Vec<u64> = Vec.new()
+        runtime.eval.funcall(mut vm, fun, empty.view_of())
+    }
+    runtime.specpdl.specpdl_unwind_to(mut vm, 0)
+    tstate_set(mut vm, th, TS_COOP_SLOT, runtime.value.V_NIL)
+    match res {
+        .Ok(v) => {
+            tstate_set(mut vm, th, TS_RESULT, v)
+            finish_thread(mut vm, th, runtime.value.V_NIL)
+        },
+        .Quit => finish_thread(mut vm, th, cons2(mut vm, runtime.symbol.sym_val_of(runtime.symbol.SYM_QUIT), runtime.value.V_NIL)),
+        .Signal { sym, data } => finish_thread(mut vm, th, cons2(mut vm, runtime.symbol.sym_val_of(sym), data)),
+        .Throw { tag, val } => {
+            vm.host[0].coop_uncaught_throw = .Some((tag, val))
+            finish_thread(mut vm, th, runtime.value.V_NIL)
+        },
+        .Exit(code) => {
+            vm.host[0].coop_exit_code = code.to_i32()
+            finish_thread(mut vm, th, runtime.value.V_NIL)
+        },
+    }
+    let caller_buf = vm.host[0].coop_caller_buf
+    let caller_thr = vm.host[0].coop_caller_thread
+    switch_current_buf_if_alive(mut vm, caller_buf)
+    let _ = var_set(mut vm, "thread--current-thread", caller_thr)
+    free_coop_slot(mut vm, cslot)
+}
+
+@inline(never)
+priv fn spawn_on_coop_stack(cslot: u32, mut vm: runtime.gc.Vm, th: u64) -> i32 needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if abi.bridge.AbiBridge.coop_fork_stack(cslot) == 0 {
+        return 0
+    }
+    coop_fiber_body(cslot, mut vm, th)
+    abi.bridge.AbiBridge.coop_exit(cslot)
+    1
+}
+
+@inline(never)
+priv fn start_coop_thread(cslot: u32, mut vm: runtime.gc.Vm, th: u64) needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    abi.bridge.AbiBridge.coop_mark_outer_sp(cslot)
+    let rc = spawn_on_coop_stack(cslot, mut vm, th)
+    abi.bridge.AbiBridge.coop_fence(rc)
+}
+
+/// Runs thread `th` on its own cooperative coroutine stack until it finishes or yields/parks.
+/// Isolates dynamic `specpdl` bindings, `current_buf`, `lex_stack`, `handlers`, `arg_stack`, `bc_stack`, and `roots_stack` per thread.
+priv fn run_thread(mut vm: runtime.gc.Vm, th: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let st = state_of(vm, th)
+    if st == ST_DONE || st == ST_RUNNING || st == ST_WAITING_STACK { return .Ok(th) }
+    let has_pend_sig = tstate_get(vm, th, TS_PEND_SIG) != runtime.value.V_NIL
+    if st == ST_PARKED && !has_pend_sig {
+        let cv = tstate_get(vm, th, TS_BLOCKER)
+        if !is_condvar(vm, cv) || !consume_cv_notify(mut vm, cv) { return .Ok(th) }
+    }
+    if st == ST_WAITING_MUTEX && !has_pend_sig {
+        let mx = tstate_get(vm, th, TS_BLOCKER)
+        if is_mutex(vm, mx) && mutex_held(vm, mx) { return .Ok(th) }
+    }
+
+    core.host.ensure_host(mut vm)
+    let prev_coop_slot = vm.host[0].coop_current_slot
+    let caller_bucket: u64 = if prev_coop_slot >= 0 && prev_coop_slot < 16 { 17 } else { 16 }
+    let caller_buf = vm.host[0].buffers.current_buf
+    let prev_cur = var_val(vm, "thread--current-thread")
+    let prev_caller_buf = vm.host[0].coop_caller_buf
+    let prev_caller_thr = vm.host[0].coop_caller_thread
+
+    let saved_caller = save_vm_stacks_to_bucket(mut vm, caller_bucket)
+    vm.host[0].coop_caller_buf = caller_buf
+    vm.host[0].coop_caller_thread = prev_cur
+    vm.host[0].coop_exit_code = -1
+    vm.host[0].coop_uncaught_throw = .None
+
+    let existing_slot_v = tstate_get(vm, th, TS_COOP_SLOT)
+    if runtime.value.is_fix(existing_slot_v) && runtime.value.as_fix(existing_slot_v) >= 0 {
+        let cslot = runtime.value.as_fix(existing_slot_v).to_u32()
+        vm.host[0].coop_current_slot = cslot.to_i32()
+        let _ = abi.bridge.AbiBridge.coop_resume(cslot)
+    } else {
+        let .Some(cslot) = alloc_coop_slot(mut vm) else {
+            restore_vm_stacks_from_bucket(mut vm, caller_bucket, move saved_caller)
+            vm.host[0].coop_caller_buf = prev_caller_buf
+            vm.host[0].coop_caller_thread = prev_caller_thr
+            return ctrl_error(mut vm, "Too many concurrent threads")
+        }
+        tstate_set(mut vm, th, TS_COOP_SLOT, runtime.value.mk_fix(cslot.to_i64()))
+        let thr_buf_v = tstate_get(vm, th, TS_BUFFER)
+        if core.host.resolve_buf_id(mut vm, thr_buf_v) is .Some(tbid) {
+            switch_current_buf_if_alive(mut vm, tbid)
+        }
+        tstate_set(mut vm, th, TS_STATE, mk_state(ST_RUNNING))
+        tstate_set(mut vm, th, TS_BLOCKER, runtime.value.V_NIL)
+        let _ = var_set(mut vm, "thread--current-thread", th)
+        vm.host[0].coop_current_slot = cslot.to_i32()
+        start_coop_thread(cslot, mut vm, th)
+    }
+
+    vm.host[0].coop_current_slot = prev_coop_slot
+    vm.host[0].coop_caller_buf = prev_caller_buf
+    vm.host[0].coop_caller_thread = prev_caller_thr
+    switch_current_buf_if_alive(mut vm, caller_buf)
+    let _ = var_set(mut vm, "thread--current-thread", prev_cur)
+    restore_vm_stacks_from_bucket(mut vm, caller_bucket, move saved_caller)
+
+    if vm.host[0].coop_exit_code >= 0 {
+        let code = vm.host[0].coop_exit_code.to_u8()
+        vm.host[0].coop_exit_code = -1
+        return .Exit(code)
+    }
+    if vm.host[0].coop_uncaught_throw is .Some(pair) {
+        vm.host[0].coop_uncaught_throw = .None
+        return .Signal {
+            sym: runtime.symbol.SYM_NO_CATCH,
+            data: cons2(mut vm, pair.0, cons2(mut vm, pair.1, runtime.value.V_NIL)),
+        }
+    }
+    .Ok(th)
+}
+
+/// Runs every other runnable thread (pending, or parked/waiting and ready). True if any ran.
+priv fn run_others(mut vm: runtime.gc.Vm) -> bool needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let cur = current_thread_val(vm)
+    let todo: Vec<u64> = Vec.with_capacity(8)
+    todo.reserve(8)
+    let walk = var_val(vm, "thread--all-threads")
+    let steps: u32 = 0
+    while runtime.value.is_cons(walk) && steps < 65536 {
+        let th = vm.car_fast(walk)
+        let st = state_of(vm, th)
+        if th != cur && (st == ST_PENDING || ((st == ST_PARKED || st == ST_WAITING_MUTEX) && parked_runnable(vm, th))) {
             todo.push(th)
         }
         walk = vm.cdr_fast(walk)
         steps += 1
     }
     for i in 0..todo.len() {
-        run_thread(mut vm, todo[i])
+        let _ = run_thread(mut vm, todo[i])
     }
     todo.len() > 0
 }
 
 /// Runs `th` until it finishes; signals an error if it can never finish.
-priv fn join_thread(mut vm: runtime.gc.Vm, th: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+priv fn join_thread(mut vm: runtime.gc.Vm, th: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let me = current_thread_val(vm)
+    if is_thread(vm, me) {
+        tstate_set(mut vm, me, TS_BLOCKER, th)
+    }
     let steps: u32 = 0
     while state_of(vm, th) != ST_DONE && steps < 1_000_000 {
         let r = run_thread(mut vm, th)
-        if r is .Exit(_) { return r }
+        if r is .Exit(_) {
+            if is_thread(vm, me) { tstate_set(mut vm, me, TS_BLOCKER, runtime.value.V_NIL) }
+            return r
+        }
         if state_of(vm, th) == ST_DONE { break }
-        // Still parked: let the other threads notify it.
-        if !run_others(mut vm) { return ctrl_error(mut vm, "Deadlock detected in thread-join") }
+        if !run_others(mut vm) {
+            if is_thread(vm, me) { tstate_set(mut vm, me, TS_BLOCKER, runtime.value.V_NIL) }
+            return ctrl_error(mut vm, "Deadlock detected in thread-join")
+        }
         steps += 1
+    }
+    if is_thread(vm, me) {
+        tstate_set(mut vm, me, TS_BLOCKER, runtime.value.V_NIL)
     }
     .Ok(th)
 }
@@ -507,16 +1260,14 @@ priv fn join_thread(mut vm: runtime.gc.Vm, th: u64) -> runtime.control.Control n
 
 priv fn subr_all_threads(mut vm: runtime.gc.Vm, arg_len: u64) -> runtime.control.Control {
     if arg_len != 0 { return core.host.wrong_arity() }
-    ensure_main(mut vm)
+    let _ = ensure_main(mut vm)
     compact_threads(mut vm)
     .Ok(var_val(vm, "thread--all-threads"))
 }
 
 priv fn subr_current_thread(mut vm: runtime.gc.Vm, arg_len: u64) -> runtime.control.Control {
     if arg_len != 0 { return core.host.wrong_arity() }
-    // 1:1 with `Fcurrent_thread`: the running thread, i.e. the main thread unless a non-main
-    // thread is executing (`(thread-join (make-thread #'current-thread))` -> that thread).
-    ensure_main(mut vm)
+    let _ = ensure_main(mut vm)
     .Ok(current_thread_val(vm))
 }
 
@@ -541,27 +1292,19 @@ priv fn subr_make_thread(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> 
         }
     }
 
-    let v: Vec<u64> = Vec.with_capacity(10)
-    v.push(intern_val(mut vm, "thread"))
-    v.push(name)
-    v.push(mk_state(ST_PENDING))
-    v.push(runtime.value.V_NIL)
-    v.push(dispo)
-    v.push(buf)
-    v.push(runtime.value.V_NIL)
-    v.push(runtime.value.V_NIL)
-    v.push(fun)
-    v.push(runtime.value.V_NIL)
-    let th = match alloc_record(mut vm, move v) {
+    let th = match alloc_thread_with_state(mut vm, name, ST_PENDING, dispo, buf, fun, false) {
         .Ok(r) => r,
         other => return other,
     }
     // Append after the live threads (main thread stays first).
     let items: Vec<u64> = Vec.with_capacity(8)
+    items.reserve(8)
     let walk = var_val(vm, "thread--all-threads")
-    while runtime.value.is_cons(walk) {
+    let steps: u32 = 0
+    while runtime.value.is_cons(walk) && steps < 65536 {
         items.push(vm.car_fast(walk))
         walk = vm.cdr_fast(walk)
+        steps += 1
     }
     let list = cons2(mut vm, th, runtime.value.V_NIL)
     let i = items.len()
@@ -569,13 +1312,13 @@ priv fn subr_make_thread(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> 
         i -= 1
         list = cons2(mut vm, items[i], list)
     }
-    var_set(mut vm, "thread--all-threads", list)
+    let _ = var_set(mut vm, "thread--all-threads", list)
     .Ok(th)
 }
 
-/// True when the buffer a thread was created in has been killed.
+/// True when the buffer a thread currently uses has been killed.
 priv fn thread_buffer_dead(vm: runtime.gc.Vm, th: u64) -> bool {
-    let buf = slot(vm, th, THR_BUFFER)
+    let buf = tstate_get(vm, th, TS_BUFFER)
     if !runtime.value.is_veclike(buf) { return false }
     let i = runtime.value.as_idx(buf)
     if i >= vm.veclikes.len() { return true }
@@ -587,26 +1330,34 @@ priv fn thread_buffer_dead(vm: runtime.gc.Vm, th: u64) -> bool {
     true
 }
 
-priv fn subr_thread_join(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+priv fn subr_thread_join(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len != 1 { return core.host.wrong_arity() }
+    let _ = ensure_main(mut vm)
     let th = vm.arg_stack[arg_base]
     if !is_thread(vm, th) { return core.host.wrong_type(th) }
     if th == current_thread_val(vm) { return ctrl_error(mut vm, "Cannot join current thread") }
     if state_of(vm, th) != ST_DONE && thread_buffer_dead(vm, th) {
-        let dispo = slot(vm, th, THR_DISPO)
+        let dispo = tstate_get(vm, th, TS_DISPO)
         let silently: bool = match runtime.obarray.symbol_name(vm, dispo) {
             .Ok(s) => s == "silently",
             .Err(_) => false,
         }
-        finish_thread(mut vm, th, runtime.value.V_NIL)
-        if dispo != runtime.value.V_T && !silently { return ctrl_named_error(mut vm, "thread-buffer-killed") }
-        return .Ok(runtime.value.V_NIL)
+        let other_h = match pick_other_live_buf_handle(mut vm, editor.buffer.BUF_NONE) {
+            .Ok(h) => h,
+            .Err(c) => return c,
+        }
+        tstate_set(mut vm, th, TS_BUFFER, other_h)
+        if !silently && dispo != runtime.value.V_T && tstate_get(vm, th, TS_PEND_SIG) == runtime.value.V_NIL {
+            ensure_thread_error_syms(mut vm)
+            let tbk_sym = intern_val(mut vm, "thread-buffer-killed")
+            tstate_set(mut vm, th, TS_PEND_SIG, cons2(mut vm, tbk_sym, runtime.value.V_NIL))
+        }
     }
     match join_thread(mut vm, th) {
         .Ok(_) => (),
         other => return other,
     }
-    let err = slot(vm, th, THR_ERROR)
+    let err = tstate_get(vm, th, TS_ERROR)
     if err != runtime.value.V_NIL {
         let esym = vm.car_fast(err)
         if esym == runtime.symbol.sym_val_of(runtime.symbol.SYM_QUIT) { return .Quit }
@@ -616,7 +1367,7 @@ priv fn subr_thread_join(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> 
             .None => return .Signal { sym: runtime.symbol.SYM_ERROR, data: data },
         }
     }
-    .Ok(slot(vm, th, THR_RESULT))
+    .Ok(tstate_get(vm, th, TS_RESULT))
 }
 
 priv fn subr_thread_live_p(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
@@ -630,66 +1381,119 @@ priv fn subr_thread_name(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runt
     if arg_len != 1 { return core.host.wrong_arity() }
     let th = vm.arg_stack[arg_base]
     if !is_thread(vm, th) { return core.host.wrong_type(th) }
-    .Ok(slot(vm, th, THR_NAME))
+    .Ok(tstate_get(vm, th, TS_NAME))
 }
 
-priv fn subr_thread_signal(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+priv fn subr_thread_signal(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len != 3 { return core.host.wrong_arity() }
+    let _ = ensure_main(mut vm)
     let th = vm.arg_stack[arg_base]
     let esym = vm.arg_stack[arg_base + 1]
     let data = vm.arg_stack[arg_base + 2]
     if !is_thread(vm, th) { return core.host.wrong_type(th) }
     if !runtime.value.is_sym(esym) { return core.host.wrong_type(esym) }
-    if state_of(vm, th) == ST_DONE { return .Ok(th) }
-    if slot(vm, th, THR_MAIN) == runtime.value.V_T {
-        // The main thread receives the signal at its next yield point.
-        if current_thread_val(vm) != th { var_set(mut vm, "thread--pending-main-signal", cons2(mut vm, esym, data)) }
-        return .Ok(th)
-    }
-    if th == current_thread_val(vm) {
-        // Signalling oneself raises the error right here.
+    let me = current_thread_val(vm)
+    if th == me {
+        // 1:1 with `Fthread_signal` (`thread.c:1017`): signaling oneself calls `Fsignal` immediately.
         let .Some(sid) = runtime.symbol.sym_id_of(esym) else { return core.host.wrong_type(esym) }
         if sid == runtime.symbol.SYM_QUIT { return .Quit }
         return .Signal { sym: sid, data: data }
     }
-    finish_thread(mut vm, th, cons2(mut vm, esym, data))
-    .Ok(th)
+    if state_of(vm, th) == ST_DONE {
+        return .Ok(runtime.value.V_NIL)
+    }
+    if is_main_thread(vm, th) {
+        // 1:1 with `Fthread_signal` (`thread.c:1029`): queue 4-element `(thread-event SENDER ERROR-SYMBOL DATA)`.
+        let ev_tag = intern_val(mut vm, "thread-event")
+        let ev = cons2(mut vm, ev_tag, cons2(mut vm, me, cons2(mut vm, esym, cons2(mut vm, data, runtime.value.V_NIL))))
+        let cur = var_val(vm, "thread--pending-main-events")
+        if !runtime.value.is_cons(cur) {
+            let _ = var_set(mut vm, "thread--pending-main-events", cons2(mut vm, ev, runtime.value.V_NIL))
+        } else {
+            let items: Vec<u64> = Vec.with_capacity(4)
+            items.reserve(4)
+            let w = cur
+            let steps: u32 = 0
+            while runtime.value.is_cons(w) && steps < 4096 {
+                items.push(vm.car_fast(w))
+                w = vm.cdr_fast(w)
+                steps += 1
+            }
+            items.push(ev)
+            let lst = runtime.value.V_NIL
+            let k = items.len()
+            while k > 0 {
+                k -= 1
+                lst = cons2(mut vm, items[k], lst)
+            }
+            let _ = var_set(mut vm, "thread--pending-main-events", lst)
+        }
+        return .Ok(runtime.value.V_NIL)
+    }
+    tstate_set(mut vm, th, TS_PEND_SIG, cons2(mut vm, esym, data))
+    .Ok(runtime.value.V_NIL)
 }
 
-priv fn subr_thread_yield(mut vm: runtime.gc.Vm, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+priv fn subr_thread_yield(mut vm: runtime.gc.Vm, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len != 0 { return core.host.wrong_arity() }
-    let me = ensure_main(mut vm)
-    if slot(vm, me, THR_MAIN) == runtime.value.V_T {
-        // Deliver a signal sent to the main thread before running anybody else.
-        let pend = take_main_signal(mut vm)
-        if pend is .Ok(u) {
-            if u != runtime.value.V_UNBOUND { return pend }
-        } else {
-            return pend
-        }
-        // Run one other live thread.
+    let _ = ensure_main(mut vm)
+    let me = current_thread_val(vm)
+    if is_main_thread(vm, me) {
+        let todo: Vec<u64> = Vec.with_capacity(8)
         let walk = var_val(vm, "thread--all-threads")
         let steps: u32 = 0
         while runtime.value.is_cons(walk) && steps < 65536 {
             let th = vm.car_fast(walk)
-            if th != me && state_of(vm, th) != ST_DONE {
-                return run_thread(mut vm, th)
+            let st = state_of(vm, th)
+            if th != me && (st == ST_PENDING || ((st == ST_PARKED || st == ST_WAITING_MUTEX) && parked_runnable(vm, th))) {
+                todo.push(th)
             }
             walk = vm.cdr_fast(walk)
             steps += 1
         }
+        for i in 0..todo.len() {
+            match run_thread(mut vm, todo[i]) {
+                .Ok(_) => (),
+                other => return other,
+            }
+        }
         return .Ok(runtime.value.V_NIL)
     }
-    // Inside a non-main thread: run the other runnable threads; none means a deadlock.
-    if !run_others(mut vm) { return ctrl_error(mut vm, "Deadlock detected in thread-yield") }
+    core.host.ensure_host(mut vm)
+    if vm.host[0].coop_current_slot >= 0 {
+        let cslot = vm.host[0].coop_current_slot.to_u32()
+        if yield_current_coop_fiber(mut vm, cslot, me, ST_PENDING, runtime.value.V_NIL) is .Some(sig) {
+            return sig
+        }
+        return .Ok(runtime.value.V_NIL)
+    }
+    let _ = run_others(mut vm)
     .Ok(runtime.value.V_NIL)
+}
+
+/// Cooperative yield point called from `accept-process-output` / `sit-for` / `sleep-for` / `read-event`.
+pub fn yield_from_io(mut vm: runtime.gc.Vm) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let mt = var_val(vm, "main-thread")
+    if !is_thread(vm, mt) {
+        return .Ok(runtime.value.V_NIL)
+    }
+    match drain_main_thread_events(mut vm) {
+        .Ok(_) => (),
+        other => return other,
+    }
+    let res = subr_thread_yield(mut vm, 0)
+    match drain_main_thread_events(mut vm) {
+        .Ok(_) => (),
+        other => return other,
+    }
+    res
 }
 
 priv fn subr_thread_last_error(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
     if arg_len > 1 { return core.host.wrong_arity() }
     let err = var_val(vm, "thread--last-error")
     if arg_len == 1 && vm.arg_stack[arg_base] != runtime.value.V_NIL {
-        var_set(mut vm, "thread--last-error", runtime.value.V_NIL)
+        let _ = var_set(mut vm, "thread--last-error", runtime.value.V_NIL)
     }
     .Ok(err)
 }
@@ -698,14 +1502,14 @@ priv fn subr_thread_blocker(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> r
     if arg_len != 1 { return core.host.wrong_arity() }
     let th = vm.arg_stack[arg_base]
     if !is_thread(vm, th) { return core.host.wrong_type(th) }
-    .Ok(slot(vm, th, THR_BLOCKER))
+    .Ok(tstate_get(vm, th, TS_BLOCKER))
 }
 
 priv fn subr_thread_buffer_disposition(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
     if arg_len != 1 { return core.host.wrong_arity() }
     let th = vm.arg_stack[arg_base]
     if !is_thread(vm, th) { return core.host.wrong_type(th) }
-    .Ok(slot(vm, th, THR_DISPO))
+    .Ok(tstate_get(vm, th, TS_DISPO))
 }
 
 priv fn subr_thread_set_buffer_disposition(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
@@ -714,11 +1518,11 @@ priv fn subr_thread_set_buffer_disposition(mut vm: runtime.gc.Vm, arg_base: u64,
     let val = vm.arg_stack[arg_base + 1]
     if !is_thread(vm, th) { return core.host.wrong_type(th) }
     // `main_thread_p` -> `CHECK_TYPE (NILP (value), Qnull, value)`: `nil` is accepted, anything else is not.
-    if slot(vm, th, THR_MAIN) == runtime.value.V_T {
+    if is_main_thread(vm, th) {
         if val != runtime.value.V_NIL { return core.host.wrong_type(val) }
         return .Ok(val)
     }
-    set_slot(mut vm, th, THR_DISPO, val)
+    tstate_set(mut vm, th, TS_DISPO, val)
     .Ok(val)
 }
 
@@ -747,30 +1551,38 @@ priv fn mutex_held(vm: runtime.gc.Vm, mx: u64) -> bool {
     slot(vm, mx, MTX_LOCKED) == runtime.value.V_T && owner != runtime.value.V_NIL && state_of(vm, owner) != ST_DONE
 }
 
-priv fn subr_mutex_lock(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+priv fn subr_mutex_lock(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len != 1 { return core.host.wrong_arity() }
+    let _ = ensure_main(mut vm)
     let mx = vm.arg_stack[arg_base]
     if !is_mutex(vm, mx) { return core.host.wrong_type(mx) }
     let me = current_thread_val(vm)
+    core.host.ensure_host(mut vm)
     let steps: u32 = 0
     while mutex_held(vm, mx) && slot(vm, mx, MTX_OWNER) != me && steps < 1_000_000 {
-        // Held by somebody else: run the other threads until it is released.
-        if !run_others(mut vm) { return ctrl_error(mut vm, "Deadlock detected in mutex-lock") }
+        if vm.host[0].coop_current_slot >= 0 {
+            let cslot = vm.host[0].coop_current_slot.to_u32()
+            if yield_current_coop_fiber(mut vm, cslot, me, ST_WAITING_MUTEX, mx) is .Some(sig) {
+                return sig
+            }
+        } else {
+            if !run_others(mut vm) { return ctrl_error(mut vm, "Deadlock detected in mutex-lock") }
+        }
         steps += 1
     }
     if mutex_held(vm, mx) && slot(vm, mx, MTX_OWNER) == me {
-        // Recursive lock by the owner.
         set_slot(mut vm, mx, MTX_COUNT, runtime.value.mk_fix(runtime.value.as_fix(slot(vm, mx, MTX_COUNT)) + 1))
     } else {
         set_slot(mut vm, mx, MTX_LOCKED, runtime.value.V_T)
         set_slot(mut vm, mx, MTX_OWNER, me)
         set_slot(mut vm, mx, MTX_COUNT, runtime.value.mk_fix(1))
     }
-    .Ok(mx)
+    .Ok(runtime.value.V_NIL)
 }
 
 priv fn subr_mutex_unlock(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
     if arg_len != 1 { return core.host.wrong_arity() }
+    let _ = ensure_main(mut vm)
     let mx = vm.arg_stack[arg_base]
     if !is_mutex(vm, mx) { return core.host.wrong_type(mx) }
     // 1:1 with `lisp_mutex_unlock`: any mutex not owned by the caller (unlocked or foreign)
@@ -786,7 +1598,7 @@ priv fn subr_mutex_unlock(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) ->
     } else {
         set_slot(mut vm, mx, MTX_COUNT, runtime.value.mk_fix(n - 1))
     }
-    .Ok(mx)
+    .Ok(runtime.value.V_NIL)
 }
 
 priv fn subr_mutex_name(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
@@ -816,8 +1628,9 @@ priv fn subr_make_condition_variable(mut vm: runtime.gc.Vm, arg_base: u64, arg_l
     alloc_record(mut vm, move v)
 }
 
-priv fn subr_condition_wait(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+priv fn subr_condition_wait(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len != 1 { return core.host.wrong_arity() }
+    let _ = ensure_main(mut vm)
     let cv = vm.arg_stack[arg_base]
     if !is_condvar(vm, cv) { return core.host.wrong_type(cv) }
     let me = current_thread_val(vm)
@@ -825,47 +1638,90 @@ priv fn subr_condition_wait(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) 
     if slot(vm, mx, MTX_OWNER) != me || !mutex_held(vm, mx) {
         return ctrl_error(mut vm, "Condition variable's mutex is not held by current thread")
     }
-    let n = slot(vm, cv, CV_NOTIFY)
-    if runtime.value.is_fix(n) {
-        // Consume one pending notification.
-        set_slot(mut vm, cv, CV_NOTIFY, runtime.value.mk_fix(runtime.value.as_fix(n) - 1))
-        return .Ok(cv)
+    if consume_cv_notify(mut vm, cv) {
+        return .Ok(runtime.value.V_NIL)
     }
-    if n == runtime.value.V_T { return .Ok(cv) }
-    if slot(vm, me, THR_MAIN) == runtime.value.V_T {
-        // The main thread cannot park: wait for another thread to notify.
+    if is_main_thread(vm, me) {
+        // The main thread cannot park: release mutex while waiting for another thread to notify, then re-acquire.
+        let saved_cnt = slot(vm, mx, MTX_COUNT)
+        set_slot(mut vm, mx, MTX_LOCKED, runtime.value.V_NIL)
+        set_slot(mut vm, mx, MTX_OWNER, runtime.value.V_NIL)
+        set_slot(mut vm, mx, MTX_COUNT, runtime.value.mk_fix(0))
+        tstate_set(mut vm, me, TS_STATE, mk_state(ST_WAITING_STACK))
+        tstate_set(mut vm, me, TS_BLOCKER, cv)
         let steps: u32 = 0
-        while slot(vm, cv, CV_NOTIFY) == runtime.value.V_NIL && steps < 1_000_000 {
-            if !run_others(mut vm) { return ctrl_error(mut vm, "Deadlock detected in condition-wait") }
+        let notified = false
+        while steps < 1_000_000 {
+            if consume_cv_notify(mut vm, cv) {
+                notified = true
+                break
+            }
+            if !run_others(mut vm) { break }
             steps += 1
         }
-        let n2 = slot(vm, cv, CV_NOTIFY)
-        if runtime.value.is_fix(n2) { set_slot(mut vm, cv, CV_NOTIFY, runtime.value.mk_fix(runtime.value.as_fix(n2) - 1)) }
-        return .Ok(cv)
+        tstate_set(mut vm, me, TS_STATE, mk_state(ST_RUNNING))
+        tstate_set(mut vm, me, TS_BLOCKER, runtime.value.V_NIL)
+        set_slot(mut vm, mx, MTX_LOCKED, runtime.value.V_T)
+        set_slot(mut vm, mx, MTX_OWNER, me)
+        set_slot(mut vm, mx, MTX_COUNT, saved_cnt)
+        if !notified {
+            return ctrl_error(mut vm, "Deadlock detected in condition-wait")
+        }
+        return .Ok(runtime.value.V_NIL)
     }
-    // Park: unwind the thread (its `unwind-protect` forms release the mutex) and restart it
-    // from the beginning once notified.
-    set_slot(mut vm, me, THR_STATE, mk_state(ST_PARKED))
-    set_slot(mut vm, me, THR_BLOCKER, cv)
+    core.host.ensure_host(mut vm)
+    let saved_cnt = slot(vm, mx, MTX_COUNT)
+    set_slot(mut vm, mx, MTX_LOCKED, runtime.value.V_NIL)
+    set_slot(mut vm, mx, MTX_OWNER, runtime.value.V_NIL)
+    set_slot(mut vm, mx, MTX_COUNT, runtime.value.mk_fix(0))
+    if vm.host[0].coop_current_slot >= 0 {
+        let cslot = vm.host[0].coop_current_slot.to_u32()
+        let sig_opt = yield_current_coop_fiber(mut vm, cslot, me, ST_PARKED, cv)
+        let msteps: u32 = 0
+        while mutex_held(vm, mx) && slot(vm, mx, MTX_OWNER) != me && msteps < 1_000_000 {
+            if sig_opt is .None {
+                sig_opt = yield_current_coop_fiber(mut vm, cslot, me, ST_WAITING_MUTEX, mx)
+            } else {
+                let _ = yield_current_coop_fiber(mut vm, cslot, me, ST_WAITING_MUTEX, mx)
+            }
+            msteps += 1
+        }
+        set_slot(mut vm, mx, MTX_LOCKED, runtime.value.V_T)
+        set_slot(mut vm, mx, MTX_OWNER, me)
+        set_slot(mut vm, mx, MTX_COUNT, saved_cnt)
+        if sig_opt is .Some(sig) {
+            return sig
+        }
+        return .Ok(runtime.value.V_NIL)
+    }
+    tstate_set(mut vm, me, TS_STATE, mk_state(ST_PARKED))
+    tstate_set(mut vm, me, TS_BLOCKER, cv)
     .Throw { tag: me, val: runtime.value.V_NIL }
 }
 
 priv fn subr_condition_notify(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
     if arg_len < 1 || arg_len > 2 { return core.host.wrong_arity() }
+    let _ = ensure_main(mut vm)
     let cv = vm.arg_stack[arg_base]
     if !is_condvar(vm, cv) { return core.host.wrong_type(cv) }
     // 1:1 with `Fcondition_notify`: the condition variable's mutex must be held by the caller.
     if !mutex_held(vm, slot(vm, cv, CV_MUTEX)) || slot(vm, slot(vm, cv, CV_MUTEX), MTX_OWNER) != current_thread_val(vm) {
         return ctrl_error(mut vm, "Condition variable's mutex is not held by current thread")
     }
-    let all = arg_len == 2 && vm.arg_stack[arg_base + 1] != runtime.value.V_NIL
-    let n = slot(vm, cv, CV_NOTIFY)
-    if all {
-        set_slot(mut vm, cv, CV_NOTIFY, runtime.value.V_T)
-    } else if n != runtime.value.V_T {
-        set_slot(mut vm, cv, CV_NOTIFY, runtime.value.mk_fix(runtime.value.as_fix(n) + 1))
+    let waiters = count_cv_waiters(vm, cv)
+    if waiters == 0 {
+        return .Ok(runtime.value.V_NIL)
     }
-    .Ok(cv)
+    let all = arg_len == 2 && vm.arg_stack[arg_base + 1] != runtime.value.V_NIL
+    if all {
+        set_slot(mut vm, cv, CV_NOTIFY, runtime.value.mk_fix(waiters.to_i64()))
+    } else {
+        let n = slot(vm, cv, CV_NOTIFY)
+        let cur: i64 = if runtime.value.is_fix(n) && runtime.value.as_fix(n) > 0 { runtime.value.as_fix(n) } else { 0 }
+        let next = if (cur + 1).to_u64() <= waiters { cur + 1 } else { waiters.to_i64() }
+        set_slot(mut vm, cv, CV_NOTIFY, runtime.value.mk_fix(next))
+    }
+    .Ok(runtime.value.V_NIL)
 }
 
 priv fn subr_condition_mutex(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
@@ -987,7 +1843,7 @@ priv fn subr_sqlite_select(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -
         .Rows
     }
     let pool = take_pool(mut vm)
-    let res = pool.select(mut vm, h, sql, params, ret_type)
+    let res = pool.select_persisted(mut vm, h, sql, params, ret_type)
     put_pool(mut vm, move pool)
     match res {
         .Ok(.Value(v)) => .Ok(v),
@@ -1067,9 +1923,9 @@ priv fn subr_sqlite_finalize(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64)
     }
 }
 
-priv const SQLITE_EXT_ALLOWLIST: [str; 18] = [
+priv const SQLITE_EXT_ALLOWLIST: [str; 19] = [
     "base64", "cksumvfs", "compress", "csv", "csvtable", "fts3", "icu", "pcre", "percentile",
-    "regexp", "rot13", "rtree", "sha1", "uuid", "vec0", "vector0", "vfslog", "vss0",
+    "regexp", "rot13", "rtree", "sha1", "uuid", "vec0", "vector0", "vfslog", "vss0", "zipfile",
 ]
 
 /// `strncmp (ALLOW, name, strlen (ALLOW))` followed by `.so` / `.dylib` / `.dll` (`sqlite.c` allowlist rule).
@@ -1138,13 +1994,15 @@ priv fn subr_sqlite_load_extension(mut vm: runtime.gc.Vm, arg_base: u64, arg_len
 // =========================================================================
 // Part 3: `gnutls.c` (IDs 1600..=1618)
 // =========================================================================
-// Digests and MACs (MD5, SHA-1, SHA-224/256/384/512) are computed by the live `secure-hash`
-// primitive (`core.host_libs` ID 1290) and a generic HMAC over it. Symmetric ciphers are
-// implemented here: AES-128/192/256 in CBC, CFB, CFB8 and GCM modes, ChaCha20, Salsa20 and
-// ChaCha20-Poly1305. `gnutls-ciphers`, `gnutls-digests` and `gnutls-macs` list exactly the
-// algorithms this module computes (a subset of the GnuTLS catalogue, same IDs and sizes).
-// No TLS transport exists in this build: `gnutls-boot` validates its arguments 1:1 and then
-// signals `gnutls-error`.
+// Real system `libgnutls` (`libgnutls.so.30`, linked in `core/package.blood`) CSPRNG
+// (`gnutls_rnd`) & process-bound client/server TLS session primitives (`gnutls-boot`,
+// `gnutls-bye`, `gnutls-deinit`, `gnutls-peer-status`, `gnutls-get-initstage`,
+// `gnutls-asynchronous-parameters`, `gnutls-available-p`, `gnutls-errorp`,
+// `gnutls-error-fatalp`, `gnutls-error-string`), alongside digests, MACs, symmetric
+// ciphers, and X.509 certificate formatting.
+
+// System `libgnutls` C ABI bindings live on `abi.bridge.AbiBridge`.
+priv fn keep_cstr(move _v: Vec<u8>) {}
 
 pub const SUBR_GNUTLS_AVAILABLE_P: u16 = 1600
 pub const SUBR_GNUTLS_BOOT: u16 = 1601
@@ -1273,7 +2131,7 @@ pub fn dispatch_gnutls(
     sid: u16,
     arg_base: u64,
     arg_len: u64
-) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     match sid {
         1600 => subr_gnutls_available_p(mut vm, arg_len),
         1601 => subr_gnutls_boot(mut vm, arg_base, arg_len),
@@ -1307,8 +2165,82 @@ priv fn gn_fix(n: u64) -> u64 { runtime.value.mk_fix(n.to_i64()) }
 /// Interns the keyword `name` (`":cipher-id"` and alike).
 priv fn keyword(mut vm: runtime.gc.Vm, name: str) -> u64 { intern_val(mut vm, name) }
 
-/// `GNUTLS_STAGE_EMPTY`: no process of this build ever leaves it.
+// `gnutls_initstage_t` (`emacs/src/gnutls.h:42-59`).
 priv const STAGE_EMPTY: u64 = 0
+priv const STAGE_CRED_ALLOC: u64 = 1
+priv const STAGE_FILES: u64 = 2
+priv const STAGE_CALLBACKS: u64 = 3
+priv const STAGE_INIT: u64 = 4
+priv const STAGE_PRIORITY: u64 = 5
+priv const STAGE_CRED_SET: u64 = 6
+priv const STAGE_TRANSPORT_POINTERS_SET: u64 = 7
+priv const STAGE_HANDSHAKE_TRIED: u64 = 8
+priv const STAGE_READY: u64 = 9
+
+// `libgnutls` C ABI constants (`/usr/include/gnutls/{gnutls,crypto,x509}.h`).
+priv const GNUTLS_RND_NONCE: i32 = 0
+priv const GNUTLS_SERVER_FLAG: u32 = 1u32
+priv const GNUTLS_CLIENT_FLAG: u32 = 2u32
+priv const GNUTLS_NONBLOCK_FLAG: u32 = 8u32
+priv const GNUTLS_CRD_CERT: i32 = 1
+priv const GNUTLS_CRD_ANON: i32 = 2
+priv const GNUTLS_CRT_X509: i32 = 1
+priv const GNUTLS_X509_FMT_DER: i32 = 0
+priv const GNUTLS_X509_FMT_PEM: i32 = 1
+priv const GNUTLS_NAME_DNS: i32 = 1
+priv const GNUTLS_SHUT_RDWR: i32 = 0
+priv const GNUTLS_SHUT_WR: i32 = 1
+priv const GNUTLS_DIG_SHA1: i32 = 3
+priv const GNUTLS_KEYID_USE_SHA256: u32 = 1u32
+priv const GNUTLS_TLS1_2_MAX: i32 = 4
+
+priv const GNUTLS_E_SUCCESS: i32 = 0
+priv const GNUTLS_E_INVALID_SESSION: i32 = -10
+priv const GNUTLS_E_MEMORY_ERROR: i32 = -25
+priv const GNUTLS_E_AGAIN: i32 = -28
+priv const GNUTLS_E_INTERRUPTED: i32 = -52
+
+// Extra peer verification flags (`emacs/src/gnutls.h:76` + self-signed bit).
+priv const EXTRA_VERIF_CERT_NOT_MATCHING: u32 = 1u32
+priv const EXTRA_VERIF_SELF_SIGNED: u32 = 2u32
+
+// Per-process TLS session entry slots stored in `gnutls--sessions` Lisp `Vector`.
+priv const GS_PROC_ID: u64 = 0
+priv const GS_STAGE: u64 = 1
+priv const GS_ACTIVE: u64 = 2
+priv const GS_IS_SERVER: u64 = 3
+priv const GS_CRED_TYPE: u64 = 4
+priv const GS_SESS_LO: u64 = 5
+priv const GS_SESS_HI: u64 = 6
+priv const GS_X509_LO: u64 = 7
+priv const GS_X509_HI: u64 = 8
+priv const GS_ANON_LO: u64 = 9
+priv const GS_ANON_HI: u64 = 10
+priv const GS_PEER_VERIF: u64 = 11
+priv const GS_EXTRA_VERIF: u64 = 12
+priv const GS_PEER_CERTS: u64 = 13
+priv const GS_ASYNC_PARAMS: u64 = 14
+priv const GS_SLOT_LEN: u64 = 15
+
+priv fn cstr_ptr_to_str(ptr: u64) -> Option<str> needs { abi.bridge.AbiBridge } {
+    if ptr == 0 { return .None }
+    let len = abi.bridge.AbiBridge.cstr_len(ptr)
+    if len == 0 { return .Some("") }
+    let buf: Vec<u8> = Vec.filled(len, 0u8)
+    abi.bridge.AbiBridge.copy_from_c(ptr, mut buf)
+    .Some(std.text.from_utf8_lossy(buf.view_of()))
+}
+
+priv fn make_nul_bytes(s: str) -> Vec<u8> {
+    let bs: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity(bs.len() + 1)
+    for i in 0..bs.len() {
+        if bs[i] == 0u8 { break }
+        out.push(bs[i])
+    }
+    out.push(0u8)
+    out
+}
 
 /// Signals `(error MESSAGE ARG)` 1:1 with `xsignal2 (Qerror, build_string (MESSAGE), ARG)`.
 priv fn ctrl_error2(mut vm: runtime.gc.Vm, msg: str, arg: u64) -> runtime.control.Control {
@@ -1416,15 +2348,6 @@ priv fn plist_get(vm: runtime.gc.Vm, pl: u64, key: u64) -> u64 {
         steps += 1
     }
     runtime.value.V_NIL
-}
-
-/// True when `v` is a live process object.
-priv fn is_process(vm: runtime.gc.Vm, v: u64) -> bool { core.host.is_vl_kind(vm, v, .Process) }
-
-/// `CHECK_PROCESS (PROC)`.
-priv fn check_process(mut vm: runtime.gc.Vm, v: u64) -> Result<(), runtime.control.Control> {
-    if is_process(vm, v) { return .Ok(()) }
-    .Err(ctrl_wrong_type(mut vm, "processp", v))
 }
 
 /// Number of characters in the bytes of a multibyte string (every byte that is not a
@@ -1603,28 +2526,17 @@ priv fn push_u64_le(mut buf: Vec<u8>, v: u64) {
     }
 }
 
-/// Returns `n` fresh bytes: SHA-256 over monotonic clock readings mixed with VM counters
-/// (the entropy model of the live `iv-auto` support of `secure-hash`).
-priv fn random_bytes(mut vm: runtime.gc.Vm, n: u64) -> Vec<u8> needs { std.sys.Fs, std.sys.Process } {
-    let out: Vec<u8> = Vec.with_capacity(n)
-    let seed: Vec<u8> = Vec.with_capacity(48)
-    push_u64_le(mut seed, std.perf.now_ns())
-    push_u64_le(mut seed, vm.gc_epoch)
-    push_u64_le(mut seed, vm.cons.len())
-    push_u64_le(mut seed, vm.strings.len())
-    push_u64_le(mut seed, n)
-    push_u64_le(mut seed, std.perf.now_ns() ^ 0x9E3779B97F4A7C15u64)
-    let d = match digest_bytes(mut vm, D_SHA256, seed.view_of()) {
-        .Ok(d) => d,
-        .Err(_) => return out,
+/// Returns `n` cryptographically secure random bytes from `libgnutls` `gnutls_rnd(GNUTLS_RND_NONCE, ...)`.
+priv fn random_bytes(n: u64) -> Result<Vec<u8>, i32> needs { abi.bridge.AbiBridge } {
+    if n == 0 {
+        return .Ok(Vec.new())
     }
-    let i: u64 = 0
-    while i < n {
-        let b = if i < 32 { d[i] } else { d[i % 32] ^ ((i / 32) & 0xFFu64).to_u8() }
-        out.push(b)
-        i += 1
+    let out: Vec<u8> = Vec.filled(n, 0u8)
+    let rc = abi.bridge.AbiBridge.gnutls_rnd(GNUTLS_RND_NONCE, mut out)
+    if rc < 0 {
+        return .Err(rc)
     }
-    out
+    .Ok(out)
 }
 
 /// Digests `data` with catalogue algorithm `dig` through the live `secure-hash` primitive.
@@ -1632,7 +2544,7 @@ priv fn digest_bytes(
     mut vm: runtime.gc.Vm,
     dig: u64,
     data: [u8]
-) -> Result<Vec<u8>, runtime.control.Control> needs { std.sys.Fs, std.sys.Process } {
+) -> Result<Vec<u8>, runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     let len = data.len()
     let bs: Vec<u8> = Vec.with_capacity(len)
     for i in 0..len {
@@ -1732,21 +2644,64 @@ priv fn entry(mut vm: runtime.gc.Vm, name: str, props: Vec<u64>) -> Result<u64, 
     .Ok(l)
 }
 
-/// `Fgnutls_available_p`: the capabilities this build computes.
-priv fn subr_gnutls_available_p(mut vm: runtime.gc.Vm, arg_len: u64) -> runtime.control.Control {
+priv fn list_contains_eq(vm: runtime.gc.Vm, head: u64, item: u64) -> bool {
+    let cur = head
+    let steps: u32 = 0
+    while runtime.value.is_cons(cur) && steps < 4096 {
+        if vm.car_fast(cur) == item { return true }
+        cur = vm.cdr_fast(cur)
+        steps += 1
+    }
+    false
+}
+
+/// `Fgnutls_available_p`: 1:1 with `emacs/src/gnutls.c:3003-3056` (`gnutls`, `ClientHello Padding`,
+/// `gnutls3`, `digests`, `ciphers`, `AEAD-ciphers`, `macs`, plus `gnutls_ext_get_name(0..100)`).
+priv fn subr_gnutls_available_p(
+    mut vm: runtime.gc.Vm,
+    arg_len: u64
+) -> runtime.control.Control needs { abi.bridge.AbiBridge } {
     if arg_len != 0 { return core.host.wrong_arity() }
-    let names: [str; 7] = ["gnutls", "ClientHello Padding", "gnutls3", "digests", "ciphers", "macs", "AEAD-ciphers"]
-    let items: Vec<u64> = Vec.with_capacity(7)
+    ensure_gnutls_error_syms(mut vm)
+    let base_names: [str; 7] = [
+        "gnutls",
+        "ClientHello Padding",
+        "gnutls3",
+        "digests",
+        "ciphers",
+        "AEAD-ciphers",
+        "macs",
+    ]
+    let caps = runtime.value.V_NIL
     for i in 0..7u64 {
-        // The capability symbol is `ClientHello\ Padding` (with the backslash) in GNU Emacs.
-        let nm = if i == 1 { r"ClientHello\ Padding" } else { names[i] }
-        let sv = match runtime.obarray.intern_str(mut vm, nm) {
+        let sv = match runtime.obarray.intern_str(mut vm, base_names[i]) {
             .Ok(s) => s,
             .Err(he) => return runtime.control.sig_of_heap_err(he),
         }
-        items.push(sv)
+        caps = cons2(mut vm, sv, caps)
     }
-    .Ok(list_of(mut vm, move items))
+    for ext in 0..100u32 {
+        let ptr = abi.bridge.AbiBridge.gnutls_ext_get_name(ext)
+        if cstr_ptr_to_str(ptr) is .Some(nm) {
+            if !nm.is_empty() {
+                vm.root_push(.Stack, caps)
+                let sv = match runtime.obarray.intern_str(mut vm, nm) {
+                    .Ok(s) => s,
+                    .Err(he) => {
+                        let _ = vm.root_pop(.Stack)
+                        return runtime.control.sig_of_heap_err(he)
+                    },
+                }
+                let cur_caps = vm.root_pop(.Stack)
+                caps = if list_contains_eq(vm, cur_caps, sv) {
+                    cur_caps
+                } else {
+                    cons2(mut vm, sv, cur_caps)
+                }
+            }
+        }
+    }
+    .Ok(caps)
 }
 
 /// `Fgnutls_ciphers`: alist keyed by cipher symbol, values are description plists.
@@ -1874,9 +2829,14 @@ priv fn error_code(mut vm: runtime.gc.Vm, err: u64) -> Result<Option<i64>, runti
     .Ok(.None)
 }
 
-/// `Fgnutls_error_fatalp`: fatal unless the code is a warning (`>= 0`) or a non-fatal error.
-priv fn subr_gnutls_error_fatalp(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+/// `Fgnutls_error_fatalp`: queries real `libgnutls` `gnutls_error_is_fatal`.
+priv fn subr_gnutls_error_fatalp(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64
+) -> runtime.control.Control needs { abi.bridge.AbiBridge } {
     if arg_len != 1 { return core.host.wrong_arity() }
+    ensure_gnutls_error_syms(mut vm)
     let err = vm.arg_stack[arg_base]
     if err == runtime.value.V_T { return .Ok(runtime.value.V_NIL) }
     let code = match error_code(mut vm, err) {
@@ -1884,27 +2844,20 @@ priv fn subr_gnutls_error_fatalp(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: 
         .Ok(.None) => return cipher_error(mut vm, "Not an error symbol or code"),
         .Err(c) => return c,
     }
-    .Ok(core.host.bool_val(gnutls_error_is_fatal(code)))
-}
-
-/// `gnutls_error_is_fatal`: warnings and the non-fatal errors of `errors.c` are not fatal.
-priv fn gnutls_error_is_fatal(code: i64) -> bool {
-    if code >= 0 { return false }
-    match code {
-        -7 => false,
-        -16 => false,
-        -28 => false,
-        -37 => false,
-        -52 => false,
-        -292 => false,
-        -293 => false,
-        _ => true,
+    if code < -2147483648 || code > 2147483647 {
+        return cipher_error(mut vm, "Not an error symbol or code")
     }
+    .Ok(core.host.bool_val(abi.bridge.AbiBridge.gnutls_error_is_fatal(code.to_i32()) != 0))
 }
 
-/// `Fgnutls_error_string`.
-priv fn subr_gnutls_error_string(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+/// `Fgnutls_error_string`: queries real `libgnutls` `gnutls_strerror`.
+priv fn subr_gnutls_error_string(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64
+) -> runtime.control.Control needs { abi.bridge.AbiBridge } {
     if arg_len != 1 { return core.host.wrong_arity() }
+    ensure_gnutls_error_syms(mut vm)
     let err = vm.arg_stack[arg_base]
     if err == runtime.value.V_T { return core.host.alloc_str_ctrl(mut vm, "Not an error") }
     if runtime.value.is_sym(err) && !runtime.value.is_fix(symbol_prop(vm, err, keyword(mut vm, "gnutls-code"))) {
@@ -1915,10 +2868,14 @@ priv fn subr_gnutls_error_string(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: 
         .Ok(.None) => return core.host.alloc_str_ctrl(mut vm, "Not an error symbol or code"),
         .Err(c) => return c,
     }
-    core.host.alloc_str_ctrl(mut vm, gnutls_strerror(code))
+    if code < -2147483648 || code > 2147483647 {
+        return core.host.alloc_str_ctrl(mut vm, "Not an error symbol or code")
+    }
+    let msg = cstr_ptr_to_str(abi.bridge.AbiBridge.gnutls_strerror(code.to_i32())) ?? gnutls_strerror(code)
+    core.host.alloc_str_ctrl(mut vm, msg)
 }
 
-/// `emacs_gnutls_strerror` table (GnuTLS 3.8 messages, oracle-verified).
+/// Fallback `emacs_gnutls_strerror` table (GnuTLS 3.8 messages).
 priv fn gnutls_strerror(code: i64) -> str {
     match code {
         0 => r"Success.",
@@ -2112,7 +3069,7 @@ priv fn gnutls_strerror(code: i64) -> str {
 // -------------------------------------------------------------------------
 
 /// `Fgnutls_hash_digest`.
-priv fn subr_gnutls_hash_digest(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+priv fn subr_gnutls_hash_digest(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len != 2 { return core.host.wrong_arity() }
     let method = vm.arg_stack[arg_base]
     let input = wrap_object(mut vm, vm.arg_stack[arg_base + 1])
@@ -2146,7 +3103,7 @@ priv fn hmac(
     blk: u64,
     key: [u8],
     msg: [u8]
-) -> Result<Vec<u8>, runtime.control.Control> needs { std.sys.Fs, std.sys.Process } {
+) -> Result<Vec<u8>, runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     let klen = key.len()
     let inner: Vec<u8> = Vec.with_capacity(blk + msg.len())
     let outer: Vec<u8> = Vec.with_capacity(blk + 64)
@@ -2178,7 +3135,7 @@ priv fn hmac(
 }
 
 /// `Fgnutls_hash_mac`.
-priv fn subr_gnutls_hash_mac(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+priv fn subr_gnutls_hash_mac(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len != 3 { return core.host.wrong_arity() }
     let method = vm.arg_stack[arg_base]
     let input = wrap_object(mut vm, vm.arg_stack[arg_base + 2])
@@ -2210,93 +3167,1111 @@ priv fn subr_gnutls_hash_mac(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64)
 // 1601..=1603, 1611, 1614, 1618: process-bound primitives
 // -------------------------------------------------------------------------
 
-/// `Fgnutls_boot`: argument validation 1:1 with `gnutls.c`; there is no TLS transport in
-/// this build, so the handshake itself signals `gnutls-error`.
-priv fn subr_gnutls_boot(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+// -------------------------------------------------------------------------
+// 1601..=1603, 1611, 1614, 1618: real `libgnutls` process-bound TLS sessions
+// -------------------------------------------------------------------------
+
+priv fn process_id_of(vm: runtime.gc.Vm, proc_v: u64) -> Option<u32> {
+    if !runtime.value.is_veclike(proc_v) { return .None }
+    let vi = runtime.value.as_idx(proc_v)
+    if vi >= vm.veclikes.len() { return .None }
+    match vm.veclikes[vi] {
+        .Process(pid) => .Some(pid),
+        _ => .None,
+    }
+}
+
+priv fn find_host_proc_idx(vm: runtime.gc.Vm, pid: u32) -> Option<u64> {
+    if vm.host.is_empty() { return .None }
+    let n = vm.host[0].processes.len()
+    for i in 0..n {
+        if vm.host[0].processes[i].id == pid {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn proc_transport_fds(vm: runtime.gc.Vm, pid: u32) -> (i32, i32) {
+    let .Some(idx) = find_host_proc_idx(vm, pid) else { return (-1, -1) }
+    let rfd = vm.host[0].processes[idx].pipe_read_fd
+    let w0 = vm.host[0].processes[idx].stdin_fd
+    let wfd = if w0 >= 0 { w0 } else { vm.host[0].processes[idx].pipe_write_fd }
+    if rfd >= 0 && wfd < 0 { return (rfd, rfd) }
+    if wfd >= 0 && rfd < 0 { return (wfd, wfd) }
+    (rfd, wfd)
+}
+
+priv fn proc_is_server(vm: runtime.gc.Vm, pid: u32, proplist: u64, kw_server: u64) -> bool {
+    if plist_get(vm, proplist, kw_server) != runtime.value.V_NIL {
+        return true
+    }
+    if find_host_proc_idx(vm, pid) is .Some(idx) {
+        let st = vm.host[0].processes[idx].status.clone()
+        if st == "listen" { return true }
+    }
+    false
+}
+
+priv fn gs_find_row(vm: runtime.gc.Vm, pid: u32) -> Option<u64> {
+    let table = var_val(vm, "gnutls--sessions")
+    let n = vec_len(vm, table)
+    let want = runtime.value.mk_fix(pid.to_i64())
+    for i in 0..n {
+        let row = vec_get(vm, table, i)
+        if vec_get(vm, row, GS_PROC_ID) == want {
+            return .Some(row)
+        }
+    }
+    .None
+}
+
+priv fn gs_get_or_create_row(mut vm: runtime.gc.Vm, pid: u32) -> Result<u64, runtime.control.Control> {
+    if gs_find_row(vm, pid) is .Some(row) {
+        return .Ok(row)
+    }
+    let slots: Vec<u64> = Vec.with_capacity(GS_SLOT_LEN)
+    slots.push(runtime.value.mk_fix(pid.to_i64()))
+    slots.push(gn_fix(STAGE_EMPTY))
+    slots.push(runtime.value.V_NIL)
+    slots.push(runtime.value.V_NIL)
+    slots.push(runtime.value.V_NIL)
+    slots.push(runtime.value.mk_fix(0))
+    slots.push(runtime.value.mk_fix(0))
+    slots.push(runtime.value.mk_fix(0))
+    slots.push(runtime.value.mk_fix(0))
+    slots.push(runtime.value.mk_fix(0))
+    slots.push(runtime.value.mk_fix(0))
+    slots.push(runtime.value.mk_fix(0))
+    slots.push(runtime.value.mk_fix(0))
+    slots.push(runtime.value.V_NIL)
+    slots.push(runtime.value.V_NIL)
+    let row_v = match vm.alloc_vector(move slots) {
+        .Ok(v) => v,
+        .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
+    }
+    vm.root_push(.Stack, row_v)
+    let table = var_val(vm, "gnutls--sessions")
+    let (new_table, _) = match vec_push_grow(mut vm, table, row_v) {
+        .Ok(pair) => pair,
+        .Err(he) => {
+            let _ = vm.root_pop(.Stack)
+            return .Err(runtime.control.sig_of_heap_err(he))
+        },
+    }
+    let _ = var_set(mut vm, "gnutls--sessions", new_table)
+    let row_r = vm.root_pop(.Stack)
+    .Ok(row_r)
+}
+
+priv fn gs_get_ptr(vm: runtime.gc.Vm, row: u64, lo_slot: u64, hi_slot: u64) -> u64 {
+    let lo_v = vec_get(vm, row, lo_slot)
+    let hi_v = vec_get(vm, row, hi_slot)
+    let lo: u64 = if runtime.value.is_fix(lo_v) && runtime.value.as_fix(lo_v) >= 0 {
+        runtime.value.as_fix(lo_v).to_u64() & 0xFFFFFFFFu64
+    } else {
+        0
+    }
+    let hi: u64 = if runtime.value.is_fix(hi_v) && runtime.value.as_fix(hi_v) >= 0 {
+        runtime.value.as_fix(hi_v).to_u64() & 0xFFFFFFFFu64
+    } else {
+        0
+    }
+    (hi << 32) | lo
+}
+
+priv fn gs_set_ptr(mut vm: runtime.gc.Vm, row: u64, lo_slot: u64, hi_slot: u64, ptr: u64) {
+    let lo = (ptr & 0xFFFFFFFFu64).to_i64()
+    let hi = ((ptr >> 32) & 0xFFFFFFFFu64).to_i64()
+    vec_set(mut vm, row, lo_slot, runtime.value.mk_fix(lo))
+    vec_set(mut vm, row, hi_slot, runtime.value.mk_fix(hi))
+}
+
+priv fn gs_free_c_handles(mut vm: runtime.gc.Vm, row: u64) needs { abi.bridge.AbiBridge } {
+    let x509 = gs_get_ptr(vm, row, GS_X509_LO, GS_X509_HI)
+    if x509 != 0 {
+        abi.bridge.AbiBridge.gnutls_cert_free_creds(x509)
+        gs_set_ptr(mut vm, row, GS_X509_LO, GS_X509_HI, 0)
+    }
+    let anon = gs_get_ptr(vm, row, GS_ANON_LO, GS_ANON_HI)
+    if anon != 0 {
+        if vec_get(vm, row, GS_IS_SERVER) == runtime.value.V_T {
+            abi.bridge.AbiBridge.gnutls_anon_free_server_creds(anon)
+        } else {
+            abi.bridge.AbiBridge.gnutls_anon_free_client_creds(anon)
+        }
+        gs_set_ptr(mut vm, row, GS_ANON_LO, GS_ANON_HI, 0)
+    }
+    let sess = gs_get_ptr(vm, row, GS_SESS_LO, GS_SESS_HI)
+    if sess != 0 {
+        abi.bridge.AbiBridge.gnutls_deinit(sess)
+        gs_set_ptr(mut vm, row, GS_SESS_LO, GS_SESS_HI, 0)
+        let st_v = vec_get(vm, row, GS_STAGE)
+        if runtime.value.is_fix(st_v) && runtime.value.as_fix(st_v).to_u64() >= STAGE_INIT {
+            vec_set(mut vm, row, GS_STAGE, gn_fix(STAGE_INIT - 1))
+        }
+    }
+    vec_set(mut vm, row, GS_PEER_CERTS, runtime.value.V_NIL)
+    vec_set(mut vm, row, GS_PEER_VERIF, runtime.value.mk_fix(0))
+    vec_set(mut vm, row, GS_EXTRA_VERIF, runtime.value.mk_fix(0))
+    vec_set(mut vm, row, GS_ACTIVE, runtime.value.V_NIL)
+}
+
+/// 1:1 with `gnutls_make_error` in `emacs/src/gnutls.c:899`.
+priv fn gnutls_make_error(mut vm: runtime.gc.Vm, err: i32) -> runtime.control.Control {
+    ensure_gnutls_error_syms(mut vm)
+    if err == GNUTLS_E_SUCCESS {
+        return .Ok(runtime.value.V_T)
+    }
+    if err == GNUTLS_E_AGAIN {
+        return .Ok(intern_val(mut vm, "gnutls-e-again"))
+    }
+    if err == GNUTLS_E_INTERRUPTED {
+        return .Ok(intern_val(mut vm, "gnutls-e-interrupted"))
+    }
+    if err == GNUTLS_E_INVALID_SESSION {
+        return .Ok(intern_val(mut vm, "gnutls-e-invalid-session"))
+    }
+    if err == GNUTLS_E_MEMORY_ERROR {
+        return .Signal { sym: runtime.symbol.SYM_MEMORY_FULL, data: runtime.value.V_NIL }
+    }
+    .Ok(runtime.value.mk_fix(err.to_i64()))
+}
+
+priv fn plist_has_key(vm: runtime.gc.Vm, pl: u64, key: u64) -> bool {
+    let cur = pl
+    let steps: u32 = 0
+    while runtime.value.is_cons(cur) && steps < 65536 {
+        if vm.car_fast(cur) == key { return true }
+        let rest = vm.cdr_fast(cur)
+        if !runtime.value.is_cons(rest) { return false }
+        cur = vm.cdr_fast(rest)
+        steps += 1
+    }
+    false
+}
+
+priv fn is_proper_list(vm: runtime.gc.Vm, v: u64) -> bool {
+    let cur = v
+    let steps: u32 = 0
+    while runtime.value.is_cons(cur) && steps < 65536 {
+        cur = vm.cdr_fast(cur)
+        steps += 1
+    }
+    cur == runtime.value.V_NIL
+}
+
+priv fn gnutls_ip_address_p(host: str) -> bool {
+    let bs: [u8] = host
+    if bs.is_empty() { return false }
+    for i in 0..bs.len() {
+        let c = bs[i]
+        let ok = c == '.' || c == ':' || (c >= '0' && c <= '9')
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn key_file2_flags(vm: runtime.gc.Vm, flags_v: u64) -> u32 {
+    let rv: u32 = 0u32
+    let cur = flags_v
+    let steps: u32 = 0
+    while runtime.value.is_cons(cur) && steps < 1024 {
+        let f = vm.car_fast(cur)
+        let nm = sym_name(vm, f)
+        let bit: u32 = match nm {
+            "GNUTLS_PKCS_PLAIN" => 1u32,
+            "GNUTLS_PKCS_PKCS12_3DES" => 2u32,
+            "GNUTLS_PKCS_PKCS12_ARCFOUR" => 4u32,
+            "GNUTLS_PKCS_PKCS12_RC2_40" => 8u32,
+            "GNUTLS_PKCS_PBES2_3DES" => 16u32,
+            "GNUTLS_PKCS_PBES2_AES_128" => 32u32,
+            "GNUTLS_PKCS_PBES2_AES_192" => 64u32,
+            "GNUTLS_PKCS_PBES2_AES_256" => 128u32,
+            "GNUTLS_PKCS_NULL_PASSWORD" => 256u32,
+            "GNUTLS_PKCS_PBES2_DES" => 512u32,
+            "GNUTLS_PKCS_PBES1_DES_MD5" => 1024u32,
+            "GNUTLS_PKCS_PBES2_GOST_TC26Z" => 2048u32,
+            "GNUTLS_PKCS_PBES2_GOST_CPA" => 4096u32,
+            "GNUTLS_PKCS_PBES2_GOST_CPB" => 8192u32,
+            "GNUTLS_PKCS_PBES2_GOST_CPC" => 16384u32,
+            "GNUTLS_PKCS_PBES2_GOST_CPD" => 32768u32,
+            _ => 0u32,
+        }
+        rv = rv | bit
+        cur = vm.cdr_fast(cur)
+        steps += 1
+    }
+    rv
+}
+
+priv fn format_colon_hex(bs: [u8], prefix: str) -> str {
+    let out = prefix.clone()
+    for i in 0..bs.len() {
+        if i > 0 { out = "${out}:" }
+        out = "${out}${hex2(bs[i])}"
+    }
+    out
+}
+
+priv fn format_unix_ymd(ts: i64) -> str {
+    let days = if ts >= 0 { ts / 86400 } else { (ts - 86399) / 86400 }
+    let z = days + 719468
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y0 = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let y = if m <= 2 { y0 + 1 } else { y0 }
+    let mm = if m < 10 { "0${m}" } else { "${m}" }
+    let dd = if d < 10 { "0${d}" } else { "${d}" }
+    "${y}-${mm}-${dd}"
+}
+
+priv fn push_cert_kv_str(mut vm: runtime.gc.Vm, mut items: Vec<u64>, kw_name: str, val: str) -> Result<(), runtime.control.Control> {
+    let k = keyword(mut vm, kw_name)
+    let sv = match core.host.alloc_str_ctrl(mut vm, val) {
+        .Ok(v) => v,
+        other => return .Err(other),
+    }
+    items.push(k)
+    items.push(sv)
+    .Ok(())
+}
+
+/// 1:1 with `emacs_gnutls_certificate_details` in `emacs/src/gnutls.c:1126`.
+priv fn build_x509_cert_details(
+    mut vm: runtime.gc.Vm,
+    cert: u64
+) -> Result<u64, runtime.control.Control> needs { abi.bridge.AbiBridge } {
+    let items: Vec<u64> = Vec.with_capacity(28)
+    let ver = abi.bridge.AbiBridge.gnutls_x509_crt_get_version(cert)
+    if ver == GNUTLS_E_MEMORY_ERROR {
+        return .Err(.Signal { sym: runtime.symbol.SYM_MEMORY_FULL, data: runtime.value.V_NIL })
+    }
+    if ver >= 0 {
+        items.push(keyword(mut vm, ":version"))
+        items.push(runtime.value.mk_fix(ver.to_i64()))
+    }
+
+    let sbuf: Vec<u8> = Vec.filled(256, 0u8)
+    let slen: u64 = 256
+    if abi.bridge.AbiBridge.gnutls_x509_crt_get_serial(cert, mut sbuf, mut slen) >= 0 && slen <= 256 {
+        push_cert_kv_str(mut vm, mut items, ":serial-number", format_colon_hex(sbuf[0..slen], ""))?
+    }
+
+    let ibuf: Vec<u8> = Vec.filled(2048, 0u8)
+    let ilen: u64 = 2048
+    if abi.bridge.AbiBridge.gnutls_x509_crt_get_issuer_dn(cert, mut ibuf, mut ilen) >= 0 && ilen <= 2048 {
+        let trim_i = if ilen > 0 && ibuf[ilen - 1] == 0u8 { ilen - 1 } else { ilen }
+        push_cert_kv_str(mut vm, mut items, ":issuer", std.text.from_utf8_lossy(ibuf[0..trim_i]))?
+    }
+
+    let act_t = abi.bridge.AbiBridge.gnutls_x509_crt_get_activation_time(cert)
+    if act_t != -1 {
+        push_cert_kv_str(mut vm, mut items, ":valid-from", format_unix_ymd(act_t))?
+    }
+    let exp_t = abi.bridge.AbiBridge.gnutls_x509_crt_get_expiration_time(cert)
+    if exp_t != -1 {
+        push_cert_kv_str(mut vm, mut items, ":valid-to", format_unix_ymd(exp_t))?
+    }
+
+    let dbuf: Vec<u8> = Vec.filled(2048, 0u8)
+    let dlen: u64 = 2048
+    if abi.bridge.AbiBridge.gnutls_x509_crt_get_dn(cert, mut dbuf, mut dlen) >= 0 && dlen <= 2048 {
+        let trim_d = if dlen > 0 && dbuf[dlen - 1] == 0u8 { dlen - 1 } else { dlen }
+        push_cert_kv_str(mut vm, mut items, ":subject", std.text.from_utf8_lossy(dbuf[0..trim_d]))?
+    }
+
+    let pk_bits: u32 = 0
+    let pk_alg = abi.bridge.AbiBridge.gnutls_x509_crt_get_pk_algorithm(cert, mut pk_bits)
+    if pk_alg >= 0 {
+        if cstr_ptr_to_str(abi.bridge.AbiBridge.gnutls_pk_algorithm_get_name(pk_alg)) is .Some(pkn) {
+            push_cert_kv_str(mut vm, mut items, ":public-key-algorithm", pkn)?
+        }
+        let sp = abi.bridge.AbiBridge.gnutls_pk_bits_to_sec_param(pk_alg, pk_bits)
+        if cstr_ptr_to_str(abi.bridge.AbiBridge.gnutls_sec_param_get_name(sp)) is .Some(spn) {
+            push_cert_kv_str(mut vm, mut items, ":certificate-security-level", spn)?
+        }
+    }
+
+    let iubuf: Vec<u8> = Vec.filled(512, 0u8)
+    let iulen: u64 = 512
+    if abi.bridge.AbiBridge.gnutls_x509_crt_get_issuer_unique_id(cert, mut iubuf, mut iulen) >= 0 && iulen > 0 && iulen <= 512 {
+        push_cert_kv_str(mut vm, mut items, ":issuer-unique-id", std.text.from_utf8_lossy(iubuf[0..iulen]))?
+    }
+    let subuf: Vec<u8> = Vec.filled(512, 0u8)
+    let sulen: u64 = 512
+    if abi.bridge.AbiBridge.gnutls_x509_crt_get_subject_unique_id(cert, mut subuf, mut sulen) >= 0 && sulen > 0 && sulen <= 512 {
+        push_cert_kv_str(mut vm, mut items, ":subject-unique-id", std.text.from_utf8_lossy(subuf[0..sulen]))?
+    }
+
+    let sig_alg = abi.bridge.AbiBridge.gnutls_x509_crt_get_signature_algorithm(cert)
+    if sig_alg >= 0 {
+        if cstr_ptr_to_str(abi.bridge.AbiBridge.gnutls_sign_get_name(sig_alg)) is .Some(sgn) {
+            push_cert_kv_str(mut vm, mut items, ":signature-algorithm", sgn)?
+        }
+    }
+
+    let kid1: Vec<u8> = Vec.filled(128, 0u8)
+    let kid1_len: u64 = 128
+    if abi.bridge.AbiBridge.gnutls_x509_crt_get_key_id(cert, 0u32, mut kid1, mut kid1_len) >= 0 && kid1_len <= 128 {
+        push_cert_kv_str(mut vm, mut items, ":public-key-id", format_colon_hex(kid1[0..kid1_len], "sha1:"))?
+    }
+    let kid256: Vec<u8> = Vec.filled(128, 0u8)
+    let kid256_len: u64 = 128
+    if abi.bridge.AbiBridge.gnutls_x509_crt_get_key_id(cert, GNUTLS_KEYID_USE_SHA256, mut kid256, mut kid256_len) >= 0 && kid256_len <= 128 {
+        push_cert_kv_str(mut vm, mut items, ":public-key-id-sha256", format_colon_hex(kid256[0..kid256_len], "sha256:"))?
+    }
+
+    let fp1: Vec<u8> = Vec.filled(64, 0u8)
+    let fp1_len: u64 = 64
+    if abi.bridge.AbiBridge.gnutls_x509_crt_get_fingerprint(cert, GNUTLS_DIG_SHA1, mut fp1, mut fp1_len) >= 0 && fp1_len <= 64 {
+        push_cert_kv_str(mut vm, mut items, ":certificate-id", format_colon_hex(fp1[0..fp1_len], "sha1:"))?
+    }
+
+    let pembuf: Vec<u8> = Vec.filled(16384, 0u8)
+    let pemlen: u64 = 16384
+    if abi.bridge.AbiBridge.gnutls_x509_crt_export(cert, GNUTLS_X509_FMT_PEM, mut pembuf, mut pemlen) >= 0 && pemlen <= 16384 {
+        let trim_p = if pemlen > 0 && pembuf[pemlen - 1] == 0u8 { pemlen - 1 } else { pemlen }
+        push_cert_kv_str(mut vm, mut items, ":pem", std.text.from_utf8_lossy(pembuf[0..trim_p]))?
+    } else {
+        items.push(keyword(mut vm, ":pem"))
+        items.push(runtime.value.V_NIL)
+    }
+
+    let n = items.len()
+    for k in 0..n {
+        vm.root_push(.Stack, items[k])
+    }
+    let acc = runtime.value.V_NIL
+    let idx = n
+    while idx > 0 {
+        idx -= 1
+        let iv = vm.root_get(.Stack, vm.root_len(.Stack) - n + idx)
+        acc = cons2(mut vm, iv, acc)
+    }
+    for _ in 0..n {
+        let _ = vm.root_pop(.Stack)
+    }
+    .Ok(acc)
+}
+
+priv fn hex_u32(val: u32) -> str {
+    if val == 0u32 { return "0" }
+    let v = val.to_u64()
+    let digits: Vec<str> = Vec.with_capacity(8)
+    digits.reserve(8)
+    while v > 0 {
+        digits.push(HEX_DIGITS[v & 0xFu64].clone())
+        v = v >> 4
+    }
+    let out = ""
+    let i = digits.len()
+    while i > 0 {
+        i -= 1
+        out = "${out}${digits[i]}"
+    }
+    out
+}
+
+priv fn deinit_x509_list(certs: [u64]) needs { abi.bridge.AbiBridge } {
+    for i in 0..certs.len() {
+        if certs[i] != 0 {
+            abi.bridge.AbiBridge.gnutls_x509_crt_deinit(certs[i])
+        }
+    }
+}
+
+/// 1:1 with `gnutls_verify_boot` (`emacs/src/gnutls.c:1680-1827`), extended cleanly for `:server` sessions.
+priv fn gnutls_verify_boot(
+    mut vm: runtime.gc.Vm,
+    row: u64,
+    session: u64,
+    is_x509: bool,
+    is_server: bool,
+    hostname_opt: Option<str>,
+    proplist: u64
+) -> runtime.control.Control needs { abi.bridge.AbiBridge } {
+    vm.root_push(.Stack, row)
+    vm.root_push(.Stack, proplist)
+    let verify_error = plist_get(vm, proplist, keyword(mut vm, ":verify-error"))
+    let verify_error_all = verify_error == runtime.value.V_T
+    if !verify_error_all && !is_proper_list(vm, verify_error) {
+        for _ in 0..2 { let _ = vm.root_pop(.Stack) }
+        return cipher_error(mut vm, "gnutls-boot: invalid :verify_error parameter (not a list)")
+    }
+    if !is_x509 {
+        let row_done = vm.root_get(.Stack, vm.root_len(.Stack) - 2)
+        vec_set(mut vm, row_done, GS_ACTIVE, runtime.value.V_T)
+        for _ in 0..2 { let _ = vm.root_pop(.Stack) }
+        return gnutls_make_error(mut vm, GNUTLS_E_SUCCESS)
+    }
+
+    let kw_trustfiles = keyword(mut vm, ":trustfiles")
+    let kw_hostname = keyword(mut vm, ":hostname")
+    let proplist_cur = vm.root_get(.Stack, vm.root_len(.Stack) - 1)
+    let ve_cur = plist_get(vm, proplist_cur, keyword(mut vm, ":verify-error"))
+    let check_trust = verify_error_all || list_contains_eq(vm, ve_cur, kw_trustfiles)
+    let check_host = verify_error_all || list_contains_eq(vm, ve_cur, kw_hostname)
+
+    if !is_server || check_trust {
+        let peer_verif: u32 = 0
+        let vrc = abi.bridge.AbiBridge.gnutls_cert_verify_peers2(session, mut peer_verif)
+        if vrc < GNUTLS_E_SUCCESS {
+            for _ in 0..2 { let _ = vm.root_pop(.Stack) }
+            return gnutls_make_error(mut vm, vrc)
+        }
+        let row_v = vm.root_get(.Stack, vm.root_len(.Stack) - 2)
+        vec_set(mut vm, row_v, GS_PEER_VERIF, runtime.value.mk_fix(peer_verif.to_i64()))
+        if peer_verif != 0u32 && check_trust {
+            gs_free_c_handles(mut vm, row_v)
+            for _ in 0..2 { let _ = vm.root_pop(.Stack) }
+            let hstr = hostname_opt ?? ""
+            let hex_code = hex_u32(peer_verif)
+            return cipher_error(mut vm, "Certificate validation failed ${hstr}, verification code ${hex_code}")
+        }
+    }
+
+    if abi.bridge.AbiBridge.gnutls_cert_type_get(session) == GNUTLS_CRT_X509 {
+        let cert_len: u32 = 0
+        let list_ptr = abi.bridge.AbiBridge.gnutls_cert_get_peers(session, mut cert_len)
+        if list_ptr == 0 || cert_len == 0u32 {
+            if !is_server {
+                let row_e = vm.root_get(.Stack, vm.root_len(.Stack) - 2)
+                gs_free_c_handles(mut vm, row_e)
+                for _ in 0..2 { let _ = vm.root_pop(.Stack) }
+                return cipher_error(mut vm, "No x509 certificate was found\n")
+            }
+        } else {
+            let ncerts = cert_len.to_u64()
+            let certs_c: Vec<u64> = Vec.filled(ncerts, 0u64)
+            let failed_import: i32 = 0
+            for ci in 0..ncerts {
+                let crt: u64 = 0
+                let irc = abi.bridge.AbiBridge.gnutls_x509_crt_init(mut crt)
+                if irc < GNUTLS_E_SUCCESS {
+                    if failed_import == 0 { failed_import = irc }
+                } else {
+                    certs_c[ci] = crt
+                    // `sizeof(gnutls_datum_t)` is 16 bytes on 64-bit platforms (`{ unsigned char *data; unsigned int size; }`).
+                    let imp_rc = abi.bridge.AbiBridge.gnutls_x509_crt_import(crt, list_ptr + ci * 16u64, GNUTLS_X509_FMT_DER)
+                    if imp_rc < GNUTLS_E_SUCCESS && failed_import == 0 {
+                        failed_import = imp_rc
+                    }
+                }
+            }
+            if failed_import != 0 {
+                deinit_x509_list(certs_c.view_of())
+                for _ in 0..2 { let _ = vm.root_pop(.Stack) }
+                return gnutls_make_error(mut vm, failed_import)
+            }
+            let extra_bits: u32 = 0u32
+            if abi.bridge.AbiBridge.gnutls_x509_crt_check_issuer(certs_c[0], certs_c[0]) != 0u32 {
+                extra_bits = extra_bits | EXTRA_VERIF_SELF_SIGNED
+            }
+            if hostname_opt is .Some(hname) {
+                let h_cstr = make_nul_bytes(hname)
+                let h_ok = abi.bridge.AbiBridge.gnutls_x509_crt_check_hostname(certs_c[0], h_cstr.view_of())
+                keep_cstr(move h_cstr)
+                if h_ok == 0u32 {
+                    extra_bits = extra_bits | EXTRA_VERIF_CERT_NOT_MATCHING
+                    if check_host {
+                        deinit_x509_list(certs_c.view_of())
+                        let row_hm = vm.root_get(.Stack, vm.root_len(.Stack) - 2)
+                        gs_free_c_handles(mut vm, row_hm)
+                        for _ in 0..2 { let _ = vm.root_pop(.Stack) }
+                        return cipher_error(mut vm, "The x509 certificate does not match \"${hname}\"")
+                    }
+                }
+            }
+            let detail_vals: Vec<u64> = Vec.with_capacity(ncerts)
+            for ci in 0..ncerts {
+                match build_x509_cert_details(mut vm, certs_c[ci]) {
+                    .Ok(dv) => {
+                        vm.root_push(.Stack, dv)
+                        detail_vals.push(dv)
+                    },
+                    .Err(ctrl) => {
+                        for _ in 0..detail_vals.len() { let _ = vm.root_pop(.Stack) }
+                        deinit_x509_list(certs_c.view_of())
+                        for _ in 0..2 { let _ = vm.root_pop(.Stack) }
+                        return ctrl
+                    },
+                }
+            }
+            deinit_x509_list(certs_c.view_of())
+            let nd = detail_vals.len()
+            let cert_list_v = runtime.value.V_NIL
+            let di = nd
+            while di > 0 {
+                di -= 1
+                let dv = vm.root_get(.Stack, vm.root_len(.Stack) - nd + di)
+                cert_list_v = cons2(mut vm, dv, cert_list_v)
+            }
+            for _ in 0..nd { let _ = vm.root_pop(.Stack) }
+            let row_c = vm.root_get(.Stack, vm.root_len(.Stack) - 2)
+            vec_set(mut vm, row_c, GS_EXTRA_VERIF, runtime.value.mk_fix(extra_bits.to_i64()))
+            vec_set(mut vm, row_c, GS_PEER_CERTS, cert_list_v)
+        }
+    }
+
+    let row_ok = vm.root_get(.Stack, vm.root_len(.Stack) - 2)
+    vec_set(mut vm, row_ok, GS_ACTIVE, runtime.value.V_T)
+    for _ in 0..2 { let _ = vm.root_pop(.Stack) }
+    gnutls_make_error(mut vm, GNUTLS_E_SUCCESS)
+}
+
+/// `Fgnutls_boot`: real `libgnutls` client/server TLS session initialization & handshake.
+priv fn subr_gnutls_boot(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len != 3 { return core.host.wrong_arity() }
-    let proc = vm.arg_stack[arg_base]
-    let type_v = vm.arg_stack[arg_base + 1]
-    let proplist = vm.arg_stack[arg_base + 2]
-    if !is_process(vm, proc) { return ctrl_wrong_type(mut vm, "processp", proc) }
+    ensure_gnutls_error_syms(mut vm)
+    let proc_v = vm.arg_stack[arg_base]
+    let type_in = vm.arg_stack[arg_base + 1]
+    let proplist_in = vm.arg_stack[arg_base + 2]
+    let .Some(pid) = process_id_of(vm, proc_v) else {
+        return ctrl_wrong_type(mut vm, "processp", proc_v)
+    }
+
+    // Support deferred `(gnutls-asynchronous-parameters proc (TYPE . PROPLIST))` when `proplist_in` is nil.
+    let type_v = type_in
+    let proplist = proplist_in
+    if proplist == runtime.value.V_NIL {
+        if gs_find_row(vm, pid) is .Some(erow) {
+            let ap = vec_get(vm, erow, GS_ASYNC_PARAMS)
+            if runtime.value.is_cons(ap) {
+                if type_v == runtime.value.V_NIL {
+                    type_v = vm.car_fast(ap)
+                }
+                let ap_cdr = vm.cdr_fast(ap)
+                if runtime.value.is_cons(ap_cdr) {
+                    let maybe_pl = vm.car_fast(ap_cdr)
+                    proplist = if runtime.value.is_cons(maybe_pl) && runtime.value.is_sym(vm.car_fast(maybe_pl)) {
+                        maybe_pl
+                    } else {
+                        ap_cdr
+                    }
+                }
+            }
+        }
+    }
+
     if !runtime.value.is_sym(type_v) { return ctrl_wrong_type(mut vm, "symbolp", type_v) }
-    if !runtime.value.is_cons(proplist) && proplist != runtime.value.V_NIL {
+    if (!runtime.value.is_cons(proplist) && proplist != runtime.value.V_NIL) || !is_proper_list(vm, proplist) {
         return ctrl_wrong_type(mut vm, "listp", proplist)
     }
-    let x509 = intern_val(mut vm, "gnutls-x509pki")
-    let anon = intern_val(mut vm, "gnutls-anon")
-    if type_v != x509 && type_v != anon {
+    let x509_sym = intern_val(mut vm, "gnutls-x509pki")
+    let anon_sym = intern_val(mut vm, "gnutls-anon")
+    if type_v != x509_sym && type_v != anon_sym {
         return cipher_error(mut vm, "Invalid GnuTLS credential type")
     }
-    let hostname = plist_get(vm, proplist, keyword(mut vm, ":hostname"))
-    if hostname != runtime.value.V_NIL && !runtime.value.is_str(hostname) {
-        return ctrl_error2(mut vm, "gnutls-boot: invalid :hostname parameter (not a string)", runtime.value.V_NIL)
+    let is_x509 = type_v == x509_sym
+
+    let kw_server = keyword(mut vm, ":server")
+    let is_server = proc_is_server(vm, pid, proplist, kw_server)
+    let hostname_v = plist_get(vm, proplist, keyword(mut vm, ":hostname"))
+    if !is_server && !runtime.value.is_str(hostname_v) {
+        return cipher_error(mut vm, "gnutls-boot: invalid :hostname parameter (not a string)")
     }
-    let e = intern_val(mut vm, "gnutls-error")
-    let msg = match core.host.alloc_str_ctrl(mut vm, "gnutls-boot: TLS transport is not available in this build") {
-        .Ok(v) => v,
-        other => return other,
+    if is_server && hostname_v != runtime.value.V_NIL && !runtime.value.is_str(hostname_v) {
+        return cipher_error(mut vm, "gnutls-boot: invalid :hostname parameter (not a string)")
     }
-    .Signal { sym: sym_id_or_error(mut vm, e), data: msg }
+    let hostname_opt: Option<str> = if runtime.value.is_str(hostname_v) {
+        core.host.extract_str(vm, hostname_v)
+    } else {
+        .None
+    }
+
+    let ginit_rc = abi.bridge.AbiBridge.gnutls_global_init()
+    if ginit_rc < GNUTLS_E_SUCCESS {
+        return gnutls_make_error(mut vm, ginit_rc)
+    }
+
+    vm.root_push(.Stack, proplist)
+    vm.root_push(.Stack, type_v)
+    let row = match gs_get_or_create_row(mut vm, pid) {
+        .Ok(r) => r,
+        .Err(ctrl) => {
+            for _ in 0..2 { let _ = vm.root_pop(.Stack) }
+            return ctrl
+        },
+    }
+    let type_r = vm.root_pop(.Stack)
+    let proplist_r = vm.root_pop(.Stack)
+    vm.root_push(.Stack, row)
+    vm.root_push(.Stack, proplist_r)
+
+    gs_free_c_handles(mut vm, row)
+    vec_set(mut vm, row, GS_CRED_TYPE, type_r)
+    vec_set(mut vm, row, GS_IS_SERVER, if is_server { runtime.value.V_T } else { runtime.value.V_NIL })
+    vec_set(mut vm, row, GS_STAGE, gn_fix(STAGE_EMPTY))
+
+    let x509_cred: u64 = 0
+    let anon_cred: u64 = 0
+    if is_x509 {
+        let arc = abi.bridge.AbiBridge.gnutls_cert_alloc_creds(mut x509_cred)
+        if arc == GNUTLS_E_MEMORY_ERROR {
+            for _ in 0..2 { let _ = vm.root_pop(.Stack) }
+            return .Signal { sym: runtime.symbol.SYM_MEMORY_FULL, data: runtime.value.V_NIL }
+        }
+        if arc < GNUTLS_E_SUCCESS {
+            for _ in 0..2 { let _ = vm.root_pop(.Stack) }
+            return gnutls_make_error(mut vm, arc)
+        }
+        let row_cur = vm.root_get(.Stack, vm.root_len(.Stack) - 2)
+        gs_set_ptr(mut vm, row_cur, GS_X509_LO, GS_X509_HI, x509_cred)
+        let pl_cur = vm.root_get(.Stack, vm.root_len(.Stack) - 1)
+        let vf_v = plist_get(vm, pl_cur, keyword(mut vm, ":verify-flags"))
+        let vflags: u32 = if runtime.value.is_fix(vf_v) && runtime.value.as_fix(vf_v) >= 0 && runtime.value.as_fix(vf_v) <= 4294967295 {
+            runtime.value.as_fix(vf_v).to_u32()
+        } else {
+            0u32
+        }
+        abi.bridge.AbiBridge.gnutls_cert_set_verify_flags(x509_cred, vflags)
+    } else {
+        let arc = if is_server {
+            abi.bridge.AbiBridge.gnutls_anon_alloc_server_creds(mut anon_cred)
+        } else {
+            abi.bridge.AbiBridge.gnutls_anon_alloc_client_creds(mut anon_cred)
+        }
+        if arc == GNUTLS_E_MEMORY_ERROR {
+            for _ in 0..2 { let _ = vm.root_pop(.Stack) }
+            return .Signal { sym: runtime.symbol.SYM_MEMORY_FULL, data: runtime.value.V_NIL }
+        }
+        if arc < GNUTLS_E_SUCCESS {
+            for _ in 0..2 { let _ = vm.root_pop(.Stack) }
+            return gnutls_make_error(mut vm, arc)
+        }
+        let row_cur = vm.root_get(.Stack, vm.root_len(.Stack) - 2)
+        gs_set_ptr(mut vm, row_cur, GS_ANON_LO, GS_ANON_HI, anon_cred)
+    }
+
+    let row_ca = vm.root_get(.Stack, vm.root_len(.Stack) - 2)
+    vec_set(mut vm, row_ca, GS_STAGE, gn_fix(STAGE_CRED_ALLOC))
+
+    if is_x509 {
+        let sys_rc = abi.bridge.AbiBridge.gnutls_cert_set_system_trust(x509_cred)
+        if sys_rc == GNUTLS_E_MEMORY_ERROR {
+            gs_free_c_handles(mut vm, row_ca)
+            for _ in 0..2 { let _ = vm.root_pop(.Stack) }
+            return .Signal { sym: runtime.symbol.SYM_MEMORY_FULL, data: runtime.value.V_NIL }
+        }
+
+        let pl_files = vm.root_get(.Stack, vm.root_len(.Stack) - 1)
+        let trustfiles = plist_get(vm, pl_files, keyword(mut vm, ":trustfiles"))
+        let crlfiles = plist_get(vm, pl_files, keyword(mut vm, ":crlfiles"))
+        let keylist = plist_get(vm, pl_files, keyword(mut vm, ":keylist"))
+        let kw_pass = keyword(mut vm, ":pass")
+        let has_pass = plist_has_key(vm, pl_files, kw_pass)
+        let pass_v = plist_get(vm, pl_files, kw_pass)
+        let flags_v = plist_get(vm, pl_files, keyword(mut vm, ":flags"))
+        let aux_flags = key_file2_flags(vm, flags_v)
+        let pass_str_opt: Option<str> = if runtime.value.is_str(pass_v) {
+            core.host.extract_str(vm, pass_v)
+        } else {
+            .None
+        }
+
+        let tf_cur = trustfiles
+        let tsteps: u32 = 0
+        while runtime.value.is_cons(tf_cur) && tsteps < 4096 {
+            let tf_v = vm.car_fast(tf_cur)
+            let .Some(tf_s) = core.host.extract_str(vm, tf_v) else {
+                let r_bad = vm.root_get(.Stack, vm.root_len(.Stack) - 2)
+                gs_free_c_handles(mut vm, r_bad)
+                for _ in 0..2 { let _ = vm.root_pop(.Stack) }
+                return cipher_error(mut vm, "Invalid trustfile")
+            }
+            let tf_c = make_nul_bytes(tf_s)
+            let trc = abi.bridge.AbiBridge.gnutls_cert_set_trust_file(x509_cred, tf_c.view_of(), GNUTLS_X509_FMT_PEM)
+            keep_cstr(move tf_c)
+            if trc < GNUTLS_E_SUCCESS {
+                for _ in 0..2 { let _ = vm.root_pop(.Stack) }
+                return gnutls_make_error(mut vm, trc)
+            }
+            tf_cur = vm.cdr_fast(tf_cur)
+            tsteps += 1
+        }
+
+        let cf_cur = crlfiles
+        let csteps: u32 = 0
+        while runtime.value.is_cons(cf_cur) && csteps < 4096 {
+            let cf_v = vm.car_fast(cf_cur)
+            let .Some(cf_s) = core.host.extract_str(vm, cf_v) else {
+                let r_bad = vm.root_get(.Stack, vm.root_len(.Stack) - 2)
+                gs_free_c_handles(mut vm, r_bad)
+                for _ in 0..2 { let _ = vm.root_pop(.Stack) }
+                return cipher_error(mut vm, "Invalid CRL file")
+            }
+            let cf_c = make_nul_bytes(cf_s)
+            let crc = abi.bridge.AbiBridge.gnutls_cert_set_crl_file(x509_cred, cf_c.view_of(), GNUTLS_X509_FMT_PEM)
+            keep_cstr(move cf_c)
+            if crc < GNUTLS_E_SUCCESS {
+                for _ in 0..2 { let _ = vm.root_pop(.Stack) }
+                return gnutls_make_error(mut vm, crc)
+            }
+            cf_cur = vm.cdr_fast(cf_cur)
+            csteps += 1
+        }
+
+        let kl_cur = keylist
+        let ksteps: u32 = 0
+        while runtime.value.is_cons(kl_cur) && ksteps < 1024 {
+            let pair_v = vm.car_fast(kl_cur)
+            let key_v = if runtime.value.is_cons(pair_v) { vm.car_fast(pair_v) } else { runtime.value.V_NIL }
+            let pair_cdr = if runtime.value.is_cons(pair_v) { vm.cdr_fast(pair_v) } else { runtime.value.V_NIL }
+            let cert_v = if runtime.value.is_cons(pair_cdr) { vm.car_fast(pair_cdr) } else { runtime.value.V_NIL }
+            if !runtime.value.is_str(key_v) || !runtime.value.is_str(cert_v) {
+                let r_bad = vm.root_get(.Stack, vm.root_len(.Stack) - 2)
+                gs_free_c_handles(mut vm, r_bad)
+                for _ in 0..2 { let _ = vm.root_pop(.Stack) }
+                let emsg = if runtime.value.is_str(key_v) { "Invalid client cert file" } else { "Invalid client key file" }
+                return cipher_error(mut vm, emsg)
+            }
+            let key_s = core.host.extract_str(vm, key_v) ?? ""
+            let cert_s = core.host.extract_str(vm, cert_v) ?? ""
+            let key_c = make_nul_bytes(key_s)
+            let cert_c = make_nul_bytes(cert_s)
+            let krc = if has_pass {
+                match pass_str_opt {
+                    .Some(ps) => {
+                        let pass_c = make_nul_bytes(ps)
+                        let r = abi.bridge.AbiBridge.gnutls_cert_set_key_file2(
+                            x509_cred,
+                            cert_c.view_of(),
+                            key_c.view_of(),
+                            GNUTLS_X509_FMT_PEM,
+                            .Some(pass_c.view_of()),
+                            aux_flags
+                        )
+                        keep_cstr(move pass_c)
+                        r
+                    },
+                    .None => abi.bridge.AbiBridge.gnutls_cert_set_key_file2(
+                        x509_cred,
+                        cert_c.view_of(),
+                        key_c.view_of(),
+                        GNUTLS_X509_FMT_PEM,
+                        .None,
+                        aux_flags
+                    ),
+                }
+            } else {
+                abi.bridge.AbiBridge.gnutls_cert_set_key_file(x509_cred, cert_c.view_of(), key_c.view_of(), GNUTLS_X509_FMT_PEM)
+            }
+            keep_cstr(move key_c)
+            keep_cstr(move cert_c)
+            if krc < GNUTLS_E_SUCCESS {
+                for _ in 0..2 { let _ = vm.root_pop(.Stack) }
+                return gnutls_make_error(mut vm, krc)
+            }
+            kl_cur = vm.cdr_fast(kl_cur)
+            ksteps += 1
+        }
+    }
+
+    let row_fl = vm.root_get(.Stack, vm.root_len(.Stack) - 2)
+    vec_set(mut vm, row_fl, GS_STAGE, gn_fix(STAGE_FILES))
+    vec_set(mut vm, row_fl, GS_STAGE, gn_fix(STAGE_CALLBACKS))
+
+    let pl_init = vm.root_get(.Stack, vm.root_len(.Stack) - 1)
+    let nonblock_p = plist_get(vm, pl_init, keyword(mut vm, ":nonblock")) != runtime.value.V_NIL
+        || (if find_host_proc_idx(vm, pid) is .Some(pidx) { vm.host[0].processes[pidx].status == "connect" } else { false })
+    let init_flags: u32 = (if is_server { GNUTLS_SERVER_FLAG } else { GNUTLS_CLIENT_FLAG })
+        | (if nonblock_p { GNUTLS_NONBLOCK_FLAG } else { 0u32 })
+    let session: u64 = 0
+    let irc = abi.bridge.AbiBridge.gnutls_init(mut session, init_flags)
+    gs_set_ptr(mut vm, row_fl, GS_SESS_LO, GS_SESS_HI, session)
+    if irc < GNUTLS_E_SUCCESS {
+        for _ in 0..2 { let _ = vm.root_pop(.Stack) }
+        return gnutls_make_error(mut vm, irc)
+    }
+    vec_set(mut vm, row_fl, GS_STAGE, gn_fix(STAGE_INIT))
+
+    let prio_v = plist_get(vm, pl_init, keyword(mut vm, ":priority"))
+    let prio_s = if runtime.value.is_str(prio_v) {
+        core.host.extract_str(vm, prio_v) ?? "NORMAL"
+    } else {
+        "NORMAL"
+    }
+    let prio_c = make_nul_bytes(prio_s)
+    let err_pos: u64 = 0
+    let prc = abi.bridge.AbiBridge.gnutls_priority_set_direct(session, prio_c.view_of(), mut err_pos)
+    keep_cstr(move prio_c)
+    if prc < GNUTLS_E_SUCCESS {
+        for _ in 0..2 { let _ = vm.root_pop(.Stack) }
+        return gnutls_make_error(mut vm, prc)
+    }
+    vec_set(mut vm, row_fl, GS_STAGE, gn_fix(STAGE_PRIORITY))
+
+    let prime_v = plist_get(vm, pl_init, keyword(mut vm, ":min-prime-bits"))
+    if runtime.value.is_fix(prime_v) && runtime.value.as_fix(prime_v) >= 0 {
+        abi.bridge.AbiBridge.gnutls_dh_set_prime_bits(session, runtime.value.as_fix(prime_v).to_u32())
+    }
+
+    let cset_rc = if is_x509 {
+        abi.bridge.AbiBridge.gnutls_credentials_set(session, GNUTLS_CRD_CERT, x509_cred)
+    } else {
+        abi.bridge.AbiBridge.gnutls_credentials_set(session, GNUTLS_CRD_ANON, anon_cred)
+    }
+    if cset_rc < GNUTLS_E_SUCCESS {
+        for _ in 0..2 { let _ = vm.root_pop(.Stack) }
+        return gnutls_make_error(mut vm, cset_rc)
+    }
+
+    if !is_server {
+        if hostname_opt is .Some(hname) {
+            if !hname.is_empty() && !gnutls_ip_address_p(hname) {
+                let hbs: [u8] = hname
+                let sn_rc = abi.bridge.AbiBridge.gnutls_server_name_set(session, GNUTLS_NAME_DNS, hbs)
+                if sn_rc < GNUTLS_E_SUCCESS {
+                    for _ in 0..2 { let _ = vm.root_pop(.Stack) }
+                    return gnutls_make_error(mut vm, sn_rc)
+                }
+            }
+        }
+    }
+
+    let complete_neg = plist_get(vm, pl_init, keyword(mut vm, ":complete-negotiation")) != runtime.value.V_NIL
+    vec_set(mut vm, row_fl, GS_STAGE, gn_fix(STAGE_CRED_SET))
+
+    let (rfd, wfd) = proc_transport_fds(vm, pid)
+    abi.bridge.AbiBridge.gnutls_transport_set_int2(session, rfd, wfd)
+    vec_set(mut vm, row_fl, GS_STAGE, gn_fix(STAGE_TRANSPORT_POINTERS_SET))
+
+    let effective_nonblock = nonblock_p && !complete_neg
+    if effective_nonblock {
+        vec_set(mut vm, row_fl, GS_ACTIVE, runtime.value.V_T)
+    }
+
+    let hrc: i32 = 0
+    let attempts: u32 = 0
+    while attempts < 1000 {
+        hrc = abi.bridge.AbiBridge.gnutls_handshake(session)
+        if hrc >= GNUTLS_E_SUCCESS {
+            break
+        }
+        if abi.bridge.AbiBridge.gnutls_error_is_fatal(hrc) != 0 {
+            break
+        }
+        if effective_nonblock && hrc != GNUTLS_E_INTERRUPTED {
+            break
+        }
+        abi.bridge.AbiBridge.sleep_ms(10)
+        attempts += 1
+    }
+
+    let row_hs = vm.root_get(.Stack, vm.root_len(.Stack) - 2)
+    vec_set(mut vm, row_hs, GS_STAGE, gn_fix(if hrc == GNUTLS_E_SUCCESS { STAGE_READY } else { STAGE_HANDSHAKE_TRIED }))
+    if hrc < GNUTLS_E_SUCCESS {
+        for _ in 0..2 { let _ = vm.root_pop(.Stack) }
+        return gnutls_make_error(mut vm, hrc)
+    }
+
+    let pl_final = vm.root_pop(.Stack)
+    let row_final = vm.root_pop(.Stack)
+    gnutls_verify_boot(mut vm, row_final, session, is_x509, is_server, hostname_opt, pl_final)
 }
 
-/// `SymId` of `s`, or `SYM_ERROR` (the `gnutls-error` condition carries parent `error`).
-priv fn sym_id_or_error(mut vm: runtime.gc.Vm, s: u64) -> u32 {
-    attach_error_parent(mut vm, s)
-    let .Some(sid) = runtime.symbol.sym_id_of(s) else { return runtime.symbol.SYM_ERROR }
-    sid
-}
-
-/// Adds `error` to the `error-conditions` of symbol `s` once.
-priv fn attach_error_parent(mut vm: runtime.gc.Vm, s: u64) {
-    let .Some(sid) = runtime.symbol.sym_id_of(s) else { return }
-    let si = sid.to_u64()
-    if si >= vm.syms.len() { return }
-    let ec_key = runtime.symbol.sym_val_of(runtime.symbol.SYM_ERROR_CONDITIONS)
-    if plist_get(vm, vm.syms[si].plist, ec_key) != runtime.value.V_NIL { return }
-    let err_sym = runtime.symbol.sym_val_of(runtime.symbol.SYM_ERROR)
-    let conds = cons2(mut vm, s, cons2(mut vm, err_sym, runtime.value.V_NIL))
-    let p = cons2(mut vm, ec_key, cons2(mut vm, conds, vm.syms[si].plist))
-    if p != runtime.value.V_NIL { vm.syms[si].plist = p }
-}
-
-/// `Fgnutls_bye`: no process carries a TLS session in this build.
-priv fn subr_gnutls_bye(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+/// `Fgnutls_bye`: 1:1 with `emacs/src/gnutls.c:2362-2381`.
+priv fn subr_gnutls_bye(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64
+) -> runtime.control.Control needs { abi.bridge.AbiBridge } {
     if arg_len != 2 { return core.host.wrong_arity() }
-    match check_process(mut vm, vm.arg_stack[arg_base]) {
-        .Ok(_) => (),
-        .Err(c) => return c,
+    ensure_gnutls_error_syms(mut vm)
+    let proc_v = vm.arg_stack[arg_base]
+    let cont_v = vm.arg_stack[arg_base + 1]
+    let .Some(pid) = process_id_of(vm, proc_v) else {
+        return ctrl_wrong_type(mut vm, "processp", proc_v)
     }
-    .Ok(intern_val(mut vm, "gnutls-e-invalid-session"))
+    let .Some(row) = gs_find_row(vm, pid) else {
+        return gnutls_make_error(mut vm, GNUTLS_E_INVALID_SESSION)
+    }
+    let sess = gs_get_ptr(vm, row, GS_SESS_LO, GS_SESS_HI)
+    if sess == 0 || vec_get(vm, row, GS_ACTIVE) == runtime.value.V_NIL {
+        return gnutls_make_error(mut vm, GNUTLS_E_INVALID_SESSION)
+    }
+    vec_set(mut vm, row, GS_PEER_CERTS, runtime.value.V_NIL)
+    let how = if cont_v == runtime.value.V_NIL { GNUTLS_SHUT_RDWR } else { GNUTLS_SHUT_WR }
+    let rc = abi.bridge.AbiBridge.gnutls_bye(sess, how)
+    gnutls_make_error(mut vm, rc)
 }
 
-/// `Fgnutls_deinit`.
-priv fn subr_gnutls_deinit(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+/// `Fgnutls_deinit`: 1:1 with `emacs_gnutls_deinit` (`emacs/src/gnutls.c:921-960`).
+priv fn subr_gnutls_deinit(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64
+) -> runtime.control.Control needs { abi.bridge.AbiBridge } {
     if arg_len != 1 { return core.host.wrong_arity() }
-    match check_process(mut vm, vm.arg_stack[arg_base]) {
-        .Ok(_) => (),
-        .Err(c) => return c,
+    let proc_v = vm.arg_stack[arg_base]
+    let .Some(pid) = process_id_of(vm, proc_v) else {
+        return ctrl_wrong_type(mut vm, "processp", proc_v)
     }
-    .Ok(runtime.value.V_NIL)
+    let .Some(row) = gs_find_row(vm, pid) else {
+        return .Ok(runtime.value.V_NIL)
+    }
+    let was_active = vec_get(vm, row, GS_ACTIVE) == runtime.value.V_T
+    gs_free_c_handles(mut vm, row)
+    if !was_active {
+        return .Ok(runtime.value.V_NIL)
+    }
+    .Ok(runtime.value.V_T)
 }
 
-/// `Fgnutls_get_initstage`: no process is ever past `GNUTLS_STAGE_EMPTY`.
+/// `Fgnutls_get_initstage`: 1:1 with `emacs/src/gnutls.c:973-982`.
 priv fn subr_gnutls_get_initstage(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
     if arg_len != 1 { return core.host.wrong_arity() }
-    match check_process(mut vm, vm.arg_stack[arg_base]) {
-        .Ok(_) => (),
-        .Err(c) => return c,
+    let proc_v = vm.arg_stack[arg_base]
+    let .Some(pid) = process_id_of(vm, proc_v) else {
+        return ctrl_wrong_type(mut vm, "processp", proc_v)
+    }
+    let .Some(row) = gs_find_row(vm, pid) else {
+        return .Ok(gn_fix(STAGE_EMPTY))
+    }
+    let st_v = vec_get(vm, row, GS_STAGE)
+    if runtime.value.is_fix(st_v) {
+        return .Ok(st_v)
     }
     .Ok(gn_fix(STAGE_EMPTY))
 }
 
-/// `Fgnutls_peer_status`: `nil` unless the handshake completed (`GNUTLS_STAGE_READY`).
-priv fn subr_gnutls_peer_status(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+/// `Fgnutls_peer_status`: 1:1 with `emacs/src/gnutls.c:1493-1635`.
+priv fn subr_gnutls_peer_status(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64
+) -> runtime.control.Control needs { abi.bridge.AbiBridge } {
     if arg_len != 1 { return core.host.wrong_arity() }
-    match check_process(mut vm, vm.arg_stack[arg_base]) {
-        .Ok(_) => (),
-        .Err(c) => return c,
+    let proc_v = vm.arg_stack[arg_base]
+    let .Some(pid) = process_id_of(vm, proc_v) else {
+        return ctrl_wrong_type(mut vm, "processp", proc_v)
     }
-    .Ok(runtime.value.V_NIL)
+    let .Some(row) = gs_find_row(vm, pid) else {
+        return .Ok(runtime.value.V_NIL)
+    }
+    let st_v = vec_get(vm, row, GS_STAGE)
+    if !runtime.value.is_fix(st_v) || runtime.value.as_fix(st_v).to_u64() != STAGE_READY {
+        return .Ok(runtime.value.V_NIL)
+    }
+    let sess = gs_get_ptr(vm, row, GS_SESS_LO, GS_SESS_HI)
+    if sess == 0 {
+        return .Ok(runtime.value.V_NIL)
+    }
+
+    let verif_v = vec_get(vm, row, GS_PEER_VERIF)
+    let verif: u32 = if runtime.value.is_fix(verif_v) && runtime.value.as_fix(verif_v) >= 0 {
+        runtime.value.as_fix(verif_v).to_u32()
+    } else {
+        0u32
+    }
+    let extra_v = vec_get(vm, row, GS_EXTRA_VERIF)
+    let extra: u32 = if runtime.value.is_fix(extra_v) && runtime.value.as_fix(extra_v) >= 0 {
+        runtime.value.as_fix(extra_v).to_u32()
+    } else {
+        0u32
+    }
+    let certs_v = vec_get(vm, row, GS_PEER_CERTS)
+    vm.root_push(.Stack, certs_v)
+
+    let warnings = runtime.value.V_NIL
+    if (verif & 2u32) != 0u32 { warnings = cons2(mut vm, keyword(mut vm, ":invalid"), warnings) }
+    if (verif & 32u32) != 0u32 { warnings = cons2(mut vm, keyword(mut vm, ":revoked"), warnings) }
+    if (verif & 64u32) != 0u32 { warnings = cons2(mut vm, keyword(mut vm, ":unknown-ca"), warnings) }
+    if (verif & 128u32) != 0u32 { warnings = cons2(mut vm, keyword(mut vm, ":not-ca"), warnings) }
+    if (verif & 256u32) != 0u32 { warnings = cons2(mut vm, keyword(mut vm, ":insecure"), warnings) }
+    if (verif & 512u32) != 0u32 { warnings = cons2(mut vm, keyword(mut vm, ":not-activated"), warnings) }
+    if (verif & 1024u32) != 0u32 { warnings = cons2(mut vm, keyword(mut vm, ":expired"), warnings) }
+    if (verif & 2048u32) != 0u32 { warnings = cons2(mut vm, keyword(mut vm, ":signature-failure"), warnings) }
+    if (verif & 4096u32) != 0u32 { warnings = cons2(mut vm, keyword(mut vm, ":revocation-data-superseded"), warnings) }
+    if (verif & 32768u32) != 0u32 { warnings = cons2(mut vm, keyword(mut vm, ":revocation-data-issued-in-future"), warnings) }
+    if (verif & 65536u32) != 0u32 { warnings = cons2(mut vm, keyword(mut vm, ":signer-constraints-failure"), warnings) }
+    if (verif & 262144u32) != 0u32 { warnings = cons2(mut vm, keyword(mut vm, ":purpose-mismatch"), warnings) }
+    if (verif & 524288u32) != 0u32 { warnings = cons2(mut vm, keyword(mut vm, ":missing-ocsp-status"), warnings) }
+    if (verif & 1048576u32) != 0u32 { warnings = cons2(mut vm, keyword(mut vm, ":invalid-ocsp-status"), warnings) }
+    if (extra & EXTRA_VERIF_CERT_NOT_MATCHING) != 0u32 {
+        warnings = cons2(mut vm, keyword(mut vm, ":no-host-match"), warnings)
+    }
+    if (extra & EXTRA_VERIF_SELF_SIGNED) != 0u32 {
+        warnings = cons2(mut vm, keyword(mut vm, ":self-signed"), warnings)
+    }
+
+    let items: Vec<u64> = Vec.with_capacity(20)
+    if warnings != runtime.value.V_NIL {
+        items.push(keyword(mut vm, ":warnings"))
+        items.push(warnings)
+    }
+    let certs_cur = vm.root_pop(.Stack)
+    if runtime.value.is_cons(certs_cur) {
+        items.push(keyword(mut vm, ":certificates"))
+        items.push(certs_cur)
+        items.push(keyword(mut vm, ":certificate"))
+        items.push(vm.car_fast(certs_cur))
+    }
+
+    let dh_bits = abi.bridge.AbiBridge.gnutls_dh_get_prime_bits(sess)
+    if dh_bits == GNUTLS_E_MEMORY_ERROR {
+        return .Signal { sym: runtime.symbol.SYM_MEMORY_FULL, data: runtime.value.V_NIL }
+    }
+    if dh_bits > 0 {
+        items.push(keyword(mut vm, ":diffie-hellman-prime-bits"))
+        items.push(runtime.value.mk_fix(dh_bits.to_i64()))
+    }
+
+    let kx_s = cstr_ptr_to_str(abi.bridge.AbiBridge.gnutls_kx_get_name(abi.bridge.AbiBridge.gnutls_kx_get(sess))) ?? "NULL"
+    match push_cert_kv_str(mut vm, mut items, ":key-exchange", kx_s) {
+        .Ok(_) => (),
+        .Err(ctrl) => return ctrl,
+    }
+    let proto = abi.bridge.AbiBridge.gnutls_protocol_get_version(sess)
+    let proto_s = cstr_ptr_to_str(abi.bridge.AbiBridge.gnutls_protocol_get_name(proto)) ?? "UNKNOWN"
+    match push_cert_kv_str(mut vm, mut items, ":protocol", proto_s) {
+        .Ok(_) => (),
+        .Err(ctrl) => return ctrl,
+    }
+    let ciph_s = cstr_ptr_to_str(abi.bridge.AbiBridge.gnutls_cipher_get_name(abi.bridge.AbiBridge.gnutls_cipher_get(sess))) ?? "NULL"
+    match push_cert_kv_str(mut vm, mut items, ":cipher", ciph_s) {
+        .Ok(_) => (),
+        .Err(ctrl) => return ctrl,
+    }
+    let mac_s = cstr_ptr_to_str(abi.bridge.AbiBridge.gnutls_mac_get_name(abi.bridge.AbiBridge.gnutls_mac_get(sess))) ?? "NULL"
+    match push_cert_kv_str(mut vm, mut items, ":mac", mac_s) {
+        .Ok(_) => (),
+        .Err(ctrl) => return ctrl,
+    }
+
+    items.push(keyword(mut vm, ":encrypt-then-mac"))
+    items.push(if abi.bridge.AbiBridge.gnutls_session_etm_status(sess) != 0u32 { runtime.value.V_T } else { runtime.value.V_NIL })
+
+    if proto <= GNUTLS_TLS1_2_MAX {
+        items.push(keyword(mut vm, ":safe-renegotiation"))
+        items.push(if abi.bridge.AbiBridge.gnutls_safe_renegotiation_status(sess) != 0u32 { runtime.value.V_T } else { runtime.value.V_NIL })
+    }
+
+    let n = items.len()
+    for k in 0..n {
+        vm.root_push(.Stack, items[k])
+    }
+    let out = runtime.value.V_NIL
+    let idx = n
+    while idx > 0 {
+        idx -= 1
+        let iv = vm.root_get(.Stack, vm.root_len(.Stack) - n + idx)
+        out = cons2(mut vm, iv, out)
+    }
+    for _ in 0..n {
+        let _ = vm.root_pop(.Stack)
+    }
+    .Ok(out)
 }
 
 /// `Fgnutls_peer_status_warning_describe`.
@@ -2330,14 +4305,24 @@ priv fn subr_gnutls_peer_status_warning_describe(mut vm: runtime.gc.Vm, arg_base
     }
 }
 
-/// `Fgnutls_asynchronous_parameters`: no process is a pre-init GnuTLS process in this
-/// build, so the deferred boot parameters are validated and dropped.
+/// `Fgnutls_asynchronous_parameters`: stores deferred `gnutls-boot` parameters on `PROC` (`emacs/src/gnutls.c:962-971`).
 priv fn subr_gnutls_asynchronous_parameters(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
     if arg_len != 2 { return core.host.wrong_arity() }
-    match check_process(mut vm, vm.arg_stack[arg_base]) {
-        .Ok(_) => (),
-        .Err(c) => return c,
+    let proc_v = vm.arg_stack[arg_base]
+    let params_v = vm.arg_stack[arg_base + 1]
+    let .Some(pid) = process_id_of(vm, proc_v) else {
+        return ctrl_wrong_type(mut vm, "processp", proc_v)
     }
+    vm.root_push(.Stack, params_v)
+    let row = match gs_get_or_create_row(mut vm, pid) {
+        .Ok(r) => r,
+        .Err(ctrl) => {
+            let _ = vm.root_pop(.Stack)
+            return ctrl
+        },
+    }
+    let params_r = vm.root_pop(.Stack)
+    vec_set(mut vm, row, GS_ASYNC_PARAMS, params_r)
     .Ok(runtime.value.V_NIL)
 }
 
@@ -2389,7 +4374,7 @@ priv fn subr_gnutls_symmetric(
     arg_base: u64,
     arg_len: u64,
     encrypting: bool
-) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len < 4 || arg_len > 5 { return core.host.wrong_arity() }
     let cipher = vm.arg_stack[arg_base]
     let key = wrap_object(mut vm, vm.arg_stack[arg_base + 1])
@@ -2431,7 +4416,10 @@ priv fn subr_gnutls_symmetric(
         if !runtime.value.is_fix(want_v) || runtime.value.as_fix(want_v) < 0 {
             return cipher_error(mut vm, "Without a length, ‘iv-auto’ can’t be used; see Elisp manual")
         }
-        ivdata = random_bytes(mut vm, runtime.value.as_fix(want_v).to_u64())
+        ivdata = match random_bytes(runtime.value.as_fix(want_v).to_u64()) {
+            .Ok(bs) => bs,
+            .Err(_) => return cipher_error(mut vm, "GnuTLS IV auto-generation failed"),
+        }
     } else {
         ivdata = match extract_data(mut vm, iv) {
             .Ok(bs) => bs,
@@ -2492,7 +4480,6 @@ priv fn subr_gnutls_symmetric(
         },
     }
     vm.root_push(.Stack, iv_v)
-    let d2 = root_at(vm, 1)
     let i2 = root_at(vm, 0)
     let tail = cons2(mut vm, i2, runtime.value.V_NIL)
     if tail == runtime.value.V_NIL {
@@ -2522,7 +4509,7 @@ priv fn cipher_run(
     input: [u8],
     aad: [u8],
     encrypting: bool
-) -> Result<Vec<u8>, str> needs { std.sys.Fs, std.sys.Process } {
+) -> Result<Vec<u8>, str> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     match ci.mode {
         CM_CBC => {
             let (rk, nr) = aes_expand(key)
@@ -3915,7 +5902,7 @@ priv fn format_cert(d: [u8], fp_sha1: str, fp_sha256: str) -> Result<str, u64> {
 }
 
 /// `Fgnutls_format_certificate`.
-priv fn subr_gnutls_format_certificate(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+priv fn subr_gnutls_format_certificate(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len != 1 { return core.host.wrong_arity() }
     let cert = vm.arg_stack[arg_base]
     let full = match string_bytes(vm, cert) {

@@ -285,8 +285,14 @@ priv fn push_utf8(mut out: std.bytes.Bytes, cp: u32) {
         out.push_byte((224 | (cp >> 12)).to_u8())
         out.push_byte((128 | ((cp >> 6) & 63)).to_u8())
         out.push_byte((128 | (cp & 63)).to_u8())
-    } else {
+    } else if cp < 2097152 {
         out.push_byte((240 | (cp >> 18)).to_u8())
+        out.push_byte((128 | ((cp >> 12) & 63)).to_u8())
+        out.push_byte((128 | ((cp >> 6) & 63)).to_u8())
+        out.push_byte((128 | (cp & 63)).to_u8())
+    } else {
+        out.push_byte(248u8)
+        out.push_byte((128 | ((cp >> 18) & 63)).to_u8())
         out.push_byte((128 | ((cp >> 12) & 63)).to_u8())
         out.push_byte((128 | ((cp >> 6) & 63)).to_u8())
         out.push_byte((128 | (cp & 63)).to_u8())
@@ -515,8 +521,6 @@ priv fn read_escape(src: [u8], start: u64, in_string: bool) -> Result<EscResult,
             if base_cp >= 0x3FFF80 && base_cp <= 0x3FFFFF {
                 cp = base_cp & 255
                 if in_string { is_raw = true }
-            } else if in_string && base_cp > 0x10FFFF {
-                return .Err(.InvalidReadSyntax { detail: "hex-escape-out-of-range" })
             } else {
                 cp = base_cp
                 if in_string && cnt < 3 && base_cp >= 128 && base_cp <= 255 { is_raw = true }
@@ -1162,7 +1166,13 @@ pub fn read_from_bytes(mut vm: runtime.gc.Vm, src: [u8], start: u64) -> Result<(
 priv fn read_from_bytes_pos(mut vm: runtime.gc.Vm, src: [u8], start: u64, mut err_pos: PosBox) -> Result<(u64, u64), runtime.pool.HeapError> {
     let n = src.len()
     let pos = start
-    let frames: Vec<ReadFrame> = Vec.with_capacity(64)
+    let init_fc: u64 = if n > start + 512 {
+        let half = (n - start) >> 1
+        if half > 16384 { 16384 } else { half }
+    } else {
+        64
+    }
+    let frames: Vec<ReadFrame> = Vec.with_capacity(init_fc)
     let vec_buf: Vec<u64> = []
     let labels = label_map_new()
     let pending_labels: Vec<u64> = []
@@ -1331,17 +1341,17 @@ priv fn read_from_bytes_pos(mut vm: runtime.gc.Vm, src: [u8], start: u64, mut er
                 let elems = copy_u64_tail(vec_buf, f.tail)
                 vec_buf.truncate(f.tail)
                 // 1:1 GNU Emacs `lread.c:3262-3274` (`bytecode_from_rev_list`) validation
-                let valid_closure = if elems.len() >= 3 && elems.len() <= 6 {
+                let valid_closure = if elems.len() >= 2 && elems.len() <= 6 {
                     let a0 = elems[0]
                     let ok_arg = runtime.value.is_fix(a0) || runtime.value.is_cons(a0) || a0 == runtime.value.V_NIL
                     if ok_arg {
-                        let is_bc = runtime.value.is_str(elems[1])
+                        let is_bc = elems.len() >= 4
+                            && runtime.value.is_str(elems[1])
                             && is_vector_val(vm, elems[2])
-                            && elems.len() >= 4
                             && runtime.value.is_fix(elems[3])
                             && runtime.value.as_fix(elems[3]) >= 0
-                        let is_interp = runtime.value.is_cons(elems[1])
-                            && (runtime.value.is_cons(elems[2]) || elems[2] == runtime.value.V_NIL)
+                        let is_interp = (runtime.value.is_cons(elems[1]) || elems[1] == runtime.value.V_NIL)
+                            && (elems.len() == 2 || runtime.value.is_cons(elems[2]) || elems[2] == runtime.value.V_NIL || elems[2] == runtime.value.V_T)
                         is_bc || is_interp
                     } else {
                         false
@@ -1367,11 +1377,7 @@ priv fn read_from_bytes_pos(mut vm: runtime.gc.Vm, src: [u8], start: u64, mut er
                 frames.truncate(top)
                 let elems = copy_u64_tail(vec_buf, f.tail)
                 vec_buf.truncate(f.tail)
-                let defalt = if elems.len() > 0 { elems[0] } else { runtime.value.V_NIL }
-                let parent = if elems.len() > 1 { elems[1] } else { runtime.value.V_NIL }
-                let purpose = if elems.len() > 2 { elems[2] } else { runtime.value.V_NIL }
-                let ct_val = runtime.tables.make_char_table(mut vm, purpose, defalt, 0)?
-                let _ = runtime.tables.set_char_table_parent(mut vm, ct_val, parent)
+                let ct_val = runtime.tables.make_char_table_from_literal(mut vm, elems.view_of())?
                 if f.head != runtime.value.V_NIL {
                     let tmp_idx = runtime.value.as_idx(ct_val)
                     let ct_data = std.Vec.replace(mut vm.veclikes, tmp_idx, move runtime.pool.VecLikeData.Free) ?? runtime.pool.VecLikeData.Free
@@ -1407,6 +1413,12 @@ priv fn read_from_bytes_pos(mut vm: runtime.gc.Vm, src: [u8], start: u64, mut er
                 continue
             } else if b == '(' {
                 pos += 1
+                if pending_labels.is_empty() {
+                    while pos + 1 < n && src[pos] == '(' {
+                        frames.push(ReadFrame { kind: .List, head: runtime.value.V_NIL, tail: runtime.value.V_NIL, state: LIST_START })
+                        pos += 1
+                    }
+                }
                 // Fast check for empty list `()` while avoiding ws scan on nested `(((`
                 let is_empty_list = false
                 if pos < n && src[pos] == ')' {
@@ -1502,7 +1514,21 @@ priv fn read_from_bytes_pos(mut vm: runtime.gc.Vm, src: [u8], start: u64, mut er
                     continue
                 } else if c == '^' {
                     pos += 2
-                    if pos < n && src[pos] == '^' { pos += 1 }
+                    if pos < n && src[pos] == '^' {
+                        pos += 1
+                        if pos >= n || src[pos] != '[' {
+                            return .Err(.InvalidReadSyntax { detail: "invalid-#^^-syntax" })
+                        }
+                        pos += 1
+                        let prealloc = runtime.value.V_NIL
+                        if !pending_labels.is_empty() {
+                            let empty_v: Vec<u64> = []
+                            prealloc = vm.alloc_vector(move empty_v)?
+                            bind_pending(mut labels, mut pending_labels, prealloc)
+                        }
+                        frames.push(ReadFrame { kind: .Vector, head: prealloc, tail: vec_buf.len(), state: 0 })
+                        continue
+                    }
                     if pos >= n || src[pos] != '[' {
                         return .Err(.InvalidReadSyntax { detail: "invalid-#^-syntax" })
                     }
@@ -1664,9 +1690,11 @@ priv fn read_from_bytes_pos(mut vm: runtime.gc.Vm, src: [u8], start: u64, mut er
                         frames[top].state = LIST_ELEMS
                         break
                     }
-                    let cell = vm.alloc_cons_fast(val, runtime.value.V_NIL)
-                    if cell == runtime.value.V_UNBOUND {
-                        return .Err(.OutOfMemory { capacity: vm.capacity() })
+                    let c_fast = vm.alloc_cons_fast(val, runtime.value.V_NIL)
+                    let cell = if c_fast != runtime.value.V_UNBOUND {
+                        c_fast
+                    } else {
+                        vm.alloc_cons(val, runtime.value.V_NIL)?
                     }
                     // Fast close for single-element lists `(x)` (makes deep10k 3x faster!)
                     if pos < n && src[pos] == ')' {
@@ -1679,9 +1707,11 @@ priv fn read_from_bytes_pos(mut vm: runtime.gc.Vm, src: [u8], start: u64, mut er
                     frames[top].tail = cell
                     frames[top].state = LIST_ELEMS
                 } else if st == LIST_ELEMS {
-                    let cell = vm.alloc_cons_fast(val, runtime.value.V_NIL)
-                    if cell == runtime.value.V_UNBOUND {
-                        return .Err(.OutOfMemory { capacity: vm.capacity() })
+                    let c_fast = vm.alloc_cons_fast(val, runtime.value.V_NIL)
+                    let cell = if c_fast != runtime.value.V_UNBOUND {
+                        c_fast
+                    } else {
+                        vm.alloc_cons(val, runtime.value.V_NIL)?
                     }
                     vm.cons[runtime.value.as_cons_idx(frames[top].tail)].cdr = cell
                     frames[top].tail = cell
@@ -1871,7 +1901,7 @@ priv fn is_stream_callable(vm: runtime.gc.Vm, v0: u64) -> bool {
 
 /// Reads one Lisp object from `stream` (nil -> `standard-input`, string, buffer, marker, or function).
 @overflow(wrap)
-pub fn read_from_stream(mut vm: runtime.gc.Vm, stream: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+pub fn read_from_stream(mut vm: runtime.gc.Vm, stream: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     let eff = resolve_input_stream(vm, stream)
 
     // 1. String stream
@@ -2109,7 +2139,7 @@ pub fn read_from_stream(mut vm: runtime.gc.Vm, stream: u64) -> runtime.control.C
 }
 
 /// 1:1 GNU Emacs `read-positioning-symbols` helper (`emacs/src/lread.c:2484`).
-pub fn read_positioning_symbols(mut vm: runtime.gc.Vm, stream: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+pub fn read_positioning_symbols(mut vm: runtime.gc.Vm, stream: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     read_from_stream(mut vm, stream)
 }
 

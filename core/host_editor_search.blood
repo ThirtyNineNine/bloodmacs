@@ -66,7 +66,7 @@ priv fn subr_forward_comment(
     mut vm: runtime.gc.Vm,
     arg_base: u64,
     arg_len: u64,
-) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len != 1 { return core.host.wrong_arity() }
     let cnt_v = vm.arg_stack[arg_base]
 
@@ -95,10 +95,11 @@ priv fn subr_forward_comment(
     let pt_b = vm.host[0].buffers.bufs[ci].pt_byte
     let pt_rel = pt_b - begv_b
     let esc_end = core.host_editor.read_special_bool(vm, "comment-end-can-be-escaped", false)
-    let acc = core.host_editor.copy_accessible_bytes(vm, ci)
+    let span = core.host_editor.ensure_accessible_contiguous(mut vm, ci)
+    let raw_buf = vm.host[0].buffers.bufs[ci].gap.buf.view_of()
 
     let res = editor.syntax.forward_comment_opts(
-        acc.view_of(), pt_rel, count, vm.host[0].syntax_table, esc_end,
+        raw_buf[span.0..span.1], pt_rel, count, vm.host[0].syntax_table, esc_end,
     )
     let new_c = vm.host[0].buffers.bufs[ci].gap.bytepos_to_charpos(begv_b + res.1)
     let _ = vm.host[0].buffers.goto_char(new_c)
@@ -129,9 +130,11 @@ priv fn subr_forward_word(
     let pt_b = vm.host[0].buffers.bufs[ci].pt_byte
     let pt_rel = pt_b - begv_b
     let words_esc = core.host_editor.read_special_bool(vm, "words-include-escapes", false)
-    let acc = core.host_editor.copy_accessible_bytes(vm, ci)
+    let span = core.host_editor.ensure_accessible_contiguous(mut vm, ci)
+    let raw_buf = vm.host[0].buffers.bufs[ci].gap.buf.view_of()
+    let sw_res = editor.syntax.scan_words(raw_buf[span.0..span.1], pt_rel, count, vm.host[0].syntax_table, words_esc)
 
-    match editor.syntax.scan_words(acc.view_of(), pt_rel, count, vm.host[0].syntax_table, words_esc) {
+    match sw_res {
         .Some(new_rel) => {
             let new_c = vm.host[0].buffers.bufs[ci].gap.bytepos_to_charpos(begv_b + new_rel)
             let _ = vm.host[0].buffers.goto_char(new_c)
@@ -327,11 +330,13 @@ priv fn subr_scan_lists(
     let from_rel = vm.host[0].buffers.bufs[ci].gap.charpos_to_bytepos(from_c) - begv_b
     let ignore_comments = core.host_editor.read_special_bool(vm, "parse-sexp-ignore-comments", false)
     let esc_end = core.host_editor.read_special_bool(vm, "comment-end-can-be-escaped", false)
-    let acc = core.host_editor.copy_accessible_bytes(vm, ci)
+    let span = core.host_editor.ensure_accessible_contiguous(mut vm, ci)
+    let raw_buf = vm.host[0].buffers.bufs[ci].gap.buf.view_of()
+    let sl_res = editor.syntax.scan_lists_opts(
+        raw_buf[span.0..span.1], from_rel, count, depth, vm.host[0].syntax_table, false, ignore_comments, esc_end,
+    )
 
-    match editor.syntax.scan_lists_opts(
-        acc.view_of(), from_rel, count, depth, vm.host[0].syntax_table, false, ignore_comments, esc_end,
-    ) {
+    match sl_res {
         .Ok(.Some(res_rel)) => {
             let res_c = vm.host[0].buffers.bufs[ci].gap.bytepos_to_charpos(begv_b + res_rel)
             .Ok(runtime.value.mk_fix(res_c.to_i64()))
@@ -366,7 +371,7 @@ pub fn dispatch(
     sid: u16,
     arg_base: u64,
     arg_len: u64,
-) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     match sid {
         1400 => core.host_editor.subr_looking_at_impl(mut vm, arg_base, arg_len, false, true),
         1401 => core.host_editor.subr_re_search_impl(mut vm, arg_base, arg_len, false, true),

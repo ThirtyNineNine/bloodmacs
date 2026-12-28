@@ -5,7 +5,7 @@ namespace core.host_os_fileio_ext
 //   fileio.c  1470..=1487          timefns.c 1488, 1489, 1491 (zone rule)
 //   sysdep.c  1490, 1492           process.c  1493   keyboard.c 1482, 1494
 // Time comes from /proc (btime + uptime, /proc/self/stat), so only
-// `needs { std.sys.Fs, std.sys.Process }` is used, like core.host_os.
+// `needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge }` is used, like core.host_os.
 // -----------------------------------------------------------------------------
 
 // ---- byte / string helpers ----
@@ -1060,69 +1060,83 @@ priv fn p_directory_name_p(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -
     .Ok(core.host.bool_val(ends_with_slash(name)))
 }
 
-// ---- 1474: do-auto-save (&optional NO-ARG) ----
-// Every changed buffer visiting a file gets #FILE# beside it and is marked
-// auto-saved. With NO-ARG non-nil `auto-save-hook' is skipped and the
-// #FILE# of unmodified buffers is removed.
-priv fn p_do_auto_save(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
-    if arg_len > 1 {
+// ---- 1474: do-auto-save (&optional NO-MESSAGE CURRENT-ONLY) ----
+// 1:1 GNU Emacs `fileio.c:Fdo_auto_save`: writes `#...#` (`buffer-auto-save-file-name`)
+// for modified buffers (or only current buffer when CURRENT-ONLY is non-nil).
+priv fn p_do_auto_save(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if arg_len > 2 {
         return core.host.wrong_arity()
     }
-    let no_arg: u64 = if arg_len == 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
-    let enabled: bool = bool_symbol(vm, "auto-save-default", true)
-    let ids: Vec<u32> = Vec.with_capacity(8)
-    let n: u64 = vm.host[0].buffers.bufs.len()
-    let i: u64 = 0
-    while i < n {
-        let bi: u64 = i
-        if vm.host[0].buffers.bufs[bi].alive && vm.host[0].buffers.bufs[bi].base_buf == 0 {
-            ids.push(vm.host[0].buffers.bufs[bi].id)
+    core.host.ensure_host(mut vm)
+    let no_msg: u64 = if arg_len >= 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
+    let cur_only: bool = arg_len >= 2 && vm.arg_stack[arg_base + 1] != runtime.value.V_NIL
+    if no_msg == runtime.value.V_NIL {
+        if run_hook(mut vm, "auto-save-hook") is .Signal { sym, data } {
+            return .Signal { sym: sym, data: data }
         }
-        i += 1
+    }
+    let asfn_sid_opt: Option<u32> = match runtime.obarray.intern_soft_str(vm, "buffer-auto-save-file-name") {
+        .Some(sv) => runtime.symbol.sym_id_of(sv),
+        .None => .None,
     }
     let saved_cur: u32 = vm.host[0].buffers.current_buf
-    let k: u64 = 0
-    while k < ids.len() {
+    let ids: Vec<u32> = Vec.with_capacity(8)
+    if cur_only {
+        if saved_cur != editor.buffer.BUF_NONE && vm.host[0].buffers.is_alive(saved_cur) {
+            ids.push(saved_cur)
+        }
+    } else {
+        let n: u64 = vm.host[0].buffers.bufs.len()
+        for bi in 0..n {
+            if vm.host[0].buffers.bufs[bi].alive && vm.host[0].buffers.bufs[bi].base_buf == editor.buffer.BUF_NONE {
+                ids.push(vm.host[0].buffers.bufs[bi].id)
+            }
+        }
+    }
+    for k in 0..ids.len() {
         let id: u32 = ids[k]
-        let file_opt: Option<str> = match vm.host[0].buf_file_names.get_view(id) {
-            .Some(f) => .Some(f.to_owned()),
+        let ii: u64 = id.to_u64()
+        if ii >= vm.host[0].buffers.bufs.len() || !vm.host[0].buffers.bufs[ii].alive { continue }
+        // Resolve `buffer-auto-save-file-name` for buffer `id` (from current symbol if `id == saved_cur`, else `locals`),
+        // falling back to `#FILE#` only if `buffer-auto-save-file-name` is unset and the buffer visits a file.
+        let as_val: u64 = runtime.value.V_NIL
+        if asfn_sid_opt is .Some(as_sid) {
+            if id == saved_cur {
+                let si = as_sid.to_u64()
+                if si < vm.syms.len() && (vm.syms[si].flags & runtime.symbol.SYM_BOUND) != 0 {
+                    as_val = vm.syms[si].val
+                }
+            } else {
+                let nloc = vm.host[0].buffers.bufs[ii].locals.len()
+                for lj in 0..nloc {
+                    if vm.host[0].buffers.bufs[ii].locals[lj].sym_id == as_sid {
+                        as_val = vm.host[0].buffers.bufs[ii].locals[lj].val
+                        break
+                    }
+                }
+            }
+        }
+        let auto_opt: Option<str> = match core.host.extract_str(vm, as_val) {
+            .Some(s) => if s.is_empty() { .None } else { .Some(s) },
             .None => .None,
         }
-        if file_opt is .Some(file) {
-            let auto_name: str = auto_save_file_name(file)
-            let ii: u64 = id.to_u64()
-            let changed: bool = ii < vm.host[0].buffers.bufs.len() && vm.host[0].buffers.bufs[ii].modified
-                && vm.host[0].buffers.bufs[ii].autosave_modiff != vm.host[0].buffers.bufs[ii].modiff
-            // A buffer is due once it holds at least `auto-save-interval' characters.
-            vm.host[0].buffers.current_buf = id
-            let pmin: u64 = vm.host[0].buffers.point_min()
-            let pmax: u64 = vm.host[0].buffers.point_max()
-            let interval: u64 = 2000
-            if runtime.value.is_fix(var_val(vm, "auto-save-interval")) {
-                let iv: i64 = runtime.value.as_fix(var_val(vm, "auto-save-interval"))
-                if iv > 0 {
-                    interval = iv.to_u64()
-                }
-            }
-            let due: bool = changed && enabled && pmax >= pmin && pmax - pmin >= interval
-            if due {
-                let text: Vec<u8> = match vm.host[0].buffers.buffer_substring_vec(pmin, pmax) {
-                    .Ok(bs) => bs,
-                    .Err(_) => Vec.new(),
-                }
+        if auto_opt is .Some(auto_name) {
+            let modiff = vm.host[0].buffers.bufs[ii].modiff
+            let save_m = vm.host[0].buffers.bufs[ii].save_modiff
+            let auto_m = vm.host[0].buffers.bufs[ii].autosave_modiff
+            let changed: bool = vm.host[0].buffers.bufs[ii].modified && modiff > save_m && auto_m != modiff
+            if changed {
+                let len_b = vm.host[0].buffers.bufs[ii].gap.len_bytes()
+                let out = std.bytes.Bytes.with_capacity(len_b)
+                vm.host[0].buffers.bufs[ii].gap.copy_range(0, len_b, mut out)
+                let text = std.bytes.Bytes.into_vec(move out)
                 if os_layer.fileio.write_file_direct(auto_name, text.view_of()) is .Ok(_) {
-                    vm.host[0].buffers.bufs[ii].autosave_modiff = vm.host[0].buffers.bufs[ii].modiff
+                    vm.host[0].buffers.bufs[ii].autosave_modiff = modiff
                 }
-            } else if no_arg != runtime.value.V_NIL && !changed {
-                let _ = try std.sys.Fs.remove(auto_name)
             }
         }
-        k += 1
     }
     vm.host[0].buffers.current_buf = saved_cur
-    if no_arg == runtime.value.V_NIL {
-        return run_hook(mut vm, "auto-save-hook")
-    }
     .Ok(runtime.value.V_NIL)
 }
 
@@ -1137,7 +1151,7 @@ priv fn auto_save_file_name(file: str) -> str {
 }
 
 // (run-hooks HOOK) when `run-hooks' is bound.
-priv fn run_hook(mut vm: runtime.gc.Vm, hook_name: str) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+priv fn run_hook(mut vm: runtime.gc.Vm, hook_name: str) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     let rh_opt: Option<u64> = runtime.obarray.intern_soft_str(vm, "run-hooks")
     if rh_opt is .None {
         return .Ok(runtime.value.V_NIL)
@@ -1188,55 +1202,66 @@ priv fn p_file_name_concat(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -
     if arg_len < 1 {
         return core.host.wrong_arity()
     }
-    let parts: Vec<str> = Vec.with_capacity(arg_len)
-    let multibyte: bool = false
-    let i: u64 = 0
-    while i < arg_len {
-        let v: u64 = vm.arg_stack[arg_base + i]
-        if v != runtime.value.V_NIL {
-            let s: str = match str_arg(mut vm, v) {
-                .Ok(s) => s,
-                .Err(c) => return c,
-            }
-            if s.len() > 0 {
-                if runtime.value.is_str(v) {
-                    let si: u64 = runtime.value.as_idx(v)
-                    if vm.strings[si].multibyte {
-                        multibyte = true
-                    }
-                }
-                parts.push(s)
-            }
+    let indices: Vec<u64> = Vec.with_capacity(arg_len)
+    let multibyte = false
+    let total_cap: u64 = 0
+    for i in 0..arg_len {
+        let v = vm.arg_stack[arg_base + i]
+        if v == runtime.value.V_NIL {
+            continue
         }
-        i += 1
+        if !runtime.value.is_str(v) {
+            return core.host.wrong_type(v)
+        }
+        let si = runtime.value.as_idx(v)
+        if si >= vm.strings.len() || !vm.strings[si].alive {
+            return core.host.wrong_type(v)
+        }
+        let blen = vm.strings[si].bytes.len()
+        if blen > 0 {
+            if vm.strings[si].multibyte {
+                multibyte = true
+            }
+            indices.push(si)
+            total_cap += blen + 2
+        }
     }
-    let out: Vec<u8> = Vec.with_capacity(32)
-    let k: u64 = 0
-    while k < parts.len() {
-        let pb: [u8] = parts[k].clone()
-        let j: u64 = 0
-        while j < pb.len() {
-            out.push(pb[j])
-            j += 1
+    if indices.is_empty() {
+        return match vm.alloc_bytes(b"", false) {
+            .Ok(v) => .Ok(v),
+            .Err(he) => runtime.control.sig_of_heap_err(he),
         }
-        let last: bool = k + 1 == parts.len()
-        if !last && !ends_with_slash(parts[k]) {
+    }
+    let out: Vec<u8> = Vec.with_capacity(total_cap)
+    let nparts = indices.len()
+    for k in 0..nparts {
+        let si = indices[k]
+        let part_mb = vm.strings[si].multibyte
+        let pb = vm.strings[si].bytes.view_of()
+        let plen = pb.len()
+        let ends_slash = plen > 0 && pb[plen - 1] == '/'
+        if multibyte && !part_mb {
+            for j in 0..plen {
+                let b = pb[j]
+                if b < 128u8 {
+                    out.push(b)
+                } else {
+                    text.unicode_props.push_emacs_char_vec(mut out, text.unicode_props.raw_byte_to_char(b))
+                }
+            }
+        } else {
+            for j in 0..plen {
+                out.push(pb[j])
+            }
+        }
+        if k + 1 < nparts && !ends_slash {
             out.push('/')
         }
-        k += 1
     }
-    let res: u64 = if multibyte {
-        match alloc_str_res(mut vm, std.text.from_utf8_lossy(out.view_of())) {
-            .Ok(v) => v,
-            .Err(he) => return runtime.control.sig_of_heap_err(he),
-        }
-    } else {
-        match alloc_unibyte_res(mut vm, out.view_of()) {
-            .Ok(v) => v,
-            .Err(he) => return runtime.control.sig_of_heap_err(he),
-        }
+    match vm.alloc_vec_bytes(move out, multibyte) {
+        .Ok(v) => .Ok(v),
+        .Err(he) => runtime.control.sig_of_heap_err(he),
     }
-    .Ok(res)
 }
 
 // ---- 1478: file-selinux-context (FILENAME) ----
@@ -1393,17 +1418,34 @@ priv fn p_set_visited_file_modtime(mut vm: runtime.gc.Vm, arg_base: u64, arg_len
     let v: u64 = if arg_len == 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
     if v == runtime.value.V_NIL {
         let cur: u32 = vm.host[0].buffers.current_buf
-        let file_opt: Option<str> = match vm.host[0].buf_file_names.get_view(cur) {
-            .Some(f) => .Some(f.to_owned()),
+        let file_opt: Option<str> = match runtime.obarray.intern_soft_str(vm, "buffer-file-name") {
+            .Some(bsym) => match runtime.obarray.symbol_value(vm, bsym) {
+                .Ok(bval) => core.host.extract_str(vm, bval),
+                .Err(_) => .None,
+            },
             .None => .None,
         }
-        let file: str = match file_opt {
+        let file_opt2: Option<str> = if file_opt is .Some(_) {
+            file_opt
+        } else {
+            match vm.host[0].buf_file_names.get_view(cur) {
+                .Some(f) => .Some(f.to_owned()),
+                .None => .None,
+            }
+        }
+        let file: str = match file_opt2 {
             .Some(f) => f,
             .None => return wrong_type_pred(mut vm, "stringp", runtime.value.V_NIL),
         }
         let target: str = expand_path(vm, file)
-        match try std.sys.Fs.stat(target) {
-            .Ok(_) => .Ok(runtime.value.V_NIL),
+        match os_layer.fileio.file_stat(target) {
+            .Ok(st) => {
+                let ci = cur.to_u64()
+                if ci < vm.host[0].buffers.bufs.len() {
+                    vm.host[0].buffers.bufs[ci].visited_mod_ns = st.modified.ns
+                }
+                .Ok(runtime.value.V_NIL)
+            },
             .Err(e) => file_error(mut vm, "file-error", "Getting attributes", e, [target]),
         }
     } else if runtime.value.is_fix(v) {
@@ -1417,10 +1459,22 @@ priv fn p_set_visited_file_modtime(mut vm: runtime.gc.Vm, arg_base: u64, arg_len
             }
             return .Signal { sym: runtime.symbol.SYM_ARGS_OUT_OF_RANGE, data: data }
         }
+        let cur = vm.host[0].buffers.current_buf
+        let ci = cur.to_u64()
+        if ci < vm.host[0].buffers.bufs.len() {
+            vm.host[0].buffers.bufs[ci].visited_mod_ns = flag
+        }
         .Ok(runtime.value.V_NIL)
     } else {
         match lisp_seconds(vm, v) {
-            .Ok(_) => .Ok(runtime.value.V_NIL),
+            .Ok(sec) => {
+                let cur = vm.host[0].buffers.current_buf
+                let ci = cur.to_u64()
+                if ci < vm.host[0].buffers.bufs.len() {
+                    vm.host[0].buffers.bufs[ci].visited_mod_ns = sec * 1_000_000_000
+                }
+                .Ok(runtime.value.V_NIL)
+            },
             .Err(c) => c,
         }
     }
@@ -1956,7 +2010,7 @@ pub fn register(mut vm: runtime.gc.Vm) {
 // -----------------------------------------------------------------------------
 // Dispatch: args live in vm.arg_stack[arg_base .. arg_base + arg_len].
 // -----------------------------------------------------------------------------
-pub fn dispatch(mut vm: runtime.gc.Vm, sid: u16, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+pub fn dispatch(mut vm: runtime.gc.Vm, sid: u16, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     core.host.ensure_host(mut vm)
     match sid {
         1470 => p_add_name_to_file(mut vm, arg_base, arg_len),
