@@ -4796,14 +4796,154 @@ priv fn subr_abbrev_table_p(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> r
     .Ok(core.host.bool_val(alist_get_eq(vm, cur, obj) is .Some(_)))
 }
 
-priv fn ensure_face_alist(mut vm: runtime.gc.Vm) -> Result<u64, runtime.control.Control> {
-    if get_sym_val_opt(vm, "internal--face-alist") is .Some(a) {
+priv fn ensure_lface_entry(mut vm: runtime.gc.Vm, face: u64, reset: bool) -> Result<u64, runtime.control.Control> {
+    let q_face = intern_sym(mut vm, "face")?
+    let q_unspec = intern_sym(mut vm, "unspecified")?
+    let ht_opt = get_sym_val_opt(vm, "face--new-frame-defaults")
+    if ht_opt is .Some(ht) && core.host.is_vl_kind(vm, ht, .HashTable) {
+        let existing = match runtime.tables.gethash(vm, ht, face, runtime.value.V_NIL) {
+            .Ok(v) => v,
+            .Err(_) => runtime.value.V_NIL,
+        }
+        if runtime.value.is_cons(existing) {
+            let lface = vm.cdr_fast(existing)
+            if reset && runtime.value.is_veclike(lface) {
+                let vi = runtime.value.as_idx(lface)
+                if vi < vm.veclikes.len() {
+                    let reset_vec: Vec<u64> = Vec.with_capacity(20)
+                    reset_vec.push(q_face)
+                    for _ in 1..20 {
+                        reset_vec.push(q_unspec)
+                    }
+                    vm.veclikes[vi] = runtime.pool.VecLikeData.Vector(reset_vec)
+                }
+            }
+            return .Ok(lface)
+        }
+        let next_id: i64 = match get_sym_val_opt(vm, "internal--next-lface-id") {
+            .Some(v) => if runtime.value.is_fix(v) { runtime.value.as_fix(v) } else { 0 },
+            .None => 0,
+        }
+        let face_id = runtime.value.mk_fix(next_id)
+        set_internal_sym(mut vm, "internal--next-lface-id", runtime.value.mk_fix(next_id + 1))
+        set_sym_plist_prop(mut vm, face, q_face, face_id)?
+        let vec: Vec<u64> = Vec.with_capacity(20)
+        vec.push(q_face)
+        for _ in 1..20 {
+            vec.push(q_unspec)
+        }
+        let lface = match vm.alloc_vector(move vec) {
+            .Ok(v) => v,
+            .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
+        }
+        let rmark = vm.roots_stack.len()
+        vm.roots_stack.push(lface)
+        let entry = match vm.alloc_cons(face_id, lface) {
+            .Ok(c) => c,
+            .Err(he) => { vm.roots_stack.truncate(rmark); return .Err(runtime.control.sig_of_heap_err(he)) },
+        }
+        let lface_r = vm.roots_stack[rmark]
+        vm.roots_stack.truncate(rmark)
+        let _ = runtime.tables.puthash(mut vm, ht, face, entry)
+        return .Ok(lface_r)
+    }
+    let vec: Vec<u64> = Vec.with_capacity(20)
+    vec.push(q_face)
+    for _ in 1..20 {
+        vec.push(q_unspec)
+    }
+    match vm.alloc_vector(move vec) {
+        .Ok(v) => .Ok(v),
+        .Err(he) => .Err(runtime.control.sig_of_heap_err(he)),
+    }
+}
+
+priv fn ensure_face_alist_for(mut vm: runtime.gc.Vm, is_default: bool) -> Result<u64, runtime.control.Control> {
+    let key = if is_default { "internal--face-alist-default" } else { "internal--face-alist" }
+    if get_sym_val_opt(vm, key) is .Some(a) {
         if a != runtime.value.V_NIL { return .Ok(a) }
     }
     let sym_def = intern_sym(mut vm, "default")?
+    let _ = ensure_lface_entry(mut vm, sym_def, false)?
     let alist = alist_set_eq(mut vm, runtime.value.V_NIL, sym_def, runtime.value.V_NIL)?
-    set_internal_sym(mut vm, "internal--face-alist", alist)
+    set_internal_sym(mut vm, key, alist)
     .Ok(alist)
+}
+
+priv fn ensure_face_alist(mut vm: runtime.gc.Vm) -> Result<u64, runtime.control.Control> {
+    ensure_face_alist_for(mut vm, false)
+}
+
+priv fn plist_get_eq(vm: runtime.gc.Vm, plist: u64, key: u64) -> Option<u64> {
+    let cur = plist
+    let steps: u32 = 0
+    while runtime.value.is_cons(cur) && steps < 512 {
+        let k = vm.car_fast(cur)
+        let rest = vm.cdr_fast(cur)
+        if !runtime.value.is_cons(rest) { break }
+        if k == key { return .Some(vm.car_fast(rest)) }
+        cur = vm.cdr_fast(rest)
+        steps += 1
+    }
+    .None
+}
+
+priv fn face_inheritance_cycle(vm: runtime.gc.Vm, alist: u64, inh_key: u64, val: u64, target: u64, depth: u32) -> bool {
+    if depth > 64 || val == runtime.value.V_NIL { return false }
+    if val == target { return true }
+    if runtime.symbol.sym_id_of(val) is .Some(_) {
+        if alist_get_eq(vm, alist, val) is .Some(pl) {
+            if plist_get_eq(vm, pl, inh_key) is .Some(next_v) {
+                return face_inheritance_cycle(vm, alist, inh_key, next_v, target, depth + 1)
+            }
+        }
+        return false
+    }
+    if runtime.value.is_cons(val) {
+        let cur = val
+        let steps: u32 = 0
+        while runtime.value.is_cons(cur) && steps < 256 {
+            let elem = vm.car_fast(cur)
+            if face_inheritance_cycle(vm, alist, inh_key, elem, target, depth + 1) {
+                return true
+            }
+            cur = vm.cdr_fast(cur)
+            steps += 1
+        }
+    }
+    false
+}
+
+priv fn face_plists_equal(vm: runtime.gc.Vm, pl1: u64, pl2: u64, unspec: u64, skip_key: u64) -> bool {
+    let cur = pl1
+    let steps: u32 = 0
+    while runtime.value.is_cons(cur) && steps < 512 {
+        let k = vm.car_fast(cur)
+        let rest = vm.cdr_fast(cur)
+        if !runtime.value.is_cons(rest) { break }
+        let v1 = vm.car_fast(rest)
+        if k != skip_key && v1 != unspec {
+            let v2 = plist_get_eq(vm, pl2, k) ?? unspec
+            if !vm.equal(v1, v2) { return false }
+        }
+        cur = vm.cdr_fast(rest)
+        steps += 1
+    }
+    cur = pl2
+    steps = 0
+    while runtime.value.is_cons(cur) && steps < 512 {
+        let k = vm.car_fast(cur)
+        let rest = vm.cdr_fast(cur)
+        if !runtime.value.is_cons(rest) { break }
+        let v2 = vm.car_fast(rest)
+        if k != skip_key && v2 != unspec {
+            let v1 = plist_get_eq(vm, pl1, k) ?? unspec
+            if !vm.equal(v1, v2) { return false }
+        }
+        cur = vm.cdr_fast(rest)
+        steps += 1
+    }
+    true
 }
 
 priv fn subr_internal_set_lisp_face_attribute(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
@@ -4811,10 +4951,31 @@ priv fn subr_internal_set_lisp_face_attribute(mut vm: runtime.gc.Vm, arg_base: u
     let face = vm.arg_stack[arg_base]
     let attr = vm.arg_stack[arg_base + 1]
     let val = vm.arg_stack[arg_base + 2]
+    let frame_v = if arg_len >= 4 { vm.arg_stack[arg_base + 3] } else { runtime.value.V_NIL }
     if runtime.symbol.sym_id_of(face) is .None { return core.host.wrong_type(face) }
-    let alist = match ensure_face_alist(mut vm) {
+    let is_def = frame_v == runtime.value.V_T
+    let key_name = if is_def { "internal--face-alist-default" } else { "internal--face-alist" }
+    let alist = match ensure_face_alist_for(mut vm, is_def) {
         .Ok(a) => a,
         .Err(sig) => return sig,
+    }
+    // 1:1 `xfaces.c:2448-2496` & `3728`: reject circular `:inherit` chains!
+    if is_sym_named(vm, attr, ":inherit") && val != runtime.value.V_NIL && !is_sym_named(vm, val, "unspecified") {
+        if face_inheritance_cycle(vm, alist, attr, val, face, 0) {
+            let msg_v = match core.host.alloc_str_ctrl(mut vm, "Face inheritance results in inheritance cycle") {
+                .Ok(v) => v,
+                other => return other,
+            }
+            let c2 = match vm.alloc_cons(val, runtime.value.V_NIL) {
+                .Ok(c) => c,
+                .Err(he) => return runtime.control.sig_of_heap_err(he),
+            }
+            let c1 = match vm.alloc_cons(msg_v, c2) {
+                .Ok(c) => c,
+                .Err(he) => return runtime.control.sig_of_heap_err(he),
+            }
+            return .Signal { sym: runtime.symbol.SYM_ERROR, data: c1 }
+        }
     }
     let old_pl = alist_get_eq(vm, alist, face) ?? runtime.value.V_NIL
     let new_pl = match plist_put_val(mut vm, old_pl, attr, val) {
@@ -4825,7 +4986,17 @@ priv fn subr_internal_set_lisp_face_attribute(mut vm: runtime.gc.Vm, arg_base: u
         .Ok(a) => a,
         .Err(sig) => return sig,
     }
-    set_internal_sym(mut vm, "internal--face-alist", updated)
+    set_internal_sym(mut vm, key_name, updated)
+    // Also ensure face symbol is registered in the live face-list when defined via template (`frame == t`).
+    if is_def {
+        if ensure_face_alist_for(mut vm, false) is .Ok(live_a) {
+            if alist_get_eq(vm, live_a, face) is .None {
+                if alist_set_eq(mut vm, live_a, face, runtime.value.V_NIL) is .Ok(upd_live) {
+                    set_internal_sym(mut vm, "internal--face-alist", upd_live)
+                }
+            }
+        }
+    }
     .Ok(face)
 }
 
@@ -4838,7 +5009,10 @@ priv fn subr_internal_lisp_face_p(mut vm: runtime.gc.Vm, arg_base: u64, arg_len:
         .Err(sig) => return sig,
     }
     if alist_get_eq(vm, alist, face) is .Some(_) {
-        return .Ok(runtime.value.V_T)
+        match ensure_lface_entry(mut vm, face, false) {
+            .Ok(vec) => return .Ok(vec),
+            .Err(sig) => return sig,
+        }
     }
     .Ok(runtime.value.V_NIL)
 }
@@ -4874,6 +5048,35 @@ priv fn subr_face_list(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> ru
     .Ok(out)
 }
 
+priv fn set_sym_plist_prop(mut vm: runtime.gc.Vm, sym: u64, key_sym: u64, val: u64) -> Result<(), runtime.control.Control> {
+    let .Some(sid) = runtime.symbol.sym_id_of(sym) else { return .Ok(()) }
+    let si = sid.to_u64()
+    if si >= vm.syms.len() { return .Ok(()) }
+    let cur = vm.syms[si].plist
+    let steps: u32 = 0
+    while runtime.value.is_cons(cur) && steps < 512 {
+        let k = vm.car_fast(cur)
+        let rest = vm.cdr_fast(cur)
+        if !runtime.value.is_cons(rest) { break }
+        if k == key_sym {
+            let _ = vm.setcar(rest, val)
+            return .Ok(())
+        }
+        cur = vm.cdr_fast(rest)
+        steps += 1
+    }
+    let c2 = match vm.alloc_cons(val, vm.syms[si].plist) {
+        .Ok(c) => c,
+        .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
+    }
+    let c1 = match vm.alloc_cons(key_sym, c2) {
+        .Ok(c) => c,
+        .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
+    }
+    vm.syms[si].plist = c1
+    .Ok(())
+}
+
 priv fn subr_internal_make_lisp_face(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
     if arg_len < 1 || arg_len > 2 { return core.host.wrong_arity() }
     let face = vm.arg_stack[arg_base]
@@ -4889,12 +5092,9 @@ priv fn subr_internal_make_lisp_face(mut vm: runtime.gc.Vm, arg_base: u64, arg_l
         }
         set_internal_sym(mut vm, "internal--face-alist", updated)
     }
-    let vec: Vec<u64> = Vec.with_capacity(2)
-    vec.push(face)
-    vec.push(runtime.value.V_NIL)
-    match vm.alloc_vector(move vec) {
+    match ensure_lface_entry(mut vm, face, true) {
         .Ok(v) => .Ok(v),
-        .Err(he) => runtime.control.sig_of_heap_err(he),
+        .Err(sig) => sig,
     }
 }
 
@@ -5759,15 +5959,58 @@ pub fn dispatch(
         1157 => {
             // (internal-get-lisp-face-attribute SYMBOL KEYWORD &optional FRAME)
             if arg_len < 2 || arg_len > 3 { return core.host.wrong_arity() }
+            let face = vm.arg_stack[arg_base]
+            let attr = vm.arg_stack[arg_base + 1]
+            let frame_v = if arg_len >= 3 { vm.arg_stack[arg_base + 2] } else { runtime.value.V_NIL }
+            let is_def = frame_v == runtime.value.V_T
+            let alist = match ensure_face_alist_for(mut vm, is_def) {
+                .Ok(a) => a,
+                .Err(sig) => return sig,
+            }
+            if alist_get_eq(vm, alist, face) is .Some(pl) {
+                if plist_get_eq(vm, pl, attr) is .Some(v) {
+                    return .Ok(v)
+                }
+            }
             match runtime.obarray.intern_str(mut vm, "unspecified") {
                 .Ok(u) => .Ok(u),
                 .Err(he) => runtime.control.sig_of_heap_err(he),
             }
         },
         1158 => {
-            // (internal-lisp-face-equal-p FACE1 FACE2 &optional FRAME)
-            if arg_len < 2 || arg_len > 3 { return core.host.wrong_arity() }
-            .Ok(core.host.bool_val(vm.arg_stack[arg_base] == vm.arg_stack[arg_base + 1]))
+            // (internal-lisp-face-equal-p FACE1 FACE2 &optional FRAME INHERIT)
+            if arg_len < 2 || arg_len > 4 { return core.host.wrong_arity() }
+            let f1 = vm.arg_stack[arg_base]
+            let f2 = vm.arg_stack[arg_base + 1]
+            let frame_v = if arg_len >= 3 { vm.arg_stack[arg_base + 2] } else { runtime.value.V_NIL }
+            let inh_opt = arg_len >= 4 && vm.arg_stack[arg_base + 3] != runtime.value.V_NIL
+            if f1 == f2 { return .Ok(runtime.value.V_T) }
+            let is_def = frame_v == runtime.value.V_T
+            let alist = match ensure_face_alist_for(mut vm, is_def) {
+                .Ok(a) => a,
+                .Err(sig) => return sig,
+            }
+            let pl1 = alist_get_eq(vm, alist, f1) ?? runtime.value.V_NIL
+            let pl2 = alist_get_eq(vm, alist, f2) ?? runtime.value.V_NIL
+            let unspec = match runtime.obarray.intern_str(mut vm, "unspecified") {
+                .Ok(u) => u,
+                .Err(he) => return runtime.control.sig_of_heap_err(he),
+            }
+            if face_plists_equal(vm, pl1, pl2, unspec, runtime.value.V_UNBOUND) {
+                return .Ok(runtime.value.V_T)
+            }
+            if inh_opt {
+                let inh_key = match runtime.obarray.intern_str(mut vm, ":inherit") {
+                    .Ok(k) => k,
+                    .Err(he) => return runtime.control.sig_of_heap_err(he),
+                }
+                let i1 = plist_get_eq(vm, pl1, inh_key) ?? unspec
+                let i2 = plist_get_eq(vm, pl2, inh_key) ?? unspec
+                if (i1 == f2 || i2 == f1) && face_plists_equal(vm, pl1, pl2, unspec, inh_key) {
+                    return .Ok(runtime.value.V_T)
+                }
+            }
+            .Ok(runtime.value.V_NIL)
         },
         1159 => .Ok(runtime.value.V_NIL), // internal-lisp-face-empty-p
         1160 => {

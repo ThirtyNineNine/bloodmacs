@@ -2,13 +2,13 @@
 id: "50"
 title: "UI native Elisp compilation (comp.c) & bench_gate --strict-all 66/66 < 1.0x"
 priority: "P0"
-status: pending
+status: active
 depends_on: ["G48"]
 gate_out: "G50"
 tz: ["FR-02", "FR-10", "NFR-01", "NFR-03"]
 scenarios: ["scenarios/50-ui-native-comp-strict-bench.feature"]
 contracts: ["docs/contracts/elisp-compiler.md", "docs/contracts/abi-modules.md", "docs/contracts/perf.md"]
-files: ["core/compiler/native_comp.blood", "core/host_libs_ext.blood"]
+files: ["core/compiler/native_comp.blood", "core/host_ui_comp.blood"]
 ---
 
 ## Outcome

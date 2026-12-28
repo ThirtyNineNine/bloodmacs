@@ -1,0 +1,628 @@
+namespace ui.pgtk
+
+// Wave 3 Task 49: Pure Blood Color Math (`emacs/src/lcms.c`, `emacs/src/xfaces.c`)
+// and Linux PGTK Display/Color/Fringe Engine.
+
+priv const PI: f64 = 3.14159265358979323846
+pub const D65_X: f64 = 95.0455
+pub const D65_Y: f64 = 100.0
+pub const D65_Z: f64 = 108.8753
+
+// =========================================================================
+// Scalar Math Helpers
+// =========================================================================
+
+priv fn fabs(x: f64) -> f64 {
+    if x < 0.0 { -x } else { x }
+}
+
+priv fn fhypot(a: f64, b: f64) -> f64 {
+    std.f64.sqrt(a * a + b * b)
+}
+
+priv fn fcbrt(x: f64) -> f64 {
+    if x == 0.0 { return 0.0 }
+    if x < 0.0 { return -std.f64.pow(-x, 1.0 / 3.0) }
+    std.f64.pow(x, 1.0 / 3.0)
+}
+
+priv fn deg2rad(d: f64) -> f64 {
+    PI * d / 180.0
+}
+
+priv fn rad2deg(r: f64) -> f64 {
+    180.0 * r / PI
+}
+
+// =========================================================================
+// LittleCMS 2 / CIECAM02 / CAM02-UCS / CIEDE2000 (1:1 `emacs/src/lcms.c`)
+// =========================================================================
+
+/// Exact CIE D-illuminant black-body chromaticity `cmsWhitePointFromTemp` + `cmsxyY2XYZ`.
+/// Valid range: `4000.0 <= temp_k <= 25000.0`.
+pub fn temp_to_white_point(temp_k: f64) -> Option<(f64, f64, f64)> {
+    if !std.f64.is_finite(temp_k) || temp_k < 4000.0 || temp_k > 25000.0 {
+        return .None
+    }
+    let t = temp_k
+    let t2 = t * t
+    let t3 = t2 * t
+    let x = if t <= 7000.0 {
+        (-4.6070e9 / t3) + (2.9678e6 / t2) + (0.09911e3 / t) + 0.244063
+    } else {
+        (-2.0064e9 / t3) + (1.9018e6 / t2) + (0.24748e3 / t) + 0.237040
+    }
+    let y = -3.000 * x * x + 2.870 * x - 0.275
+    if y == 0.0 { return .None }
+    let big_x: f64 = x / y
+    let big_y: f64 = 1.0
+    let big_z: f64 = (1.0 - x - y) / y
+    .Some((big_x, big_y, big_z))
+}
+
+@derive(Copy)
+pub struct Cam02Params {
+    pub c: f64
+    pub nc: f64
+    pub fl: f64
+    pub n: f64
+    pub z: f64
+    pub nbb: f64
+    pub ncb: f64
+    pub dr: f64
+    pub dg: f64
+    pub db: f64
+    pub aw: f64
+}
+
+priv fn m_cat02(x: f64, y: f64, z: f64) -> (f64, f64, f64) {
+    (
+        0.7328 * x + 0.4296 * y - 0.1624 * z,
+        -0.7036 * x + 1.6975 * y + 0.0061 * z,
+        0.0030 * x + 0.0136 * y + 0.9834 * z,
+    )
+}
+
+priv fn m_cat02_inv(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
+    (
+        1.096123820835514 * r - 0.278869000218287 * g + 0.182745179382773 * b,
+        0.454369041975359 * r + 0.473533154307412 * g + 0.072097803717229 * b,
+        -0.009627608738429 * r - 0.005698031216113 * g + 1.015325639954543 * b,
+    )
+}
+
+priv fn m_hpe(x: f64, y: f64, z: f64) -> (f64, f64, f64) {
+    (
+        0.38971 * x + 0.68898 * y - 0.07868 * z,
+        -0.22981 * x + 1.18340 * y + 0.04641 * z,
+        z,
+    )
+}
+
+priv fn m_hpe_inv(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
+    (
+        1.910196834052035 * r - 1.112123892787875 * g + 0.201907956767499 * b,
+        0.370950088248689 * r + 0.629054257392613 * g - 0.000008055142184 * b,
+        b,
+    )
+}
+
+priv fn cam02_compress(v: f64, fl: f64) -> f64 {
+    let t = std.f64.pow(fl * fabs(v) / 100.0, 0.42)
+    let res = (400.0 * t) / (27.13 + t)
+    (if v < 0.0 { -res } else { res }) + 0.1
+}
+
+priv fn cam02_decompress(va: f64, fl: f64) -> f64 {
+    let d = va - 0.1
+    let ad = fabs(d)
+    let clamped = if ad >= 400.0 { 399.999999 } else { ad }
+    let mag = if fl == 0.0 { 0.0 } else { (100.0 / fl) * std.f64.pow((27.13 * clamped) / (400.0 - clamped), 1.0 / 0.42) }
+    if d < 0.0 { -mag } else { mag }
+}
+
+pub fn cam02_fl(la: f64) -> f64 {
+    let k = 1.0 / (1.0 + 5.0 * la)
+    let k4 = k * k * k * k
+    la * k4 + 0.1 * (1.0 - k4) * (1.0 - k4) * fcbrt(5.0 * la)
+}
+
+pub fn cam02_init(xw: f64, yw: f64, zw: f64, yb: f64, la: f64, surround: i64, d_value: f64) -> Cam02Params {
+    let f_sur: f64 = if surround == 1 { 1.0 } else if surround == 2 { 0.9 } else { 0.8 }
+    let c_sur: f64 = if surround == 1 { 0.69 } else if surround == 2 { 0.59 } else if surround == 3 { 0.525 } else { 0.41 }
+    let nc_sur: f64 = if surround == 1 { 1.0 } else if surround == 2 { 0.9 } else { 0.8 }
+    let fl = cam02_fl(la)
+    let n = if yw == 0.0 { 0.2 } else { yb / yw }
+    let z = 1.48 + std.f64.sqrt(if n < 0.0 { 0.0 } else { n })
+    let nbb = 0.725 * std.f64.pow(if n <= 0.0 { 1.0 } else { 1.0 / n }, 0.2)
+    let ncb = nbb
+    let d = if d_value == -1.0 {
+        let calc = f_sur * (1.0 - (1.0 / 3.6) * std.f64.exp((-la - 42.0) / 92.0))
+        if calc < 0.0 { 0.0 } else if calc > 1.0 { 1.0 } else { calc }
+    } else {
+        d_value
+    }
+    let w_rgb = m_cat02(xw, yw, zw)
+    let dr = if w_rgb.0 == 0.0 { 1.0 } else { (yw * d / w_rgb.0) + (1.0 - d) }
+    let dg = if w_rgb.1 == 0.0 { 1.0 } else { (yw * d / w_rgb.1) + (1.0 - d) }
+    let db = if w_rgb.2 == 0.0 { 1.0 } else { (yw * d / w_rgb.2) + (1.0 - d) }
+    let w_xyz = m_cat02_inv(dr * w_rgb.0, dg * w_rgb.1, db * w_rgb.2)
+    let w_hpe = m_hpe(w_xyz.0, w_xyz.1, w_xyz.2)
+    let rwa = cam02_compress(w_hpe.0, fl)
+    let gwa = cam02_compress(w_hpe.1, fl)
+    let bwa = cam02_compress(w_hpe.2, fl)
+    let aw = (2.0 * rwa + gwa + 0.05 * bwa - 0.305) * nbb
+    Cam02Params {
+        c: c_sur,
+        nc: nc_sur,
+        fl: fl,
+        n: n,
+        z: z,
+        nbb: nbb,
+        ncb: ncb,
+        dr: dr,
+        dg: dg,
+        db: db,
+        aw: aw,
+    }
+}
+
+pub fn ciecam02_forward(p: Cam02Params, x: f64, y: f64, z: f64) -> (f64, f64, f64) {
+    let rgb = m_cat02(x, y, z)
+    let xyz_c = m_cat02_inv(p.dr * rgb.0, p.dg * rgb.1, p.db * rgb.2)
+    let hpe = m_hpe(xyz_c.0, xyz_c.1, xyz_c.2)
+    let ra = cam02_compress(hpe.0, p.fl)
+    let ga = cam02_compress(hpe.1, p.fl)
+    let ba = cam02_compress(hpe.2, p.fl)
+    let a = ra - (12.0 * ga) / 11.0 + ba / 11.0
+    let b = (ra + ga - 2.0 * ba) / 9.0
+    let h = rad2deg(std.f64.atan2(b, a))
+    if h < 0.0 { h += 360.0 }
+    let hp = if h < 20.14 { h + 360.0 } else { h }
+    let et = 0.25 * (std.f64.cos(deg2rad(hp) + 2.0) + 3.8)
+    let a_ach = (2.0 * ra + ga + 0.05 * ba - 0.305) * p.nbb
+    let j = if a_ach <= 0.0 || p.aw <= 0.0 {
+        0.0
+    } else {
+        100.0 * std.f64.pow(a_ach / p.aw, p.c * p.z)
+    }
+    let denom = ra + ga + (21.0 / 20.0) * ba
+    let t = if denom == 0.0 {
+        0.0
+    } else {
+        ((50000.0 / 13.0) * p.nc * p.ncb * et * fhypot(a, b)) / denom
+    }
+    let base_c = 1.64 - std.f64.pow(0.29, p.n)
+    let c_val = if t <= 0.0 || j <= 0.0 || base_c <= 0.0 {
+        0.0
+    } else {
+        std.f64.pow(t, 0.9) * std.f64.sqrt(j / 100.0) * std.f64.pow(base_c, 0.73)
+    }
+    (j, c_val, h)
+}
+
+pub fn ciecam02_reverse(p: Cam02Params, j: f64, c_val: f64, h: f64) -> (f64, f64, f64) {
+    if j <= 0.0 { return (0.0, 0.0, 0.0) }
+    let base_c = 1.64 - std.f64.pow(0.29, p.n)
+    let denom_c = std.f64.sqrt(j / 100.0) * std.f64.pow(base_c, 0.73)
+    let t = if c_val <= 0.0 || denom_c == 0.0 {
+        0.0
+    } else {
+        std.f64.pow(c_val / denom_c, 1.0 / 0.9)
+    }
+    let hp = if h < 20.14 { h + 360.0 } else { h }
+    let et = 0.25 * (std.f64.cos(deg2rad(hp) + 2.0) + 3.8)
+    let a_ach = p.aw * std.f64.pow(j / 100.0, 1.0 / (p.c * p.z))
+    let p2 = a_ach / p.nbb + 0.305
+    let p3 = 21.0 / 20.0
+    let hr = deg2rad(h)
+    let sh = std.f64.sin(hr)
+    let ch = std.f64.cos(hr)
+    let a: f64 = 0.0
+    let b: f64 = 0.0
+    if t != 0.0 {
+        let p1 = ((50000.0 / 13.0) * p.nc * p.ncb * et) / t
+        if fabs(sh) >= fabs(ch) {
+            let p4 = p1 / sh
+            let cot = ch / sh
+            b = (p2 * (2.0 + p3) * (460.0 / 1403.0))
+                / (p4 + (2.0 + p3) * (220.0 / 1403.0) * cot - (27.0 / 1403.0) + p3 * (6300.0 / 1403.0))
+            a = b * cot
+        } else {
+            let p5 = p1 / ch
+            let tan_h = sh / ch
+            a = (p2 * (2.0 + p3) * (460.0 / 1403.0))
+                / (p5 + (2.0 + p3) * (220.0 / 1403.0) - ((27.0 / 1403.0) - p3 * (6300.0 / 1403.0)) * tan_h)
+            b = a * tan_h
+        }
+    }
+    let ra = (460.0 * p2 + 451.0 * a + 288.0 * b) / 1403.0
+    let ga = (460.0 * p2 - 891.0 * a - 261.0 * b) / 1403.0
+    let ba = (460.0 * p2 - 220.0 * a - 6300.0 * b) / 1403.0
+    let rp = cam02_decompress(ra, p.fl)
+    let gp = cam02_decompress(ga, p.fl)
+    let bp = cam02_decompress(ba, p.fl)
+    let hpe_xyz = m_hpe_inv(rp, gp, bp)
+    let rgb_c = m_cat02(hpe_xyz.0, hpe_xyz.1, hpe_xyz.2)
+    m_cat02_inv(rgb_c.0 / p.dr, rgb_c.1 / p.dg, rgb_c.2 / p.db)
+}
+
+pub fn jch_to_jab(j: f64, c_val: f64, h: f64, la: f64) -> (f64, f64, f64) {
+    let fl = cam02_fl(la)
+    let c1 = 0.007
+    let c2 = 0.0228
+    let mp = 43.86 * std.f64.ln(1.0 + c2 * (c_val * std.f64.sqrt(std.f64.sqrt(fl))))
+    let jp = (1.7 * j) / (1.0 + c1 * j)
+    let hr = deg2rad(h)
+    (jp, mp * std.f64.cos(hr), mp * std.f64.sin(hr))
+}
+
+pub fn jab_to_jch(jp: f64, ap: f64, bp: f64, la: f64) -> (f64, f64, f64) {
+    let fl = cam02_fl(la)
+    let c1 = 0.007
+    let c2 = 0.0228
+    let j = jp / (1.0 + c1 * (100.0 - jp))
+    let h = rad2deg(std.f64.atan2(bp, ap))
+    if h < 0.0 { h += 360.0 }
+    let mp = fhypot(ap, bp)
+    let fl4 = std.f64.sqrt(std.f64.sqrt(fl))
+    let c_val = if fl4 == 0.0 { 0.0 } else { (std.f64.exp(c2 * mp) - 1.0) / (c2 * fl4) }
+    (j, c_val, h)
+}
+
+pub fn cam02_ucs_dist(
+    xyz1: (f64, f64, f64),
+    xyz2: (f64, f64, f64),
+    wp: (f64, f64, f64),
+    yb: f64,
+    la: f64,
+    surround: i64,
+    d_value: f64,
+) -> f64 {
+    let params = cam02_init(wp.0, wp.1, wp.2, yb, la, surround, d_value)
+    let jch1 = ciecam02_forward(params, xyz1.0, xyz1.1, xyz1.2)
+    let jch2 = ciecam02_forward(params, xyz2.0, xyz2.1, xyz2.2)
+    let jab1 = jch_to_jab(jch1.0, jch1.1, jch1.2, la)
+    let jab2 = jch_to_jab(jch2.0, jch2.1, jch2.2, la)
+    let dj = jab2.0 - jab1.0
+    let da = jab2.1 - jab1.1
+    let db = jab2.2 - jab1.2
+    fhypot(dj, fhypot(da, db))
+}
+
+/// Exact Sharma et al. (2005) CIEDE2000 delta-E matching `cmsCIE2000DeltaE`.
+pub fn cie_de2000(
+    l1: f64, a1: f64, b1: f64,
+    l2: f64, a2: f64, b2: f64,
+    kl: f64, kc: f64, kh: f64,
+) -> f64 {
+    let c1 = fhypot(a1, b1)
+    let c2 = fhypot(a2, b2)
+    let c_bar = 0.5 * (c1 + c2)
+    let c_bar7 = std.f64.pow(c_bar, 7.0)
+    let p25_7 = 6103515625.0 // 25^7
+    let g = 0.5 * (1.0 - std.f64.sqrt(c_bar7 / (c_bar7 + p25_7)))
+    let a1p = (1.0 + g) * a1
+    let a2p = (1.0 + g) * a2
+    let c1p = fhypot(a1p, b1)
+    let c2p = fhypot(a2p, b2)
+
+    let h1p = if c1p == 0.0 { 0.0 } else {
+        let t = rad2deg(std.f64.atan2(b1, a1p))
+        if t < 0.0 { t + 360.0 } else { t }
+    }
+    let h2p = if c2p == 0.0 { 0.0 } else {
+        let t = rad2deg(std.f64.atan2(b2, a2p))
+        if t < 0.0 { t + 360.0 } else { t }
+    }
+
+    let dlp = l2 - l1
+    let dcp = c2p - c1p
+    let dhp_deg = if c1p * c2p == 0.0 {
+        0.0
+    } else {
+        let diff = h2p - h1p
+        if fabs(diff) <= 180.0 { diff }
+        else if diff > 180.0 { diff - 360.0 }
+        else { diff + 360.0 }
+    }
+    let d_big_hp = 2.0 * std.f64.sqrt(c1p * c2p) * std.f64.sin(deg2rad(dhp_deg / 2.0))
+
+    let lp_bar = 0.5 * (l1 + l2)
+    let cp_bar = 0.5 * (c1p + c2p)
+    let hp_bar = if c1p * c2p == 0.0 {
+        h1p + h2p
+    } else if fabs(h1p - h2p) <= 180.0 {
+        0.5 * (h1p + h2p)
+    } else if h1p + h2p < 360.0 {
+        0.5 * (h1p + h2p + 360.0)
+    } else {
+        0.5 * (h1p + h2p - 360.0)
+    }
+
+    let t_val = 1.0
+        - 0.17 * std.f64.cos(deg2rad(hp_bar - 30.0))
+        + 0.24 * std.f64.cos(deg2rad(2.0 * hp_bar))
+        + 0.32 * std.f64.cos(deg2rad(3.0 * hp_bar + 6.0))
+        - 0.20 * std.f64.cos(deg2rad(4.0 * hp_bar - 63.0))
+
+    let d_theta = 30.0 * std.f64.exp(-((hp_bar - 275.0) / 25.0) * ((hp_bar - 275.0) / 25.0))
+    let cp_bar7 = std.f64.pow(cp_bar, 7.0)
+    let rc = 2.0 * std.f64.sqrt(cp_bar7 / (cp_bar7 + p25_7))
+    let lm50 = lp_bar - 50.0
+    let sl = 1.0 + (0.015 * lm50 * lm50) / std.f64.sqrt(20.0 + lm50 * lm50)
+    let sc = 1.0 + 0.045 * cp_bar
+    let sh = 1.0 + 0.015 * cp_bar * t_val
+    let rt = -std.f64.sin(deg2rad(2.0 * d_theta)) * rc
+
+    let tl = dlp / (kl * sl)
+    let tc = dcp / (kc * sc)
+    let th = d_big_hp / (kh * sh)
+    std.f64.sqrt(tl * tl + tc * tc + th * th + rt * tc * th)
+}
+
+// =========================================================================
+// X11 / Emacs Color Spec Parsing, Named Colors & Distance (`xfaces.c`)
+// =========================================================================
+
+priv fn hex_val(b: u8) -> i64 {
+    if b >= 48u8 && b <= 57u8 { return (b - 48u8).to_i64() }
+    if b >= 65u8 && b <= 70u8 { return (b - 65u8).to_i64() + 10 }
+    if b >= 97u8 && b <= 102u8 { return (b - 97u8).to_i64() + 10 }
+    -1
+}
+
+priv fn scale_hex(v: i64, digits: u64) -> i64 {
+    if digits == 1 { return v * 4369 }
+    if digits == 2 { return v * 257 }
+    if digits == 3 { return (v * 65535) / 4095 }
+    v
+}
+
+priv fn parse_hex_field(bs: [u8], start: u64, end: u64) -> Option<i64> {
+    let n = end - start
+    if n < 1 || n > 4 { return .None }
+    let acc: i64 = 0
+    for i in start..end {
+        let d = hex_val(bs[i])
+        if d < 0 { return .None }
+        acc = (acc << 4) | d
+    }
+    .Some(scale_hex(acc, n))
+}
+
+/// Strict GNU Emacs `xfaces.c` `rgbi:` channel parser:
+/// rejects leading/trailing spaces, rejects `0x`/`+0x` hex floats, requires `[0.0, 1.0]`.
+priv fn parse_rgbi_strict(bs: [u8], start: u64, end: u64) -> Option<i64> {
+    if start >= end { return .None }
+    let i = start
+    if bs[i] == 43u8 || bs[i] == 45u8 { i += 1 }
+    if i >= end { return .None }
+    // Reject hex float (`0x` / `0X`) or whitespace or non-decimal chars
+    if bs[i] == 48u8 && i + 1 < end && (bs[i + 1] == 120u8 || bs[i + 1] == 88u8) {
+        return .None
+    }
+    let saw_digit = false
+    let saw_dot = false
+    let saw_exp = false
+    while i < end {
+        let b = bs[i]
+        if b >= 48u8 && b <= 57u8 {
+            saw_digit = true
+            i += 1
+        } else if b == 46u8 && !saw_dot && !saw_exp {
+            saw_dot = true
+            i += 1
+        } else if (b == 101u8 || b == 69u8) && saw_digit && !saw_exp {
+            saw_exp = true
+            i += 1
+            if i < end && (bs[i] == 43u8 || bs[i] == 45u8) { i += 1 }
+            if i >= end || bs[i] < 48u8 || bs[i] > 57u8 { return .None }
+        } else {
+            return .None
+        }
+    }
+    if !saw_digit { return .None }
+    let s = std.text.from_utf8_lossy(bs[start..end])
+    match try std.num.parse_f64(s) {
+        .Ok(fv) => {
+            if !std.f64.is_finite(fv) || fv < 0.0 || fv > 1.0 { return .None }
+            let y = fv * 65535.0
+            let fl = std.f64.floor(y)
+            let diff = y - fl
+            let base = fl.to_i64()
+            let scaled = if diff > 0.5 {
+                base + 1
+            } else if diff < 0.5 {
+                base
+            } else if (base & 1) == 1 {
+                base + 1
+            } else {
+                base
+            }
+            let clamped = if scaled < 0 { 0 } else if scaled > 65535 { 65535 } else { scaled }
+            .Some(clamped)
+        },
+        .Err(_) => .None,
+    }
+}
+
+pub fn parse_color_spec_strict(bs: [u8]) -> Option<(i64, i64, i64)> {
+    let len = bs.len()
+    if len >= 4 && bs[0] == 35u8 {
+        let body = len - 1
+        if body == 3 || body == 6 || body == 9 || body == 12 {
+            let d = body / 3
+            match (parse_hex_field(bs, 1, 1 + d), parse_hex_field(bs, 1 + d, 1 + 2 * d), parse_hex_field(bs, 1 + 2 * d, len)) {
+                (.Some(r), .Some(g), .Some(b)) => return .Some((r, g, b)),
+                _ => return .None,
+            }
+        }
+        return .None
+    }
+    if len >= 9 && bs[0] == 114u8 && bs[1] == 103u8 && bs[2] == 98u8 && bs[3] == 58u8 {
+        let s1 = len
+        let s2 = len
+        for i in 4..len {
+            if bs[i] == 47u8 {
+                if s1 == len { s1 = i } else if s2 == len { s2 = i } else { return .None }
+            }
+        }
+        if s1 < len && s2 < len && s2 > s1 + 1 {
+            match (parse_hex_field(bs, 4, s1), parse_hex_field(bs, s1 + 1, s2), parse_hex_field(bs, s2 + 1, len)) {
+                (.Some(r), .Some(g), .Some(b)) => return .Some((r, g, b)),
+                _ => return .None,
+            }
+        }
+        return .None
+    }
+    if len >= 10 && bs[0] == 114u8 && bs[1] == 103u8 && bs[2] == 98u8 && bs[3] == 105u8 && bs[4] == 58u8 {
+        let s1 = len
+        let s2 = len
+        for i in 5..len {
+            if bs[i] == 47u8 {
+                if s1 == len { s1 = i } else if s2 == len { s2 = i } else { return .None }
+            }
+        }
+        if s1 < len && s2 < len && s2 > s1 + 1 {
+            match (parse_rgbi_strict(bs, 5, s1), parse_rgbi_strict(bs, s1 + 1, s2), parse_rgbi_strict(bs, s2 + 1, len)) {
+                (.Some(r), .Some(g), .Some(b)) => return .Some((r, g, b)),
+                _ => return .None,
+            }
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn normalize_color_name(name: str) -> str {
+    let bs: [u8] = name
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if b == 32u8 || b == 9u8 { continue }
+        if b >= 65u8 && b <= 90u8 { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn rgb8(r: i64, g: i64, b: i64) -> (i64, i64, i64) {
+    (r * 257, g * 257, b * 257)
+}
+
+pub fn lookup_named_color(name: str) -> Option<(i64, i64, i64)> {
+    let bs: [u8] = name
+    if parse_color_spec_strict(bs) is .Some(rgb) {
+        return .Some(rgb)
+    }
+    let norm = normalize_color_name(name)
+    let nbs: [u8] = norm
+    // gray0..gray100 / grey0..grey100
+    if nbs.len() >= 5 && nbs.len() <= 7
+        && nbs[0] == 103u8 && nbs[1] == 114u8 && (nbs[2] == 97u8 || nbs[2] == 101u8) && nbs[3] == 121u8
+    {
+        let pct: i64 = 0
+        let ok = true
+        for i in 4..nbs.len() {
+            let c = nbs[i]
+            if c < 48u8 || c > 57u8 { ok = false; break }
+            pct = pct * 10 + (c - 48u8).to_i64()
+        }
+        if ok && pct >= 0 && pct <= 100 {
+            let v8 = (pct * 255 + 50) / 100
+            return .Some(rgb8(v8, v8, v8))
+        }
+    }
+    if norm == "black" { return .Some(rgb8(0, 0, 0)) }
+    if norm == "white" { return .Some(rgb8(255, 255, 255)) }
+    if norm == "red" { return .Some(rgb8(255, 0, 0)) }
+    if norm == "green" { return .Some(rgb8(0, 255, 0)) }
+    if norm == "blue" { return .Some(rgb8(0, 0, 255)) }
+    if norm == "yellow" { return .Some(rgb8(255, 255, 0)) }
+    if norm == "cyan" || norm == "aqua" { return .Some(rgb8(0, 255, 255)) }
+    if norm == "magenta" || norm == "fuchsia" { return .Some(rgb8(255, 0, 255)) }
+    if norm == "gray" || norm == "grey" { return .Some(rgb8(190, 190, 190)) }
+    if norm == "darkgray" || norm == "darkgrey" { return .Some(rgb8(169, 169, 169)) }
+    if norm == "lightgray" || norm == "lightgrey" { return .Some(rgb8(211, 211, 211)) }
+    if norm == "dimgray" || norm == "dimgrey" { return .Some(rgb8(105, 105, 105)) }
+    if norm == "slategray" || norm == "slategrey" { return .Some(rgb8(112, 128, 144)) }
+    if norm == "orange" { return .Some(rgb8(255, 165, 0)) }
+    if norm == "purple" { return .Some(rgb8(160, 32, 240)) }
+    if norm == "pink" { return .Some(rgb8(255, 192, 203)) }
+    if norm == "brown" { return .Some(rgb8(165, 42, 42)) }
+    if norm == "gold" { return .Some(rgb8(255, 215, 0)) }
+    if norm == "silver" { return .Some(rgb8(192, 192, 192)) }
+    if norm == "navy" || norm == "navyblue" { return .Some(rgb8(0, 0, 128)) }
+    if norm == "maroon" { return .Some(rgb8(176, 48, 96)) }
+    if norm == "olive" { return .Some(rgb8(128, 128, 0)) }
+    if norm == "teal" { return .Some(rgb8(0, 128, 128)) }
+    if norm == "lime" || norm == "limegreen" { return .Some(rgb8(50, 205, 50)) }
+    if norm == "indigo" { return .Some(rgb8(75, 0, 130)) }
+    if norm == "violet" { return .Some(rgb8(238, 130, 238)) }
+    if norm == "coral" { return .Some(rgb8(255, 127, 80)) }
+    if norm == "salmon" { return .Some(rgb8(250, 128, 114)) }
+    if norm == "khaki" { return .Some(rgb8(240, 230, 140)) }
+    if norm == "tan" { return .Some(rgb8(210, 180, 140)) }
+    if norm == "beige" { return .Some(rgb8(245, 245, 220)) }
+    if norm == "ivory" { return .Some(rgb8(255, 255, 240)) }
+    if norm == "snow" { return .Some(rgb8(255, 250, 250)) }
+    if norm == "wheat" { return .Some(rgb8(245, 222, 179)) }
+    if norm == "plum" { return .Some(rgb8(221, 160, 221)) }
+    if norm == "orchid" { return .Some(rgb8(218, 112, 214)) }
+    if norm == "turquoise" { return .Some(rgb8(64, 224, 208)) }
+    if norm == "tomato" { return .Some(rgb8(255, 99, 71)) }
+    if norm == "crimson" { return .Some(rgb8(220, 20, 60)) }
+    if norm == "firebrick" { return .Some(rgb8(178, 34, 34)) }
+    if norm == "forestgreen" { return .Some(rgb8(34, 139, 34)) }
+    if norm == "darkgreen" { return .Some(rgb8(0, 100, 0)) }
+    if norm == "lightgreen" { return .Some(rgb8(144, 238, 144)) }
+    if norm == "darkblue" { return .Some(rgb8(0, 0, 139)) }
+    if norm == "lightblue" { return .Some(rgb8(173, 216, 230)) }
+    if norm == "darkred" { return .Some(rgb8(139, 0, 0)) }
+    if norm == "midnightblue" { return .Some(rgb8(25, 25, 112)) }
+    if norm == "steelblue" { return .Some(rgb8(70, 130, 180)) }
+    if norm == "skyblue" { return .Some(rgb8(135, 206, 235)) }
+    if norm == "royalblue" { return .Some(rgb8(65, 105, 225)) }
+    if norm == "dodgerblue" { return .Some(rgb8(30, 144, 255)) }
+    if norm == "cornflowerblue" { return .Some(rgb8(100, 149, 237)) }
+    if norm == "seagreen" { return .Some(rgb8(46, 139, 87)) }
+    if norm == "springgreen" { return .Some(rgb8(0, 255, 127)) }
+    if norm == "chartreuse" { return .Some(rgb8(127, 255, 0)) }
+    if norm == "peru" { return .Some(rgb8(205, 133, 63)) }
+    if norm == "sienna" { return .Some(rgb8(160, 82, 45)) }
+    if norm == "chocolate" { return .Some(rgb8(210, 105, 30)) }
+    if norm == "darkorange" { return .Some(rgb8(255, 140, 0)) }
+    if norm == "darkviolet" { return .Some(rgb8(148, 0, 211)) }
+    if norm == "darkcyan" { return .Some(rgb8(0, 139, 139)) }
+    if norm == "darkmagenta" { return .Some(rgb8(139, 0, 139)) }
+    if norm == "lightyellow" { return .Some(rgb8(255, 255, 224)) }
+    if norm == "lightcyan" { return .Some(rgb8(224, 255, 255)) }
+    if norm == "lightpink" { return .Some(rgb8(255, 182, 193)) }
+    if norm == "unspecified-fg" { return .Some(rgb8(0, 0, 0)) }
+    if norm == "unspecified-bg" { return .Some(rgb8(255, 255, 255)) }
+    .None
+}
+
+/// 1:1 GNU Emacs `emacs/src/xfaces.c:4828` symmetric Compuphase RGB distance.
+pub fn color_distance_rgb(r1: i64, g1: i64, b1: i64, r2: i64, g2: i64, b2: i64) -> i64 {
+    let r = r1 - r2
+    let g = g1 - g2
+    let b = b1 - b2
+    let r_mean = (r1 + r2) >> 1
+    let term_r = ((2 * 65536 + r_mean) * r * r) >> 16
+    let term_g = 4 * g * g
+    let term_b = ((2 * 65536 + 65535 - r_mean) * b * b) >> 16
+    (term_r + term_g + term_b) >> 16
+}
+
+/// 1:1 GNU Emacs `emacs/src/xfaces.c:1220` `face_color_gray_p`.
+pub fn color_gray_rgb(r: i64, g: i64, b: i64) -> bool {
+    if r < 5000 && g < 5000 && b < 5000 { return true }
+    let drg = if r >= g { r - g } else { g - r }
+    let mrg = if r >= g { r } else { g }
+    let dgb = if g >= b { g - b } else { b - g }
+    let mgb = if g >= b { g } else { b }
+    let dbr = if b >= r { b - r } else { r - b }
+    let mbr = if b >= r { b } else { r }
+    drg < (mrg / 20) && dgb < (mgb / 20) && dbr < (mbr / 20)
+}

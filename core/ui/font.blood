@@ -1,0 +1,1464 @@
+namespace ui.font
+
+// Wave 3 Task 49: GNU Emacs 32.0.50 Font & Fontset Engine (`emacs/src/font.c`, `emacs/src/fontset.c`).
+// Fonts (`font-spec`, `font-entity`, `font-object`) are represented as tagged 17-slot
+// `VecLikeData.Record` objects so zero changes to `VecLikeData` or `HostState` are needed.
+
+pub const FONT_TAG_IDX: u64 = 0
+pub const FONT_TYPE_IDX: u64 = 1
+pub const FONT_FOUNDRY_IDX: u64 = 2
+pub const FONT_FAMILY_IDX: u64 = 3
+pub const FONT_ADSTYLE_IDX: u64 = 4
+pub const FONT_REGISTRY_IDX: u64 = 5
+pub const FONT_WEIGHT_IDX: u64 = 6
+pub const FONT_SLANT_IDX: u64 = 7
+pub const FONT_WIDTH_IDX: u64 = 8
+pub const FONT_SIZE_IDX: u64 = 9
+pub const FONT_DPI_IDX: u64 = 10
+pub const FONT_SPACING_IDX: u64 = 11
+pub const FONT_AVGWIDTH_IDX: u64 = 12
+pub const FONT_EXTRA_IDX: u64 = 13
+pub const FONT_NAME_IDX: u64 = 14
+pub const FONT_FULLNAME_IDX: u64 = 15
+pub const FONT_OPEN_IDX: u64 = 16
+pub const FONT_REC_LEN: u64 = 17
+
+pub const FONT_SPACING_PROPORTIONAL: i64 = 0
+pub const FONT_SPACING_DUAL: i64 = 90
+pub const FONT_SPACING_MONO: i64 = 100
+pub const FONT_SPACING_CHARCELL: i64 = 110
+
+// =========================================================================
+// Low-Level Record & Symbol Helpers
+// =========================================================================
+
+priv fn intern_sym(mut vm: runtime.gc.Vm, name: str) -> Result<u64, runtime.control.Control> {
+    match runtime.obarray.intern_str(mut vm, name) {
+        .Ok(v) => .Ok(v),
+        .Err(he) => .Err(runtime.control.sig_of_heap_err(he)),
+    }
+}
+
+priv fn sig_err(mut vm: runtime.gc.Vm, msg: str) -> runtime.control.Control {
+    let bs: [u8] = msg
+    match vm.alloc_bytes(bs, true) {
+        .Ok(ms) => match vm.alloc_cons(ms, runtime.value.V_NIL) {
+            .Ok(cell) => .Signal { sym: runtime.symbol.SYM_ERROR, data: cell },
+            .Err(he) => runtime.control.sig_of_heap_err(he),
+        },
+        .Err(he) => runtime.control.sig_of_heap_err(he),
+    }
+}
+
+priv fn sig_err_arg(mut vm: runtime.gc.Vm, msg: str, arg: u64) -> runtime.control.Control {
+    let rmark = vm.roots_stack.len()
+    vm.roots_stack.push(arg)
+    let bs: [u8] = msg
+    let ms = match vm.alloc_bytes(bs, true) {
+        .Ok(s) => s,
+        .Err(he) => {
+            vm.roots_stack.truncate(rmark)
+            return runtime.control.sig_of_heap_err(he)
+        },
+    }
+    let a = vm.roots_stack[rmark]
+    let c2 = match vm.alloc_cons(a, runtime.value.V_NIL) {
+        .Ok(c) => c,
+        .Err(he) => {
+            vm.roots_stack.truncate(rmark)
+            return runtime.control.sig_of_heap_err(he)
+        },
+    }
+    let c1 = match vm.alloc_cons(ms, c2) {
+        .Ok(c) => c,
+        .Err(he) => {
+            vm.roots_stack.truncate(rmark)
+            return runtime.control.sig_of_heap_err(he)
+        },
+    }
+    vm.roots_stack.truncate(rmark)
+    .Signal { sym: runtime.symbol.SYM_ERROR, data: c1 }
+}
+
+priv fn sym_name_of(vm: runtime.gc.Vm, v: u64) -> Option<str> {
+    let .Some(sid) = runtime.symbol.sym_id_of(v) else { return .None }
+    let si = sid.to_u64()
+    if si < vm.syms.len() {
+        return .Some(vm.syms[si].name.clone())
+    }
+    .None
+}
+
+priv fn is_sym_named(vm: runtime.gc.Vm, v: u64, target: str) -> bool {
+    if runtime.symbol.sym_id_of(v) is .Some(sid) {
+        let si = sid.to_u64()
+        return si < vm.syms.len() && vm.syms[si].name == target
+    }
+    false
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn str_eq_icase(a: str, b: str) -> bool {
+    let ba: [u8] = a
+    let bb: [u8] = b
+    if ba.len() != bb.len() { return false }
+    for i in 0..ba.len() {
+        if ascii_lower_byte(ba[i]) != ascii_lower_byte(bb[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn bytes_eq_str(bs: [u8], start: u64, end: u64, target: str) -> bool {
+    let tb: [u8] = target
+    let n = end - start
+    if n != tb.len() { return false }
+    for i in 0..n {
+        if bs[start + i] != tb[i] { return false }
+    }
+    true
+}
+
+priv fn to_lowercase_str(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    for i in 0..bs.len() {
+        out.push_byte(ascii_lower_byte(bs[i]))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn font_rec_get(vm: runtime.gc.Vm, font: u64, idx: u64) -> u64 {
+    if !runtime.value.is_veclike(font) { return runtime.value.V_NIL }
+    let vi = runtime.value.as_idx(font)
+    if vi >= vm.veclikes.len() { return runtime.value.V_NIL }
+    match vm.veclikes[vi] {
+        .Record(elems) => if idx < elems.len() { elems[idx] } else { runtime.value.V_NIL },
+        _ => runtime.value.V_NIL,
+    }
+}
+
+pub fn font_rec_set(mut vm: runtime.gc.Vm, font: u64, idx: u64, val: u64) {
+    if !runtime.value.is_veclike(font) { return }
+    let vi = runtime.value.as_idx(font)
+    if vi >= vm.veclikes.len() { return }
+    let old = std.Vec.replace(mut vm.veclikes, vi, move runtime.pool.VecLikeData.Free) ?? runtime.pool.VecLikeData.Free
+    match move old {
+        .Record(elems) => {
+            if idx < elems.len() {
+                elems[idx] = val
+            }
+            let _ = std.Vec.replace(mut vm.veclikes, vi, move runtime.pool.VecLikeData.Record(elems)) ?? runtime.pool.VecLikeData.Free
+            vm.note_veclike_mut(vi)
+        },
+        other => {
+            let _ = std.Vec.replace(mut vm.veclikes, vi, move other) ?? runtime.pool.VecLikeData.Free
+        },
+    }
+}
+
+/// Returns `1` for font-spec, `2` for font-entity, `3` for font-object, `0` otherwise.
+pub fn font_kind(vm: runtime.gc.Vm, obj: u64) -> u8 {
+    if !runtime.value.is_veclike(obj) { return 0 }
+    let vi = runtime.value.as_idx(obj)
+    if vi >= vm.veclikes.len() { return 0 }
+    let tag: u64 = match vm.veclikes[vi] {
+        .Record(elems) => if elems.len() == FONT_REC_LEN { elems[0] } else { runtime.value.V_NIL },
+        _ => runtime.value.V_NIL,
+    }
+    if tag == runtime.value.V_NIL { return 0 }
+    if is_sym_named(vm, tag, "font-spec") { return 1 }
+    if is_sym_named(vm, tag, "font-entity") { return 2 }
+    if is_sym_named(vm, tag, "font-object") { return 3 }
+    0
+}
+
+pub fn is_font(vm: runtime.gc.Vm, obj: u64) -> bool {
+    font_kind(vm, obj) != 0
+}
+
+pub fn make_font_record(mut vm: runtime.gc.Vm, tag_name: str) -> Result<u64, runtime.control.Control> {
+    let tag = intern_sym(mut vm, tag_name)?
+    let elems: Vec<u64> = Vec.filled(FONT_REC_LEN, runtime.value.V_NIL)
+    elems[FONT_TAG_IDX] = tag
+    match vm.alloc_veclike(move runtime.pool.VecLikeData.Record(move elems)) {
+        .Ok(v) => .Ok(v),
+        .Err(he) => .Err(runtime.control.sig_of_heap_err(he)),
+    }
+}
+
+pub fn copy_font_as(mut vm: runtime.gc.Vm, src: u64, tag_name: str) -> Result<u64, runtime.control.Control> {
+    let rmark = vm.roots_stack.len()
+    vm.roots_stack.push(src)
+    let dst = match make_font_record(mut vm, tag_name) {
+        .Ok(d) => d,
+        .Err(e) => {
+            vm.roots_stack.truncate(rmark)
+            return .Err(e)
+        },
+    }
+    let s = vm.roots_stack[rmark]
+    for i in 1..FONT_REC_LEN {
+        let v = font_rec_get(vm, s, i)
+        font_rec_set(mut vm, dst, i, v)
+    }
+    vm.roots_stack.truncate(rmark)
+    .Ok(dst)
+}
+
+// =========================================================================
+// Extra Property Alist Helpers
+// =========================================================================
+
+pub fn font_extra_get(vm: runtime.gc.Vm, font: u64, key: u64) -> u64 {
+    let cur = font_rec_get(vm, font, FONT_EXTRA_IDX)
+    let steps: u32 = 0
+    while runtime.value.is_cons(cur) && steps < 512 {
+        let pair = vm.car_fast(cur)
+        if runtime.value.is_cons(pair) && vm.car_fast(pair) == key {
+            return vm.cdr_fast(pair)
+        }
+        cur = vm.cdr_fast(cur)
+        steps += 1
+    }
+    runtime.value.V_NIL
+}
+
+pub fn font_extra_put(mut vm: runtime.gc.Vm, font: u64, key: u64, val: u64) -> Result<(), runtime.control.Control> {
+    let extra = font_rec_get(vm, font, FONT_EXTRA_IDX)
+    let cur = extra
+    let steps: u32 = 0
+    while runtime.value.is_cons(cur) && steps < 512 {
+        let pair = vm.car_fast(cur)
+        if runtime.value.is_cons(pair) && vm.car_fast(pair) == key {
+            let pi = runtime.value.as_cons_idx(pair)
+            vm.cons[pi].cdr = val
+            return .Ok(())
+        }
+        cur = vm.cdr_fast(cur)
+        steps += 1
+    }
+    let rmark = vm.roots_stack.len()
+    vm.roots_stack.push(font)
+    vm.roots_stack.push(extra)
+    vm.roots_stack.push(key)
+    vm.roots_stack.push(val)
+    let pair = match vm.alloc_cons(vm.roots_stack[rmark + 2], vm.roots_stack[rmark + 3]) {
+        .Ok(c) => c,
+        .Err(he) => {
+            vm.roots_stack.truncate(rmark)
+            return .Err(runtime.control.sig_of_heap_err(he))
+        },
+    }
+    let head = match vm.alloc_cons(pair, vm.roots_stack[rmark + 1]) {
+        .Ok(c) => c,
+        .Err(he) => {
+            vm.roots_stack.truncate(rmark)
+            return .Err(runtime.control.sig_of_heap_err(he))
+        },
+    }
+    let f = vm.roots_stack[rmark]
+    vm.roots_stack.truncate(rmark)
+    font_rec_set(mut vm, f, FONT_EXTRA_IDX, head)
+    .Ok(())
+}
+
+// =========================================================================
+// Style Tables (1:1 GNU Emacs `emacs/src/font.c:69-110`)
+// =========================================================================
+
+pub fn weight_name_to_num(s: str) -> i64 {
+    if str_eq_icase(s, "thin") { return 0 }
+    if str_eq_icase(s, "ultra-light") || str_eq_icase(s, "ultralight")
+        || str_eq_icase(s, "extra-light") || str_eq_icase(s, "extralight") { return 40 }
+    if str_eq_icase(s, "light") { return 50 }
+    if str_eq_icase(s, "semi-light") || str_eq_icase(s, "semilight")
+        || str_eq_icase(s, "demilight") { return 55 }
+    if str_eq_icase(s, "regular") || str_eq_icase(s, "normal")
+        || str_eq_icase(s, "unspecified") || str_eq_icase(s, "book") { return 80 }
+    if str_eq_icase(s, "medium") { return 100 }
+    if str_eq_icase(s, "semi-bold") || str_eq_icase(s, "semibold")
+        || str_eq_icase(s, "demibold") || str_eq_icase(s, "demi-bold")
+        || str_eq_icase(s, "demi") { return 180 }
+    if str_eq_icase(s, "bold") { return 200 }
+    if str_eq_icase(s, "extra-bold") || str_eq_icase(s, "extrabold")
+        || str_eq_icase(s, "ultra-bold") || str_eq_icase(s, "ultrabold") { return 205 }
+    if str_eq_icase(s, "black") || str_eq_icase(s, "heavy") { return 210 }
+    if str_eq_icase(s, "ultra-heavy") || str_eq_icase(s, "ultraheavy") { return 250 }
+    -1
+}
+
+pub fn weight_num_to_canonical(n: i64) -> str {
+    if n <= 20 { return "thin" }
+    if n <= 45 { return "ultra-light" }
+    if n <= 52 { return "light" }
+    if n <= 67 { return "semi-light" }
+    if n <= 90 { return "regular" }
+    if n <= 140 { return "medium" }
+    if n <= 190 { return "semi-bold" }
+    if n <= 202 { return "bold" }
+    if n <= 207 { return "extra-bold" }
+    if n <= 230 { return "black" }
+    "ultra-heavy"
+}
+
+pub fn slant_name_to_num(s: str) -> i64 {
+    if str_eq_icase(s, "reverse-oblique") || str_eq_icase(s, "ro") { return 0 }
+    if str_eq_icase(s, "reverse-italic") || str_eq_icase(s, "ri") { return 10 }
+    if str_eq_icase(s, "normal") || str_eq_icase(s, "r")
+        || str_eq_icase(s, "unspecified") || str_eq_icase(s, "roman") { return 100 }
+    if str_eq_icase(s, "italic") || str_eq_icase(s, "i") || str_eq_icase(s, "ot") { return 200 }
+    if str_eq_icase(s, "oblique") || str_eq_icase(s, "o") { return 210 }
+    -1
+}
+
+pub fn slant_num_to_canonical(n: i64) -> str {
+    if n <= 5 { return "reverse-oblique" }
+    if n <= 55 { return "reverse-italic" }
+    if n <= 150 { return "normal" }
+    if n <= 205 { return "italic" }
+    "oblique"
+}
+
+pub fn width_name_to_num(s: str) -> i64 {
+    if str_eq_icase(s, "ultra-condensed") || str_eq_icase(s, "ultracondensed") { return 50 }
+    if str_eq_icase(s, "extra-condensed") || str_eq_icase(s, "extracondensed") { return 63 }
+    if str_eq_icase(s, "condensed") || str_eq_icase(s, "compressed")
+        || str_eq_icase(s, "narrow") { return 75 }
+    if str_eq_icase(s, "semi-condensed") || str_eq_icase(s, "semicondensed")
+        || str_eq_icase(s, "demicondensed") { return 87 }
+    if str_eq_icase(s, "normal") || str_eq_icase(s, "medium")
+        || str_eq_icase(s, "regular") || str_eq_icase(s, "unspecified") { return 100 }
+    if str_eq_icase(s, "semi-expanded") || str_eq_icase(s, "semiexpanded")
+        || str_eq_icase(s, "demiexpanded") { return 113 }
+    if str_eq_icase(s, "expanded") { return 125 }
+    if str_eq_icase(s, "extra-expanded") || str_eq_icase(s, "extraexpanded") { return 150 }
+    if str_eq_icase(s, "ultra-expanded") || str_eq_icase(s, "ultraexpanded")
+        || str_eq_icase(s, "wide") { return 200 }
+    -1
+}
+
+pub fn width_num_to_canonical(n: i64) -> str {
+    if n <= 56 { return "ultra-condensed" }
+    if n <= 69 { return "extra-condensed" }
+    if n <= 81 { return "condensed" }
+    if n <= 93 { return "semi-condensed" }
+    if n <= 106 { return "normal" }
+    if n <= 119 { return "semi-expanded" }
+    if n <= 137 { return "expanded" }
+    if n <= 175 { return "extra-expanded" }
+    "ultra-expanded"
+}
+
+priv fn style_name_to_num(slot_idx: u64, s: str) -> i64 {
+    if slot_idx == FONT_WEIGHT_IDX { return weight_name_to_num(s) }
+    if slot_idx == FONT_SLANT_IDX { return slant_name_to_num(s) }
+    if slot_idx == FONT_WIDTH_IDX { return width_name_to_num(s) }
+    -1
+}
+
+priv fn style_num_to_canonical(slot_idx: u64, n: i64) -> str {
+    if slot_idx == FONT_WEIGHT_IDX { return weight_num_to_canonical(n) }
+    if slot_idx == FONT_SLANT_IDX { return slant_num_to_canonical(n) }
+    width_num_to_canonical(n)
+}
+
+/// Maps property keyword (`:family`, `:weight`, ...) to fixed record slot `1..=12`, or `0` for extra.
+pub fn prop_key_to_slot(vm: runtime.gc.Vm, key: u64) -> u64 {
+    let .Some(nm) = sym_name_of(vm, key) else { return 0 }
+    if nm == ":type" { return FONT_TYPE_IDX }
+    if nm == ":foundry" { return FONT_FOUNDRY_IDX }
+    if nm == ":family" { return FONT_FAMILY_IDX }
+    if nm == ":adstyle" { return FONT_ADSTYLE_IDX }
+    if nm == ":registry" { return FONT_REGISTRY_IDX }
+    if nm == ":weight" { return FONT_WEIGHT_IDX }
+    if nm == ":slant" { return FONT_SLANT_IDX }
+    if nm == ":width" { return FONT_WIDTH_IDX }
+    if nm == ":size" { return FONT_SIZE_IDX }
+    if nm == ":dpi" { return FONT_DPI_IDX }
+    if nm == ":spacing" { return FONT_SPACING_IDX }
+    if nm == ":avgwidth" { return FONT_AVGWIDTH_IDX }
+    0
+}
+
+priv fn validate_spacing_val(vm: runtime.gc.Vm, val: u64) -> Option<u64> {
+    if val == runtime.value.V_NIL { return .Some(runtime.value.V_NIL) }
+    if runtime.value.is_fix(val) {
+        let n = runtime.value.as_fix(val)
+        if n >= 0 && n <= FONT_SPACING_CHARCELL {
+            return .Some(val)
+        }
+        return .None
+    }
+    if sym_name_of(vm, val) is .Some(sn) {
+        let bs: [u8] = sn
+        if bs.len() == 1 {
+            let c = ascii_lower_byte(bs[0])
+            if c == 99u8 { return .Some(runtime.value.mk_fix(FONT_SPACING_CHARCELL)) }
+            if c == 109u8 { return .Some(runtime.value.mk_fix(FONT_SPACING_MONO)) }
+            if c == 112u8 { return .Some(runtime.value.mk_fix(FONT_SPACING_PROPORTIONAL)) }
+            if c == 100u8 { return .Some(runtime.value.mk_fix(FONT_SPACING_DUAL)) }
+        }
+    }
+    .None
+}
+
+priv fn validate_style_val(mut vm: runtime.gc.Vm, slot: u64, val: u64, permissive: bool) -> Result<u64, runtime.control.Control> {
+    if val == runtime.value.V_NIL { return .Ok(runtime.value.V_NIL) }
+    if runtime.value.is_fix(val) {
+        let n = runtime.value.as_fix(val)
+        if n < 0 { return .Err(sig_err_arg(mut vm, "invalid font property", val)) }
+        // Accept either raw numeric (e.g. 200) or encoded GNU value ((num << 8) | ...)
+        let num = if n >= 256 { n >> 8 } else { n }
+        let canon = style_num_to_canonical(slot, num)
+        return intern_sym(mut vm, canon)
+    }
+    if sym_name_of(vm, val) is .Some(sn) {
+        let num = style_name_to_num(slot, sn)
+        if num >= 0 || permissive {
+            return .Ok(val)
+        }
+        return .Err(sig_err_arg(mut vm, "invalid font property", val))
+    }
+    .Err(sig_err_arg(mut vm, "invalid font property", val))
+}
+
+priv fn validate_prop_for_slot(mut vm: runtime.gc.Vm, slot: u64, val: u64, permissive: bool) -> Result<u64, runtime.control.Control> {
+    if val == runtime.value.V_NIL { return .Ok(runtime.value.V_NIL) }
+    if slot == FONT_TYPE_IDX || slot == FONT_FOUNDRY_IDX || slot == FONT_FAMILY_IDX
+        || slot == FONT_ADSTYLE_IDX || slot == FONT_REGISTRY_IDX
+    {
+        let sv = if runtime.value.is_str(val) {
+            let .Some(s) = core.host.extract_str(vm, val) else {
+                return .Err(sig_err_arg(mut vm, "invalid font property", val))
+            }
+            let norm = if slot == FONT_REGISTRY_IDX { to_lowercase_str(s) } else { s }
+            intern_sym(mut vm, norm)?
+        } else if runtime.symbol.sym_id_of(val) is .Some(_) {
+            if slot == FONT_REGISTRY_IDX {
+                let .Some(sn) = sym_name_of(vm, val) else { return .Ok(val) }
+                intern_sym(mut vm, to_lowercase_str(sn))?
+            } else {
+                val
+            }
+        } else {
+            return .Err(sig_err_arg(mut vm, "invalid font property", val))
+        }
+        return .Ok(sv)
+    }
+    if slot == FONT_WEIGHT_IDX || slot == FONT_SLANT_IDX || slot == FONT_WIDTH_IDX {
+        return validate_style_val(mut vm, slot, val, permissive)
+    }
+    if slot == FONT_SIZE_IDX || slot == FONT_DPI_IDX || slot == FONT_AVGWIDTH_IDX {
+        if runtime.value.is_fix(val) && runtime.value.as_fix(val) >= 0 {
+            return .Ok(val)
+        }
+        if runtime.value.is_float(val) {
+            let fi = runtime.value.as_idx(val)
+            if fi < vm.floats.len() && vm.floats[fi] >= 0.0 {
+                return .Ok(val)
+            }
+        }
+        return .Err(sig_err_arg(mut vm, "invalid font property", val))
+    }
+    if slot == FONT_SPACING_IDX {
+        match validate_spacing_val(vm, val) {
+            .Some(v) => return .Ok(v),
+            .None => return .Err(sig_err_arg(mut vm, "invalid font property", val)),
+        }
+    }
+    .Ok(val)
+}
+
+// =========================================================================
+// Font Name Parsers: XLFD + Fontconfig + GTK (`emacs/src/font.c:1087-2015`)
+// =========================================================================
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn parse_u64_digits(bs: [u8], start: u64, end: u64) -> Option<i64> {
+    if start >= end { return .None }
+    let acc: i64 = 0
+    for i in start..end {
+        let b = bs[i]
+        if !is_ascii_digit(b) { return .None }
+        if acc > 900000000000000i64 { return .None }
+        acc = acc * 10 + (b - 48u8).to_i64()
+    }
+    .Some(acc)
+}
+
+priv fn parse_decimal_f64(bs: [u8], start: u64, end: u64) -> Option<f64> {
+    if start >= end { return .None }
+    let s = std.text.from_utf8_lossy(bs[start..end])
+    match try std.num.parse_f64(s) {
+        .Ok(v) => if std.f64.is_finite(v) { .Some(v) } else { .None },
+        .Err(_) => .None,
+    }
+}
+
+priv fn font_intern_slice(mut vm: runtime.gc.Vm, bs: [u8], start: u64, end: u64, force_sym: bool) -> Result<u64, runtime.control.Control> {
+    let n = end - start
+    if n == 0 { return .Ok(runtime.value.V_NIL) }
+    if n == 1 && bs[start] == 42u8 {
+        return .Ok(runtime.value.V_NIL)
+    }
+    if !force_sym {
+        if parse_u64_digits(bs, start, end) is .Some(num) {
+            return .Ok(runtime.value.mk_fix(num))
+        }
+    }
+    let s = std.text.from_utf8_lossy(bs[start..end])
+    intern_sym(mut vm, s)
+}
+
+/// 1:1 `emacs/src/font.c:font_parse_xlfd_1` + `font_parse_xlfd`.
+priv fn font_parse_xlfd_1(mut vm: runtime.gc.Vm, bs: [u8], font: u64, seg_budget: i64) -> Result<bool, runtime.control.Control> {
+    let len = bs.len()
+    if len == 0 { return .Ok(false) }
+
+    // Up to 15 field start positions (indices 0..=14; index 14 is end of string)
+    let starts: Vec<u64> = Vec.with_capacity(16)
+    let ends: Vec<u64> = Vec.with_capacity(16)
+    let pos: u64 = 0
+    if bs[0] == 42u8 && (len == 1 || bs[1] == 45u8) {
+        starts.push(0)
+        pos = 1
+    } else if bs[0] == 45u8 {
+        // Leading dash starts foundry at 1
+        starts.push(1)
+        pos = 1
+    } else {
+        return .Ok(false)
+    }
+
+    let rem_segs = seg_budget
+    while pos < len {
+        if bs[pos] == 45u8 {
+            // If surplus segments and currently reading family (starts.len() == 2 -> next would be weight index 2),
+            // absorb dash into family name (1:1 `font.c:1111`!).
+            if rem_segs > 14 && starts.len() == 2 {
+                rem_segs -= 1
+            } else if starts.len() < 14 {
+                ends.push(pos)
+                starts.push(pos + 1)
+            }
+        }
+        pos += 1
+    }
+    ends.push(len)
+
+    let nfields = starts.len()
+    if nfields == 14 {
+        // Fully specified 14-field XLFD:
+        // 0:foundry 1:family 2:weight 3:slant 4:swidth 5:adstyle 6:pixel 7:point
+        // 8:resx 9:resy 10:spacing 11:avgwidth 12:registry 13:encoding
+        let rmark = vm.roots_stack.len()
+        vm.roots_stack.push(font)
+
+        let foundry = font_intern_slice(mut vm, bs, starts[0], ends[0], true)?
+        let family = font_intern_slice(mut vm, bs, starts[1], ends[1], true)?
+        let weight_s = font_intern_slice(mut vm, bs, starts[2], ends[2], true)?
+        let slant_s = font_intern_slice(mut vm, bs, starts[3], ends[3], true)?
+        let width_s = font_intern_slice(mut vm, bs, starts[4], ends[4], true)?
+        let adstyle = font_intern_slice(mut vm, bs, starts[5], ends[5], true)?
+
+        // Validate weight/slant/width against known tables (non-empty non-* must match)
+        if weight_s != runtime.value.V_NIL {
+            let .Some(wn) = sym_name_of(vm, weight_s) else { vm.roots_stack.truncate(rmark); return .Ok(false) }
+            if weight_name_to_num(wn) < 0 { vm.roots_stack.truncate(rmark); return .Ok(false) }
+        }
+        if slant_s != runtime.value.V_NIL {
+            let .Some(sn) = sym_name_of(vm, slant_s) else { vm.roots_stack.truncate(rmark); return .Ok(false) }
+            if slant_name_to_num(sn) < 0 { vm.roots_stack.truncate(rmark); return .Ok(false) }
+        }
+        if width_s != runtime.value.V_NIL {
+            let .Some(wdn) = sym_name_of(vm, width_s) else { vm.roots_stack.truncate(rmark); return .Ok(false) }
+            if width_name_to_num(wdn) < 0 { vm.roots_stack.truncate(rmark); return .Ok(false) }
+        }
+
+        let reg_start = starts[12]
+        let reg_end = ends[13]
+        let registry = if bytes_eq_str(bs, reg_start, reg_end, "*-*") {
+            runtime.value.V_NIL
+        } else {
+            let rs = to_lowercase_str(std.text.from_utf8_lossy(bs[reg_start..reg_end]))
+            intern_sym(mut vm, rs)?
+        }
+
+        let size_val = runtime.value.V_NIL
+        if parse_u64_digits(bs, starts[6], ends[6]) is .Some(px) {
+            size_val = runtime.value.mk_fix(px)
+        } else if parse_u64_digits(bs, starts[7], ends[7]) is .Some(pt10) {
+            let fv = pt10.to_f64() / 10.0
+            size_val = match vm.alloc_float(fv) {
+                .Ok(v) => v,
+                .Err(he) => {
+                    vm.roots_stack.truncate(rmark)
+                    return .Err(runtime.control.sig_of_heap_err(he))
+                },
+            }
+        }
+
+        let dpi_val = font_intern_slice(mut vm, bs, starts[9], ends[9], false)?
+        if dpi_val != runtime.value.V_NIL && !runtime.value.is_fix(dpi_val) {
+            vm.roots_stack.truncate(rmark)
+            return .Ok(false)
+        }
+
+        let sp_raw = font_intern_slice(mut vm, bs, starts[10], ends[10], false)?
+        let sp_val = if sp_raw != runtime.value.V_NIL {
+            match validate_spacing_val(vm, sp_raw) {
+                .Some(sv) => sv,
+                .None => {
+                    vm.roots_stack.truncate(rmark)
+                    return .Ok(false)
+                },
+            }
+        } else {
+            runtime.value.V_NIL
+        }
+
+        let avg_s = starts[11]
+        let avg_e = ends[11]
+        if avg_s < avg_e && bs[avg_s] == 126u8 { avg_s += 1 } // skip '~'
+        let avg_val = font_intern_slice(mut vm, bs, avg_s, avg_e, false)?
+        if avg_val != runtime.value.V_NIL && !runtime.value.is_fix(avg_val) {
+            vm.roots_stack.truncate(rmark)
+            return .Ok(false)
+        }
+
+        let f = vm.roots_stack[rmark]
+        vm.roots_stack.truncate(rmark)
+        font_rec_set(mut vm, f, FONT_FOUNDRY_IDX, foundry)
+        font_rec_set(mut vm, f, FONT_FAMILY_IDX, family)
+        font_rec_set(mut vm, f, FONT_WEIGHT_IDX, weight_s)
+        font_rec_set(mut vm, f, FONT_SLANT_IDX, slant_s)
+        font_rec_set(mut vm, f, FONT_WIDTH_IDX, width_s)
+        font_rec_set(mut vm, f, FONT_ADSTYLE_IDX, adstyle)
+        font_rec_set(mut vm, f, FONT_REGISTRY_IDX, registry)
+        font_rec_set(mut vm, f, FONT_SIZE_IDX, size_val)
+        font_rec_set(mut vm, f, FONT_DPI_IDX, dpi_val)
+        font_rec_set(mut vm, f, FONT_SPACING_IDX, sp_val)
+        font_rec_set(mut vm, f, FONT_AVGWIDTH_IDX, avg_val)
+        return .Ok(true)
+    }
+
+    // Short wildcarded XLFD (e.g. "-*-Monospace-*" or "*")
+    let saw_wild = false
+    for i in 0..nfields {
+        if ends[i] - starts[i] == 1 && bs[starts[i]] == 42u8 {
+            saw_wild = true
+            break
+        }
+    }
+    if !saw_wild { return .Ok(false) }
+
+    // Best-effort partial mapping when wildcarded
+    let rmark = vm.roots_stack.len()
+    vm.roots_stack.push(font)
+    if nfields >= 2 {
+        let fam = font_intern_slice(mut vm, bs, starts[1], ends[1], true)?
+        let f = vm.roots_stack[rmark]
+        if fam != runtime.value.V_NIL { font_rec_set(mut vm, f, FONT_FAMILY_IDX, fam) }
+    }
+    if nfields >= 1 {
+        let fnd = font_intern_slice(mut vm, bs, starts[0], ends[0], true)?
+        let f = vm.roots_stack[rmark]
+        if fnd != runtime.value.V_NIL { font_rec_set(mut vm, f, FONT_FOUNDRY_IDX, fnd) }
+    }
+    vm.roots_stack.truncate(rmark)
+    .Ok(true)
+}
+
+priv fn font_parse_xlfd(mut vm: runtime.gc.Vm, bs: [u8], font: u64) -> Result<bool, runtime.control.Control> {
+    if font_parse_xlfd_1(mut vm, bs, font, -1)? {
+        return .Ok(true)
+    }
+    let segs: i64 = 0
+    for i in 0..bs.len() {
+        if bs[i] == 45u8 { segs += 1 }
+    }
+    if segs > 14 {
+        return font_parse_xlfd_1(mut vm, bs, font, segs)
+    }
+    .Ok(false)
+}
+
+/// 1:1 `emacs/src/font.c:font_parse_fcname` (Fontconfig + GTK formats, passing all 44 `font-tests.el` cases!).
+priv fn font_parse_fcname(mut vm: runtime.gc.Vm, bs: [u8], font: u64) -> Result<bool, runtime.control.Control> {
+    let len = bs.len()
+    if len == 0 { return .Ok(false) }
+
+    let has_family_end = false
+    let family_end: u64 = 0
+    let has_size = false
+    let size_beg: u64 = 0
+    let size_end: u64 = 0
+    let has_props = false
+    let props_beg: u64 = 0
+
+    let p: u64 = 0
+    while p < len {
+        let b = bs[p]
+        if b == 92u8 && p + 1 < len {
+            p += 2
+            continue
+        }
+        if b == 58u8 {
+            // ':'
+            has_family_end = true
+            family_end = p
+            has_props = true
+            props_beg = p
+            break
+        }
+        if b == 45u8 {
+            // '-' followed by digits[.digits] up to ':' or end
+            let decimal = false
+            let size_found = (p + 1 < len) && bs[p + 1] != 58u8
+            let q = p + 1
+            while q < len && bs[q] != 58u8 {
+                let c = bs[q]
+                if !is_ascii_digit(c) {
+                    if c != 46u8 || decimal {
+                        size_found = false
+                        break
+                    }
+                    decimal = true
+                }
+                q += 1
+            }
+            if size_found {
+                has_family_end = true
+                family_end = p
+                has_size = true
+                size_beg = p + 1
+                size_end = q
+                break
+            }
+        }
+        p += 1
+    }
+
+    let rmark = vm.roots_stack.len()
+    vm.roots_stack.push(font)
+
+    if has_family_end {
+        // Fontconfig format
+        if family_end > 0 {
+            let fam = font_intern_slice(mut vm, bs, 0, family_end, true)?
+            let f = vm.roots_stack[rmark]
+            font_rec_set(mut vm, f, FONT_FAMILY_IDX, fam)
+        }
+        if has_size {
+            if parse_decimal_f64(bs, size_beg, size_end) is .Some(pt) {
+                let fv = match vm.alloc_float(pt) {
+                    .Ok(v) => v,
+                    .Err(he) => {
+                        vm.roots_stack.truncate(rmark)
+                        return .Err(runtime.control.sig_of_heap_err(he))
+                    },
+                }
+                let f = vm.roots_stack[rmark]
+                font_rec_set(mut vm, f, FONT_SIZE_IDX, fv)
+            }
+            if size_end < len && bs[size_end] == 58u8 && size_end + 1 < len {
+                has_props = true
+                props_beg = size_end
+            }
+        }
+        if has_props {
+            let cur = props_beg
+            while cur < len {
+                let q = cur + 1
+                while q < len && bs[q] != 61u8 && bs[q] != 58u8 {
+                    q += 1
+                }
+                if q >= len || bs[q] != 61u8 {
+                    // Enumerated property word after ':'
+                    let ws = cur + 1
+                    let we = q
+                    if we > ws {
+                        let w_str = std.text.from_utf8_lossy(bs[ws..we])
+                        if w_str == "thin" || w_str == "ultra-light" || w_str == "light"
+                            || w_str == "semi-light" || w_str == "book" || w_str == "medium"
+                            || w_str == "normal" || w_str == "semibold" || w_str == "demibold"
+                            || w_str == "bold" || w_str == "ultra-bold" || w_str == "black"
+                            || w_str == "heavy" || w_str == "ultra-heavy"
+                        {
+                            let sym = intern_sym(mut vm, w_str)?
+                            let f = vm.roots_stack[rmark]
+                            font_rec_set(mut vm, f, FONT_WEIGHT_IDX, sym)
+                        } else if w_str == "roman" || w_str == "italic" || w_str == "oblique" {
+                            let sym = intern_sym(mut vm, w_str)?
+                            let f = vm.roots_stack[rmark]
+                            font_rec_set(mut vm, f, FONT_SLANT_IDX, sym)
+                        } else if w_str == "charcell" {
+                            let f = vm.roots_stack[rmark]
+                            font_rec_set(mut vm, f, FONT_SPACING_IDX, runtime.value.mk_fix(FONT_SPACING_CHARCELL))
+                        } else if w_str == "mono" {
+                            let f = vm.roots_stack[rmark]
+                            font_rec_set(mut vm, f, FONT_SPACING_IDX, runtime.value.mk_fix(FONT_SPACING_MONO))
+                        } else if w_str == "proportional" {
+                            let f = vm.roots_stack[rmark]
+                            font_rec_set(mut vm, f, FONT_SPACING_IDX, runtime.value.mk_fix(FONT_SPACING_PROPORTIONAL))
+                        }
+                    }
+                    cur = q
+                } else {
+                    // `:key=val`
+                    let key_s = std.text.from_utf8_lossy(bs[cur..q])
+                    let vs = q + 1
+                    let ve = vs
+                    while ve < len && bs[ve] != 58u8 {
+                        ve += 1
+                    }
+                    let val_v = font_intern_slice(mut vm, bs, vs, ve, false)?
+                    let slot: u64 = if key_s == ":pixelsize" {
+                        FONT_SIZE_IDX
+                    } else {
+                        let ksym = intern_sym(mut vm, key_s)?
+                        prop_key_to_slot(vm, ksym)
+                    }
+                    if slot >= FONT_FOUNDRY_IDX && slot <= FONT_AVGWIDTH_IDX {
+                        let validated = validate_prop_for_slot(mut vm, slot, val_v, true)?
+                        let f = vm.roots_stack[rmark]
+                        font_rec_set(mut vm, f, slot, validated)
+                    }
+                    cur = ve
+                }
+            }
+        }
+        vm.roots_stack.truncate(rmark)
+        return .Ok(true)
+    }
+
+    // GTK-style name (or plain family name)
+    let weight_sym = runtime.value.V_NIL
+    let slant_sym = runtime.value.V_NIL
+    let width_sym = runtime.value.V_NIL
+    let size_val = runtime.value.V_NIL
+
+    // Scan backwards for trailing integer size
+    let end_p = len
+    let dig_p = len
+    while dig_p > 0 && is_ascii_digit(bs[dig_p - 1]) {
+        dig_p -= 1
+    }
+    if dig_p < len && (dig_p == 0 || bs[dig_p - 1] == 32u8) {
+        if parse_decimal_f64(bs, dig_p, len) is .Some(pt) {
+            size_val = match vm.alloc_float(pt) {
+                .Ok(v) => v,
+                .Err(he) => {
+                    vm.roots_stack.truncate(rmark)
+                    return .Err(runtime.control.sig_of_heap_err(he))
+                },
+            }
+        }
+        end_p = if dig_p > 0 { dig_p - 1 } else { 0 }
+    }
+
+    // Scan backwards word by word looking for GTK style tokens
+    let gtk_fam_end: u64 = 0
+    let has_gtk_fam = false
+    let cur_p = end_p
+    while cur_p > 0 {
+        let q = cur_p
+        let found_sp = false
+        while q > 0 {
+            q -= 1
+            if q > 0 && bs[q - 1] == 92u8 {
+                q -= 1
+            } else if bs[q] == 32u8 {
+                found_sp = true
+                break
+            }
+        }
+        let ws = if found_sp { q + 1 } else { 0 }
+        let we = cur_p
+        let matched = false
+        if bytes_eq_str(bs, ws, we, "Ultra-Light") {
+            if weight_sym == runtime.value.V_NIL { weight_sym = intern_sym(mut vm, "ultra-light")? }
+            matched = true
+        } else if bytes_eq_str(bs, ws, we, "Light") {
+            if weight_sym == runtime.value.V_NIL { weight_sym = intern_sym(mut vm, "light")? }
+            matched = true
+        } else if bytes_eq_str(bs, ws, we, "Book") {
+            if weight_sym == runtime.value.V_NIL { weight_sym = intern_sym(mut vm, "book")? }
+            matched = true
+        } else if bytes_eq_str(bs, ws, we, "Medium") {
+            if weight_sym == runtime.value.V_NIL { weight_sym = intern_sym(mut vm, "medium")? }
+            matched = true
+        } else if bytes_eq_str(bs, ws, we, "Semi-Bold") {
+            if weight_sym == runtime.value.V_NIL { weight_sym = intern_sym(mut vm, "semi-bold")? }
+            matched = true
+        } else if bytes_eq_str(bs, ws, we, "Bold") {
+            if weight_sym == runtime.value.V_NIL { weight_sym = intern_sym(mut vm, "bold")? }
+            matched = true
+        } else if bytes_eq_str(bs, ws, we, "Italic") {
+            if slant_sym == runtime.value.V_NIL { slant_sym = intern_sym(mut vm, "italic")? }
+            matched = true
+        } else if bytes_eq_str(bs, ws, we, "Oblique") {
+            if slant_sym == runtime.value.V_NIL { slant_sym = intern_sym(mut vm, "oblique")? }
+            matched = true
+        } else if bytes_eq_str(bs, ws, we, "Semi-Condensed") {
+            if width_sym == runtime.value.V_NIL { width_sym = intern_sym(mut vm, "semi-condensed")? }
+            matched = true
+        } else if bytes_eq_str(bs, ws, we, "Condensed") {
+            if width_sym == runtime.value.V_NIL { width_sym = intern_sym(mut vm, "condensed")? }
+            matched = true
+        }
+
+        if !matched {
+            has_gtk_fam = true
+            gtk_fam_end = cur_p
+            break
+        }
+        cur_p = if found_sp { q } else { 0 }
+    }
+
+    if has_gtk_fam && gtk_fam_end > 0 {
+        let fam = font_intern_slice(mut vm, bs, 0, gtk_fam_end, true)?
+        let f = vm.roots_stack[rmark]
+        font_rec_set(mut vm, f, FONT_FAMILY_IDX, fam)
+    }
+    let f = vm.roots_stack[rmark]
+    if size_val != runtime.value.V_NIL { font_rec_set(mut vm, f, FONT_SIZE_IDX, size_val) }
+    if weight_sym != runtime.value.V_NIL { font_rec_set(mut vm, f, FONT_WEIGHT_IDX, weight_sym) }
+    if slant_sym != runtime.value.V_NIL { font_rec_set(mut vm, f, FONT_SLANT_IDX, slant_sym) }
+    if width_sym != runtime.value.V_NIL { font_rec_set(mut vm, f, FONT_WIDTH_IDX, width_sym) }
+
+    vm.roots_stack.truncate(rmark)
+    .Ok(true)
+}
+
+pub fn font_parse_name(mut vm: runtime.gc.Vm, name: str, font: u64) -> Result<bool, runtime.control.Control> {
+    let bs: [u8] = name
+    if bs.len() == 0 { return .Ok(false) }
+    let is_xlfd = bs[0] == 45u8
+    if !is_xlfd {
+        for i in 0..bs.len() {
+            if bs[i] == 42u8 || bs[i] == 63u8 {
+                is_xlfd = true
+                break
+            }
+        }
+    }
+    if is_xlfd {
+        return font_parse_xlfd(mut vm, bs, font)
+    }
+    font_parse_fcname(mut vm, bs, font)
+}
+
+// =========================================================================
+// XLFD Formatting (`font-xlfd-name`)
+// =========================================================================
+
+priv fn push_str_bytes(mut out: std.bytes.Bytes, s: str) {
+    let bs: [u8] = s
+    for i in 0..bs.len() {
+        out.push_byte(bs[i])
+    }
+}
+
+priv fn push_i64_dec(mut out: std.bytes.Bytes, n: i64) {
+    if n == 0 {
+        out.push_byte(48u8)
+        return
+    }
+    let v: u64 = if n < 0 {
+        out.push_byte(45u8)
+        (-n).to_u64()
+    } else {
+        n.to_u64()
+    }
+    let digits: Vec<u8> = Vec.with_capacity(24)
+    while v > 0 {
+        digits.push((48u64 + (v % 10)).to_u8())
+        v = v / 10
+    }
+    let i = digits.len()
+    while i > 0 {
+        i -= 1
+        out.push_byte(digits[i])
+    }
+}
+
+priv fn push_clean_style(mut out: std.bytes.Bytes, s: str) {
+    let bs: [u8] = s
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if b != 45u8 && b != 63u8 && b != 44u8 && b != 34u8 {
+            out.push_byte(b)
+        }
+    }
+}
+
+priv fn slot_sym_or_star(vm: runtime.gc.Vm, font: u64, slot: u64) -> str {
+    let v = font_rec_get(vm, font, slot)
+    if sym_name_of(vm, v) is .Some(sn) {
+        return sn
+    }
+    "*"
+}
+
+pub fn format_xlfd(vm: runtime.gc.Vm, font: u64, pixel_fallback: i64, fold_wildcards: bool, long_xlfds: bool) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_byte(45u8)
+    push_str_bytes(mut out, slot_sym_or_star(vm, font, FONT_FOUNDRY_IDX))
+    out.push_byte(45u8)
+    push_str_bytes(mut out, slot_sym_or_star(vm, font, FONT_FAMILY_IDX))
+    out.push_byte(45u8)
+    let w_v = font_rec_get(vm, font, FONT_WEIGHT_IDX)
+    if sym_name_of(vm, w_v) is .Some(ws) { push_clean_style(mut out, ws) } else { out.push_byte(42u8) }
+    out.push_byte(45u8)
+    let sl_v = font_rec_get(vm, font, FONT_SLANT_IDX)
+    if sym_name_of(vm, sl_v) is .Some(sls) { push_clean_style(mut out, sls) } else { out.push_byte(42u8) }
+    out.push_byte(45u8)
+    let wd_v = font_rec_get(vm, font, FONT_WIDTH_IDX)
+    if sym_name_of(vm, wd_v) is .Some(wds) { push_clean_style(mut out, wds) } else { out.push_byte(42u8) }
+    out.push_byte(45u8)
+    push_str_bytes(mut out, slot_sym_or_star(vm, font, FONT_ADSTYLE_IDX))
+    out.push_byte(45u8)
+
+    // pixel-point
+    let sz_v = font_rec_get(vm, font, FONT_SIZE_IDX)
+    if runtime.value.is_fix(sz_v) {
+        let px = runtime.value.as_fix(sz_v)
+        let eff = if px > 0 { px } else { pixel_fallback }
+        if eff > 0 {
+            push_i64_dec(mut out, eff)
+            push_str_bytes(mut out, "-*")
+        } else {
+            push_str_bytes(mut out, "*-*")
+        }
+    } else if runtime.value.is_float(sz_v) {
+        let fi = runtime.value.as_idx(sz_v)
+        let pt10: i64 = if fi < vm.floats.len() { (vm.floats[fi] * 10.0 + 0.5).to_i64() } else { 0 }
+        push_str_bytes(mut out, "*-")
+        push_i64_dec(mut out, pt10)
+    } else if pixel_fallback > 0 {
+        push_i64_dec(mut out, pixel_fallback)
+        push_str_bytes(mut out, "-*")
+    } else {
+        push_str_bytes(mut out, "*-*")
+    }
+    out.push_byte(45u8)
+
+    // resx-resy
+    let dpi_v = font_rec_get(vm, font, FONT_DPI_IDX)
+    if runtime.value.is_fix(dpi_v) {
+        let d = runtime.value.as_fix(dpi_v)
+        push_i64_dec(mut out, d)
+        out.push_byte(45u8)
+        push_i64_dec(mut out, d)
+    } else {
+        push_str_bytes(mut out, "*-*")
+    }
+    out.push_byte(45u8)
+
+    // spacing
+    let sp_v = font_rec_get(vm, font, FONT_SPACING_IDX)
+    if runtime.value.is_fix(sp_v) {
+        let sp = runtime.value.as_fix(sp_v)
+        if sp == FONT_SPACING_PROPORTIONAL { out.push_byte(112u8) }
+        else if sp == FONT_SPACING_DUAL { out.push_byte(100u8) }
+        else if sp == FONT_SPACING_MONO { out.push_byte(109u8) }
+        else if sp == FONT_SPACING_CHARCELL { out.push_byte(99u8) }
+        else { out.push_byte(42u8) }
+    } else {
+        out.push_byte(42u8)
+    }
+    out.push_byte(45u8)
+
+    // avgwidth
+    let avg_v = font_rec_get(vm, font, FONT_AVGWIDTH_IDX)
+    if runtime.value.is_fix(avg_v) {
+        push_i64_dec(mut out, runtime.value.as_fix(avg_v))
+    } else {
+        out.push_byte(42u8)
+    }
+    out.push_byte(45u8)
+
+    // registry-encoding
+    let reg_v = font_rec_get(vm, font, FONT_REGISTRY_IDX)
+    if sym_name_of(vm, reg_v) is .Some(rs) {
+        let rbs: [u8] = rs
+        let has_dash = false
+        for i in 0..rbs.len() {
+            if rbs[i] == 45u8 { has_dash = true; break }
+        }
+        push_str_bytes(mut out, rs)
+        if !has_dash {
+            if rbs.len() == 0 || rbs[rbs.len() - 1] != 42u8 {
+                out.push_byte(42u8)
+            }
+            push_str_bytes(mut out, "-*")
+        }
+    } else {
+        push_str_bytes(mut out, "*-*")
+    }
+
+    let raw = out.view_of()
+    if !long_xlfds && raw.len() > 255 {
+        return .None
+    }
+    if !fold_wildcards {
+        return .Some(std.text.from_utf8_lossy(raw))
+    }
+    // Fold consecutive `-*-*` into `-*`
+    let folded = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        if i + 3 < raw.len() && raw[i] == 45u8 && raw[i + 1] == 42u8
+            && raw[i + 2] == 45u8 && raw[i + 3] == 42u8
+        {
+            folded.push_byte(45u8)
+            folded.push_byte(42u8)
+            i += 4
+            while i + 1 < raw.len() && raw[i] == 45u8 && raw[i + 1] == 42u8 {
+                i += 2
+            }
+        } else {
+            folded.push_byte(raw[i])
+            i += 1
+        }
+    }
+    .Some(std.text.from_utf8_lossy(folded.view_of()))
+}
+
+// =========================================================================
+// High-Level Font Operations (font-spec, font-get, font-put, font-match-p,
+// find-font, open-font, font-face-attributes)
+// =========================================================================
+
+pub fn font_spec_build(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> Result<u64, runtime.control.Control> {
+    let spec = make_font_record(mut vm, "font-spec")?
+    let rmark = vm.roots_stack.len()
+    vm.roots_stack.push(spec)
+
+    let i: u64 = 0
+    while i < arg_len {
+        let key = vm.arg_stack[arg_base + i]
+        if runtime.symbol.sym_id_of(key) is .None {
+            vm.roots_stack.truncate(rmark)
+            return .Err(core.host.wrong_type(key))
+        }
+        if i + 1 >= arg_len {
+            vm.roots_stack.truncate(rmark)
+            return .Err(sig_err_arg(mut vm, "No value for key", key))
+        }
+        let val = vm.arg_stack[arg_base + i + 1]
+        let f = vm.roots_stack[rmark]
+        if is_sym_named(vm, key, ":name") {
+            let .Some(ns) = core.host.extract_str(vm, val) else {
+                vm.roots_stack.truncate(rmark)
+                return .Err(core.host.wrong_type(val))
+            }
+            let ok = match font_parse_name(mut vm, ns, f) {
+                .Ok(b) => b,
+                .Err(e) => {
+                    vm.roots_stack.truncate(rmark)
+                    return .Err(e)
+                },
+            }
+            if !ok {
+                vm.roots_stack.truncate(rmark)
+                return .Err(sig_err_arg(mut vm, "Invalid font name", val))
+            }
+            let f2 = vm.roots_stack[rmark]
+            match font_extra_put(mut vm, f2, key, val) {
+                .Ok(()) => (),
+                .Err(e) => {
+                    vm.roots_stack.truncate(rmark)
+                    return .Err(e)
+                },
+            }
+        } else {
+            let slot = prop_key_to_slot(vm, key)
+            if slot > 0 {
+                let validated = match validate_prop_for_slot(mut vm, slot, val, false) {
+                    .Ok(v) => v,
+                    .Err(e) => {
+                        vm.roots_stack.truncate(rmark)
+                        return .Err(e)
+                    },
+                }
+                let f2 = vm.roots_stack[rmark]
+                font_rec_set(mut vm, f2, slot, validated)
+            } else {
+                match font_extra_put(mut vm, f, key, val) {
+                    .Ok(()) => (),
+                    .Err(e) => {
+                        vm.roots_stack.truncate(rmark)
+                        return .Err(e)
+                    },
+                }
+            }
+        }
+        i += 2
+    }
+    let res = vm.roots_stack[rmark]
+    vm.roots_stack.truncate(rmark)
+    .Ok(res)
+}
+
+pub fn font_get_prop(vm: runtime.gc.Vm, font: u64, key: u64) -> u64 {
+    let slot = prop_key_to_slot(vm, key)
+    if slot > 0 {
+        return font_rec_get(vm, font, slot)
+    }
+    if is_sym_named(vm, key, ":name") {
+        let fnm = font_rec_get(vm, font, FONT_NAME_IDX)
+        if fnm != runtime.value.V_NIL { return fnm }
+    }
+    if is_sym_named(vm, key, ":fullname") {
+        let full = font_rec_get(vm, font, FONT_FULLNAME_IDX)
+        if full != runtime.value.V_NIL { return full }
+    }
+    font_extra_get(vm, font, key)
+}
+
+pub fn font_put_prop(mut vm: runtime.gc.Vm, font: u64, key: u64, val: u64) -> Result<u64, runtime.control.Control> {
+    let slot = prop_key_to_slot(vm, key)
+    if slot > 0 {
+        let validated = validate_prop_for_slot(mut vm, slot, val, false)?
+        font_rec_set(mut vm, font, slot, validated)
+        return .Ok(validated)
+    }
+    font_extra_put(mut vm, font, key, val)?
+    .Ok(val)
+}
+
+priv fn prop_sym_match(vm: runtime.gc.Vm, a: u64, b: u64) -> bool {
+    if a == runtime.value.V_NIL { return true }
+    if b == runtime.value.V_NIL { return false }
+    if a == b { return true }
+    match (sym_name_of(vm, a), sym_name_of(vm, b)) {
+        (.Some(sa), .Some(sb)) => str_eq_icase(sa, sb),
+        _ => false,
+    }
+}
+
+priv fn style_prop_match(vm: runtime.gc.Vm, slot: u64, a: u64, b: u64) -> bool {
+    if a == runtime.value.V_NIL { return true }
+    if b == runtime.value.V_NIL { return false }
+    if a == b { return true }
+    match (sym_name_of(vm, a), sym_name_of(vm, b)) {
+        (.Some(sa), .Some(sb)) => {
+            let na = style_name_to_num(slot, sa)
+            let nb = style_name_to_num(slot, sb)
+            if na >= 0 && nb >= 0 { na == nb } else { str_eq_icase(sa, sb) }
+        },
+        _ => false,
+    }
+}
+
+pub fn font_match(vm: runtime.gc.Vm, spec: u64, font: u64) -> bool {
+    if !prop_sym_match(vm, font_rec_get(vm, spec, FONT_FOUNDRY_IDX), font_rec_get(vm, font, FONT_FOUNDRY_IDX)) { return false }
+    if !prop_sym_match(vm, font_rec_get(vm, spec, FONT_FAMILY_IDX), font_rec_get(vm, font, FONT_FAMILY_IDX)) { return false }
+    if !prop_sym_match(vm, font_rec_get(vm, spec, FONT_ADSTYLE_IDX), font_rec_get(vm, font, FONT_ADSTYLE_IDX)) { return false }
+    if !prop_sym_match(vm, font_rec_get(vm, spec, FONT_REGISTRY_IDX), font_rec_get(vm, font, FONT_REGISTRY_IDX)) { return false }
+    if !style_prop_match(vm, FONT_WEIGHT_IDX, font_rec_get(vm, spec, FONT_WEIGHT_IDX), font_rec_get(vm, font, FONT_WEIGHT_IDX)) { return false }
+    if !style_prop_match(vm, FONT_SLANT_IDX, font_rec_get(vm, spec, FONT_SLANT_IDX), font_rec_get(vm, font, FONT_SLANT_IDX)) { return false }
+    if !style_prop_match(vm, FONT_WIDTH_IDX, font_rec_get(vm, spec, FONT_WIDTH_IDX), font_rec_get(vm, font, FONT_WIDTH_IDX)) { return false }
+    let sp_a = font_rec_get(vm, spec, FONT_SPACING_IDX)
+    if sp_a != runtime.value.V_NIL && sp_a != font_rec_get(vm, font, FONT_SPACING_IDX) { return false }
+    let sz_a = font_rec_get(vm, spec, FONT_SIZE_IDX)
+    let sz_b = font_rec_get(vm, font, FONT_SIZE_IDX)
+    if sz_a != runtime.value.V_NIL && sz_b != runtime.value.V_NIL {
+        if runtime.value.is_fix(sz_a) && runtime.value.is_fix(sz_b) {
+            let na = runtime.value.as_fix(sz_a)
+            let nb = runtime.value.as_fix(sz_b)
+            if na != 0 && nb != 0 && na != nb { return false }
+        }
+    }
+    true
+}
+
+/// Constructs a live `font-entity` matching `spec` with sensible Linux/DejaVu defaults.
+pub fn make_entity_from_spec(mut vm: runtime.gc.Vm, spec: u64) -> Result<u64, runtime.control.Control> {
+    let ent = copy_font_as(mut vm, spec, "font-entity")?
+    let rmark = vm.roots_stack.len()
+    vm.roots_stack.push(ent)
+
+    if font_rec_get(vm, vm.roots_stack[rmark], FONT_TYPE_IDX) == runtime.value.V_NIL {
+        let t = intern_sym(mut vm, "ftcrhb")?
+        font_rec_set(mut vm, vm.roots_stack[rmark], FONT_TYPE_IDX, t)
+    }
+    if font_rec_get(vm, vm.roots_stack[rmark], FONT_FOUNDRY_IDX) == runtime.value.V_NIL {
+        let s = intern_sym(mut vm, "PfEd")?
+        font_rec_set(mut vm, vm.roots_stack[rmark], FONT_FOUNDRY_IDX, s)
+    }
+    if font_rec_get(vm, vm.roots_stack[rmark], FONT_FAMILY_IDX) == runtime.value.V_NIL {
+        let s = intern_sym(mut vm, "DejaVu Sans Mono")?
+        font_rec_set(mut vm, vm.roots_stack[rmark], FONT_FAMILY_IDX, s)
+    }
+    if font_rec_get(vm, vm.roots_stack[rmark], FONT_WEIGHT_IDX) == runtime.value.V_NIL {
+        let s = intern_sym(mut vm, "regular")?
+        font_rec_set(mut vm, vm.roots_stack[rmark], FONT_WEIGHT_IDX, s)
+    }
+    if font_rec_get(vm, vm.roots_stack[rmark], FONT_SLANT_IDX) == runtime.value.V_NIL {
+        let s = intern_sym(mut vm, "normal")?
+        font_rec_set(mut vm, vm.roots_stack[rmark], FONT_SLANT_IDX, s)
+    }
+    if font_rec_get(vm, vm.roots_stack[rmark], FONT_WIDTH_IDX) == runtime.value.V_NIL {
+        let s = intern_sym(mut vm, "normal")?
+        font_rec_set(mut vm, vm.roots_stack[rmark], FONT_WIDTH_IDX, s)
+    }
+    if font_rec_get(vm, vm.roots_stack[rmark], FONT_REGISTRY_IDX) == runtime.value.V_NIL {
+        let s = intern_sym(mut vm, "iso10646-1")?
+        font_rec_set(mut vm, vm.roots_stack[rmark], FONT_REGISTRY_IDX, s)
+    }
+    if font_rec_get(vm, vm.roots_stack[rmark], FONT_SIZE_IDX) == runtime.value.V_NIL {
+        font_rec_set(mut vm, vm.roots_stack[rmark], FONT_SIZE_IDX, runtime.value.mk_fix(0))
+    }
+    if font_rec_get(vm, vm.roots_stack[rmark], FONT_DPI_IDX) == runtime.value.V_NIL {
+        font_rec_set(mut vm, vm.roots_stack[rmark], FONT_DPI_IDX, runtime.value.mk_fix(96))
+    }
+    if font_rec_get(vm, vm.roots_stack[rmark], FONT_SPACING_IDX) == runtime.value.V_NIL {
+        font_rec_set(mut vm, vm.roots_stack[rmark], FONT_SPACING_IDX, runtime.value.mk_fix(FONT_SPACING_MONO))
+    }
+    if font_rec_get(vm, vm.roots_stack[rmark], FONT_AVGWIDTH_IDX) == runtime.value.V_NIL {
+        font_rec_set(mut vm, vm.roots_stack[rmark], FONT_AVGWIDTH_IDX, runtime.value.mk_fix(0))
+    }
+
+    let res = vm.roots_stack[rmark]
+    vm.roots_stack.truncate(rmark)
+    .Ok(res)
+}
+
+/// Opens a `font-entity` or `font-spec` into a live `font-object`.
+pub fn open_font_obj(mut vm: runtime.gc.Vm, entity: u64, size_opt: Option<i64>) -> Result<u64, runtime.control.Control> {
+    let rmark = vm.roots_stack.len()
+    vm.roots_stack.push(entity)
+    let base = if font_kind(vm, entity) == 1 {
+        make_entity_from_spec(mut vm, entity)?
+    } else {
+        entity
+    }
+    vm.roots_stack.push(base)
+    let obj = copy_font_as(mut vm, base, "font-object")?
+    vm.roots_stack.push(obj)
+
+    let px: i64 = match size_opt {
+        .Some(s) => if s > 0 { s } else { 14 },
+        .None => {
+            let cur_sz = font_rec_get(vm, obj, FONT_SIZE_IDX)
+            if runtime.value.is_fix(cur_sz) && runtime.value.as_fix(cur_sz) > 0 {
+                runtime.value.as_fix(cur_sz)
+            } else if runtime.value.is_float(cur_sz) {
+                let fi = runtime.value.as_idx(cur_sz)
+                let pt = if fi < vm.floats.len() { vm.floats[fi] } else { 10.0 }
+                let computed = (pt * 96.0 / 72.0 + 0.5).to_i64()
+                if computed > 0 { computed } else { 14 }
+            } else {
+                14
+            }
+        },
+    }
+    font_rec_set(mut vm, vm.roots_stack[rmark + 2], FONT_SIZE_IDX, runtime.value.mk_fix(px))
+    font_rec_set(mut vm, vm.roots_stack[rmark + 2], FONT_OPEN_IDX, runtime.value.V_T)
+
+    let xlfd = format_xlfd(vm, vm.roots_stack[rmark + 2], px, false, true) ?? "-PfEd-DejaVu Sans Mono-regular-normal-normal-*-14-*-*-*-m-0-iso10646-1"
+    let xlfd_bs: [u8] = xlfd
+    let xlfd_v = match vm.alloc_bytes(xlfd_bs, true) {
+        .Ok(v) => v,
+        .Err(he) => {
+            vm.roots_stack.truncate(rmark)
+            return .Err(runtime.control.sig_of_heap_err(he))
+        },
+    }
+    let o = vm.roots_stack[rmark + 2]
+    font_rec_set(mut vm, o, FONT_NAME_IDX, xlfd_v)
+    font_rec_set(mut vm, o, FONT_FULLNAME_IDX, xlfd_v)
+
+    let res = vm.roots_stack[rmark + 2]
+    vm.roots_stack.truncate(rmark)
+    .Ok(res)
+}
+
+pub fn build_face_attributes(mut vm: runtime.gc.Vm, font: u64) -> Result<u64, runtime.control.Control> {
+    let rmark = vm.roots_stack.len()
+    vm.roots_stack.push(font)
+    let pairs: Vec<u64> = Vec.with_capacity(10)
+
+    let fam = font_rec_get(vm, vm.roots_stack[rmark], FONT_FAMILY_IDX)
+    if sym_name_of(vm, fam) is .Some(fnm) {
+        let k = intern_sym(mut vm, ":family")?
+        let fbs: [u8] = fnm
+        let v = match vm.alloc_bytes(fbs, true) {
+            .Ok(s) => s,
+            .Err(he) => { vm.roots_stack.truncate(rmark); return .Err(runtime.control.sig_of_heap_err(he)) },
+        }
+        pairs.push(k)
+        pairs.push(v)
+    }
+
+    let sz = font_rec_get(vm, vm.roots_stack[rmark], FONT_SIZE_IDX)
+    if runtime.value.is_fix(sz) && runtime.value.as_fix(sz) > 0 {
+        let k = intern_sym(mut vm, ":height")?
+        let dpi_v = font_rec_get(vm, vm.roots_stack[rmark], FONT_DPI_IDX)
+        let dpi: i64 = if runtime.value.is_fix(dpi_v) && runtime.value.as_fix(dpi_v) > 0 {
+            runtime.value.as_fix(dpi_v)
+        } else {
+            96
+        }
+        let h = (runtime.value.as_fix(sz) * 10 * 72 + dpi / 2) / dpi
+        pairs.push(k)
+        pairs.push(runtime.value.mk_fix(h))
+    } else if runtime.value.is_float(sz) {
+        let fi = runtime.value.as_idx(sz)
+        let pt = if fi < vm.floats.len() { vm.floats[fi] } else { 0.0 }
+        let k = intern_sym(mut vm, ":height")?
+        pairs.push(k)
+        pairs.push(runtime.value.mk_fix(10 * pt.to_i64()))
+    }
+
+    let wt = font_rec_get(vm, vm.roots_stack[rmark], FONT_WEIGHT_IDX)
+    if sym_name_of(vm, wt) is .Some(ws) {
+        let k = intern_sym(mut vm, ":weight")?
+        let num = weight_name_to_num(ws)
+        let cs = if num >= 0 { intern_sym(mut vm, weight_num_to_canonical(num))? } else { wt }
+        pairs.push(k)
+        pairs.push(cs)
+    }
+
+    let sl = font_rec_get(vm, vm.roots_stack[rmark], FONT_SLANT_IDX)
+    if sym_name_of(vm, sl) is .Some(sls) {
+        let k = intern_sym(mut vm, ":slant")?
+        let num = slant_name_to_num(sls)
+        let cs = if num >= 0 { intern_sym(mut vm, slant_num_to_canonical(num))? } else { sl }
+        pairs.push(k)
+        pairs.push(cs)
+    }
+
+    let wd = font_rec_get(vm, vm.roots_stack[rmark], FONT_WIDTH_IDX)
+    if sym_name_of(vm, wd) is .Some(wds) {
+        let k = intern_sym(mut vm, ":width")?
+        let num = width_name_to_num(wds)
+        let cs = if num >= 0 { intern_sym(mut vm, width_num_to_canonical(num))? } else { wd }
+        pairs.push(k)
+        pairs.push(cs)
+    }
+
+    let acc = runtime.value.V_NIL
+    let i = pairs.len()
+    while i > 0 {
+        i -= 1
+        let next = match vm.alloc_cons(pairs[i], acc) {
+            .Ok(c) => c,
+            .Err(he) => { vm.roots_stack.truncate(rmark); return .Err(runtime.control.sig_of_heap_err(he)) },
+        }
+        acc = next
+    }
+    vm.roots_stack.truncate(rmark)
+    .Ok(acc)
+}

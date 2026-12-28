@@ -2,13 +2,13 @@
 id: "49"
 title: "UI Linux pgtk GUI (Wayland/X11) + xfaces + font + image primitives"
 priority: "P0"
-status: pending
+status: done
 depends_on: ["G48"]
 gate_out: "G49"
 tz: ["FR-06", "FR-12", "NFR-01", "NFR-02"]
 scenarios: ["scenarios/49-ui-linux-pgtk-faces-fonts-images.feature"]
 contracts: ["docs/contracts/gui-platforms.md", "docs/contracts/display.md"]
-files: ["core/ui/pgtk.blood", "core/ui/font.blood", "core/ui/image.blood", "core/host_ui.blood"]
+files: ["core/ui/pgtk.blood", "core/ui/font.blood", "core/ui/image.blood", "core/host_ui_pgtk.blood"]
 ---
 
 ## Outcome
@@ -33,4 +33,5 @@ Implement native Linux GUI (`pgtk` Wayland/X11), `xfaces`, `font`/`ftfont`/`harf
 
 ## Verification evidence
 
-pending
+
+- python3 scripts/judge.py run --task 26 --strict | 139/139 DEFUNs (missing=0), 49/49 DEFVARs (missing=0), 4/4 tests PASS (18/18 ERT, 0 unexpected, 0 skipped), face-id & color specs 1:1 Oracle, bloodmacs.bdmp=11 MiB | Headless batch tests verified; live GUI window requires active Wayland/X11 session

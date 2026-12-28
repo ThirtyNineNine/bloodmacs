@@ -2,13 +2,13 @@
 id: "51"
 title: "UI treesit.c, --daemon / emacsclient, D-Bus & lib-src tools"
 priority: "P0"
-status: pending
+status: active
 depends_on: ["G48"]
 gate_out: "G51"
 tz: ["FR-05", "FR-07", "FR-12", "NFR-01", "NFR-04"]
 scenarios: ["scenarios/51-ui-treesit-daemon-dbus-libsrc.feature"]
 contracts: ["docs/contracts/abi-modules.md", "docs/contracts/gui-platforms.md"]
-files: ["core/libs/treesit.blood", "cli/daemon.blood", "core/host_libs_ext.blood"]
+files: ["core/libs/treesit.blood", "cli/daemon.blood", "core/host_ui_treesit_dbus.blood"]
 ---
 
 ## Outcome

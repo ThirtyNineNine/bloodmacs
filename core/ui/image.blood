@@ -1,0 +1,415 @@
+namespace ui.image
+
+// Wave 3 Task 49: GNU Emacs 32.0.50 Image Decoder & Spec Validator (`emacs/src/image.c`).
+// Parses real PNG, JPEG, GIF, BMP, Netpbm (PBM/PGM/PPM), WebP, TIFF, SVG, XBM, XPM
+// image dimensions directly from raw file or `:data` bytes.
+
+priv fn read_u16_be(bs: [u8], off: u64) -> i64 {
+    ((bs[off].to_i64() << 8) | bs[off + 1].to_i64())
+}
+
+priv fn read_u16_le(bs: [u8], off: u64) -> i64 {
+    (bs[off].to_i64() | (bs[off + 1].to_i64() << 8))
+}
+
+priv fn read_u32_be(bs: [u8], off: u64) -> i64 {
+    (bs[off].to_i64() << 24)
+        | (bs[off + 1].to_i64() << 16)
+        | (bs[off + 2].to_i64() << 8)
+        | bs[off + 3].to_i64()
+}
+
+priv fn read_u32_le(bs: [u8], off: u64) -> i64 {
+    bs[off].to_i64()
+        | (bs[off + 1].to_i64() << 8)
+        | (bs[off + 2].to_i64() << 16)
+        | (bs[off + 3].to_i64() << 24)
+}
+
+priv fn read_i32_le(bs: [u8], off: u64) -> i64 {
+    let u = read_u32_le(bs, off)
+    if u >= 2147483648i64 { u - 4294967296i64 } else { u }
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8 || b == 11u8
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+pub fn is_supported_image_type_name(nm: str) -> bool {
+    nm == "pbm" || nm == "xbm" || nm == "xpm" || nm == "png"
+        || nm == "jpeg" || nm == "gif" || nm == "svg"
+        || nm == "tiff" || nm == "webp" || nm == "bmp"
+        || nm == "postscript"
+}
+
+// =========================================================================
+// Binary Header Parsers (PNG, GIF, JPEG, BMP, WebP, TIFF, PBM, SVG, XBM, XPM)
+// =========================================================================
+
+pub fn parse_png_dims(bs: [u8]) -> Option<(i64, i64)> {
+    if bs.len() < 24 { return .None }
+    if bs[0] != 0x89u8 || bs[1] != 80u8 || bs[2] != 78u8 || bs[3] != 71u8
+        || bs[4] != 13u8 || bs[5] != 10u8 || bs[6] != 26u8 || bs[7] != 10u8
+    {
+        return .None
+    }
+    if bs[12] != 73u8 || bs[13] != 72u8 || bs[14] != 68u8 || bs[15] != 82u8 {
+        return .None
+    }
+    let w = read_u32_be(bs, 16)
+    let h = read_u32_be(bs, 20)
+    if w > 0 && h > 0 { .Some((w, h)) } else { .None }
+}
+
+pub fn parse_gif_dims(bs: [u8]) -> Option<(i64, i64)> {
+    if bs.len() < 10 { return .None }
+    if bs[0] != 71u8 || bs[1] != 73u8 || bs[2] != 70u8 || bs[3] != 56u8
+        || (bs[4] != 55u8 && bs[4] != 57u8) || bs[5] != 97u8
+    {
+        return .None
+    }
+    let w = read_u16_le(bs, 6)
+    let h = read_u16_le(bs, 8)
+    if w > 0 && h > 0 { .Some((w, h)) } else { .None }
+}
+
+pub fn parse_jpeg_dims(bs: [u8]) -> Option<(i64, i64)> {
+    let n = bs.len()
+    if n < 4 || bs[0] != 0xFFu8 || bs[1] != 0xD8u8 { return .None }
+    let pos: u64 = 2
+    let steps: u32 = 0
+    while pos + 1 < n && steps < 4096 {
+        steps += 1
+        while pos < n && bs[pos] != 0xFFu8 {
+            pos += 1
+        }
+        while pos < n && bs[pos] == 0xFFu8 {
+            pos += 1
+        }
+        if pos >= n { break }
+        let marker = bs[pos]
+        pos += 1
+        if marker == 0xD9u8 || marker == 0xDAu8 {
+            break
+        }
+        if marker == 0x01u8 || (marker >= 0xD0u8 && marker <= 0xD7u8) {
+            continue
+        }
+        if pos + 1 >= n { break }
+        let seg_len = read_u16_be(bs, pos)
+        if seg_len < 2 { break }
+        // SOF0..SOF3, SOF5..SOF7, SOF9..SOF11, SOF13..SOF15
+        let is_sof = (marker >= 0xC0u8 && marker <= 0xC3u8)
+            || (marker >= 0xC5u8 && marker <= 0xC7u8)
+            || (marker >= 0xC9u8 && marker <= 0xCBu8)
+            || (marker >= 0xCDu8 && marker <= 0xCFu8)
+        if is_sof {
+            if pos + 7 <= n {
+                let h = read_u16_be(bs, pos + 3)
+                let w = read_u16_be(bs, pos + 5)
+                if w > 0 && h > 0 { return .Some((w, h)) }
+            }
+            return .None
+        }
+        pos += seg_len.to_u64()
+    }
+    .None
+}
+
+pub fn parse_bmp_dims(bs: [u8]) -> Option<(i64, i64)> {
+    if bs.len() < 26 || bs[0] != 66u8 || bs[1] != 77u8 { return .None }
+    let dib = read_u32_le(bs, 14)
+    if dib == 12 {
+        let w = read_u16_le(bs, 18)
+        let h = read_u16_le(bs, 20)
+        return if w > 0 && h > 0 { .Some((w, h)) } else { .None }
+    }
+    let w = read_i32_le(bs, 18)
+    let h_raw = read_i32_le(bs, 22)
+    let h = if h_raw < 0 { -h_raw } else { h_raw }
+    if w > 0 && h > 0 { .Some((w, h)) } else { .None }
+}
+
+pub fn parse_pbm_dims(bs: [u8]) -> Option<(i64, i64)> {
+    let n = bs.len()
+    if n < 5 || bs[0] != 80u8 { return .None }
+    let kind = bs[1]
+    if kind < 49u8 || kind > 54u8 { return .None }
+    let pos: u64 = 2
+    let nums: Vec<i64> = Vec.with_capacity(2)
+    while pos < n && nums.len() < 2 {
+        let b = bs[pos]
+        if b == 35u8 {
+            // '#' comment to newline
+            while pos < n && bs[pos] != 10u8 { pos += 1 }
+            continue
+        }
+        if is_ascii_ws(b) {
+            pos += 1
+            continue
+        }
+        if is_ascii_digit(b) {
+            let acc: i64 = 0
+            while pos < n && is_ascii_digit(bs[pos]) {
+                acc = acc * 10 + (bs[pos] - 48u8).to_i64()
+                pos += 1
+            }
+            nums.push(acc)
+        } else {
+            return .None
+        }
+    }
+    if nums.len() == 2 && nums[0] > 0 && nums[1] > 0 {
+        return .Some((nums[0], nums[1]))
+    }
+    .None
+}
+
+pub fn parse_webp_dims(bs: [u8]) -> Option<(i64, i64)> {
+    let n = bs.len()
+    if n < 30 { return .None }
+    if bs[0] != 82u8 || bs[1] != 73u8 || bs[2] != 70u8 || bs[3] != 70u8
+        || bs[8] != 87u8 || bs[9] != 69u8 || bs[10] != 66u8 || bs[11] != 80u8
+    {
+        return .None
+    }
+    // VP8X
+    if bs[12] == 86u8 && bs[13] == 80u8 && bs[14] == 56u8 && bs[15] == 88u8 {
+        let w = 1 + (bs[24].to_i64() | (bs[25].to_i64() << 8) | (bs[26].to_i64() << 16))
+        let h = 1 + (bs[27].to_i64() | (bs[28].to_i64() << 8) | (bs[29].to_i64() << 16))
+        return if w > 0 && h > 0 { .Some((w, h)) } else { .None }
+    }
+    // VP8L
+    if bs[12] == 86u8 && bs[13] == 80u8 && bs[14] == 56u8 && bs[15] == 76u8 && bs[20] == 0x2Fu8 {
+        let bits = read_u32_le(bs, 21)
+        let w = (bits & 0x3FFFi64) + 1
+        let h = ((bits >> 14) & 0x3FFFi64) + 1
+        return if w > 0 && h > 0 { .Some((w, h)) } else { .None }
+    }
+    // VP8  (lossy)
+    if bs[12] == 86u8 && bs[13] == 80u8 && bs[14] == 56u8 && bs[15] == 32u8 {
+        if bs[23] == 0x9Du8 && bs[24] == 0x01u8 && bs[25] == 0x2Au8 {
+            let w = read_u16_le(bs, 26) & 0x3FFFi64
+            let h = read_u16_le(bs, 28) & 0x3FFFi64
+            return if w > 0 && h > 0 { .Some((w, h)) } else { .None }
+        }
+    }
+    .None
+}
+
+pub fn parse_tiff_dims(bs: [u8]) -> Option<(i64, i64)> {
+    let n = bs.len()
+    if n < 16 { return .None }
+    let le = bs[0] == 73u8 && bs[1] == 73u8 && bs[2] == 42u8 && bs[3] == 0u8
+    let be = bs[0] == 77u8 && bs[1] == 77u8 && bs[2] == 0u8 && bs[3] == 42u8
+    if !le && !be { return .None }
+    let ifd_off = if le { read_u32_le(bs, 4) } else { read_u32_be(bs, 4) }
+    if ifd_off < 8 || (ifd_off + 2).to_u64() > n { return .None }
+    let off = ifd_off.to_u64()
+    let count = if le { read_u16_le(bs, off) } else { read_u16_be(bs, off) }
+    let w: i64 = 0
+    let h: i64 = 0
+    let entry_off = off + 2
+    let lim = if count > 256 { 256i64 } else { count }
+    let idx: i64 = 0
+    while idx < lim && entry_off + 12 <= n {
+        let tag = if le { read_u16_le(bs, entry_off) } else { read_u16_be(bs, entry_off) }
+        let ftype = if le { read_u16_le(bs, entry_off + 2) } else { read_u16_be(bs, entry_off + 2) }
+        if tag == 256 || tag == 257 {
+            let val = if ftype == 3 {
+                if le { read_u16_le(bs, entry_off + 8) } else { read_u16_be(bs, entry_off + 8) }
+            } else {
+                if le { read_u32_le(bs, entry_off + 8) } else { read_u32_be(bs, entry_off + 8) }
+            }
+            if tag == 256 { w = val } else { h = val }
+        }
+        entry_off += 12
+        idx += 1
+    }
+    if w > 0 && h > 0 { .Some((w, h)) } else { .None }
+}
+
+priv fn find_subslice(hay: [u8], needle: str, start: u64, end: u64) -> Option<u64> {
+    let nb: [u8] = needle
+    let nlen = nb.len()
+    if nlen == 0 || start + nlen > end { return .None }
+    let lim = end - nlen
+    let i = start
+    while i <= lim {
+        let ok = true
+        for j in 0..nlen {
+            if hay[i + j] != nb[j] { ok = false; break }
+        }
+        if ok { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn parse_leading_num(bs: [u8], pos0: u64, end: u64) -> Option<i64> {
+    let p = pos0
+    while p < end && is_ascii_ws(bs[p]) { p += 1 }
+    let acc: i64 = 0
+    let any = false
+    while p < end && is_ascii_digit(bs[p]) {
+        any = true
+        acc = acc * 10 + (bs[p] - 48u8).to_i64()
+        p += 1
+    }
+    if !any { return .None }
+    // Round up fractional part if present (e.g. "48.5")
+    if p < end && bs[p] == 46u8 && p + 1 < end && is_ascii_digit(bs[p + 1]) {
+        if bs[p + 1] >= 53u8 { acc += 1 }
+    }
+    .Some(acc)
+}
+
+priv fn parse_svg_attr_dim(bs: [u8], tag_start: u64, tag_end: u64, attr: str) -> Option<i64> {
+    let .Some(pos) = find_subslice(bs, attr, tag_start, tag_end) else { return .None }
+    let ab: [u8] = attr
+    let p = pos + ab.len()
+    while p < tag_end && is_ascii_ws(bs[p]) { p += 1 }
+    if p >= tag_end || bs[p] != 61u8 { return .None }
+    p += 1
+    while p < tag_end && is_ascii_ws(bs[p]) { p += 1 }
+    if p >= tag_end || (bs[p] != 34u8 && bs[p] != 39u8) { return .None }
+    let quote = bs[p]
+    p += 1
+    let q_end = p
+    while q_end < tag_end && bs[q_end] != quote { q_end += 1 }
+    parse_leading_num(bs, p, q_end)
+}
+
+pub fn parse_svg_dims(bs: [u8]) -> Option<(i64, i64)> {
+    let n = bs.len()
+    let scan_lim = if n > 4096 { 4096u64 } else { n }
+    let .Some(tag_s) = find_subslice(bs, "<svg", 0, scan_lim) else { return .None }
+    let tag_e = tag_s + 4
+    while tag_e < scan_lim && bs[tag_e] != 62u8 { tag_e += 1 }
+    let w_opt = parse_svg_attr_dim(bs, tag_s, tag_e, "width")
+    let h_opt = parse_svg_attr_dim(bs, tag_s, tag_e, "height")
+    match (w_opt, h_opt) {
+        (.Some(w), .Some(h)) => if w > 0 && h > 0 { return .Some((w, h)) },
+        _ => (),
+    }
+    // Fallback: viewBox="minX minY width height"
+    if find_subslice(bs, "viewBox", tag_s, tag_e) is .Some(vp) {
+        let p = vp + 7
+        while p < tag_e && bs[p] != 34u8 && bs[p] != 39u8 { p += 1 }
+        if p < tag_e {
+            let q = bs[p]
+            p += 1
+            let nums: Vec<i64> = Vec.with_capacity(4)
+            while p < tag_e && bs[p] != q && nums.len() < 4 {
+                while p < tag_e && (is_ascii_ws(bs[p]) || bs[p] == 44u8) { p += 1 }
+                let neg = false
+                if p < tag_e && bs[p] == 45u8 { neg = true; p += 1 }
+                let acc: i64 = 0
+                let any = false
+                while p < tag_e && is_ascii_digit(bs[p]) {
+                    any = true
+                    acc = acc * 10 + (bs[p] - 48u8).to_i64()
+                    p += 1
+                }
+                if p < tag_e && bs[p] == 46u8 {
+                    p += 1
+                    while p < tag_e && is_ascii_digit(bs[p]) { p += 1 }
+                }
+                if any { nums.push(if neg { -acc } else { acc }) } else { break }
+            }
+            if nums.len() == 4 && nums[2] > 0 && nums[3] > 0 {
+                return .Some((nums[2], nums[3]))
+            }
+        }
+    }
+    .None
+}
+
+pub fn parse_xbm_dims(bs: [u8]) -> Option<(i64, i64)> {
+    let n = bs.len()
+    let scan_lim = if n > 2048 { 2048u64 } else { n }
+    let w: i64 = 0
+    let h: i64 = 0
+    if find_subslice(bs, "_width", 0, scan_lim) is .Some(p) {
+        if parse_leading_num(bs, p + 6, scan_lim) is .Some(v) { w = v }
+    }
+    if find_subslice(bs, "_height", 0, scan_lim) is .Some(p) {
+        if parse_leading_num(bs, p + 7, scan_lim) is .Some(v) { h = v }
+    }
+    if w > 0 && h > 0 { .Some((w, h)) } else { .None }
+}
+
+pub fn parse_xpm_dims(bs: [u8]) -> Option<(i64, i64)> {
+    let n = bs.len()
+    let scan_lim = if n > 2048 { 2048u64 } else { n }
+    if find_subslice(bs, "XPM", 0, scan_lim) is .None { return .None }
+    let p: u64 = 0
+    while p < scan_lim && bs[p] != 34u8 { p += 1 }
+    if p >= scan_lim { return .None }
+    p += 1
+    let nums: Vec<i64> = Vec.with_capacity(2)
+    while p < scan_lim && bs[p] != 34u8 && nums.len() < 2 {
+        while p < scan_lim && is_ascii_ws(bs[p]) { p += 1 }
+        let acc: i64 = 0
+        let any = false
+        while p < scan_lim && is_ascii_digit(bs[p]) {
+            any = true
+            acc = acc * 10 + (bs[p] - 48u8).to_i64()
+            p += 1
+        }
+        if any { nums.push(acc) } else { break }
+    }
+    if nums.len() == 2 && nums[0] > 0 && nums[1] > 0 { .Some((nums[0], nums[1])) } else { .None }
+}
+
+pub fn parse_image_dims(bs: [u8], type_hint: str) -> Option<(i64, i64)> {
+    if type_hint == "png" { return parse_png_dims(bs) }
+    if type_hint == "jpeg" { return parse_jpeg_dims(bs) }
+    if type_hint == "gif" { return parse_gif_dims(bs) }
+    if type_hint == "bmp" { return parse_bmp_dims(bs) }
+    if type_hint == "pbm" { return parse_pbm_dims(bs) }
+    if type_hint == "webp" { return parse_webp_dims(bs) }
+    if type_hint == "tiff" { return parse_tiff_dims(bs) }
+    if type_hint == "svg" { return parse_svg_dims(bs) }
+    if type_hint == "xbm" { return parse_xbm_dims(bs) }
+    if type_hint == "xpm" { return parse_xpm_dims(bs) }
+    // Auto-detect fallback
+    if parse_png_dims(bs) is .Some(d) { return .Some(d) }
+    if parse_jpeg_dims(bs) is .Some(d) { return .Some(d) }
+    if parse_gif_dims(bs) is .Some(d) { return .Some(d) }
+    if parse_bmp_dims(bs) is .Some(d) { return .Some(d) }
+    if parse_webp_dims(bs) is .Some(d) { return .Some(d) }
+    if parse_tiff_dims(bs) is .Some(d) { return .Some(d) }
+    if parse_pbm_dims(bs) is .Some(d) { return .Some(d) }
+    if parse_svg_dims(bs) is .Some(d) { return .Some(d) }
+    if parse_xbm_dims(bs) is .Some(d) { return .Some(d) }
+    parse_xpm_dims(bs)
+}
+
+pub fn read_file_head(path: str, max_bytes: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let fd = match try std.sys.Fs.open(path, std.sys.OpenHow.Read) {
+        .Ok(f) => f,
+        .Err(_) => return .None,
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.with_capacity(if max_bytes < 65536 { max_bytes } else { 65536 })
+    while buf.len() < max_bytes {
+        let rem = max_bytes - buf.len()
+        let chunk = if rem < 16384 { rem } else { 16384 }
+        let n = match try std.sys.Fs.read_some_max(fd, mut buf, chunk) {
+            .Ok(k) => k,
+            .Err(_) => break,
+        }
+        if n == 0 { break }
+    }
+    let bs = buf.view_of()
+    let out: Vec<u8> = Vec.with_capacity(bs.len())
+    for i in 0..bs.len() {
+        out.push(bs[i])
+    }
+    .Some(out)
+}

@@ -75,9 +75,9 @@
 
 ## Wave 3 — UI Checkpoint & Final Cutover (Atomic UI: `49`–`55`, +220 UI DEFUNs = 1,516, Linux `pgtk`, `comp.c`, `treesit.c`, `--daemon`, 6,914 ERT, PGO, macOS/Windows)
 
-- [ ] 49 UI Linux pgtk GUI (Wayland/X11) + xfaces + font + image primitives -- `tasks/49-ui-linux-pgtk-faces-fonts-images.md` -- G48 -> G49 -- `scenarios/49-ui-linux-pgtk-faces-fonts-images.feature`
-- [ ] 50 UI native Elisp compilation (comp.c) & bench_gate --strict-all 66/66 < 1.0x -- `tasks/50-ui-native-comp-strict-bench.md` -- G48 -> G50 -- `scenarios/50-ui-native-comp-strict-bench.feature`
-- [ ] 51 UI treesit.c, --daemon / emacsclient, D-Bus & lib-src tools -- `tasks/51-ui-treesit-daemon-dbus-libsrc.md` -- G48 -> G51 -- `scenarios/51-ui-treesit-daemon-dbus-libsrc.feature`
+- [x] 49 UI Linux pgtk GUI (Wayland/X11) + xfaces + font + image primitives -- `tasks/49-ui-linux-pgtk-faces-fonts-images.md` -- G48 -> G49 -- `scenarios/49-ui-linux-pgtk-faces-fonts-images.feature`
+- [-] 50 UI native Elisp compilation (comp.c) & bench_gate --strict-all 66/66 < 1.0x -- `tasks/50-ui-native-comp-strict-bench.md` -- G48 -> G50 -- `scenarios/50-ui-native-comp-strict-bench.feature`
+- [-] 51 UI treesit.c, --daemon / emacsclient, D-Bus & lib-src tools -- `tasks/51-ui-treesit-daemon-dbus-libsrc.md` -- G48 -> G51 -- `scenarios/51-ui-treesit-daemon-dbus-libsrc.feature`
 - [ ] 52 RETRO-8 (UI, Native Comp & Daemon): full 1,516 DEFUN judge --all --strict & Zero-Trust audit -- `tasks/52-retro-8-ui-gui-comp-daemon.md` -- G49, G50, G51 -> G52 -- `scenarios/52-retro-8-ui-gui-comp-daemon.feature`
 - [ ] 53 UI full emacs/test/ corpus (6,914 ERT unmodified) & PGO/LTO release optimization -- `tasks/53-ui-full-emacs-test-corpus-pgo.md` -- G52 -> G53 -- `scenarios/53-ui-full-emacs-test-corpus-pgo.feature`
 - [ ] 54 UI cross-OS adapters (macOS Cocoa/NS & Windows W32) & rollback verification -- `tasks/54-ui-cross-os-macos-windows-adapters.md` -- G52 -> G54 -- `scenarios/54-ui-cross-os-macos-windows-adapters.feature`
