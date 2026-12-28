@@ -1,0 +1,295 @@
+# General Base Inspector Specification (Universal Technology-Agnostic Foundation)
+# Inherited by every concrete technology `base_inspector.yaml` via `extends: common/general_inspector_base.yaml`.
+# Strictly pure data-access & introspection primitives (zero editor chrome, zero AI, zero mutations).
+
+version: 1
+scope: general
+vector: inspector
+kind: general_inspector_base
+contract_ref: docs/design/vectors/inspector/CONTRACT.md
+
+capabilities:
+  # --- GB1. Source Connection, Transports & Session Lifecycle ---
+  - id: "GB1.1"
+    group: "GB1. Source Connection, Transports & Session Lifecycle"
+    title: "Read-only local filesystem, directory, and archive access in bounded O(window) chunks"
+    contract_cap: CAP-01
+    lenses: [json, yaml, tree, hex]
+    native_example:
+      protocol: fs-ro
+      call: "open_ro(uri='fs://local/var/log/app.jsonl', window_bytes=65536, follow_symlinks=false)"
+    output_example:
+      uri: "fs://local/var/log/app.jsonl"
+      kind: "file"
+      size_bytes: 10737418240
+      mode: "0644"
+      meta: { read_only: true, consistency_token: "mtime:1766950000:inode:99214" }
+    safety_limits:
+      - "Opens handles strictly read-only; never loads multi-GB files eagerly into RAM."
+    gherkin_refs:
+      - "common/generic-failures.feature#GEN-FS-01"
+      - "common/generic-failures.feature#GEN-FS-02"
+      - "common/generic-failures.feature#GEN-SCALE-01"
+
+  - id: "GB1.2"
+    group: "GB1. Source Connection, Transports & Session Lifecycle"
+    title: "Read-only in-memory (RAM) buffer and raw binary hex-slice access"
+    contract_cap: CAP-01
+    data_kind: binary
+    lenses: [hex, json, yaml]
+    native_example:
+      protocol: ram-ro
+      call: "read_slice(uri='ram://supervisor/$payload', offset=0, length=4096)"
+    output_example:
+      offset: 0
+      length_bytes: 4096
+      bytes_hex_preview: "50 41 52 31 15 00 15 24"
+      meta: { total_bytes: 10485760, truncated: true }
+    safety_limits:
+      - "Reads strictly bounded O(window) byte slices; never duplicates full buffers."
+    gherkin_refs:
+      - "common/generic-failures.feature#GEN-PARSE-01"
+      - "common/generic-failures.feature#GEN-SCALE-01"
+
+  - id: "GB1.3"
+    group: "GB1. Source Connection, Transports & Session Lifecycle"
+    title: "Read-only web and network protocol access (HTTP/HTTPS/WS/TCP) with streaming bounds"
+    contract_cap: CAP-01
+    lenses: [json, yaml, stream, hex]
+    native_example:
+      protocol: http-ro
+      call: "fetch_ro(uri='https://api.example.internal/v1/orders?limit=100', timeout_ms=5000, tls_verify=true)"
+    output_example:
+      status: 200
+      content_type: "application/json"
+      body: { items_count: 100 }
+      meta: { consistency_token: "etag:\"v42\"", rtt_ms: 18 }
+    safety_limits:
+      - "Rejects non-safe-read methods in RO mode; enforces TLS verification and response byte caps."
+    gherkin_refs:
+      - "common/generic-failures.feature#GEN-NET-01"
+      - "common/generic-failures.feature#GEN-TIMEOUT-01"
+      - "common/generic-failures.feature#GEN-RO-01"
+
+  - id: "GB1.4"
+    group: "GB1. Source Connection, Transports & Session Lifecycle"
+    title: "Isolated remote access (SSH, per-Inspector tunnel/VPN) and vault credential resolution"
+    contract_cap: CAP-01
+    lenses: [json, yaml, card]
+    native_example:
+      protocol: tunnel+vault
+      call: "connect(profile='prod-orders', secret_ref='vault://pass/prod/orders-ro', tunnel='ssh://bastion-prod')"
+    output_example:
+      connection_id: "conn-981"
+      tunnel_isolated: true
+      host_routing_modified: false
+      meta: { secret_redacted: true }
+    safety_limits:
+      - "Fails closed when vault is locked or secret is missing; zero plaintext credentials in logs or history."
+    gherkin_refs:
+      - "common/generic-failures.feature#GEN-AUTH-01"
+      - "common/generic-failures.feature#GEN-AUTH-02"
+      - "common/generic-failures.feature#GEN-NET-02"
+
+  - id: "GB1.5"
+    group: "GB1. Source Connection, Transports & Session Lifecycle"
+    title: "Session lifecycle (ping, capability negotiation, token refresh, keepalive, clean teardown)"
+    contract_cap: CAP-01
+    lenses: [json, yaml, card]
+    native_example:
+      protocol: lifecycle
+      call: "negotiate_capabilities(connection_id='conn-981') -> refresh_token() -> close()"
+    output_example:
+      alive: true
+      server_version: "16.4"
+      pushdown_ops: ["filter", "project", "sort", "limit", "in_set"]
+      token_expires_in_sec: 3420
+      teardown_released: ["cursor", "socket", "ssh_tunnel"]
+    safety_limits:
+      - "Renews short-lived OAuth2/OIDC/STS tokens cleanly without dropping cached state; releases all server cursors and tunnels on close."
+    gherkin_refs:
+      - "common/generic-failures.feature#GEN-AUTH-02"
+      - "common/generic-failures.feature#GEN-NET-02"
+      - "self#GB1.4"
+
+  # --- GB2. Canonical Addressing, Discovery & Search ---
+  - id: "GB2.1"
+    group: "GB2. Canonical Addressing, Discovery & Search"
+    title: "Canonical Resource URI addressing (to_uri / resolve_uri) for every inspectable entity"
+    contract_cap: CAP-02
+    lenses: [json, yaml, card]
+    native_example:
+      protocol: locator
+      call: "resolve_uri('pg://prod-orders/public/orders#pk=7,991')"
+    output_example:
+      uri: "pg://prod-orders/public/orders#pk=7,991"
+      entity_kind: "row"
+      identity_stable: true
+      meta: { consistency_token: "lsn:0/94A12F00" }
+    safety_limits:
+      - "Flags identity_stable: false explicitly when upstream lacks a durable primary key or offset."
+    gherkin_refs:
+      - "common/generic-failures.feature#GEN-FS-01"
+      - "common/generic-failures.feature#GEN-PERM-01"
+
+  - id: "GB2.2"
+    group: "GB2. Canonical Addressing, Discovery & Search"
+    title: "Programmatic schema, field-path, and capability catalog search"
+    contract_cap: CAP-02
+    lenses: [json, yaml, table, tree]
+    native_example:
+      protocol: catalog-search
+      call: "search_fields(pattern='replay_lag|xid|status')"
+    output_example:
+      hits:
+        - field: "replay_lag_bytes"
+          type: "int64"
+          capability_id: "Q2.1"
+          path: "nodes[].replay_lag_bytes"
+    safety_limits:
+      - "Searches declared schema and capability catalog deterministically (zero AI dependency)."
+    gherkin_refs:
+      - "common/generic-failures.feature#GEN-PERM-01"
+      - "self#GB1.5"
+
+  - id: "GB2.3"
+    group: "GB2. Canonical Addressing, Discovery & Search"
+    title: "Streaming value and pattern search (exact, substring, regex, typed range)"
+    contract_cap: CAP-04
+    lenses: [json, yaml, table]
+    native_example:
+      protocol: value-search
+      call: "search_values(target='public.orders', query='regex:^ORD-2026-', max_hits=100)"
+    output_example:
+      hits_returned: 12
+      truncated: false
+      meta: { execution: { pushdown: true, scanned_records: 140 } }
+    safety_limits:
+      - "Respects technology timeouts, hit caps, and immediate cancellation."
+    gherkin_refs:
+      - "common/generic-failures.feature#GEN-CANCEL-01"
+      - "common/generic-failures.feature#GEN-TIMEOUT-01"
+
+  - id: "GB2.4"
+    group: "GB2. Canonical Addressing, Discovery & Search"
+    title: "Longest-pushable-prefix pushdown (filter, project, sort, limit, IN $var) and pre-scan explain"
+    contract_cap: CAP-04
+    lenses: [json, yaml, code]
+    native_example:
+      protocol: pushdown
+      call: "explain(pipeline='filter(status=paid) |> project(id,amount) |> sort(created_at desc) |> take(100)')"
+    output_example:
+      pushed_predicates: ["status = 'paid'", "sort(created_at DESC)", "limit(100)"]
+      local_fallback_predicates: []
+      native_plan: "Index Scan Backward using idx_orders_created on public.orders"
+    safety_limits:
+      - "Always distinguishes pushed vs local fallback predicates and halts on high-cost scans before executing."
+    gherkin_refs:
+      - "common/generic-failures.feature#GEN-SCALE-01"
+      - "common/generic-failures.feature#GEN-TIMEOUT-01"
+
+  # --- GB3. Lossless Typed Output & Base Lens Compatibility ---
+  - id: "GB3.1"
+    group: "GB3. Lossless Typed Output & Base Lens Compatibility"
+    title: "Lossless typed data emission with out-of-band provenance meta and mandatory base lenses"
+    contract_cap: CAP-02
+    lenses: [json, yaml, edn]
+    native_example:
+      protocol: emit
+      call: "emit_record(raw_row)"
+    output_example:
+      data: { id: "9007199254740993123", amount: "1234.567890", empty: "", missing: null }
+      meta:
+        uri: "pg://prod/public/orders#pk=9007199254740993123"
+        native_types: { id: "int64", amount: "decimal(20,6)" }
+        compatible_lenses: ["json", "yaml", "edn", "table", "card"]
+    safety_limits:
+      - "Preserves exact int64, decimal, timestamp, UUID, bytes, and NULL vs empty string; every structured item supports at least [json, yaml]."
+    gherkin_refs:
+      - "common/generic-failures.feature#GEN-PARSE-01"
+      - "self#GB2.1"
+
+  - id: "GB3.2"
+    group: "GB3. Lossless Typed Output & Base Lens Compatibility"
+    title: "Lazy oversized-value truncation (> 64 KiB) with on-demand streaming fetch"
+    contract_cap: CAP-03
+    lenses: [json, yaml, hex]
+    native_example:
+      protocol: lazy-value
+      call: "read_field(uri='pg://prod/public/payloads#pk=1/body', max_inline_bytes=65536)"
+    output_example:
+      truncated: true
+      total_bytes: 52428800
+      inline_bytes: 65536
+      fetch_handle: "blob://conn-981/payloads/1/body"
+    safety_limits:
+      - "Caps single inline cell/field size to keep memory bounded to O(window)."
+    gherkin_refs:
+      - "common/generic-failures.feature#GEN-SCALE-01"
+
+  # --- GB4. Sampling, Seek Cursors & Bidirectional Traversal ---
+  - id: "GB4.1"
+    group: "GB4. Sampling, Seek Cursors & Bidirectional Traversal"
+    title: "Default cheap sampling (SAMPLE_SIZE), explicit bounded collect (MAX_COLLECT_ROWS), and seek cursors"
+    contract_cap: CAP-03
+    lenses: [json, yaml, table, stream]
+    native_example:
+      protocol: cursor
+      call: "sample(target='orders', sample_size=100) | seek(cursor='keyset:id>10500', limit=100)"
+    output_example:
+      access_mode: "random_seek"
+      rows_returned: 100
+      next_cursor: "keyset:id>10600"
+      meta: { sampled: true, max_collect_rows: 100000 }
+    safety_limits:
+      - "Never performs an unbounded full scan by default; explicitly declares random_seek vs sequential_only."
+    gherkin_refs:
+      - "common/generic-failures.feature#GEN-SCALE-01"
+      - "common/generic-failures.feature#GEN-CANCEL-01"
+
+  - id: "GB4.2"
+    group: "GB4. Sampling, Seek Cursors & Bidirectional Traversal"
+    title: "Pure bidirectional reference traversal (traverse_forward / traverse_reverse)"
+    contract_cap: CAP-06
+    lenses: [json, yaml, graph, table]
+    native_example:
+      protocol: traverse
+      call: "traverse_forward(ref='pg://prod/public/orders#pk=7,991') | traverse_reverse(uri='pg://prod/public/users#pk=42')"
+    output_example:
+      reverse_targets:
+        - collection: "public.orders"
+          predicate: "user_id = 42"
+          scanned: false
+        - collection: "public.invoices"
+          predicate: "user_id = 42"
+          scanned: false
+    safety_limits:
+      - "Reverse traversal enumerates referencing collections from metadata first with 0 eager fan-out scans."
+    gherkin_refs:
+      - "common/generic-failures.feature#GEN-PERM-01"
+      - "self#GB2.1"
+      - "self#GB4.1"
+
+  # --- GB5. Strict Read-Only, Cancellation & Honest Degradation ---
+  - id: "GB5.1"
+    group: "GB5. Strict Read-Only, Cancellation & Honest Degradation"
+    title: "Read-only enforcement (INV-01), deterministic upstream cancel, and explicit partial-failure statuses"
+    contract_cap: CAP-08
+    lenses: [json, yaml, table]
+    native_example:
+      protocol: guard
+      call: "enforce_read_only(op) | cancel(op_id) -> status"
+    output_example:
+      mutating_op_refused: true
+      paired_mutator_hint: "mutator/postgresql"
+      degraded_items:
+        - uri: "pg://prod/billing_private"
+          status: "permission_denied"
+    safety_limits:
+      - "Blocks all writes and destructive reads (zero upstream side effects); surfaces permission_denied and decode_error per item."
+    gherkin_refs:
+      - "common/generic-failures.feature#GEN-RO-01"
+      - "common/generic-failures.feature#GEN-CANCEL-01"
+      - "common/generic-failures.feature#GEN-TIMEOUT-01"
+      - "common/generic-failures.feature#GEN-PERM-01"
+      - "common/generic-failures.feature#GEN-PARSE-01"

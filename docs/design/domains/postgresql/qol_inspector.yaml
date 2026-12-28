@@ -1,0 +1,460 @@
+# PostgreSQL QoL Inspector Specification (Multi-Role Operational & Analytical Superpowers)
+version: 1
+technology: postgresql
+vector: inspector
+kind: qol_inspector
+extends: common/general_inspector_qol.yaml
+base_ref: base_inspector.yaml
+contract_ref: docs/design/vectors/inspector/CONTRACT.md
+
+capabilities:
+  # --- Q1. Time-Window DBMS Metrics & Delta Telemetry ---
+  - id: "Q1.1"
+    group: "Q1. Time-Window DBMS Metrics & Delta Telemetry"
+    title: "Collect database delta metrics over a user-selected time window (local Grafana telemetry)"
+    roles: [devops, dba, architect]
+    contract_cap: CAP-07
+    lenses: [json, yaml, chart, table, timeline]
+    native_example:
+      protocol: sql-ro
+      query: |
+        BEGIN READ ONLY;
+        SET LOCAL statement_timeout = '5000ms';
+        SELECT now() AS sampled_at, datname,
+               xact_commit, xact_rollback, blks_read, blks_hit,
+               tup_returned, tup_fetched, tup_inserted, tup_updated, tup_deleted,
+               temp_files, temp_bytes, deadlocks, numbackends
+        FROM pg_stat_database
+        WHERE datname = current_database();
+        COMMIT;
+    output_example:
+      window_sec: 300
+      series:
+        - { name: "tps_commit", points: [{ x: "20:00", y: 1810 }, { x: "20:05", y: 1842.5 }] }
+        - { name: "temp_spill_mb_s", points: [{ x: "20:00", y: 0.4 }, { x: "20:05", y: 1.8 }] }
+      buffer_hit_ratio: 0.9942
+      meta:
+        refresh_mode: "periodic_snapshot"
+        poll_floor_ms: 5000
+        lens_bindings: { chart: { series_path: "series" } }
+    safety_limits:
+      - "Enforces CAP-08 prod poll floor (>= 5s) and auto-pauses after 3 consecutive timeouts; Supervisor owns RAM ring buffer."
+    gherkin_refs:
+      - "common/general_inspector_qol.yaml#GQ5.1"
+      - "common/generic-failures.feature#GEN-POLL-01"
+      - "scenarios.feature#PG-WATERMARK-01"
+      - "scenarios.feature#PG-POLL-FLOOR-01"
+      - "scenarios.feature#PG-POLL-PAUSE-01"
+      - "base_inspector.yaml#2.2"
+
+  - id: "Q1.2"
+    group: "Q1. Time-Window DBMS Metrics & Delta Telemetry"
+    title: "Track top query performance deltas from pg_stat_statements over a time window"
+    roles: [developer, dba, architect]
+    contract_cap: CAP-07
+    lenses: [json, yaml, table, chart, code]
+    native_example:
+      protocol: sql-ro
+      query: |
+        SELECT queryid::text, calls, total_exec_time, mean_exec_time,
+               rows, shared_blks_hit, shared_blks_read, temp_blks_written,
+               left(query, 400) AS query_sample
+        FROM pg_stat_statements
+        ORDER BY total_exec_time DESC
+        LIMIT 50;
+    output_example:
+      rows:
+        - { queryid: "7419283741209834", delta_calls: 12400, delta_total_ms: 48210.4, mean_ms: 3.88, temp_blks_written: 1280 }
+      meta: { extension_required: "pg_stat_statements", lens_bindings: { table: { rows_path: "rows" } } }
+    safety_limits:
+      - "Degrades explicitly to extension_not_installed when pg_stat_statements is absent or unreadable."
+    gherkin_refs:
+      - "common/generic-failures.feature#GEN-PERM-01"
+      - "scenarios.feature#PG-STAT-STMTS-01"
+      - "self#Q1.1"
+
+  # --- Q2. HA Cluster, Patroni & PgBouncer Topology ---
+  - id: "Q2.1"
+    group: "Q2. HA Cluster, Patroni & PgBouncer Topology"
+    title: "Build live HA replication topology graph (Primary, Standbys, Patroni REST, PgBouncer pools)"
+    roles: [architect, devops, etl, dba]
+    contract_cap: CAP-02
+    lenses: [json, yaml, graph, table]
+    native_example:
+      protocol: sql+http-ro
+      query: |
+        SELECT r.client_addr::text AS replica_ip, r.application_name, r.state, r.sync_state,
+               pg_wal_lsn_diff(pg_current_wal_lsn(), r.replay_lsn) AS replay_lag_bytes,
+               EXTRACT(EPOCH FROM r.replay_lag) AS replay_lag_sec,
+               s.slot_name, pg_wal_lsn_diff(pg_current_wal_lsn(), s.restart_lsn) AS retained_wal_bytes
+        FROM pg_stat_replication r
+        LEFT JOIN pg_replication_slots s ON s.active_pid = r.pid;
+      optional_patroni_ro: "GET http://<patroni-ro>:8008/cluster"
+      optional_pgbouncer_ro: "SHOW POOLS; SHOW SERVERS;"
+    output_example:
+      nodes:
+        - { id: "pg-primary-01", label: "pg-primary-01 (10.20.1.10)", role: "primary" }
+        - { id: "pg-replica-02", label: "pg-replica-02 (10.20.1.11)", role: "sync_standby", metrics: { replay_lag_sec: 0.04 } }
+      edges:
+        - { from: "pg-primary-01", to: "pg-replica-02", kind: "streaming_sync", weight: 16384 }
+      meta:
+        patroni_status: "connected"
+        lens_bindings: { graph: { nodes_path: "nodes", edges_path: "edges" } }
+    safety_limits:
+      - "Patroni REST and PgBouncer endpoints are strictly read-only and optional; unavailable endpoints degrade per field."
+    gherkin_refs:
+      - "common/generic-failures.feature#GEN-NET-02"
+      - "scenarios.feature#PG-TOPO-01"
+      - "scenarios.feature#PG-STANDBY-TOPO-01"
+      - "scenarios.feature#PG-REPL-SLOT-DENIED-01"
+      - "scenarios.feature#PG-PGBOUNCER-01"
+      - "base_inspector.yaml#1.3"
+      - "base_inspector.yaml#13.1"
+
+  - id: "Q2.2"
+    group: "Q2. HA Cluster, Patroni & PgBouncer Topology"
+    title: "Compare per-replica storage footprint (database sizes, WAL directory, retained slot WAL, temp disk)"
+    roles: [architect, devops, dba, etl]
+    contract_cap: CAP-02
+    lenses: [json, yaml, treemap, table, chart]
+    native_example:
+      protocol: sql-ro
+      query: |
+        SELECT inet_server_addr()::text AS node_ip, pg_is_in_recovery() AS is_standby,
+               (SELECT sum(pg_database_size(oid)) FROM pg_database) AS total_db_bytes,
+               (SELECT COALESCE(sum(pg_wal_lsn_diff(
+                  CASE WHEN pg_is_in_recovery() THEN pg_last_wal_replay_lsn() ELSE pg_current_wal_lsn() END,
+                  restart_lsn)), 0) FROM pg_replication_slots) AS retained_slot_wal_bytes;
+    output_example:
+      items:
+        - { id: "pg-primary-01", label: "Primary DB + WAL", weight_numeric: 842726885376, retained_slot_wal_bytes: 18253611008 }
+        - { id: "pg-replica-02", label: "Replica-02 DB + WAL", weight_numeric: 842190441472, retained_slot_wal_bytes: 0 }
+      meta: { lens_bindings: { treemap: { items_path: "items", weight_field: "weight_numeric" } } }
+    safety_limits:
+      - "Uses catalog size functions and LSN diffs; never requires OS SSH root access unless explicitly configured."
+    gherkin_refs:
+      - "scenarios.feature#PG-TOPO-01"
+      - "self#Q2.1"
+      - "base_inspector.yaml#2.2"
+      - "base_inspector.yaml#13.2"
+
+  # --- Q3. Lock-Tree & Blocker Chain X-Ray ---
+  - id: "Q3.1"
+    group: "Q3. Lock-Tree & Blocker Chain X-Ray"
+    title: "Build recursive blocking graph and flag long idle-in-transaction snapshot holders"
+    roles: [devops, dba, developer]
+    contract_cap: CAP-06
+    lenses: [json, yaml, tree, graph, table]
+    native_example:
+      protocol: sql-ro
+      query: |
+        WITH RECURSIVE blockers AS (
+          SELECT pid, unnest(pg_blocking_pids(pid)) AS blocker_pid
+          FROM pg_stat_activity
+          WHERE cardinality(pg_blocking_pids(pid)) > 0
+        )
+        SELECT b.blocker_pid, a_blk.usename AS blocker_user, a_blk.state AS blocker_state,
+               now() - a_blk.xact_start AS blocker_xact_age,
+               b.pid AS blocked_pid, now() - a_wait.query_start AS wait_duration,
+               left(a_blk.query, 300) AS blocker_query
+        FROM blockers b
+        JOIN pg_stat_activity a_blk ON a_blk.pid = b.blocker_pid
+        JOIN pg_stat_activity a_wait ON a_wait.pid = b.pid;
+    output_example:
+      nodes:
+        - { id: "48219", label: "PID 48219 (idle in transaction, 412s)", role: "root_blocker" }
+        - { id: "48301", label: "PID 48301 (waiting 95s)", role: "waiter" }
+        - { id: "48315", label: "PID 48315 (waiting 40s)", role: "leaf_waiter" }
+      edges:
+        - { from: "48219", to: "48301", kind: "blocks" }
+        - { from: "48301", to: "48315", kind: "blocks" }
+      meta: { lens_bindings: { graph: { nodes_path: "nodes", edges_path: "edges" } } }
+    safety_limits:
+      - "Read-only catalog query; never invokes pg_terminate_backend or pg_cancel_backend on other sessions."
+    gherkin_refs:
+      - "common/generic-failures.feature#GEN-RO-01"
+      - "scenarios.feature#PG-LOCKTREE-01"
+      - "base_inspector.yaml#12.1"
+      - "base_inspector.yaml#12.2"
+
+  # --- Q4. Storage, Bloat, Index, Sequence & Vacuum Health Audit ---
+  - id: "Q4.1"
+    group: "Q4. Storage, Bloat, Index, Sequence & Vacuum Health Audit"
+    title: "Audit XID & multixact wraparound danger countdown per database and relation"
+    roles: [dba, devops, architect]
+    contract_cap: CAP-02
+    lenses: [json, yaml, table, chart]
+    native_example:
+      protocol: sql-ro
+      query: |
+        SELECT n.nspname AS schema_name, c.relname AS table_name,
+               age(c.relfrozenxid) AS xid_age,
+               ROUND((age(c.relfrozenxid)::numeric / 2147483647) * 100, 2) AS wraparound_pct,
+               mxid_age(c.relminmxid) AS mxid_age
+        FROM pg_class c
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE c.relkind IN ('r', 'm', 't')
+        ORDER BY xid_age DESC
+        LIMIT 50;
+    output_example:
+      rows:
+        - { schema_name: "public", table_name: "events", xid_age: 1620000000, wraparound_pct: 75.44, mxid_age: 412000 }
+      meta: { lens_bindings: { table: { rows_path: "rows" } } }
+    safety_limits:
+      - "Pure pg_class catalog lookup with 0 table scans."
+    gherkin_refs:
+      - "scenarios.feature#PG-XID-01"
+      - "base_inspector.yaml#2.2"
+      - "base_inspector.yaml#4.1"
+
+  - id: "Q4.2"
+    group: "Q4. Storage, Bloat, Index, Sequence & Vacuum Health Audit"
+    title: "Detect unused indexes, invalid indexes, duplicate prefix indexes, and foreign keys missing indexes"
+    roles: [dba, developer, architect, etl]
+    contract_cap: CAP-02
+    lenses: [json, yaml, table, treemap]
+    native_example:
+      protocol: sql-ro
+      query: |
+        -- Foreign keys lacking a leading-column supporting index
+        SELECT con.conname AS fk_name, con.conrelid::regclass::text AS table_name,
+               pg_get_constraintdef(con.oid) AS fk_def
+        FROM pg_constraint con
+        WHERE con.contype = 'f'
+          AND NOT EXISTS (
+            SELECT 1 FROM pg_index ix
+            WHERE ix.indrelid = con.conrelid AND ix.indisvalid
+              AND (ix.indkey::smallint[])[0:array_length(con.conkey,1)-1] = con.conkey
+          );
+    output_example:
+      unused_indexes:
+        - { index_name: "idx_orders_legacy_ref", size_bytes: 12884901888, idx_scan: 0 }
+      missing_fk_indexes:
+        - { fk_name: "fk_invoices_customer", table_name: "public.invoices", fk_def: "FOREIGN KEY (customer_id) REFERENCES public.customers(id)" }
+      meta: { lens_bindings: { treemap: { items_path: "unused_indexes", weight_field: "size_bytes" } } }
+    safety_limits:
+      - "Catalog-only audit; zero pgstattuple full-table scans unless explicitly opted in."
+    gherkin_refs:
+      - "scenarios.feature#PG-XID-01"
+      - "base_inspector.yaml#6.1"
+      - "base_inspector.yaml#7.1"
+
+  - id: "Q4.3"
+    group: "Q4. Storage, Bloat, Index, Sequence & Vacuum Health Audit"
+    title: "Audit int4/serial sequence exhaustion risk and autovacuum/analyze starvation"
+    roles: [dba, devops, developer]
+    contract_cap: CAP-02
+    lenses: [json, yaml, table, chart]
+    native_example:
+      protocol: sql-ro
+      query: |
+        SELECT schemaname, sequencename, data_type, last_value, max_value,
+               ROUND((COALESCE(last_value, 0)::numeric / NULLIF(max_value, 0)) * 100, 2) AS used_pct
+        FROM pg_sequences
+        WHERE data_type IN ('smallint', 'integer')
+        ORDER BY used_pct DESC NULLS LAST;
+    output_example:
+      at_risk_sequences:
+        - { sequencename: "legacy_ticket_id_seq", data_type: "integer", used_pct: 89.41 }
+      stale_analyze_tables:
+        - { table: "public.events", n_mod_since_analyze: 8400000, last_autoanalyze: "2026-11-30T03:00:00Z" }
+      meta: { lens_bindings: { table: { rows_path: "at_risk_sequences" } } }
+    safety_limits:
+      - "Reads pg_sequences and pg_stat_user_tables without calling nextval()."
+    gherkin_refs:
+      - "scenarios.feature#PG-SEQ-01"
+      - "base_inspector.yaml#4.2"
+      - "base_inspector.yaml#9.2"
+
+  # --- Q5. ETL & Partitioning Health ---
+  - id: "Q5.1"
+    group: "Q5. ETL & Partitioning Health"
+    title: "Audit partitioned tables for missing upcoming windows, default spillover, size skew, and missing PKs"
+    roles: [etl, dba, architect]
+    contract_cap: CAP-02
+    lenses: [json, yaml, table, tree, chart]
+    native_example:
+      protocol: sql-ro
+      query: |
+        SELECT parent.relname AS parent_table, child.relname AS partition_name,
+               pg_get_expr(child.relpartbound, child.oid) AS bound_expr,
+               child.reltuples::bigint AS est_rows, pg_total_relation_size(child.oid) AS total_bytes
+        FROM pg_inherits inh
+        JOIN pg_class parent ON parent.oid = inh.inhparent
+        JOIN pg_class child ON child.oid = inh.inhrelid
+        WHERE parent.relkind = 'p'
+        ORDER BY parent.relname, child.relname;
+    output_example:
+      parent_table: "public.orders"
+      missing_next_window: "2027-01"
+      default_partition_rows: 48200
+      max_to_median_size_ratio: 9.4
+      tables_without_pk: ["staging.raw_clicks"]
+      meta: { lens_bindings: { table: { rows_path: "$" } } }
+    safety_limits:
+      - "Catalog-only partition inspection; zero row scans on child partitions."
+    gherkin_refs:
+      - "scenarios.feature#PG-PART-01"
+      - "scenarios.feature#PG-EMPTY-NOPK-01"
+      - "base_inspector.yaml#4.4"
+
+  - id: "Q5.2"
+    group: "Q5. ETL & Partitioning Health"
+    title: "Track live COPY/CREATE INDEX/VACUUM progress views and logical replication slot lag"
+    roles: [etl, dba, devops]
+    contract_cap: CAP-07
+    lenses: [json, yaml, table, timeline]
+    native_example:
+      protocol: sql-ro
+      query: |
+        SELECT pid, relid::regclass::text AS table_name, command, type,
+               bytes_processed, bytes_total, tuples_processed, tuples_excluded
+        FROM pg_stat_progress_copy;
+    output_example:
+      active_ops:
+        - { pid: 51002, table_name: "staging.raw_clicks", command: "COPY FROM", pct_complete: 64.2 }
+      logical_slots_at_risk:
+        - { slot_name: "etl_cdc_slot", active: false, retained_wal_bytes: 18253611008 }
+      meta: { refresh_mode: "periodic_snapshot" }
+    safety_limits:
+      - "Read-only progress catalog polling obeying CAP-08 prod poll floor."
+    gherkin_refs:
+      - "common/generic-failures.feature#GEN-POLL-01"
+      - "scenarios.feature#PG-TOPO-01"
+      - "base_inspector.yaml#12.2"
+      - "base_inspector.yaml#13.2"
+
+  # --- Q6. Security, Compliance & Effective Access Audit ---
+  - id: "Q6.1"
+    group: "Q6. Security, Compliance & Effective Access Audit"
+    title: "Resolve transitive role permissions matrix, RLS gaps, privileged roles, and non-SSL sessions"
+    roles: [auditor, architect, dba]
+    contract_cap: CAP-02
+    lenses: [json, yaml, table, graph]
+    native_example:
+      protocol: sql-ro
+      query: |
+        WITH RECURSIVE role_tree AS (
+          SELECT oid AS member_oid, oid AS role_oid, ARRAY[rolname] AS path FROM pg_roles
+          UNION ALL
+          SELECT rt.member_oid, m.roleid, rt.path || r.rolname
+          FROM role_tree rt
+          JOIN pg_auth_members m ON m.member = rt.role_oid
+          JOIN pg_roles r ON r.oid = m.roleid
+          WHERE NOT (r.rolname = ANY(rt.path))
+        )
+        SELECT DISTINCT pg_get_userbyid(member_oid) AS login_role, pg_get_userbyid(role_oid) AS effective_role, path
+        FROM role_tree;
+    output_example:
+      unencrypted_sessions: 1
+      rls_enabled_without_policies: ["public.tenant_secrets"]
+      effective_access:
+        - { role: "bi_reader", table: "public.customers", columns: ["id", "country"], denied_columns: ["tax_id"], via: ["analytics_group"] }
+      meta: { lens_bindings: { graph: { nodes_path: "effective_access" } } }
+    safety_limits:
+      - "Cycle-safe recursive pg_auth_members walk; never queries pg_authid."
+    gherkin_refs:
+      - "common/generic-failures.feature#GEN-PERM-01"
+      - "scenarios.feature#PG-COLGRANT-01"
+      - "base_inspector.yaml#11.1"
+      - "base_inspector.yaml#11.2"
+
+  # --- Q7. Analyst Content Profiling & Deep JSONB Discovery ---
+  - id: "Q7.1"
+    group: "Q7. Analyst Content Profiling & Deep JSONB Discovery"
+    title: "Compute zero-scan-first meta.stats and emit explicit analytics/chart/pie lens_bindings"
+    roles: [analyst, developer]
+    contract_cap: CAP-05
+    lenses: [json, yaml, analytics, chart, pie, table]
+    native_example:
+      protocol: sql-ro
+      query: |
+        -- Tier 1: zero-scan planner statistics
+        SELECT attname, null_frac, n_distinct, most_common_vals::text,
+               most_common_freqs, histogram_bounds::text, correlation
+        FROM pg_stats
+        WHERE schemaname = $1 AND tablename = $2
+        ORDER BY attname;
+    output_example:
+      source: "pg_stats"
+      last_analyze: "2026-12-28T18:10:00Z"
+      stats:
+        status:
+          null_frac: 0.0
+          n_distinct: 4
+          top_k:
+            - { label: "paid", value_numeric: 72000, ratio: 0.72 }
+            - { label: "pending", value_numeric: 21000, ratio: 0.21 }
+            - { label: "other", value_numeric: 7000, ratio: 0.07 }
+      meta:
+        lens_bindings:
+          pie: { slices_path: "stats.status.top_k" }
+          chart: { buckets_path: "stats.total_amount.histogram" }
+          analytics: { schema_path: "schema", stats_path: "stats" }
+    safety_limits:
+      - "Tier 1 runs 0 sequential scans; opt-in Tier 2 streaming suppresses categories with count < 5 into 'other'."
+      - "Emits explicit lens_bindings so pie, chart, and analytics lenses stay 100% domain-blind."
+    gherkin_refs:
+      - "common/general_inspector_qol.yaml#GQ3.1"
+      - "common/generic-failures.feature#GEN-SCALE-01"
+      - "scenarios.feature#PG-STATS-01"
+      - "scenarios.feature#PG-STATS-UNAVAIL-01"
+      - "scenarios.feature#PG-STATS-PII-01"
+      - "base_inspector.yaml#14.1"
+
+  - id: "Q7.2"
+    group: "Q7. Analyst Content Profiling & Deep JSONB Discovery"
+    title: "Infer nested JSONB key schemas, type unions, and soft-FK/data-quality anomalies on bounded samples"
+    roles: [analyst, developer]
+    contract_cap: CAP-05
+    lenses: [json, yaml, tree, table, analytics]
+    native_example:
+      protocol: sql-ro
+      query: |
+        -- Bounded sample of JSONB payloads (<= SAMPLE_SIZE rows, lazy-capped per cell)
+        SELECT id, metadata FROM public.orders WHERE metadata IS NOT NULL LIMIT 100;
+    output_example:
+      jsonb_paths:
+        - { path: "$.shipping.address.zip", types: ["string", "null"], presence_ratio: 0.94 }
+        - { path: "$.items[].price", types: ["number", "string"], presence_ratio: 1.0, type_drift: true }
+      anomalies:
+        - { kind: "trailing_whitespace", column: "country_code", affected_in_sample: 3 }
+      meta: { sampled: true, sample_size: 100 }
+    safety_limits:
+      - "Runs strictly on bounded samples with lazy cell size cap; flags type drift across records."
+    gherkin_refs:
+      - "common/general_inspector_qol.yaml#GQ2.1"
+      - "scenarios.feature#PG-JSONB-01"
+      - "scenarios.feature#PG-JSONB-BAD-01"
+      - "base_inspector.yaml#14.1"
+      - "base_inspector.yaml#14.3"
+
+  # --- Q8. Cross-Environment Structural & Config Drift Diff ---
+  - id: "Q8.1"
+    group: "Q8. Cross-Environment Structural & Config Drift Diff"
+    title: "Compare two independent read-only PostgreSQL snapshots (staging vs prod) via Supervisor RAM"
+    roles: [architect, devops, developer]
+    contract_cap: CAP-02
+    lenses: [json, yaml, diff, table]
+    native_example:
+      protocol: supervisor-diff
+      query: |
+        -- Executed by Supervisor over two independent Inspector snapshots (INV-05 zero coupling):
+        -- Left:  $pg_staging (base_inspector.yaml#1.2, #4.3, #6.1, #7.1, #11.2)
+        -- Right: $pg_prod    (base_inspector.yaml#1.2, #4.3, #6.1, #7.1, #11.2)
+    output_example:
+      missing_indexes_on_prod: ["idx_orders_tenant_created"]
+      column_type_mismatches:
+        - { table: "public.payments", column: "amount", staging: "numeric(20,6)", prod: "numeric(12,2)" }
+      pg_settings_diffs:
+        - { name: "work_mem", staging: "64MB", prod: "16MB" }
+      meta: { lens_bindings: { diff: { left_ref: "$pg_staging", right_ref: "$pg_prod" } } }
+    safety_limits:
+      - "Neither PostgreSQL Inspector directly accesses the other; diff executes on Supervisor snapshots."
+    gherkin_refs:
+      - "scenarios.feature#PG-DRIFT-01"
+      - "scenarios.feature#PG-DRIFT-STALE-01"
+      - "scenarios.feature#PG-DECOUPLED-01"
+      - "base_inspector.yaml#1.2"
+      - "base_inspector.yaml#4.3"
+      - "base_inspector.yaml#6.1"

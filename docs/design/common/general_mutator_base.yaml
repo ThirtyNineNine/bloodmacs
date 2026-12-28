@@ -1,0 +1,138 @@
+# General Base Mutator Specification (Universal Write-Sidecar Foundation)
+# Inherited by every concrete technology `base_mutator.yaml` via `extends: common/general_mutator_base.yaml`.
+# Pure write-governance, dry-run, reversibility, and ordered-history primitives.
+
+version: 1
+scope: general
+vector: mutator
+kind: general_mutator_base
+contract_ref: docs/design/vectors/mutator/CONTRACT.md
+
+capabilities:
+  # --- MB1. Elevation & Environment Policy Gate ---
+  - id: "MB1.1"
+    group: "MB1. Elevation & Environment Policy Gate"
+    title: "Explicitly elevate a bound Read-Only Inspector connection into a policy-gated Mutator session"
+    contract_cap: CAP-01
+    lenses: [json, yaml, card]
+    native_example:
+      protocol: elevation
+      call: "elevate(inspector_conn='conn-981', env='prod', role='operator', secret_ref='vault://pass/prod/orders-rw')"
+    output_example:
+      mutator_session_id: "mut-402"
+      bound_inspector: "conn-981"
+      environment: "prod"
+      policy: { require_dry_run: true, max_affected_items: 100, allow_irreversible: false }
+    safety_limits:
+      - "Fails closed when policy is missing, write credentials are unavailable, or environment blocks mutations."
+    gherkin_refs:
+      - "common/generic-failures.feature#GEN-AUTH-01"
+      - "common/generic-failures.feature#GEN-AUTH-02"
+      - "common/generic-failures.feature#GEN-RO-01"
+
+  # --- MB2. Staged Local Delta & Exact-Plan Dry-Run ---
+  - id: "MB2.1"
+    group: "MB2. Staged Local Delta & Exact-Plan Dry-Run"
+    title: "Stage local delta changes without upstream side effects and compute blast-radius dry-run plan"
+    contract_cap: CAP-02
+    lenses: [json, yaml, diff, table]
+    native_example:
+      protocol: dry-run
+      call: "dry_run(session='mut-402', staged_delta=[{uri:'pg://prod/orders#pk=42', set:{status:'refunded'}}])"
+    output_example:
+      plan_id: "plan-88"
+      affected_count: 1
+      reversibility_tier: "transactional"
+      cascade_warnings: []
+      consistency_token_checked: "lsn:0/94A12F00"
+      upstream_writes_sent: 0
+    safety_limits:
+      - "Staging, previewing, or canceling sends 0 mutating commands upstream; dry-run respects technology timeouts and cancel."
+    gherkin_refs:
+      - "common/generic-failures.feature#GEN-CANCEL-01"
+      - "common/generic-failures.feature#GEN-TIMEOUT-01"
+      - "self#MB1.1"
+
+  # --- MB3. Honest 3-Tier Reversibility Classification ---
+  - id: "MB3.1"
+    group: "MB3. Honest 3-Tier Reversibility Classification"
+    title: "Classify every mutation as transactional, compensatable, or irreversible before confirmation"
+    contract_cap: CAP-03
+    lenses: [json, yaml, card]
+    native_example:
+      protocol: reversibility
+      call: "classify_reversibility(op) -> 'transactional' | 'compensatable' | 'irreversible'"
+    output_example:
+      operation: "kafka.produce(topic='payments.events')"
+      reversibility_tier: "irreversible"
+      rollback_available: false
+      elevated_confirm_required: true
+    safety_limits:
+      - "Irreversible operations NEVER advertise a fake rollback action; blocked by default in restricted prod profiles."
+    gherkin_refs:
+      - "self#MB2.1"
+
+  # --- MB4. Optimistic Concurrency & Exact-Plan Commit ---
+  - id: "MB4.1"
+    group: "MB4. Optimistic Concurrency & Exact-Plan Commit"
+    title: "Commit exact verified dry-run plan with consistency-token conflict detection"
+    contract_cap: CAP-04
+    lenses: [json, yaml, diff, card]
+    native_example:
+      protocol: commit
+      call: "commit(plan_id='plan-88', expected_token='lsn:0/94A12F00', confirm_token='human-ok')"
+    output_example:
+      committed: true
+      history_step_id: "step-001"
+      affected_count: 1
+      new_consistency_token: "lsn:0/94A13120"
+      conflicts: []
+    safety_limits:
+      - "Aborts commit with conflict details if upstream state drifted after dry-run; preserves local staged delta for re-preview."
+    gherkin_refs:
+      - "common/generic-failures.feature#GEN-NET-02"
+      - "common/generic-failures.feature#GEN-TIMEOUT-01"
+      - "self#MB2.1"
+
+  # --- MB5. Ordered Per-Connection History & Chained Rollback ---
+  - id: "MB5.1"
+    group: "MB5. Ordered Per-Connection History & Chained Rollback"
+    title: "Record chronological per-connection mutation history and execute safe chained rollback"
+    contract_cap: CAP-05
+    lenses: [json, yaml, timeline, table, diff]
+    native_example:
+      protocol: rollback
+      call: "rollback_to(session='mut-402', target_step='step-000', conflict_policy='halt_on_drift')"
+    output_example:
+      rolled_back_steps: ["step-003", "step-002"]
+      halted_at_step: "step-001"
+      halt_reason: "irreversible_step_reached"
+      conflicts: []
+    safety_limits:
+      - "Checks preconditions before every reverse step; halts cleanly on external concurrent drift or irreversible boundary."
+    gherkin_refs:
+      - "self#MB3.1"
+      - "self#MB4.1"
+
+  # --- MB6. Structured Audit Log & Safety Caps ---
+  - id: "MB6.1"
+    group: "MB6. Structured Audit Log & Safety Caps"
+    title: "Emit credential-redacted audit entries and enforce technology write caps"
+    contract_cap: CAP-06
+    lenses: [json, yaml, table, timeline]
+    native_example:
+      protocol: audit
+      call: "append_audit(session='mut-402', plan_id='plan-88', outcome='committed') | check_write_caps(op)"
+    output_example:
+      audit_id: "aud-9901"
+      timestamp: "2026-12-28T20:15:00Z"
+      actor: "operator"
+      connection: "prod-orders"
+      affected_count: 1
+      secrets_redacted: true
+      cap_cap_check: "pass (1 <= 100)"
+    safety_limits:
+      - "Rejects unbounded writes lacking explicit predicates or exceeding CAP-07 max affected item limits."
+    gherkin_refs:
+      - "common/generic-failures.feature#GEN-AUTH-01"
+      - "self#MB4.1"

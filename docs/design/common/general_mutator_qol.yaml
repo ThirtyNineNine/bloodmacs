@@ -1,0 +1,90 @@
+# General QoL Mutator Specification (Universal Write Safety & Ergonomics Multipliers)
+# Inherited by concrete technology `qol_mutator.yaml` via `extends: common/general_mutator_qol.yaml`.
+
+version: 1
+scope: general
+vector: mutator
+kind: general_mutator_qol
+contract_ref: docs/design/vectors/mutator/CONTRACT.md
+base_ref: general_mutator_base.yaml
+
+capabilities:
+  # --- MQ1. Shadow / Staging Dry-Run Replay ---
+  - id: "MQ1.1"
+    group: "MQ1. Shadow / Staging Dry-Run Replay"
+    title: "Test an irreversible or high-risk mutation plan against a staging/shadow target before production"
+    contract_cap: CAP-02
+    lenses: [json, yaml, diff, card]
+    native_example:
+      protocol: shadow-run
+      call: "shadow_execute(plan_id='plan-88', shadow_profile='staging-orders')"
+    output_example:
+      shadow_target: "staging-orders"
+      shadow_status: "passed"
+      observed_latency_ms: 42
+      production_writes_sent: 0
+    safety_limits:
+      - "Explicitly verifies shadow target differs from production endpoint before firing."
+    gherkin_refs:
+      - "common/generic-failures.feature#GEN-NET-01"
+      - "general_mutator_base.yaml#MB2.1"
+      - "general_mutator_base.yaml#MB3.1"
+
+  # --- MQ2. Partial-Failure Batch Accounting & Resume Plan ---
+  - id: "MQ2.1"
+    group: "MQ2. Partial-Failure Batch Accounting & Resume Plan"
+    title: "Track per-item succeeded, failed, and skipped results on non-transactional batches with compensating plan"
+    contract_cap: CAP-05
+    lenses: [json, yaml, table, diff]
+    native_example:
+      protocol: batch-recovery
+      call: "commit_batch(plan_id='plan-91', stop_on_first_error=true)"
+    output_example:
+      total_items: 20
+      succeeded: 7
+      failed: [{ index: 7, uri: "s3://bucket/obj-8", error: "permission_denied" }]
+      skipped: 12
+      compensating_plan_id: "comp-plan-91"
+      resume_plan_id: "resume-plan-91"
+    safety_limits:
+      - "Never reports partial batch failure as full success or silent rollback; preserves exact per-item status."
+    gherkin_refs:
+      - "common/generic-failures.feature#GEN-PERM-01"
+      - "common/generic-failures.feature#GEN-NET-02"
+      - "general_mutator_base.yaml#MB4.1"
+
+  # --- MQ3. Idempotency-Key & Duplicate-Submission Guard ---
+  - id: "MQ3.1"
+    group: "MQ3. Idempotency-Key & Duplicate-Submission Guard"
+    title: "Attach deterministic idempotency tokens and block accidental double-commit of an already executed plan"
+    contract_cap: CAP-04
+    lenses: [json, yaml, card]
+    native_example:
+      protocol: idempotency
+      call: "commit(plan_id='plan-88', idempotency_key='idem-88-v1')"
+    output_example:
+      duplicate_blocked: true
+      original_step_id: "step-001"
+      upstream_writes_sent: 0
+    safety_limits:
+      - "Refuses re-execution of a committed plan_id unless the user explicitly clones it into a new dry-run plan."
+    gherkin_refs:
+      - "general_mutator_base.yaml#MB4.1"
+
+  # --- MQ4. Environment Ergonomics Profiles (dev Fast-Path vs prod Lock) ---
+  - id: "MQ4.1"
+    group: "MQ4. Environment Ergonomics Profiles"
+    title: "Apply declarative environment presets (fast local/dev iteration vs strict staging/prod guardrails)"
+    contract_cap: CAP-01
+    lenses: [json, yaml, table]
+    native_example:
+      protocol: policy-preset
+      call: "resolve_policy(env='dev|staging|prod')"
+    output_example:
+      dev: { single_step_confirm: true, allow_irreversible: true, max_affected_items: 10000 }
+      prod: { require_dry_run: true, double_confirm_irreversible: true, max_affected_items: 100 }
+    safety_limits:
+      - "Unknown or untagged connection profiles default strictly to prod-level safety guardrails (fail-closed)."
+    gherkin_refs:
+      - "general_mutator_base.yaml#MB1.1"
+      - "general_mutator_base.yaml#MB6.1"

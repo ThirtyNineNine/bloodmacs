@@ -1,0 +1,150 @@
+# General QoL Inspector Specification (Universal Operational & Analytical Multipliers)
+# Inherited by every concrete technology `qol_inspector.yaml` via `extends: common/general_inspector_qol.yaml`.
+# Pure Inspector-side QoL primitives: zero domain leakage into Lenses, zero AI dependency.
+
+version: 1
+scope: general
+vector: inspector
+kind: general_inspector_qol
+contract_ref: docs/design/vectors/inspector/CONTRACT.md
+base_ref: general_inspector_base.yaml
+
+capabilities:
+  # --- GQ1. Nested Codec & Recursive Payload Unwrapping ---
+  - id: "GQ1.1"
+    group: "GQ1. Nested Codec & Recursive Payload Unwrapping"
+    title: "Read-only cascaded decoding of compressed, encoded, or schema-wrapped payloads"
+    contract_cap: CAP-02
+    lenses: [json, yaml, hex, tree]
+    native_example:
+      protocol: codec-unwrap
+      call: "unwrap(bytes, chain=['zstd', 'confluent_wire_header', 'avro(schema_id=412)']) | unwrap(text, chain=['jwt_claims'])"
+    output_example:
+      unwrap_chain: ["gzip", "json"]
+      decoded: { order_id: "ORD-991", total: "149.90" }
+      meta: { original_bytes: 418, decoded_bytes: 1920, signature_verified: false }
+    safety_limits:
+      - "Enforces decompression ratio cap (zip-bomb protection) and bounded decoded window size."
+    gherkin_refs:
+      - "common/generic-failures.feature#GEN-PARSE-01"
+      - "common/generic-failures.feature#GEN-SCALE-01"
+      - "general_inspector_base.yaml#GB1.2"
+
+  # --- GQ2. Schemaless Inference & Schema Drift Detection ---
+  - id: "GQ2.1"
+    group: "GQ2. Schemaless Inference & Schema Drift Detection"
+    title: "Infer nested schemas, union types, and live schema drift on schemaless or semi-structured sources"
+    contract_cap: CAP-05
+    lenses: [json, yaml, tree, table, diff]
+    native_example:
+      protocol: schema-infer
+      call: "infer_schema(stream='logs.jsonl', sample_size=1000)"
+    output_example:
+      fields:
+        - path: "$.user.id"
+          types: ["int64", "string"]
+          presence_ratio: 0.992
+        - path: "$.error_code"
+          types: ["string", "null"]
+          first_seen_at_record: 4201
+      drift_detected: true
+    safety_limits:
+      - "Runs strictly on bounded samples or streaming sketches; never materializes full multi-GB streams."
+    gherkin_refs:
+      - "common/generic-failures.feature#GEN-SCALE-01"
+      - "common/generic-failures.feature#GEN-PARSE-01"
+      - "general_inspector_base.yaml#GB2.2"
+
+  # --- GQ3. Safe Parallel Statistical Profiling & Lens Binding Emission ---
+  - id: "GQ3.1"
+    group: "GQ3. Safe Parallel Statistical Profiling & Lens Binding Emission"
+    title: "Compute sanitized meta.stats and emit explicit lens_bindings satisfying domain-blind Lens input contracts"
+    contract_cap: CAP-05
+    lenses: [json, yaml, analytics, chart, pie, table]
+    native_example:
+      protocol: profile
+      call: "compute_stats(target, strategy='catalog_first|streaming_sketch', privacy_k=5)"
+    output_example:
+      source: "catalog_stats"
+      stats:
+        status:
+          null_frac: 0.0
+          distinct_est: 4
+          top_k: [{ label: "paid", count: 72000 }, { label: "pending", count: 21000 }]
+      meta:
+        lens_bindings:
+          pie: { slices_path: "stats.status.top_k" }
+          chart: { buckets_path: "stats.amount.histogram" }
+          analytics: { schema_path: "schema", stats_path: "stats" }
+    safety_limits:
+      - "Inspector owns deciding how domain data maps onto domain-blind Lens contracts (pie, chart, graph, analytics); Lenses remain zero-domain."
+      - "Suppresses categories below privacy_k into 'other' so rare production values never leak."
+    gherkin_refs:
+      - "common/generic-failures.feature#GEN-SCALE-01"
+      - "common/generic-failures.feature#GEN-CANCEL-01"
+      - "general_inspector_base.yaml#GB4.1"
+
+  # --- GQ4. Execution Cost Telemetry & Pushdown Accounting ---
+  - id: "GQ4.1"
+    group: "GQ4. Execution Cost Telemetry & Pushdown Accounting"
+    title: "Emit meta.execution telemetry (bytes transferred, scanned vs returned, RTT, pushdown ratio)"
+    contract_cap: CAP-04
+    lenses: [json, yaml, card, chart]
+    native_example:
+      protocol: telemetry
+      call: "execute_read(op) -> {data, meta: {execution}}"
+    output_example:
+      meta:
+        execution:
+          rtt_ms: 14.2
+          bytes_transferred: 28410
+          records_scanned_est: 100
+          records_returned: 100
+          pushdown_ratio: 1.0
+          local_fallback_warning: null
+    safety_limits:
+      - "Explicitly warns whenever a requested filter silently fell back from native pushdown to bounded local filtering."
+    gherkin_refs:
+      - "common/generic-failures.feature#GEN-TIMEOUT-01"
+      - "general_inspector_base.yaml#GB2.4"
+
+  # --- GQ5. Delta Refresh Modes & Consistency Tokens ---
+  - id: "GQ5.1"
+    group: "GQ5. Delta Refresh Modes & Consistency Tokens"
+    title: "Declare incremental refresh mode (native_cursor, event_watch, periodic_snapshot) and consistency token"
+    contract_cap: CAP-07
+    lenses: [json, yaml, chart, timeline]
+    native_example:
+      protocol: delta
+      call: "fetch_delta(since_token='offset:981244', min_poll_ms=5000)"
+    output_example:
+      refresh_mode: "native_cursor"
+      consistency_token: "offset:981251"
+      delta_records_count: 7
+      poll_floor_ms: 5000
+    safety_limits:
+      - "Enforces environment poll floor and auto-pauses after 3 consecutive upstream failures; storage ring lives in Supervisor."
+    gherkin_refs:
+      - "common/generic-failures.feature#GEN-POLL-01"
+      - "general_inspector_base.yaml#GB5.1"
+
+  # --- GQ6. Rate-Limit, Backpressure & Circuit-Breaker Protection ---
+  - id: "GQ6.1"
+    group: "GQ6. Rate-Limit, Backpressure & Circuit-Breaker Protection"
+    title: "Respect upstream rate limits (Retry-After, API quotas), bound concurrency, and trip circuit breaker on storms"
+    contract_cap: CAP-08
+    lenses: [json, yaml, card]
+    native_example:
+      protocol: backpressure
+      call: "guard_request(max_concurrency=4, respect_retry_after=true, breaker_failures=3)"
+    output_example:
+      quota_remaining: 412
+      quota_reset_at: "2026-12-28T23:45:00Z"
+      retry_after_sec: null
+      circuit_state: "closed"
+    safety_limits:
+      - "Never hammers a throttled or degraded production endpoint with blind retry loops; surfaces quota pressure in meta."
+    gherkin_refs:
+      - "common/generic-failures.feature#GEN-TIMEOUT-01"
+      - "common/generic-failures.feature#GEN-POLL-01"
+      - "self#GQ4.1"

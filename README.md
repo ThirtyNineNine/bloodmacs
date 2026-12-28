@@ -11,6 +11,7 @@
 - [Modules](#modules)
 - [Bench Highlights](#bench-highlights)
 - [Quick Start](#quick-start)
+- [Contributing](#contributing)
 
 ---
 
@@ -234,3 +235,12 @@ ulimit -s 8192 && BLOOD_JOBS=4 BLOOD_THREADS=4 BLOOD_CPU=native nice -n 19 \
 ./artifacts/tools/bloodmacs -Q --batch -l emacs/test/src/floatfns-tests.el -f ert-run-tests-batch-and-exit
 ./scripts/parity_report.sh ./artifacts/tools/bloodmacs
 ```
+
+---
+
+## Contributing
+
+Bloodmacs accepts contributions on two independent tracks — see [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md):
+
+- **Track A — Analytical Domain Design (zero Emacs or Blood knowledge required):** Research real competitors, map capability slots and invariants against the Wave 1 Vector Base Contracts ([`docs/design/README.md`](docs/design/README.md) — `inspector`, `mutator`, `generator`, `lens`), and write exhaustive Gherkin 3 corner-case suites using the local agent skill [`.agents/skills/bloodmacs-design-contribute/SKILL.md`](.agents/skills/bloodmacs-design-contribute/SKILL.md).
+- **Track B — Core Engine Engineering:** Implement native GNU Emacs 32.0.50 C-primitives in Blood under the Zero-Trust engineering contract in [`AGENTS.md`](AGENTS.md).

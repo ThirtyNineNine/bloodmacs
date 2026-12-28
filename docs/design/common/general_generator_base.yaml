@@ -1,0 +1,89 @@
+# General Base Generator Specification (Universal Deterministic Non-AI Synthesis Foundation)
+# Inherited by concrete domain `base_generator.yaml` via `extends: common/general_generator_base.yaml`.
+# Pure streaming, seed-deterministic synthesis (zero LLM dependency, zero live AI masking).
+
+version: 1
+scope: general
+vector: generator
+kind: general_generator_base
+contract_ref: docs/design/vectors/generator/CONTRACT.md
+
+capabilities:
+  # --- GENB1. Blueprint Loading & Feasibility Validation ---
+  - id: "GENB1.1"
+    group: "GENB1. Blueprint Loading & Feasibility Validation"
+    title: "Validate schema, constraints, and bounds upfront (fail fast on unsatisfiable rules)"
+    contract_cap: CAP-01
+    lenses: [json, yaml, card]
+    native_example:
+      protocol: validate-blueprint
+      call: "validate_blueprint(schema='orders.schema', rules=[{field:'age', min:50, max:10}])"
+    output_example:
+      feasible: false
+      conflicts:
+        - field: "age"
+          reason: "min (50) exceeds max (10)"
+    safety_limits:
+      - "Detects contradictory bounds, NOT NULL + null_ratio=1.0, and cyclic non-nullable FKs before generating row 1."
+    gherkin_refs:
+      - "common/generic-failures.feature#GEN-PARSE-01"
+
+  # --- GENB2. Schema-Only Structural Synthesis ---
+  - id: "GENB2.1"
+    group: "GENB2. Schema-Only Structural Synthesis"
+    title: "Synthesize type-valid records purely from formal schemas without production data"
+    contract_cap: CAP-01
+    lenses: [json, yaml, edn, table]
+    native_example:
+      protocol: synthesize
+      call: "generate(schema='openapi:Order', count=100, seed=42)"
+    output_example:
+      seed: 42
+      records_emitted: 100
+      sample_record: { id: "100001", status: "paid", amount: "49.95", created_at: "2026-06-14T10:12:00Z" }
+      meta: { synthetic: true, seed: 42, mode: "schema_only" }
+    safety_limits:
+      - "Requires zero access to production sources and zero external LLM calls."
+    gherkin_refs:
+      - "self#GENB1.1"
+      - "self#GENB3.1"
+
+  # --- GENB3. Seed Determinism & O(1) Streaming ---
+  - id: "GENB3.1"
+    group: "GENB3. Seed Determinism & O(1) Streaming"
+    title: "Stream arbitrarily large synthetic datasets in O(1) memory with bit-for-bit seed reproducibility"
+    contract_cap: CAP-05
+    lenses: [json, yaml, table, stream]
+    native_example:
+      protocol: stream-synth
+      call: "generate_stream(blueprint='events', count=10000000, seed=1337, chunk_size=1000)"
+    output_example:
+      seed: 1337
+      chunk_index: 0
+      chunk_records: 1000
+      ram_state_bytes: 16384
+      deterministic_checksum: "sha256:9f82a1..."
+    safety_limits:
+      - "Emits identical stream for identical (blueprint, seed, count); halts immediately on cancellation within O(1) memory."
+    gherkin_refs:
+      - "common/generic-failures.feature#GEN-SCALE-01"
+      - "common/generic-failures.feature#GEN-CANCEL-01"
+
+  # --- GENB4. Unified Typed Stream Output ---
+  - id: "GENB4.1"
+    group: "GENB4. Unified Typed Stream Output"
+    title: "Emit synthetic records using the exact Stream<TypedData, meta> contract consumed by Lenses and Mutators"
+    contract_cap: CAP-06
+    lenses: [json, yaml, edn, table]
+    native_example:
+      protocol: emit-synthetic
+      call: "pipe_to(target='lens:table | mutator:dev-pg | export:parquet')"
+    output_example:
+      meta:
+        synthetic: true
+        seed: 1337
+        compatible_lenses: ["json", "yaml", "edn", "table", "analytics"]
+    safety_limits:
+      - "Always tags synthetic: true in meta so generated datasets cannot be confused with live production snapshots."
+    gherkin_refs:
+      - "self#GENB3.1"

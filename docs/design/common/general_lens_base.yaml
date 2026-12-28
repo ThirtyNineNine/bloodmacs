@@ -1,0 +1,110 @@
+# General Base Lens Specification (Universal Domain-Blind Streaming Projection Foundation)
+# Inherited by every reusable Lens spec under `docs/design/backlog/lenses/<lens>.yaml`.
+# Lenses are 100% domain-agnostic: they declare `required_input_contract` and project data without knowing its technology.
+
+version: 1
+scope: general
+vector: lens
+kind: general_lens_base
+contract_ref: docs/design/vectors/lens/CONTRACT.md
+
+capabilities:
+  # --- LB1. Input Data-Contract Verification & Universal Fallback ---
+  - id: "LB1.1"
+    group: "LB1. Input Data-Contract Verification & Universal Fallback"
+    title: "Validate incoming data and meta.lens_bindings against required_input_contract and degrade to base fallback"
+    contract_cap: CAP-01
+    lenses: [json, yaml, hex, stream]
+    native_example:
+      protocol: lens-match
+      call: "bind_lens(lens='pie', input=stream_meta)"
+    output_example:
+      matched: false
+      missing_contract_fields: ["slices[].value_numeric"]
+      action_hint: "Compute Inspector meta.stats or open base lens [json, yaml]"
+      fallback_lenses: ["json", "yaml"]
+    safety_limits:
+      - "Lens NEVER embeds technology-specific queries to fetch missing stats; Inspector owns satisfying the input contract."
+      - "Structured data falls back to [json, yaml]; binary falls back to hex; unbounded raw streams fall back to stream."
+    gherkin_refs:
+      - "common/generic-failures.feature#GEN-PARSE-01"
+
+  # --- LB2. Mandatory Streaming Incremental Projection ---
+  - id: "LB2.1"
+    group: "LB2. Mandatory Streaming Incremental Projection"
+    title: "Consume incremental streaming batches and deltas in bounded O(window) memory for parallel Inspectors"
+    contract_cap: CAP-02
+    lenses: [json, yaml, table, stream, chart]
+    native_example:
+      protocol: lens-stream
+      call: "attach_stream(lens='table', stream_handle='stream-77', window_size=200)"
+    output_example:
+      batches_applied: 4
+      window_records_held: 200
+      stream_state: "streaming"
+      non_blocking: true
+    safety_limits:
+      - "Processes incoming deltas incrementally without waiting for stream EOF or cloning full datasets into private RAM."
+    gherkin_refs:
+      - "common/generic-failures.feature#GEN-SCALE-01"
+      - "common/generic-failures.feature#GEN-CANCEL-01"
+
+  # --- LB3. Logical Identity Preservation Across Lens Switches ---
+  - id: "LB3.1"
+    group: "LB3. Logical Identity Preservation Across Lens Switches"
+    title: "Switch between compatible lenses over the same live data while preserving logical item identity and filters"
+    contract_cap: CAP-03
+    lenses: [json, yaml, table, card, tree]
+    native_example:
+      protocol: lens-switch
+      call: "switch_lens(from='table', to='card', focused_uri='pg://prod/orders#pk=7,991')"
+    output_example:
+      focused_uri_preserved: "pg://prod/orders#pk=7,991"
+      active_filters_preserved: 2
+      fallback_applied: false
+    safety_limits:
+      - "Maps focus strictly by logical URI/identity; when absent in target lens, falls back explicitly without discarding filters or forks."
+    gherkin_refs:
+      - "self#LB1.1"
+      - "self#LB4.1"
+
+  # --- LB4. Persistent Immutable RAM Forks & Branch Lineage ---
+  - id: "LB4.1"
+    group: "LB4. Persistent Immutable RAM Forks & Branch Lineage"
+    title: "Turn any edit inside any lens into a Clojure-style persistent immutable fork in RAM with a lineage tree"
+    contract_cap: CAP-04
+    lenses: [json, yaml, table, whiteboard, tree]
+    native_example:
+      protocol: persistent-fork
+      call: "edit_in_lens(base_ref='snap-10', op={update_node:'n-1', label:'Gateway'}) -> fork_tree()"
+    output_example:
+      fork_id: "fork-10.2"
+      parent_ref: "snap-10"
+      delta_bytes: 248
+      upstream_writes_sent: 0
+      lineage: ["snap-10", "fork-10.1", "fork-10.2"]
+    safety_limits:
+      - "Edits inside any lens NEVER mutate the external upstream source; structural sharing keeps fork RAM proportional to delta size."
+    gherkin_refs:
+      - "common/generic-failures.feature#GEN-RO-01"
+      - "common/generic-failures.feature#GEN-SCALE-01"
+
+  # --- LB5. Mutator Compatibility Tracking & Explicit Handoff ---
+  - id: "LB5.1"
+    group: "LB5. Mutator Compatibility Tracking & Explicit Handoff"
+    title: "Track whether a persistent fork stays structurally mappable to a paired Mutator or diverged into local-only data"
+    contract_cap: CAP-05
+    lenses: [json, yaml, diff, table, whiteboard]
+    native_example:
+      protocol: mutator-compat
+      call: "check_mutator_compat(fork_id='fork-10.2')"
+    output_example:
+      compatible_with_mutator: false
+      divergence_reason: "structural_transform_to_whiteboard_nodes"
+      apply_via_mutator_enabled: false
+      status_badge: "local_fork_only"
+    safety_limits:
+      - "Disables Apply-via-Mutator immediately when structural identity diverges; compatible forks require explicit user handoff to Mutator dry-run."
+    gherkin_refs:
+      - "common/generic-failures.feature#GEN-RO-01"
+      - "self#LB4.1"
