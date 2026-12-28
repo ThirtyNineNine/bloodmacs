@@ -4608,16 +4608,45 @@ priv fn subr_coding_region(
         .Ok(bs) => bs,
         .Err(be) => return core.host.buf_err_ctrl(be),
     }
+    let cur_bid = vm.host[0].buffers.current_buffer()
+    let ti = vm.host[0].buffers.text_buf_id(cur_bid).to_u64()
+    let buf_mb = vm.host[0].buffers.bufs[ti].gap.multibyte
+    let dec_in: Vec<u8> = if !is_encode && buf_mb {
+        // Unpack Emacs raw-byte chars (`0x3FFF80..=0x3FFFFF`, 2-byte internal form) back to raw
+        // octets before decoding (`coding.c:decode_coding_gap`), preserving non-raw bytes intact.
+        let rbs = raw.view_of()
+        let unpacked: Vec<u8> = Vec.with_capacity(rbs.len())
+        let pos: u64 = 0
+        while pos < rbs.len() {
+            let b0 = rbs[pos]
+            if b0 < 128u8 {
+                unpacked.push(b0)
+                pos += 1
+            } else {
+                let dec = text.unicode_props.decode_emacs_char(rbs, pos)
+                let step = if dec.1 > 0 { dec.1 } else { 1 }
+                if dec.0 >= 0x3FFF80u32 && dec.0 <= 0x3FFFFFu32 {
+                    unpacked.push((dec.0 & 255u32).to_u8())
+                } else {
+                    for k in pos..(pos + step) { unpacked.push(rbs[k]) }
+                }
+                pos += step
+            }
+        }
+        unpacked
+    } else {
+        raw
+    }
 
     let used_cid = if !is_encode && (cid == .Undecided || cid == .UndecidedUnix || cid == .UndecidedDos || cid == .UndecidedMac) {
-        text.coding_full.detect_coding_bytes(raw.view_of())
+        text.coding_full.detect_coding_bytes(dec_in.view_of())
     } else {
         cid
     }
     let converted = if is_encode {
-        text.coding_full.encode_coding_bytes(raw.view_of(), cid)
+        text.coding_full.encode_coding_bytes(dec_in.view_of(), cid)
     } else {
-        text.coding_full.decode_coding_bytes(raw.view_of(), cid)
+        text.coding_full.decode_coding_bytes(dec_in.view_of(), cid)
     }
     set_last_coding_used(mut vm, used_cid)
 

@@ -430,26 +430,68 @@ priv fn p_process_contact(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) ->
 
 // ---- 1506 / 1514: process-datagram-address / set-process-datagram-address ----
 
-// No process of this engine is a datagram socket, so both answer nil
-// (process.c:2865 `if (!DATAGRAM_CONN_P (process)) return Qnil`).
+// 1:1 `process.c:Fprocess_datagram_address` (`emacs/src/process.c:2824`):
+// returns remote (or local) address vector for UDP `:type 'datagram` network sockets, nil otherwise.
+priv fn is_datagram_net_proc(vm: runtime.gc.Vm, idx: u64, cpl: u64) -> bool {
+    if vm.host[0].processes[idx].proc_type != "network" {
+        return false
+    }
+    let kt = runtime.obarray.intern_soft_str(vm, ":type") ?? runtime.value.V_NIL
+    if kt == runtime.value.V_NIL {
+        return false
+    }
+    let tv = plist_get_ext(vm, cpl, kt)
+    is_sym_named(vm, tv, "datagram")
+}
+
 priv fn p_process_datagram_address(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
     if arg_len < 1 || arg_len > 2 {
         return core.host.wrong_arity()
     }
-    match check_proc(mut vm, vm.arg_stack[arg_base]) {
-        .Ok(_) => .Ok(runtime.value.V_NIL),
-        .Err(c) => c,
+    let idx: u64 = match check_proc(mut vm, vm.arg_stack[arg_base]) {
+        .Ok(i) => i,
+        .Err(c) => return c,
     }
+    let cpl: u64 = core.host_os.proc_internal_get(vm, idx, ":host-proc-contact")
+    if !is_datagram_net_proc(vm, idx, cpl) {
+        return .Ok(runtime.value.V_NIL)
+    }
+    let kr = runtime.obarray.intern_soft_str(vm, ":remote") ?? runtime.value.V_NIL
+    let rem = if kr != runtime.value.V_NIL { plist_get_ext(vm, cpl, kr) } else { runtime.value.V_NIL }
+    if rem != runtime.value.V_NIL {
+        return .Ok(rem)
+    }
+    let kl = runtime.obarray.intern_soft_str(vm, ":local") ?? runtime.value.V_NIL
+    let loc = if kl != runtime.value.V_NIL { plist_get_ext(vm, cpl, kl) } else { runtime.value.V_NIL }
+    .Ok(loc)
 }
 
 priv fn p_set_process_datagram_address(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
     if arg_len != 2 {
         return core.host.wrong_arity()
     }
-    match check_proc(mut vm, vm.arg_stack[arg_base]) {
-        .Ok(_) => .Ok(runtime.value.V_NIL),
-        .Err(c) => c,
+    let idx: u64 = match check_proc(mut vm, vm.arg_stack[arg_base]) {
+        .Ok(i) => i,
+        .Err(c) => return c,
     }
+    let addr = vm.arg_stack[arg_base + 1]
+    let cpl: u64 = core.host_os.proc_internal_get(vm, idx, ":host-proc-contact")
+    if !is_datagram_net_proc(vm, idx, cpl) {
+        return .Ok(runtime.value.V_NIL)
+    }
+    if unpack_lisp_addr_vec(vm, addr) is .None {
+        return .Ok(runtime.value.V_NIL)
+    }
+    let kr = match sym_val(mut vm, ":remote") {
+        .Ok(s) => s,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let cpl_new = match plist_put_ext(mut vm, cpl, kr, addr) {
+        .Ok(v) => v,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let _ = core.host_os.proc_internal_set(mut vm, idx, ":host-proc-contact", cpl_new)
+    .Ok(addr)
 }
 
 // ---- 1507 / 1515: process-inherit-coding-system-flag / set-process-inherit-coding-system-flag ----

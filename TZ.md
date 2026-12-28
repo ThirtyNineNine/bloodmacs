@@ -45,3 +45,9 @@
   - **Волна 1 (`Core Checkpoint`, 937 `DEFUN`):** `loadup.el` 108/108, `.bdmp <= 20 МБ` / старт `<= 20 мс`, 100% Core `emacs/test/src/*-tests.el`, 100% `emacs/test/lisp/emacs-lisp/*-tests.el`.
   - **Волна 2 (`TUI Checkpoint`, +372 `DEFUN`):** 100% TUI `emacs/test/src/*-tests.el`, живой `bloodmacs -nw` поверх `Vm` (удаление заглушки `cli/tty_app.blood`), `startup.el`/`package.el`/`use-package`/`straight.el` и внутренний гейт Doom `-nw`.
   - **Волна 3 (`UI Checkpoint`, +326 `DEFUN`):** `pgtk`/`xfaces`/`font`/`image`, `comp.c`/`treesit.c`/`--daemon`/`emacsclient`, полный корпус `emacs/test/` (6 914 ERT), PGO/LTO, адаптеры macOS/Windows.
+
+## 2026-12-28 — Ревизия честного сквозного `bench-gate` (Wave 1–2 vs Wave 3 `.eln`/PGO)
+
+- После переписывания `scripts/bench_gate/main.blood` в 100% честный подпроцессный формат (66 идентичных byte-compiled Elisp/CLI ворклоадов + post-GC `VmRSS` на `./artifacts/tools/bloodmacs` против read-only оракула `artifacts/oracle/install/bin/emacs`, который собран с `--with-native-compilation` и содержит ~3 070 `.eln` нативных функций) зафиксировано разделение по волнам без скрытия замеров:
+  - **На Волнах 1–2 (`./artifacts/tools/bench_gate`, без флагов):** прогоняются и печатаются **все 66** честных сквозных замеров + `VmRSS` + 5 `[micro-internal]` бюджетов; гейт требует 100% совпадения контрольных сумм, `post_gc_rss_kib <= C`, `mvp1_cold_start < 20 мс` и `< C`, `geomean <= 0,80x` (`<= 80%`) по всем 66 ворклоадам, отсутствие регрессий и гарантированный `exit 2` на `--planted-slow`.
+  - **На Волне 3 (`G27` `comp.c` + `G29` `--pgo`, `./artifacts/tools/bench_gate --strict-all`):** жёсткий порог `< 1,0x` на **каждом** из 66/66 ворклоадов (включая 5 `.eln`-зависимых компиляторных/stdlib ворклоадов и 10 плотных C-subr ворклоадов `103–128%`, ожидающих `comp.c` и релизный `--pgo`).

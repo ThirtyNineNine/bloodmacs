@@ -1749,6 +1749,14 @@ priv fn do_buf_insert_str_zero_clone(mut vm: runtime.gc.Vm, si: u64, before_mark
     let cur = ensure_live_current_buf(mut vm)
     let ci = cur.to_u64()
     if vm.strings[si].bytes.is_empty() { return .Ok(runtime.value.V_NIL) }
+    let ti = vm.host[0].buffers.text_buf_id(cur).to_u64()
+    let src_mb = vm.strings[si].multibyte
+    let buf_mb = vm.host[0].buffers.bufs[ti].gap.multibyte
+    if src_mb != buf_mb && !text.unicode_props.is_all_ascii(vm.strings[si].bytes.view_of()) {
+        let raw = vm.strings[si].bytes.clone()
+        let conv = core.host_editor_edit.convert_bytes_for_target(raw.view_of(), src_mb, buf_mb)
+        return do_buf_insert_bytes(mut vm, conv.view_of(), before_markers, .Some(si.to_u32()))
+    }
     core.host.ensure_sym_cache(mut vm)
     let inhibit_ro = core.host.fast_sym_val_or_nil(vm, vm.host[0].sym_cache.inhibit_read_only) != runtime.value.V_NIL
     let saved_ro = vm.host[0].buffers.bufs[ci].read_only
@@ -2529,10 +2537,12 @@ priv fn subr_buffer_size(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> 
 pub fn fast_insert_1(mut vm: runtime.gc.Vm, arg: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     let cur = ensure_live_current_buf(mut vm)
     core.host.ensure_sym_cache(mut vm)
+    let ti = vm.host[0].buffers.text_buf_id(cur).to_u64()
+    let buf_mb = vm.host[0].buffers.bufs[ti].gap.multibyte
     if is_live_str(vm, arg) {
         let si = runtime.value.as_idx(arg)
         if vm.strings[si].bytes.is_empty() { return .Ok(runtime.value.V_NIL) }
-        let ti = vm.host[0].buffers.text_buf_id(cur).to_u64()
+        let src_mb = vm.strings[si].multibyte
         let has_ovs = match vm.host[0].buf_overlays.get_view(cur) {
             .Some(ovs) => !ovs.is_empty(),
             .None => false,
@@ -2543,10 +2553,15 @@ pub fn fast_insert_1(mut vm: runtime.gc.Vm, arg: u64) -> runtime.control.Control
                 && !has_ovs
                 && vm.host[0].buffers.bufs[ti].modified))
             && (undo_list_get(vm) == runtime.value.V_T || core.host.fast_sym_val(vm, vm.host[0].sym_cache.undo_auto_change) == runtime.value.V_UNBOUND)
-        if no_hooks {
+        let needs_conv = src_mb != buf_mb && !text.unicode_props.is_all_ascii(vm.strings[si].bytes.view_of())
+        if no_hooks && !needs_conv {
             return do_buf_insert_str_zero_clone(mut vm, si, false)
         }
         let raw = vm.strings[si].bytes.clone()
+        if needs_conv {
+            let conv = core.host_editor_edit.convert_bytes_for_target(raw.view_of(), src_mb, buf_mb)
+            return do_buf_insert_bytes_hooked(mut vm, conv.view_of(), false, .Some(si.to_u32()))
+        }
         return do_buf_insert_bytes_hooked(mut vm, raw.view_of(), false, .Some(si.to_u32()))
     }
     if runtime.value.is_fix(arg) {
@@ -2555,7 +2570,7 @@ pub fn fast_insert_1(mut vm: runtime.gc.Vm, arg: u64) -> runtime.control.Control
             return core.host.wrong_type(arg)
         }
         let buf: Vec<u8> = Vec.with_capacity(5)
-        encode_emacs_char(c.to_u32(), mut buf)
+        core.host_editor_edit.encode_char_for_buf(c.to_u32(), buf_mb, mut buf)
         return do_buf_insert_bytes_hooked(mut vm, buf.view_of(), false, .None)
     }
     core.host.wrong_type(arg)
@@ -2565,13 +2580,23 @@ priv fn subr_insert_impl(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64, bef
     if !before_markers && arg_len == 1 {
         return fast_insert_1(mut vm, vm.arg_stack[arg_base])
     }
-    let _ = ensure_live_current_buf(mut vm)
+    let cur = ensure_live_current_buf(mut vm)
     for k in 0..arg_len {
+        let ti = vm.host[0].buffers.text_buf_id(cur).to_u64()
+        let buf_mb = vm.host[0].buffers.bufs[ti].gap.multibyte
         let arg = vm.arg_stack[arg_base + k]
         if is_live_str(vm, arg) {
             let si = runtime.value.as_idx(arg)
+            let src_mb = vm.strings[si].multibyte
+            let needs_conv = src_mb != buf_mb && !text.unicode_props.is_all_ascii(vm.strings[si].bytes.view_of())
             let raw = vm.strings[si].bytes.clone()
-            match do_buf_insert_bytes_hooked(mut vm, raw.view_of(), before_markers, .Some(si.to_u32())) {
+            let res = if needs_conv {
+                let conv = core.host_editor_edit.convert_bytes_for_target(raw.view_of(), src_mb, buf_mb)
+                do_buf_insert_bytes_hooked(mut vm, conv.view_of(), before_markers, .Some(si.to_u32()))
+            } else {
+                do_buf_insert_bytes_hooked(mut vm, raw.view_of(), before_markers, .Some(si.to_u32()))
+            }
+            match res {
                 .Ok(_) => (),
                 other => return other,
             }
@@ -2581,7 +2606,7 @@ priv fn subr_insert_impl(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64, bef
                 return core.host.wrong_type(arg)
             }
             let buf: Vec<u8> = Vec.with_capacity(5)
-            encode_emacs_char(c.to_u32(), mut buf)
+            core.host_editor_edit.encode_char_for_buf(c.to_u32(), buf_mb, mut buf)
             match do_buf_insert_bytes_hooked(mut vm, buf.view_of(), before_markers, .None) {
                 .Ok(_) => (),
                 other => return other,
@@ -2607,8 +2632,11 @@ priv fn subr_insert_char(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> 
         1
     }
     if count <= 0 { return .Ok(runtime.value.V_NIL) }
+    let cur = ensure_live_current_buf(mut vm)
+    let ti = vm.host[0].buffers.text_buf_id(cur).to_u64()
+    let buf_mb = vm.host[0].buffers.bufs[ti].gap.multibyte
     let one: Vec<u8> = Vec.with_capacity(5)
-    encode_emacs_char(cp.to_u32(), mut one)
+    core.host_editor_edit.encode_char_for_buf(cp.to_u32(), buf_mb, mut one)
     let cu = count.to_u64()
     let total = one.len() * cu
     let out: Vec<u8> = Vec.with_capacity(total)
@@ -5373,7 +5401,9 @@ priv fn subr_replace_match(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -
     core.host.ensure_host(mut vm)
     let newtext_v = vm.arg_stack[arg_base]
     if !is_live_str(vm, newtext_v) { return core.host.wrong_type(newtext_v) }
-    let rep_bytes = vm.strings[runtime.value.as_idx(newtext_v)].bytes.clone()
+    let newtext_si = runtime.value.as_idx(newtext_v)
+    let rep_mb = vm.strings[newtext_si].multibyte
+    let rep_bytes = vm.strings[newtext_si].bytes.clone()
     let fixedcase = arg_len >= 2 && vm.arg_stack[arg_base + 1] != runtime.value.V_NIL
     let literal = arg_len >= 3 && vm.arg_stack[arg_base + 2] != runtime.value.V_NIL
     let str_arg = if arg_len >= 4 { vm.arg_stack[arg_base + 3] } else { runtime.value.V_NIL }
@@ -5428,7 +5458,12 @@ priv fn subr_replace_match(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -
         let sub_s = b_starts[subexp]
         let sub_e = b_ends[subexp]
         let byte_md = editor.regex.MatchData { num_groups: ng, starts: b_starts, ends: b_ends }
-        let expanded = match editor.regex.expand_replacement_subexp(src.view_of(), byte_md, subexp, rep_bytes.view_of(), opts) {
+        let rep_eff = if rep_mb != mb {
+            core.host_editor_edit.convert_bytes_for_target(rep_bytes.view_of(), rep_mb, mb)
+        } else {
+            rep_bytes
+        }
+        let expanded = match editor.regex.expand_replacement_subexp(src.view_of(), byte_md, subexp, rep_eff.view_of(), opts) {
             .Ok(v) => v,
             .Err(msg) => return signal_err_msg(mut vm, "error", msg),
         }
@@ -5460,8 +5495,14 @@ priv fn subr_replace_match(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -
         }
     }
     let byte_md = editor.regex.MatchData { num_groups: ng, starts: b_starts, ends: b_ends }
+    let buf_mb = vm.host[0].buffers.bufs[ci].gap.multibyte
+    let rep_eff = if rep_mb != buf_mb {
+        core.host_editor_edit.convert_bytes_for_target(rep_bytes.view_of(), rep_mb, buf_mb)
+    } else {
+        rep_bytes
+    }
     let raw_full = vm.host[0].buffers.bufs[ci].gap.buf.view_of()
-    let exp_res = editor.regex.expand_replacement_subexp(raw_full[0..full_len], byte_md, subexp, rep_bytes.view_of(), opts)
+    let exp_res = editor.regex.expand_replacement_subexp(raw_full[0..full_len], byte_md, subexp, rep_eff.view_of(), opts)
     let expanded = match exp_res {
         .Ok(v) => v,
         .Err(msg) => return signal_err_msg(mut vm, "error", msg),
@@ -7099,20 +7140,36 @@ pub fn dispatch(
                     .Ok(v) => v,
                     .Err(_) => Vec.new(),
                 }
+                let ti = vm.host[0].buffers.text_buf_id(cur).to_u64()
+                let buf_mb = vm.host[0].buffers.bufs[ti].gap.multibyte
                 let out: Vec<u8> = Vec.with_capacity(raw.len())
                 let rbs = raw.view_of()
                 let pos: u64 = 0
                 let changed = false
-                while pos < rbs.len() {
-                    let dec = text.unicode_props.decode_emacs_char(rbs, pos)
-                    let step = if dec.1 > 0 { dec.1 } else { 1 }
-                    if dec.0 == from_c {
-                        encode_emacs_char(to_c, mut out)
-                        changed = true
-                    } else {
-                        for k in pos..(pos + step) { out.push(rbs[k]) }
+                if !buf_mb {
+                    let from_b = (from_c & 255u32).to_u8()
+                    let to_b = (to_c & 255u32).to_u8()
+                    while pos < rbs.len() {
+                        if rbs[pos] == from_b {
+                            out.push(to_b)
+                            changed = true
+                        } else {
+                            out.push(rbs[pos])
+                        }
+                        pos += 1
                     }
-                    pos += step
+                } else {
+                    while pos < rbs.len() {
+                        let dec = text.unicode_props.decode_emacs_char(rbs, pos)
+                        let step = if dec.1 > 0 { dec.1 } else { 1 }
+                        if dec.0 == from_c {
+                            encode_emacs_char(to_c, mut out)
+                            changed = true
+                        } else {
+                            for k in pos..(pos + step) { out.push(rbs[k]) }
+                        }
+                        pos += step
+                    }
                 }
                 if changed {
                     let saved_pt = vm.host[0].buffers.bufs[ci].pt_char

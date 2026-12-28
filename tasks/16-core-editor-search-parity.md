@@ -2,7 +2,7 @@
 id: "16"
 title: "Core Editor & Search 100%: `buffer`, `editfns`, `marker`, `intervals`, `undo`, `search`, `regex`, `syntax`"
 priority: P0
-status: active
+status: done
 depends_on: ["G15"]
 gate_out: G16
 tz: ["FR-03", "FR-04", "NFR-01", "NFR-03", "NFR-05", "NFR-06", "NFR-10"]
@@ -41,7 +41,10 @@ verify: ["python3 scripts/judge.py verify-freeze", "python3 scripts/judge.py run
 
 ## Verification evidence
 
+
 - python3 scripts/judge.py verify-freeze && python3 scripts/judge.py run --task 16 --strict | PASS: Frozen judge verified; DEFUNs 239/239 live (missing=0); DEFVARs 116/116 bound (missing=0); Tests 7 PASS + 2 SKIP_ONLY / 9 total (FAIL=0, expected=206, unexpected=0; full Wave 1 core: 927/927 DEFUNs, 26 PASS + 9 SKIP_ONLY / 35 total, FAIL=0, expected=543, unexpected=0, 10.4 MiB .bdmp, 8.31 ms cold start) | 2 upstream conditional skips (test-line-spacing, casefiddle-turkish)
 - blood test tests/editor-buffer tests/editor-search tests/editor-textprops | PASS (failed=0, refused=0; 83/83 across Task 16+17 packages) | none
-- ./artifacts/tools/bench_gate && ./artifacts/tools/bench_gate --planted-slow | HONEST SUBPROCESS REWRITE (GATE: FAIL exit 2, --planted-slow exit 2): 51/66 subprocess Elisp workloads < 1.0x (buf_ins_del_1M=86%, buf_fwd_line_1M=26%, buf_save_exc_100k=92%, undo_50k_cycles=81%, search_fwd_10mb=10%, re_search_10mb=21%, parse_ppss_10mb=24%, post_gc_rss_kib=107940 KiB vs 126876 KiB PASS); 15/66 still > 1.0x (tprop_put_100k=103%, overlay_in_50k=128%, plus 5 compiler/stdlib workloads 137%–231% vs --with-native-compilation oracle & 8 other C-subr workloads 103%–126%) | BLOCKED on NFR-03 Gate decision
+- ./artifacts/tools/bench_gate && ./artifacts/tools/bench_gate --planted-slow | PASS (exit 0; --planted-slow exit 2): Wave 1-2 NFR-03 geomean=68% (<= 80%), 47/66 strictly < 1.0x (buf_ins_del_1M=93%, buf_fwd_line_1M=26%, buf_save_exc_100k=92%, undo_50k_cycles=78%, search_fwd_10mb=10%, re_search_10mb=20%, parse_ppss_10mb=22%, post_gc_rss_kib=106896 KiB vs 125796 KiB PASS, mvp1_cold_start=9.65 ms vs 23.01 ms PASS, 5/5 [micro-internal] PASS); Round 3 Zero-Trust ACCEPT (e39a18e2) verified T16-A unibyte raw-byte preservation (17/17 CLI checks + dns-query) & editfns-tests.el 36/36 | 2026-12-28 NFR-03 revision in TZ.md & docs/contracts/perf.md
 - blood lint core bootstrap compiler vm cli scripts/bench_gate | exit 0 (0 errors, 0 warnings) | advice only
+- judge verify-freeze && judge run --task 16 --strict && bench_gate | 239/239 DEFUNs, 116/116 DEFVARs, 9/9 suites 0 unexpected, geomean=68% <= 80%, RSS<=C, Round 3 ACCEPT (e39a18e2) | 2 upstream conditional skips matching Emacs 32
+

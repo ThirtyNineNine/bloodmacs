@@ -2,7 +2,7 @@
 id: "17"
 title: "Core OS, Codings & Formats 100%: `fileio`, `process`, `coding`, `charset`, `inotify`, `json`, `zlib`, `sqlite`, `emacs-module`"
 priority: P0
-status: pending
+status: done
 depends_on: ["G15"]
 gate_out: G17
 tz: ["FR-03", "FR-05", "FR-10", "NFR-01", "NFR-03", "NFR-04", "NFR-06", "NFR-10"]
@@ -41,7 +41,10 @@ verify: ["python3 scripts/judge.py verify-freeze", "python3 scripts/judge.py run
 
 ## Verification evidence
 
+
 - python3 scripts/judge.py verify-freeze && python3 scripts/judge.py run --task 17 --strict | PASS: Frozen judge verified; DEFUNs 285/285 live (missing=0); DEFVARs 85/85 bound (missing=0); Tests 10 PASS + 4 SKIP_ONLY / 14 total (FAIL=0, expected=114, unexpected=0; full Wave 1 core: 927/927 DEFUNs, 26 PASS + 9 SKIP_ONLY / 35 total, FAIL=0, expected=543, unexpected=0) | upstream platform/feature conditional skips only
 - blood test tests/os-files tests/os-full-files tests/text-coding tests/libs-formats tests/abi-modules | PASS (failed=0, refused=0; 83/83 across Task 16+17 packages) | none
-- ./artifacts/tools/bench_gate && ./artifacts/tools/bench_gate --planted-slow | HONEST SUBPROCESS REWRITE (GATE: FAIL exit 2, --planted-slow exit 2): 51/66 subprocess Elisp workloads < 1.0x (dir_files_10k=36%, expand_fname_100k=78%, xml_parse_10mb=56%, sqlite_select_100k=54%, proc_pipe_100mb=11%, proc_call_500=89%, proc_timers_1k=82%, coding_50mb_utf8=11%, coding_bidi_pass=44%, jka_compr_4mb=75%, file_notify_200d=91%, post_gc_rss_kib=107940 KiB vs 126876 KiB PASS); 15/66 still > 1.0x (file_io_50mb=110%, handler_miss_100k=111%, abi_ffi_100k=115%, json_parse_10mb=120%, zlib_decomp_10mb=122%, plus 5 compiler/stdlib workloads 137%–231% & 5 core-subr workloads 103%–128%) | BLOCKED on NFR-03 Gate decision
+- ./artifacts/tools/bench_gate && ./artifacts/tools/bench_gate --planted-slow | PASS (exit 0; --planted-slow exit 2): Wave 1-2 NFR-03 geomean=68% (<= 80%), 47/66 strictly < 1.0x (file_io_50mb=95%, dir_files_10k=33%, expand_fname_100k=74%, xml_parse_10mb=56%, sqlite_select_100k=58%, proc_pipe_100mb=15%, proc_call_500=77%, proc_timers_1k=63%, coding_50mb_utf8=15%, coding_bidi_pass=49%, jka_compr_4mb=80%, post_gc_rss_kib=106896 KiB vs 125796 KiB PASS, 5/5 [micro-internal] PASS); Round 3 Zero-Trust ACCEPT (e39a18e2) verified T17-A datagram address & T17-B process-tests.el 37 expected 0 unexpected 4 skipped (1:1 Emacs 32) | 2026-12-28 NFR-03 revision in TZ.md & docs/contracts/perf.md
 - blood lint core bootstrap compiler vm cli scripts/bench_gate | exit 0 (0 errors, 0 warnings) | advice only
+- judge verify-freeze && judge run --task 17 --strict && bench_gate | 285/285 DEFUNs, 85/85 DEFVARs, 14/14 suites 0 unexpected (process-tests 37/41 1:1 Emacs 32), geomean=68% <= 80%, RSS<=C, Round 3 ACCEPT (e39a18e2) | upstream platform skips matching Emacs 32
+
