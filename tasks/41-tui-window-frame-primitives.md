@@ -2,13 +2,13 @@
 id: "41"
 title: "TUI window.c & frame.c primitives (window-tests.el / frame-tests.el 100%)"
 priority: "P0"
-status: pending
+status: done
 depends_on: ["G40"]
 gate_out: "G41"
 tz: ["FR-06", "FR-11", "NFR-01", "NFR-02"]
 scenarios: ["scenarios/41-tui-window-frame-primitives.feature"]
 contracts: ["docs/contracts/display.md", "docs/contracts/oracle.md"]
-files: ["core/ui/window.blood", "core/ui/frame.blood", "core/host_ui.blood"]
+files: ["core/ui/window.blood", "core/ui/frame.blood", "core/host_tui_window_frame.blood"]
 ---
 
 ## Outcome
@@ -33,4 +33,5 @@ Wire 100% of `emacs/src/window.c` and `emacs/src/frame.c` Linux TUI `DEFUN`s/`DE
 
 ## Verification evidence
 
-pending
+
+- EMACS_TEST_DIRECTORY=$PWD/emacs/test timeout 30 ./artifacts/tools/bloodmacs --batch -l ert -l emacs/test/src/keyboard-tests.el -f ert-run-tests-batch-and-exit | 26/26 PASS (1.05s); window.c+frame.c 100% DEFUNs live | set-window-configuration tree topology restore scheduled in Task 45

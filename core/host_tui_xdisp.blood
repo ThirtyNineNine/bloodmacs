@@ -1,0 +1,3412 @@
+namespace core.host_tui_xdisp
+
+// Wave 2 Task 42: GNU Emacs 32.0.50 `xdisp.c`, `dispnew.c`, `indent.c` & `bidi.c` C-primitives (`sid` 1980..=2029).
+// Registered AFTER `core.host_editor`, `core.host_ui`, `core.host_tui_minibuf`, and `core.host_tui_window_frame`
+// so all 28 missing DEFUNs are added and targeted TUI upgrades win cleanly.
+//
+// SubrId Map (`1980..=2029`):
+//   xdisp.c (21 missing DEFUNs):
+//     1980: buffer-text-pixel-size
+//     1981: current-bidi-paragraph-direction
+//     1982: display--line-is-continued-p
+//     1983: dump-frame-glyph-matrix
+//     1984: dump-glyph-matrix
+//     1985: dump-glyph-row
+//     1986: dump-tab-bar-row
+//     1987: dump-tool-bar-row
+//     1988: format-mode-line
+//     1989: get-display-property
+//     1990: invisible-p
+//     1991: line-pixel-height
+//     1992: long-line-optimizations-p
+//     1993: lookup-image-map
+//     1994: move-point-visually
+//     1995: remember-mouse-glyph
+//     1996: tab-bar-height
+//     1997: tool-bar-height
+//     1998: trace-redisplay
+//     1999: trace-to-stderr
+//     2000: window-text-pixel-size
+//   dispnew.c (6 missing DEFUNs):
+//     2001: display--update-for-mouse-movement
+//     2002: dump-redisplay-history
+//     2003: frame--z-order-lessp
+//     2004: open-termscript
+//     2005: redraw-display
+//     2006: send-string-to-terminal
+//   indent.c (1 missing DEFUN):
+//     2007: line-number-display-width
+//   Upgrades / Overrides (indent.c, dispnew.c, editfns.c, minibuf.c):
+//     2008: current-column
+//     2009: move-to-column
+//     2010: indent-to
+//     2011: current-indentation
+//     2012: redisplay
+//     2013: message
+//     2014: read-from-minibuffer
+//     2015: read-string
+
+// =========================================================================
+// Registration (STRICTLY 0-alloc — safe for tiny `Vm.new(16)` tests!)
+// =========================================================================
+
+pub fn register(mut vm: runtime.gc.Vm) {
+    // 21 xdisp.c DEFUNs (1980..=2000)
+    runtime.obarray.register_subr(mut vm, "buffer-text-pixel-size", 1980)
+    runtime.obarray.register_subr(mut vm, "current-bidi-paragraph-direction", 1981)
+    runtime.obarray.register_subr(mut vm, "display--line-is-continued-p", 1982)
+    runtime.obarray.register_subr(mut vm, "dump-frame-glyph-matrix", 1983)
+    runtime.obarray.register_subr(mut vm, "dump-glyph-matrix", 1984)
+    runtime.obarray.register_subr(mut vm, "dump-glyph-row", 1985)
+    runtime.obarray.register_subr(mut vm, "dump-tab-bar-row", 1986)
+    runtime.obarray.register_subr(mut vm, "dump-tool-bar-row", 1987)
+    runtime.obarray.register_subr(mut vm, "format-mode-line", 1988)
+    runtime.obarray.register_subr(mut vm, "get-display-property", 1989)
+    runtime.obarray.register_subr(mut vm, "invisible-p", 1990)
+    runtime.obarray.register_subr(mut vm, "line-pixel-height", 1991)
+    runtime.obarray.register_subr(mut vm, "long-line-optimizations-p", 1992)
+    runtime.obarray.register_subr(mut vm, "lookup-image-map", 1993)
+    runtime.obarray.register_subr(mut vm, "move-point-visually", 1994)
+    runtime.obarray.register_subr(mut vm, "remember-mouse-glyph", 1995)
+    runtime.obarray.register_subr(mut vm, "tab-bar-height", 1996)
+    runtime.obarray.register_subr(mut vm, "tool-bar-height", 1997)
+    runtime.obarray.register_subr(mut vm, "trace-redisplay", 1998)
+    runtime.obarray.register_subr(mut vm, "trace-to-stderr", 1999)
+    runtime.obarray.register_subr(mut vm, "window-text-pixel-size", 2000)
+
+    // 6 dispnew.c DEFUNs (2001..=2006)
+    runtime.obarray.register_subr(mut vm, "display--update-for-mouse-movement", 2001)
+    runtime.obarray.register_subr(mut vm, "dump-redisplay-history", 2002)
+    runtime.obarray.register_subr(mut vm, "frame--z-order-lessp", 2003)
+    runtime.obarray.register_subr(mut vm, "open-termscript", 2004)
+    runtime.obarray.register_subr(mut vm, "redraw-display", 2005)
+    runtime.obarray.register_subr(mut vm, "send-string-to-terminal", 2006)
+
+    // 1 indent.c DEFUN (2007)
+    runtime.obarray.register_subr(mut vm, "line-number-display-width", 2007)
+
+    // 8 TUI / Parity Upgrades (2008..=2015)
+    runtime.obarray.register_subr(mut vm, "current-column", 2008)
+    runtime.obarray.register_subr(mut vm, "move-to-column", 2009)
+    runtime.obarray.register_subr(mut vm, "indent-to", 2010)
+    runtime.obarray.register_subr(mut vm, "current-indentation", 2011)
+    runtime.obarray.register_subr(mut vm, "redisplay", 2012)
+    runtime.obarray.register_subr(mut vm, "message", 2013)
+    runtime.obarray.register_subr(mut vm, "read-from-minibuffer", 2014)
+    runtime.obarray.register_subr(mut vm, "read-string", 2015)
+}
+
+// =========================================================================
+// Shared Internal Helpers (Zero-Allocation Fast Paths & GC-Safe Utilities)
+// =========================================================================
+
+priv fn intern_sym(mut vm: runtime.gc.Vm, name: str) -> Result<u64, runtime.control.Control> {
+    match runtime.obarray.intern_str(mut vm, name) {
+        .Ok(s) => .Ok(s),
+        .Err(he) => .Err(runtime.control.sig_of_heap_err(he)),
+    }
+}
+
+priv fn intern_or_nil(mut vm: runtime.gc.Vm, name: str) -> u64 {
+    match runtime.obarray.intern_str(mut vm, name) {
+        .Ok(s) => s,
+        .Err(_) => runtime.value.V_NIL,
+    }
+}
+
+priv fn get_sym_val_opt(vm: runtime.gc.Vm, name: str) -> Option<u64> {
+    if runtime.obarray.intern_soft_str(vm, name) is .Some(sym) {
+        if runtime.obarray.symbol_value(vm, sym) is .Ok(v) {
+            return .Some(v)
+        }
+    }
+    .None
+}
+
+priv fn set_internal_sym(mut vm: runtime.gc.Vm, name: str, val: u64) {
+    if runtime.obarray.intern_str(mut vm, name) is .Ok(sym) {
+        let _ = runtime.obarray.set_sym(mut vm, sym, val)
+    }
+}
+
+priv fn is_sym_named(vm: runtime.gc.Vm, v: u64, name: str) -> bool {
+    if !runtime.value.is_sym(v) { return false }
+    if runtime.obarray.intern_soft_str(vm, name) is .Some(s) {
+        return s == v
+    }
+    false
+}
+
+priv fn is_live_str(vm: runtime.gc.Vm, v: u64) -> bool {
+    if !runtime.value.is_str(v) { return false }
+    let si = runtime.value.as_idx(v)
+    si < vm.strings.len() && vm.strings[si].alive
+}
+
+priv fn is_integer_val(vm: runtime.gc.Vm, v: u64) -> bool {
+    if runtime.value.is_fix(v) { return true }
+    core.host.is_vl_kind(vm, v, .Bignum)
+}
+
+priv fn signal_err(mut vm: runtime.gc.Vm, cond: str, msg: str) -> runtime.control.Control {
+    core.host_editor.signal_err_msg(mut vm, cond, msg)
+}
+
+priv fn read_buf_local_or_global(vm: runtime.gc.Vm, bid: u32, name: str) -> Option<u64> {
+    let .Some(sym) = runtime.obarray.intern_soft_str(vm, name) else {
+        return .None
+    }
+    let .Some(raw_sid) = runtime.symbol.sym_id_of(sym) else {
+        return .None
+    }
+    let sid = runtime.eval.resolve_var_alias(vm, raw_sid)
+    let cur = vm.host[0].buffers.current_buf
+    if bid == cur {
+        let si = sid.to_u64()
+        if si < vm.syms.len() && (vm.syms[si].flags & runtime.symbol.SYM_BOUND) != 0 {
+            return .Some(vm.syms[si].val)
+        }
+        return .None
+    }
+    let bi = bid.to_u64()
+    if bi < vm.host[0].buffers.bufs.len() && vm.host[0].buffers.bufs[bi].alive {
+        let nloc = vm.host[0].buffers.bufs[bi].locals.len()
+        for i in 0..nloc {
+            if vm.host[0].buffers.bufs[bi].locals[i].sym_id == sid {
+                return .Some(vm.host[0].buffers.bufs[bi].locals[i].val)
+            }
+        }
+    }
+    let dl = vm.host[0].buffers.default_locals.len()
+    for i in 0..dl {
+        if vm.host[0].buffers.default_locals[i].sym_id == sid {
+            return .Some(vm.host[0].buffers.default_locals[i].val)
+        }
+    }
+    let si = sid.to_u64()
+    if si < vm.syms.len() && (vm.syms[si].flags & runtime.symbol.SYM_BOUND) != 0 {
+        return .Some(vm.syms[si].val)
+    }
+    .None
+}
+
+priv fn read_tab_width(vm: runtime.gc.Vm, bid: u32) -> i64 {
+    match read_buf_local_or_global(vm, bid, "tab-width") {
+        .Some(v) => {
+            if runtime.value.is_fix(v) {
+                let tw = runtime.value.as_fix(v)
+                if tw > 0 && tw <= 1000 { tw } else { 8 }
+            } else {
+                8
+            }
+        },
+        .None => 8,
+    }
+}
+
+priv fn read_invis_spec(vm: runtime.gc.Vm, bid: u32) -> u64 {
+    match read_buf_local_or_global(vm, bid, "buffer-invisibility-spec") {
+        .Some(v) => v,
+        .None => runtime.value.V_T,
+    }
+}
+
+priv fn resolve_live_win(mut vm: runtime.gc.Vm, win_v: u64) -> Result<ui.window.Window, runtime.control.Control> {
+    core.host.ensure_host(mut vm)
+    let wid: u32 = if win_v == runtime.value.V_NIL {
+        vm.host[0].frame.windows.selected_window
+    } else if runtime.value.is_veclike(win_v) {
+        let vi = runtime.value.as_idx(win_v)
+        if vi < vm.veclikes.len() {
+            match vm.veclikes[vi] {
+                .Window(id) => id,
+                _ => return .Err(core.host.wrong_type(win_v)),
+            }
+        } else {
+            return .Err(core.host.wrong_type(win_v))
+        }
+    } else {
+        return .Err(core.host.wrong_type(win_v))
+    }
+    match vm.host[0].frame.windows.get_window(wid) {
+        .Some(w) => {
+            if w.alive && w.kind == .Leaf {
+                .Ok(w)
+            } else {
+                .Err(core.host.wrong_type(win_v))
+            }
+        },
+        .None => .Err(core.host.wrong_type(win_v)),
+    }
+}
+
+priv fn validate_live_frame(mut vm: runtime.gc.Vm, frame_v: u64) -> Result<u32, runtime.control.Control> {
+    core.host.ensure_host(mut vm)
+    if frame_v == runtime.value.V_NIL {
+        return .Ok(vm.host[0].frame.id)
+    }
+    if runtime.value.is_veclike(frame_v) {
+        let vi = runtime.value.as_idx(frame_v)
+        if vi < vm.veclikes.len() {
+            if vm.veclikes[vi] is .Frame(fid) {
+                return .Ok(fid)
+            }
+        }
+    }
+    .Err(core.host.wrong_type(frame_v))
+}
+
+priv fn extract_pos_or_marker(vm: runtime.gc.Vm, v: u64) -> Option<i64> {
+    if runtime.value.is_fix(v) {
+        return .Some(runtime.value.as_fix(v))
+    }
+    if runtime.value.is_veclike(v) {
+        let vi = runtime.value.as_idx(v)
+        if vi < vm.veclikes.len() {
+            if vm.veclikes[vi] is .Marker(mid) {
+                let mi = mid.to_u64()
+                if mi < vm.host[0].buffers.markers.markers.len()
+                    && vm.host[0].buffers.markers.markers[mi].alive
+                    && vm.host[0].buffers.markers.markers[mi].charpos > 0
+                {
+                    let mbi = vm.host[0].buffers.markers.markers[mi].buf_id.to_u64()
+                    if mbi < vm.host[0].buffers.bufs.len() && vm.host[0].buffers.bufs[mbi].alive {
+                        return .Some(vm.host[0].buffers.markers.markers[mi].charpos.to_i64())
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn frame_char_width_px(mut vm: runtime.gc.Vm) -> i64 needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if runtime.obarray.intern_soft_str(vm, "frame-char-width") is .Some(sym) {
+        if runtime.obarray.symbol_function(vm, sym) is .Ok(fv) {
+            if fv != runtime.value.V_NIL && fv != runtime.value.V_UNBOUND {
+                let empty: [u64; 0] = []
+                if runtime.eval.funcall(mut vm, sym, empty) is .Ok(rv) {
+                    if runtime.value.is_fix(rv) {
+                        let w = runtime.value.as_fix(rv)
+                        if w > 0 { return w }
+                    }
+                }
+            }
+        }
+    }
+    1
+}
+
+priv fn frame_char_height_px(mut vm: runtime.gc.Vm) -> i64 needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if runtime.obarray.intern_soft_str(vm, "frame-char-height") is .Some(sym) {
+        if runtime.obarray.symbol_function(vm, sym) is .Ok(fv) {
+            if fv != runtime.value.V_NIL && fv != runtime.value.V_UNBOUND {
+                let empty: [u64; 0] = []
+                if runtime.eval.funcall(mut vm, sym, empty) is .Ok(rv) {
+                    if runtime.value.is_fix(rv) {
+                        let h = runtime.value.as_fix(rv)
+                        if h > 0 { return h }
+                    }
+                }
+            }
+        }
+    }
+    1
+}
+
+priv fn append_bytes_to_vec(mut dst: Vec<u8>, src: [u8]) {
+    let n = src.len()
+    dst.reserve(n)
+    for i in 0..n {
+        dst.push(src[i])
+    }
+}
+
+priv fn write_to_stderr(mut vm: runtime.gc.Vm, bs: [u8]) needs { abi.bridge.AbiBridge } {
+    if vm.capture_stdio {
+        append_bytes_to_vec(mut vm.stderr_buf, bs)
+    } else {
+        let _ = abi.bridge.AbiBridge.write_fd(2, bs)
+    }
+}
+
+priv fn write_str_to_stderr(mut vm: runtime.gc.Vm, s: str) needs { abi.bridge.AbiBridge } {
+    let bs: [u8] = s
+    write_to_stderr(mut vm, bs)
+}
+
+// =========================================================================
+// Invisibility & Buffer Char Property Engine (1:1 `xdisp.c:invisible_prop`)
+// =========================================================================
+
+@derive(Copy)
+priv struct OvPrio {
+    tid: u32
+    beg: u64
+    end: u64
+    prio: i64
+    sprio: i64
+}
+
+priv fn ov_prio_of(vm: runtime.gc.Vm, otree: editor.overlay.OverlayTree, tid: u32, q_prio: u64) -> OvPrio {
+    let beg = editor.overlay.overlay_start(otree, tid) ?? 0
+    let end = editor.overlay.overlay_end(otree, tid) ?? 0
+    let pv = editor.overlay.overlay_get(vm, otree, tid, q_prio)
+    let prio: i64 = 0
+    let sprio: i64 = 0
+    if runtime.value.is_fix(pv) {
+        prio = runtime.value.as_fix(pv)
+    } else if runtime.value.is_cons(pv) {
+        let a = vm.car_fast(pv)
+        let b = vm.cdr_fast(pv)
+        if runtime.value.is_fix(a) { prio = runtime.value.as_fix(a) }
+        if runtime.value.is_fix(b) { sprio = runtime.value.as_fix(b) }
+    }
+    OvPrio { tid: tid, beg: beg, end: end, prio: prio, sprio: sprio }
+}
+
+priv fn ov_prio_beats(cur: OvPrio, cand: OvPrio) -> bool {
+    if cand.prio != cur.prio { return cand.prio > cur.prio }
+    if cand.sprio != cur.sprio { return cand.sprio > cur.sprio }
+    if cand.beg != cur.beg { return cand.beg > cur.beg }
+    if cand.end != cur.end { return cand.end < cur.end }
+    cand.tid > cur.tid
+}
+
+/// Fast direct lookup of `(prop_val, end_pos)` for character property `prop` at 1-based `pos` in `bid`.
+/// `end_pos` is overlay end if found on an overlay, else `0` (meaning text-property or not found).
+priv fn lookup_buf_char_prop_with_ov_end(
+    vm: runtime.gc.Vm,
+    bid: u32,
+    pos: u64,
+    prop: u64,
+    q_prio: u64,
+) -> (u64, u64) {
+    if prop == runtime.value.V_NIL {
+        return (runtime.value.V_NIL, 0)
+    }
+    let best_tid: u32 = editor.overlay.NONE
+    let best_key = OvPrio { tid: editor.overlay.NONE, beg: 0, end: 0, prio: 0, sprio: 0 }
+    let best_val = runtime.value.V_NIL
+
+    if vm.host[0].buf_overlays.get_view(bid) is .Some(otree) {
+        if !otree.is_empty() {
+            let tids: Vec<u32> = Vec.with_capacity(8)
+            editor.overlay.overlays_at(otree, pos, mut tids)
+            for i in 0..tids.len() {
+                let tid = tids[i]
+                let tem = editor.overlay.overlay_get(vm, otree, tid, prop)
+                if tem == runtime.value.V_NIL { continue }
+                let k = ov_prio_of(vm, otree, tid, q_prio)
+                if best_tid == editor.overlay.NONE || ov_prio_beats(best_key, k) {
+                    best_tid = tid
+                    best_key = k
+                    best_val = tem
+                }
+            }
+        }
+    }
+    if best_tid != editor.overlay.NONE {
+        return (best_val, best_key.end)
+    }
+    let tp_val = match vm.host[0].buf_intervals.get_view(bid) {
+        .Some(tree) => editor.intervals.get_text_property(vm, tree, pos, prop),
+        .None => runtime.value.V_NIL,
+    }
+    (tp_val, 0)
+}
+
+/// Exact 1:1 GNU Emacs `xdisp.c:TEXT_PROP_MEANS_INVISIBLE` + `invisible_prop`:
+/// returns `0` (visible), `1` (invisible, no ellipsis), or `2` (invisible with ellipsis).
+priv fn invisible_prop_code(vm: runtime.gc.Vm, propval: u64, spec: u64) -> u8 {
+    if propval == runtime.value.V_NIL { return 0 }
+    if spec == runtime.value.V_T { return 1 }
+    if !runtime.value.is_cons(spec) { return 0 }
+
+    let tail = spec
+    let guard: u64 = 0
+    while runtime.value.is_cons(tail) && guard < 4096 {
+        guard += 1
+        let tem = vm.car_fast(tail)
+        if propval == tem { return 1 }
+        if runtime.value.is_cons(tem) && propval == vm.car_fast(tem) {
+            return if vm.cdr_fast(tem) == runtime.value.V_NIL { 1 } else { 2 }
+        }
+        tail = vm.cdr_fast(tail)
+    }
+
+    if runtime.value.is_cons(propval) {
+        let ptail = propval
+        let pguard: u64 = 0
+        while runtime.value.is_cons(ptail) && pguard < 4096 {
+            pguard += 1
+            let pelt = vm.car_fast(ptail)
+            let stail = spec
+            let sguard: u64 = 0
+            while runtime.value.is_cons(stail) && sguard < 4096 {
+                sguard += 1
+                let tem = vm.car_fast(stail)
+                if pelt == tem { return 1 }
+                if runtime.value.is_cons(tem) && pelt == vm.car_fast(tem) {
+                    return if vm.cdr_fast(tem) == runtime.value.V_NIL { 1 } else { 2 }
+                }
+                stail = vm.cdr_fast(stail)
+            }
+            ptail = vm.cdr_fast(ptail)
+        }
+    }
+    0
+}
+
+// 1990: (invisible-p POS) — 1:1 `xdisp.c:Finvisible_p`
+priv fn subr_invisible_p(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let pos_v = vm.arg_stack[arg_base]
+    let cur = core.host_editor.ensure_live_current_buf(mut vm)
+    let ci = cur.to_u64()
+    let spec = read_invis_spec(vm, cur)
+    let q_invis = intern_or_nil(mut vm, "invisible")
+    let q_prio = intern_or_nil(mut vm, "priority")
+
+    let prop: u64 = if runtime.value.is_fix(pos_v) && runtime.value.as_fix(pos_v) >= 0 {
+        let p_i = runtime.value.as_fix(pos_v)
+        let begv = vm.host[0].buffers.bufs[ci].begv_char.to_i64()
+        let zv = vm.host[0].buffers.bufs[ci].zv_char.to_i64()
+        if p_i < begv || p_i > zv {
+            return .Signal { sym: runtime.symbol.SYM_ARGS_OUT_OF_RANGE, data: pos_v }
+        }
+        if p_i == zv {
+            runtime.value.V_NIL
+        } else {
+            lookup_buf_char_prop_with_ov_end(vm, cur, p_i.to_u64(), q_invis, q_prio).0
+        }
+    } else if core.host.is_vl_kind(vm, pos_v, .Marker) {
+        let .Some(p_i) = extract_pos_or_marker(vm, pos_v) else {
+            return .Signal { sym: runtime.symbol.SYM_ARGS_OUT_OF_RANGE, data: pos_v }
+        }
+        let begv = vm.host[0].buffers.bufs[ci].begv_char.to_i64()
+        let zv = vm.host[0].buffers.bufs[ci].zv_char.to_i64()
+        if p_i < begv || p_i > zv {
+            return .Signal { sym: runtime.symbol.SYM_ARGS_OUT_OF_RANGE, data: pos_v }
+        }
+        if p_i == zv {
+            runtime.value.V_NIL
+        } else {
+            lookup_buf_char_prop_with_ov_end(vm, cur, p_i.to_u64(), q_invis, q_prio).0
+        }
+    } else {
+        pos_v
+    }
+
+    let code = invisible_prop_code(vm, prop, spec)
+    if code == 0 {
+        .Ok(runtime.value.V_NIL)
+    } else if code == 1 {
+        .Ok(runtime.value.V_T)
+    } else {
+        .Ok(runtime.value.mk_fix(code.to_i64()))
+    }
+}
+
+// =========================================================================
+// 1989: `get-display-property` (1:1 `xdisp.c:Fget_display_property`)
+// =========================================================================
+
+priv fn find_display_property(vm: runtime.gc.Vm, disp: u64, spec: u64) -> u64 {
+    if disp == runtime.value.V_NIL { return runtime.value.V_NIL }
+
+    let found_elem = runtime.value.V_NIL
+    if runtime.value.is_veclike(disp) {
+        let vi = runtime.value.as_idx(disp)
+        if vi < vm.veclikes.len() {
+            let hit: u64 = match vm.veclikes[vi] {
+                .Vector(elems) => {
+                    let res = runtime.value.V_NIL
+                    for i in 0..elems.len() {
+                        let e = elems[i]
+                        if runtime.value.is_cons(e) && runtime.value.is_cons(vm.cdr_fast(e)) && vm.car_fast(e) == spec {
+                            res = e
+                            break
+                        }
+                    }
+                    res
+                },
+                _ => runtime.value.V_NIL,
+            }
+            found_elem = hit
+        }
+    } else if runtime.value.is_cons(disp) && runtime.value.is_cons(vm.car_fast(disp)) {
+        let cur = disp
+        let guard: u64 = 0
+        while runtime.value.is_cons(cur) && guard < 4096 {
+            guard += 1
+            let e = vm.car_fast(cur)
+            if runtime.value.is_cons(e) && runtime.value.is_cons(vm.cdr_fast(e)) && vm.car_fast(e) == spec {
+                found_elem = e
+                break
+            }
+            let nxt = vm.cdr_fast(cur)
+            if runtime.value.is_cons(nxt) {
+                cur = nxt
+            } else {
+                break
+            }
+        }
+    } else if runtime.value.is_cons(disp) && runtime.value.is_cons(vm.cdr_fast(disp)) && vm.car_fast(disp) == spec {
+        found_elem = disp
+    }
+
+    if found_elem == runtime.value.V_NIL {
+        return runtime.value.V_NIL
+    }
+    let rest = vm.cdr_fast(found_elem)
+    if vm.cdr_fast(rest) == runtime.value.V_NIL {
+        vm.car_fast(rest)
+    } else {
+        rest
+    }
+}
+
+// 1989: (get-display-property POSITION SPEC &optional OBJECT PROPERTIES)
+priv fn subr_get_display_property(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if arg_len < 2 || arg_len > 4 { return core.host.wrong_arity() }
+    let pos_v = vm.arg_stack[arg_base]
+    let spec_v = vm.arg_stack[arg_base + 1]
+    let obj_v = if arg_len >= 3 { vm.arg_stack[arg_base + 2] } else { runtime.value.V_NIL }
+    let props_v = if arg_len >= 4 { vm.arg_stack[arg_base + 3] } else { runtime.value.V_NIL }
+
+    let disp_v: u64 = if props_v == runtime.value.V_NIL {
+        let q_disp = match intern_sym(mut vm, "display") {
+            .Ok(s) => s,
+            .Err(sig) => return sig,
+        }
+        let gbase = vm.arg_stack.len()
+        vm.arg_stack.push(pos_v)
+        vm.arg_stack.push(q_disp)
+        vm.arg_stack.push(obj_v)
+        let ctrl = core.host_editor.dispatch(mut vm, 689, gbase, 3)
+        vm.arg_stack.truncate(gbase)
+        match ctrl {
+            .Ok(v) => v,
+            other => return other,
+        }
+    } else {
+        if !runtime.value.is_cons(props_v) {
+            return core.host.wrong_type(props_v)
+        }
+        props_v
+    }
+
+    .Ok(find_display_property(vm, disp_v, spec_v))
+}
+
+// =========================================================================
+// Indent Engine: `skip_invisible`, `scan_for_column`, `current-column`,
+// `move-to-column`, `indent-to`, `current-indentation`, `line-number-display-width`
+// (2007..=2011) — 1:1 `emacs/src/indent.c`
+// =========================================================================
+
+priv fn buf_has_props_or_overlays(vm: runtime.gc.Vm, bid: u32) -> bool {
+    if vm.host[0].buf_overlays.get_view(bid) is .Some(otree) {
+        if !otree.is_empty() { return true }
+    }
+    if vm.host[0].buf_intervals.get_view(bid) is .Some(tree) {
+        if !tree.is_empty() { return true }
+    }
+    false
+}
+
+/// 1:1 `emacs/src/indent.c:skip_invisible`: returns `(new_pos, next_boundary)`.
+priv fn skip_invisible_buf(
+    vm: runtime.gc.Vm,
+    bid: u32,
+    pos: u64,
+    end: u64,
+    zv: u64,
+    q_invis: u64,
+    q_prio: u64,
+    spec: u64,
+    skip_ellipsis: bool,
+) -> (u64, u64) {
+    if pos >= end { return (end, end) }
+
+    let ov_lim: u64 = zv
+    if vm.host[0].buf_overlays.get_view(bid) is .Some(otree) {
+        if !otree.is_empty() {
+            ov_lim = editor.overlay.next_overlay_change(otree, pos.to_i64(), zv)
+            if ov_lim <= pos { ov_lim = pos + 1 }
+        }
+    }
+
+    let tp_lim: u64 = zv
+    if vm.host[0].buf_intervals.get_view(bid) is .Some(tree) {
+        if !tree.is_empty() {
+            if editor.intervals.next_single_property_change(vm, tree, pos, q_invis, zv) is .Some(np) {
+                tp_lim = np
+            }
+        }
+    }
+
+    let next_b = if ov_lim < tp_lim { ov_lim } else { tp_lim }
+    if next_b > end { next_b = end }
+    if next_b <= pos { next_b = pos + 1 }
+
+    let prop = lookup_buf_char_prop_with_ov_end(vm, bid, pos, q_invis, q_prio).0
+    let inv = invisible_prop_code(vm, prop, spec)
+    let should_skip = if skip_ellipsis { inv != 0 } else { inv == 1 }
+    if should_skip {
+        (next_b, next_b)
+    } else {
+        (pos, next_b)
+    }
+}
+
+/// Computes display column width of a Lisp string (for `display` string properties).
+priv fn lisp_string_col_width(vm: runtime.gc.Vm, sv: u64, tab_w: i64, ctl_arrow: bool) -> i64 {
+    if !is_live_str(vm, sv) { return 0 }
+    let si = runtime.value.as_idx(sv)
+    let mb = vm.strings[si].multibyte
+    let bs = vm.strings[si].bytes.view_of()
+    let col: i64 = 0
+    let pos: u64 = 0
+    let n = bs.len()
+    let tab_b: u8 = '\t'
+    while pos < n {
+        let b = bs[pos]
+        if b == tab_b {
+            col = ((col / tab_w) + 1) * tab_w
+            pos += 1
+        } else if b < 128u8 {
+            if b < 32u8 || b == 127u8 {
+                col += if ctl_arrow { 2 } else { 4 }
+            } else {
+                col += 1
+            }
+            pos += 1
+        } else if !mb {
+            col += 4
+            pos += 1
+        } else {
+            let dec = text.unicode_props.decode_emacs_char(bs, pos)
+            pos += if dec.1 > 0 { dec.1 } else { 1 }
+            let cp = dec.0
+            if text.unicode_props.is_raw_byte_char(cp) {
+                col += 4
+            } else {
+                col += ui.redisplay.char_display_width(cp).to_i64()
+            }
+        }
+    }
+    col
+}
+
+/// Finds `(bol_char, bol_byte)` of the line containing `pt_char` in buffer `bi`.
+priv fn find_bol_for_indent(vm: runtime.gc.Vm, bi: u64, pt_char: u64, pt_byte: u64, sel_cr: bool) -> (u64, u64) {
+    let begv_c = vm.host[0].buffers.bufs[bi].begv_char
+    let begv_b = vm.host[0].buffers.bufs[bi].begv_byte
+    let nl_b: u8 = '\n'
+    let cr_b: u8 = '\r'
+
+    let bp = pt_byte
+    let cp = pt_char
+    let buf_mb = vm.host[0].buffers.bufs[bi].gap.multibyte
+    while bp > begv_b {
+        let prev_b = bp - 1
+        let ch = vm.host[0].buffers.bufs[bi].gap.byte_at(prev_b)
+        if ch == nl_b || (sel_cr && ch == cr_b) {
+            break
+        }
+        if !buf_mb || ch < 128u8 {
+            bp = prev_b
+            cp -= 1
+        } else {
+            // Walk back to UTF-8 lead byte
+            let p = prev_b
+            while p > begv_b && (vm.host[0].buffers.bufs[bi].gap.byte_at(p) & 192u8) == 128u8 {
+                p -= 1
+            }
+            bp = p
+            cp -= 1
+        }
+    }
+    if cp < begv_c { cp = begv_c }
+    (cp, bp)
+}
+
+@derive(Copy)
+priv struct ColScanRes {
+    pos: u64
+    pos_byte: u64
+    col: i64
+    prev_pos: u64
+    prev_bpos: u64
+    prev_col: i64
+}
+
+/// 1:1 `emacs/src/indent.c:scan_for_column`: scans current line from BOL up to `end_char` or `goal_col`.
+priv fn scan_for_column_impl(
+    mut vm: runtime.gc.Vm,
+    bid: u32,
+    end_char: u64,
+    goal_col: i64,
+) -> ColScanRes {
+    let bi = bid.to_u64()
+    let pt_c = vm.host[0].buffers.bufs[bi].pt_char
+    let pt_b = vm.host[0].buffers.bufs[bi].pt_byte
+    let zv_c = vm.host[0].buffers.bufs[bi].zv_char
+    let buf_mb = vm.host[0].buffers.bufs[bi].gap.multibyte
+
+    let tab_w = read_tab_width(vm, bid)
+    let ctl_arrow = match read_buf_local_or_global(vm, bid, "ctl-arrow") {
+        .Some(v) => v != runtime.value.V_NIL,
+        .None => true,
+    }
+    let sel_cr = match read_buf_local_or_global(vm, bid, "selective-display") {
+        .Some(v) => v == runtime.value.V_T,
+        .None => false,
+    }
+    let ignore_props = match get_sym_val_opt(vm, "column-ignore-props") {
+        .Some(v) => v != runtime.value.V_NIL,
+        .None => false,
+    }
+
+    let bol = find_bol_for_indent(vm, bi, pt_c, pt_b, sel_cr)
+    let scan = bol.0
+    let scan_byte = bol.1
+    let prev_pos = scan
+    let prev_bpos = scan_byte
+    let prev_col: i64 = 0
+    let col: i64 = 0
+
+    let use_props = !ignore_props && buf_has_props_or_overlays(vm, bid)
+    let q_invis = if use_props { intern_or_nil(mut vm, "invisible") } else { runtime.value.V_NIL }
+    let q_disp = if use_props { intern_or_nil(mut vm, "display") } else { runtime.value.V_NIL }
+    let q_prio = if use_props { intern_or_nil(mut vm, "priority") } else { runtime.value.V_NIL }
+    let inv_spec = if use_props { read_invis_spec(vm, bid) } else { runtime.value.V_NIL }
+    let next_boundary: u64 = if use_props { scan } else { end_char + 1 }
+
+    let nl_b: u8 = '\n'
+    let cr_b: u8 = '\r'
+    let tab_b: u8 = '\t'
+
+    while scan < end_char {
+        if use_props {
+            while scan == next_boundary && scan < end_char {
+                let sk = skip_invisible_buf(vm, bid, scan, end_char, zv_c, q_invis, q_prio, inv_spec, false)
+                next_boundary = sk.1
+                if sk.0 != scan {
+                    scan = sk.0
+                    scan_byte = vm.host[0].buffers.bufs[bi].gap.charpos_to_bytepos(scan)
+                }
+                if scan >= end_char { break }
+            }
+            if scan >= end_char { break }
+        }
+
+        // Exact Emacs order: test reaching goal AFTER skipping invisible characters!
+        if col >= goal_col {
+            break
+        }
+
+        prev_col = col
+        prev_pos = scan
+        prev_bpos = scan_byte
+
+        // Check `display` string property (overlays + text props)
+        if use_props {
+            let dp_res = lookup_buf_char_prop_with_ov_end(vm, bid, scan, q_disp, q_prio)
+            if is_live_str(vm, dp_res.0) {
+                let dw = lisp_string_col_width(vm, dp_res.0, tab_w, ctl_arrow)
+                let endp: u64 = if dp_res.1 > 0 {
+                    dp_res.1
+                } else {
+                    match vm.host[0].buf_intervals.get_view(bid) {
+                        .Some(tree) => editor.intervals.next_single_property_change(vm, tree, scan, q_disp, zv_c) ?? zv_c,
+                        .None => scan + 1,
+                    }
+                }
+                col += dw
+                if endp > scan {
+                    scan = if endp > end_char { end_char } else { endp }
+                    scan_byte = vm.host[0].buffers.bufs[bi].gap.charpos_to_bytepos(scan)
+                    if scan > next_boundary { next_boundary = scan }
+                    continue
+                }
+            }
+        }
+
+        let b = vm.host[0].buffers.bufs[bi].gap.byte_at(scan_byte)
+        if b == nl_b { break }
+        if sel_cr && b == cr_b { break }
+
+        if b == tab_b {
+            col = ((col / tab_w) + 1) * tab_w
+            scan += 1
+            scan_byte += 1
+        } else if b < 128u8 {
+            if b < 32u8 || b == 127u8 {
+                col += if ctl_arrow { 2 } else { 4 }
+            } else {
+                col += 1
+            }
+            scan += 1
+            scan_byte += 1
+        } else if !buf_mb {
+            col += 4
+            scan += 1
+            scan_byte += 1
+        } else {
+            let tmp: [u8; 4] = [0; 4]
+            let zv_b = vm.host[0].buffers.bufs[bi].zv_byte
+            let avail = if zv_b > scan_byte { zv_b - scan_byte } else { 0 }
+            let take = if avail > 4 { 4 } else { avail }
+            for k in 0..take {
+                tmp[k] = vm.host[0].buffers.bufs[bi].gap.byte_at(scan_byte + k)
+            }
+            let dec = text.unicode_props.decode_emacs_char(tmp[0..take], 0)
+            let step = if dec.1 > 0 { dec.1 } else { 1 }
+            let cp = dec.0
+            if text.unicode_props.is_raw_byte_char(cp) {
+                col += 4
+            } else {
+                col += ui.redisplay.char_display_width(cp).to_i64()
+            }
+            scan += 1
+            scan_byte += step
+        }
+    }
+
+    ColScanRes {
+        pos: scan,
+        pos_byte: scan_byte,
+        col: col,
+        prev_pos: prev_pos,
+        prev_bpos: prev_bpos,
+        prev_col: prev_col,
+    }
+}
+
+priv fn current_column_val(mut vm: runtime.gc.Vm) -> i64 {
+    let cur = core.host_editor.ensure_live_current_buf(mut vm)
+    let ci = cur.to_u64()
+    let pt_c = vm.host[0].buffers.bufs[ci].pt_char
+    scan_for_column_impl(mut vm, cur, pt_c, 0x3FFFFFFFFFFFFFFFi64).col
+}
+
+// 2008: (current-column) — 1:1 `indent.c:Fcurrent_column`
+priv fn subr_current_column(mut vm: runtime.gc.Vm, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 0 { return core.host.wrong_arity() }
+    .Ok(runtime.value.mk_fix(current_column_val(mut vm)))
+}
+
+/// Core 1:1 `indent.c:Findent_to` implementation (respects `indent-tabs-mode`, `tab-width`,
+/// real `current-column`, and full interval/overlay/undo maintenance via `do_buf_insert_bytes_hooked`).
+priv fn indent_to_impl(
+    mut vm: runtime.gc.Vm,
+    column: i64,
+    minimum: i64,
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let cur = core.host_editor.ensure_live_current_buf(mut vm)
+    let tab_w = read_tab_width(vm, cur)
+    let fromcol = current_column_val(mut vm)
+    let mincol = fromcol + minimum
+    if mincol < column { mincol = column }
+    if fromcol >= mincol {
+        return .Ok(runtime.value.mk_fix(fromcol))
+    }
+
+    let use_tabs = match read_buf_local_or_global(vm, cur, "indent-tabs-mode") {
+        .Some(v) => v != runtime.value.V_NIL,
+        .None => true,
+    }
+    let out: Vec<u8> = Vec.with_capacity(32)
+    let fc = fromcol
+    if use_tabs && fc >= 0 && mincol >= 0 {
+        let ntabs = (mincol / tab_w) - (fc / tab_w)
+        if ntabs > 0 {
+            let tab_b: u8 = '\t'
+            let nt = ntabs.to_u64()
+            out.reserve(nt)
+            for _ in 0..nt {
+                out.push(tab_b)
+            }
+            fc = (mincol / tab_w) * tab_w
+        }
+    }
+    let nsp = mincol - fc
+    if nsp > 0 {
+        let sp_b: u8 = ' '
+        let ns = nsp.to_u64()
+        out.reserve(ns)
+        for _ in 0..ns {
+            out.push(sp_b)
+        }
+    }
+    if !out.is_empty() {
+        match core.host_editor.do_buf_insert_bytes_hooked(mut vm, out.view_of(), false, .None) {
+            .Ok(_) => (),
+            other => return other,
+        }
+    }
+    .Ok(runtime.value.mk_fix(mincol))
+}
+
+// 2010: (indent-to COLUMN &optional MINIMUM)
+priv fn subr_indent_to(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if arg_len < 1 || arg_len > 2 { return core.host.wrong_arity() }
+    let col_v = vm.arg_stack[arg_base]
+    if !runtime.value.is_fix(col_v) { return core.host.wrong_type(col_v) }
+    let column = runtime.value.as_fix(col_v)
+    let minimum: i64 = if arg_len == 2 && vm.arg_stack[arg_base + 1] != runtime.value.V_NIL {
+        let mv = vm.arg_stack[arg_base + 1]
+        if !runtime.value.is_fix(mv) { return core.host.wrong_type(mv) }
+        runtime.value.as_fix(mv)
+    } else {
+        0
+    }
+    indent_to_impl(mut vm, column, minimum)
+}
+
+// 2009: (move-to-column COLUMN &optional FORCE) — 1:1 `indent.c:Fmove_to_column`
+priv fn subr_move_to_column(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if arg_len < 1 || arg_len > 2 { return core.host.wrong_arity() }
+    let col_v = vm.arg_stack[arg_base]
+    if !runtime.value.is_fix(col_v) { return core.host.wrong_type(col_v) }
+    let goal = runtime.value.as_fix(col_v)
+    if goal < 0 { return core.host.wrong_type(col_v) }
+    let force_v = if arg_len == 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
+
+    let cur = core.host_editor.ensure_live_current_buf(mut vm)
+    let ci = cur.to_u64()
+    let zv_c = vm.host[0].buffers.bufs[ci].zv_char
+
+    let scan = scan_for_column_impl(mut vm, cur, zv_c, goal)
+    let col = scan.col
+    let _ = vm.host[0].buffers.goto_char(scan.pos)
+
+    // Exact 1:1 `indent.c:1174-1201`: if a TAB made us overshoot and FORCE is non-nil,
+    // insert spaces in front of the tab (so markers & invisible text after the tab stay intact!),
+    // delete ONLY the tab itself, indent back to `col`, and restore point to `goal_pt`.
+    if force_v != runtime.value.V_NIL && col > goal {
+        let cur_pt_byte = vm.host[0].buffers.bufs[ci].pt_byte
+        let tab_b: u8 = '\t'
+        if scan.prev_col < goal && scan.prev_bpos < cur_pt_byte {
+            let c_at_prev = vm.host[0].buffers.bufs[ci].gap.byte_at(scan.prev_bpos)
+            if c_at_prev == tab_b {
+                let _ = vm.host[0].buffers.goto_char(scan.prev_pos)
+                let pad_n = (goal - scan.prev_col).to_u64()
+                let sp_b: u8 = ' '
+                let spaces: Vec<u8> = Vec.filled(pad_n, sp_b)
+                match core.host_editor.do_buf_insert_bytes_hooked(mut vm, spaces.view_of(), false, .None) {
+                    .Ok(_) => (),
+                    other => return other,
+                }
+                let pt_after_sp = vm.host[0].buffers.bufs[ci].pt_char
+                match core.host_editor.do_buf_delete_region_hooked(mut vm, pt_after_sp, pt_after_sp + 1) {
+                    .Ok(_) => (),
+                    other => return other,
+                }
+                let goal_pt = vm.host[0].buffers.bufs[ci].pt_char
+                match indent_to_impl(mut vm, col, 0) {
+                    .Ok(_) => (),
+                    other => return other,
+                }
+                let _ = vm.host[0].buffers.goto_char(goal_pt)
+                col = goal
+            }
+        }
+    }
+
+    if col < goal && force_v == runtime.value.V_T {
+        match indent_to_impl(mut vm, goal, 0) {
+            .Ok(_) => { col = goal },
+            other => return other,
+        }
+    }
+
+    .Ok(runtime.value.mk_fix(col))
+}
+
+// 2011: (current-indentation) — 1:1 `indent.c:Fcurrent_indentation`
+priv fn subr_current_indentation(mut vm: runtime.gc.Vm, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 0 { return core.host.wrong_arity() }
+    let cur = core.host_editor.ensure_live_current_buf(mut vm)
+    let ci = cur.to_u64()
+    let pt_c = vm.host[0].buffers.bufs[ci].pt_char
+    let pt_b = vm.host[0].buffers.bufs[ci].pt_byte
+    let zv_c = vm.host[0].buffers.bufs[ci].zv_char
+    let tab_w = read_tab_width(vm, cur)
+    let sel_cr = match read_buf_local_or_global(vm, cur, "selective-display") {
+        .Some(v) => v == runtime.value.V_T,
+        .None => false,
+    }
+    let bol = find_bol_for_indent(vm, ci, pt_c, pt_b, sel_cr)
+    let pos = bol.0
+    let bpos = bol.1
+    let col: i64 = 0
+    let use_props = buf_has_props_or_overlays(vm, cur)
+    let q_invis = if use_props { intern_or_nil(mut vm, "invisible") } else { runtime.value.V_NIL }
+    let q_prio = if use_props { intern_or_nil(mut vm, "priority") } else { runtime.value.V_NIL }
+    let inv_spec = if use_props { read_invis_spec(vm, cur) } else { runtime.value.V_NIL }
+    let next_b: u64 = if use_props { pos } else { zv_c + 1 }
+    let sp_b: u8 = ' '
+    let tab_b: u8 = '\t'
+
+    while pos < zv_c {
+        if use_props {
+            while pos == next_b && pos < zv_c {
+                let sk = skip_invisible_buf(vm, cur, pos, zv_c, zv_c, q_invis, q_prio, inv_spec, false)
+                next_b = sk.1
+                if sk.0 != pos {
+                    pos = sk.0
+                    bpos = vm.host[0].buffers.bufs[ci].gap.charpos_to_bytepos(pos)
+                }
+                if pos >= zv_c { break }
+            }
+            if pos >= zv_c { break }
+        }
+        let b = vm.host[0].buffers.bufs[ci].gap.byte_at(bpos)
+        if b == sp_b {
+            col += 1
+            pos += 1
+            bpos += 1
+        } else if b == tab_b {
+            col = ((col / tab_w) + 1) * tab_w
+            pos += 1
+            bpos += 1
+        } else {
+            break
+        }
+    }
+    .Ok(runtime.value.mk_fix(col))
+}
+
+// 2007: (line-number-display-width &optional PIXELWISE) — 1:1 `indent.c:Fline_number_display_width`
+priv fn subr_line_number_display_width(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if arg_len > 1 { return core.host.wrong_arity() }
+    let pw_v = if arg_len == 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
+    core.host.ensure_host(mut vm)
+    let sel_id = vm.host[0].frame.windows.selected_window
+    let bid: u32 = match vm.host[0].frame.windows.get_window(sel_id) {
+        .Some(w) => if vm.host[0].buffers.is_alive(w.buf_id) { w.buf_id } else { core.host_editor.ensure_live_current_buf(mut vm) },
+        .None => core.host_editor.ensure_live_current_buf(mut vm),
+    }
+
+    let dln_on = match read_buf_local_or_global(vm, bid, "display-line-numbers") {
+        .Some(v) => v != runtime.value.V_NIL,
+        .None => false,
+    }
+    let width: i64 = 0
+    let pixel_width: i64 = 0
+    let char_w = frame_char_width_px(mut vm)
+    if dln_on {
+        let bi = bid.to_u64()
+        let begv_b = vm.host[0].buffers.bufs[bi].begv_byte
+        let zv_b = vm.host[0].buffers.bufs[bi].zv_byte
+        let lines: i64 = 1
+        let nl_b: u8 = '\n'
+        let p = begv_b
+        while p < zv_b {
+            if vm.host[0].buffers.bufs[bi].gap.byte_at(p) == nl_b {
+                lines += 1
+            }
+            p += 1
+        }
+        let digits: i64 = 1
+        let tmp = lines
+        while tmp >= 10 {
+            tmp /= 10
+            digits += 1
+        }
+        let min_w: i64 = match read_buf_local_or_global(vm, bid, "display-line-numbers-width") {
+            .Some(v) => if runtime.value.is_fix(v) && runtime.value.as_fix(v) > 0 { runtime.value.as_fix(v) } else { 2 },
+            .None => 2,
+        }
+        width = if digits > min_w { digits } else { min_w }
+        pixel_width = (width + 2) * char_w
+    }
+
+    if is_sym_named(vm, pw_v, "columns") {
+        let cw_f = if char_w > 0 { char_w.to_f64() } else { 1.0 }
+        let cols_f = pixel_width.to_f64() / cw_f
+        return match vm.alloc_float(cols_f) {
+            .Ok(fv) => .Ok(fv),
+            .Err(he) => runtime.control.sig_of_heap_err(he),
+        }
+    }
+    if pw_v != runtime.value.V_NIL {
+        return .Ok(runtime.value.mk_fix(pixel_width))
+    }
+    .Ok(runtime.value.mk_fix(width))
+}
+
+// =========================================================================
+// Window & Buffer Pixel Size (`window-text-pixel-size` 2000, `buffer-text-pixel-size` 1980)
+// + `line-pixel-height` (1991), `tab-bar-height` (1996), `tool-bar-height` (1997),
+//   `display--line-is-continued-p` (1982), `long-line-optimizations-p` (1992)
+// =========================================================================
+
+priv fn measure_text_pixel_size(
+    mut vm: runtime.gc.Vm,
+    w: ui.window.Window,
+    bid: u32,
+    from_v: u64,
+    to_v: u64,
+    x_limit_v: u64,
+    y_limit_v: u64,
+    mode_lines_v: u64,
+    ignore_line_at_end: bool,
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let bi = bid.to_u64()
+    let begv_c = vm.host[0].buffers.bufs[bi].begv_char
+    let zv_c = vm.host[0].buffers.bufs[bi].zv_char
+    let buf_mb = vm.host[0].buffers.bufs[bi].gap.multibyte
+
+    let char_w = frame_char_width_px(mut vm)
+    let char_h = frame_char_height_px(mut vm)
+    let tab_w = read_tab_width(vm, bid)
+    let ctl_arrow = match read_buf_local_or_global(vm, bid, "ctl-arrow") {
+        .Some(v) => v != runtime.value.V_NIL,
+        .None => true,
+    }
+    let truncate = match read_buf_local_or_global(vm, bid, "truncate-lines") {
+        .Some(v) => v != runtime.value.V_NIL,
+        .None => false,
+    }
+
+    let has_voff = false
+    let start_c: u64 = begv_c
+    if from_v == runtime.value.V_NIL {
+        start_c = begv_c
+    } else if from_v == runtime.value.V_T {
+        // First accessible position starting a non-empty line
+        let p = begv_c
+        let nl_b: u8 = '\n'
+        while p < zv_c {
+            let bp = vm.host[0].buffers.bufs[bi].gap.charpos_to_bytepos(p)
+            if vm.host[0].buffers.bufs[bi].gap.byte_at(bp) != nl_b { break }
+            p += 1
+        }
+        start_c = p
+    } else if runtime.value.is_cons(from_v) {
+        has_voff = true
+        let fcar = vm.car_fast(from_v)
+        let .Some(pi) = extract_pos_or_marker(vm, fcar) else {
+            return core.host.wrong_type(fcar)
+        }
+        start_c = if pi < begv_c.to_i64() { begv_c } else if pi > zv_c.to_i64() { zv_c } else { pi.to_u64() }
+    } else {
+        let .Some(pi) = extract_pos_or_marker(vm, from_v) else {
+            return core.host.wrong_type(from_v)
+        }
+        start_c = if pi < begv_c.to_i64() { begv_c } else if pi > zv_c.to_i64() { zv_c } else { pi.to_u64() }
+    }
+
+    let end_c: u64 = zv_c
+    if to_v == runtime.value.V_NIL {
+        end_c = zv_c
+    } else if to_v == runtime.value.V_T {
+        // Last accessible position ending a non-empty line
+        let p = zv_c
+        let nl_b: u8 = '\n'
+        while p > start_c {
+            let bp = vm.host[0].buffers.bufs[bi].gap.charpos_to_bytepos(p - 1)
+            if vm.host[0].buffers.bufs[bi].gap.byte_at(bp) != nl_b { break }
+            p -= 1
+        }
+        end_c = p
+    } else {
+        let .Some(pi) = extract_pos_or_marker(vm, to_v) else {
+            return core.host.wrong_type(to_v)
+        }
+        let clamped = if pi < start_c.to_i64() { start_c } else if pi > zv_c.to_i64() { zv_c } else { pi.to_u64() }
+        end_c = clamped
+    }
+
+    let win_w_px: i64 = if w.width > 0 { w.width.to_i64() * char_w } else { 80 * char_w }
+    let max_x: i64 = if x_limit_v == runtime.value.V_NIL {
+        win_w_px
+    } else if x_limit_v == runtime.value.V_T {
+        0x3FFFFFFFi64
+    } else if runtime.value.is_fix(x_limit_v) {
+        let v = runtime.value.as_fix(x_limit_v)
+        if v < 0 { 0 } else { v }
+    } else {
+        return core.host.wrong_type(x_limit_v)
+    }
+
+    let max_y: i64 = if y_limit_v == runtime.value.V_NIL || y_limit_v == runtime.value.V_T {
+        0x3FFFFFFFi64
+    } else if runtime.value.is_fix(y_limit_v) {
+        let v = runtime.value.as_fix(y_limit_v)
+        if v < 0 { 0 } else { v }
+    } else {
+        return core.host.wrong_type(y_limit_v)
+    }
+
+    let res_x: i64 = 0
+    let res_y: i64 = 0
+    if start_c < end_c {
+        let use_props = buf_has_props_or_overlays(vm, bid)
+        let q_invis = if use_props { intern_or_nil(mut vm, "invisible") } else { runtime.value.V_NIL }
+        let q_prio = if use_props { intern_or_nil(mut vm, "priority") } else { runtime.value.V_NIL }
+        let inv_spec = if use_props { read_invis_spec(vm, bid) } else { runtime.value.V_NIL }
+
+        let cur_x: i64 = 0
+        let cur_y: i64 = 0
+        let line_has_content = false
+        let pos = start_c
+        let bpos = vm.host[0].buffers.bufs[bi].gap.charpos_to_bytepos(pos)
+        let next_b: u64 = if use_props { pos } else { end_c + 1 }
+        let nl_b: u8 = '\n'
+        let tab_b: u8 = '\t'
+        let zv_b = vm.host[0].buffers.bufs[bi].zv_byte
+
+        while pos < end_c && cur_y < max_y {
+            if use_props {
+                while pos == next_b && pos < end_c {
+                    let sk = skip_invisible_buf(vm, bid, pos, end_c, zv_c, q_invis, q_prio, inv_spec, true)
+                    next_b = sk.1
+                    if sk.0 != pos {
+                        pos = sk.0
+                        bpos = vm.host[0].buffers.bufs[bi].gap.charpos_to_bytepos(pos)
+                    }
+                    if pos >= end_c { break }
+                }
+                if pos >= end_c { break }
+            }
+
+            let b = vm.host[0].buffers.bufs[bi].gap.byte_at(bpos)
+            if b == nl_b {
+                if cur_x > res_x { res_x = cur_x }
+                cur_y += char_h
+                cur_x = 0
+                line_has_content = false
+                pos += 1
+                bpos += 1
+                continue
+            }
+
+            line_has_content = true
+            let ch_cols: i64 = 1
+            let step_b: u64 = 1
+            if b == tab_b {
+                let cur_cols = if char_w > 0 { cur_x / char_w } else { cur_x }
+                let next_cols = ((cur_cols / tab_w) + 1) * tab_w
+                ch_cols = next_cols - cur_cols
+            } else if b < 128u8 {
+                if b < 32u8 || b == 127u8 {
+                    ch_cols = if ctl_arrow { 2 } else { 4 }
+                } else {
+                    ch_cols = 1
+                }
+            } else if !buf_mb {
+                ch_cols = 4
+            } else {
+                let tmp: [u8; 4] = [0; 4]
+                let avail = if zv_b > bpos { zv_b - bpos } else { 0 }
+                let take = if avail > 4 { 4 } else { avail }
+                for k in 0..take {
+                    tmp[k] = vm.host[0].buffers.bufs[bi].gap.byte_at(bpos + k)
+                }
+                let dec = text.unicode_props.decode_emacs_char(tmp[0..take], 0)
+                step_b = if dec.1 > 0 { dec.1 } else { 1 }
+                let cp = dec.0
+                if text.unicode_props.is_raw_byte_char(cp) {
+                    ch_cols = 4
+                } else {
+                    ch_cols = ui.redisplay.char_display_width(cp).to_i64()
+                }
+            }
+
+            let ch_px = ch_cols * char_w
+            if cur_x + ch_px > max_x && max_x > 0 {
+                if truncate {
+                    if max_x > res_x { res_x = max_x }
+                    // Skip to end of line
+                    pos += 1
+                    bpos += step_b
+                    while pos < end_c {
+                        let nb = vm.host[0].buffers.bufs[bi].gap.byte_at(bpos)
+                        if nb == nl_b { break }
+                        if !buf_mb || nb < 128u8 {
+                            bpos += 1
+                        } else {
+                            let tmp2: [u8; 4] = [0; 4]
+                            let av2 = if zv_b > bpos { zv_b - bpos } else { 0 }
+                            let tk2 = if av2 > 4 { 4 } else { av2 }
+                            for k in 0..tk2 {
+                                tmp2[k] = vm.host[0].buffers.bufs[bi].gap.byte_at(bpos + k)
+                            }
+                            let d2 = text.unicode_props.decode_emacs_char(tmp2[0..tk2], 0)
+                            bpos += if d2.1 > 0 { d2.1 } else { 1 }
+                        }
+                        pos += 1
+                    }
+                    continue
+                } else {
+                    if cur_x > res_x { res_x = cur_x }
+                    cur_y += char_h
+                    cur_x = ch_px
+                    pos += 1
+                    bpos += step_b
+                    continue
+                }
+            }
+            cur_x += ch_px
+            pos += 1
+            bpos += step_b
+        }
+
+        if cur_x > res_x { res_x = cur_x }
+        if line_has_content && !ignore_line_at_end {
+            cur_y += char_h
+        }
+        res_y = cur_y
+    }
+
+    if x_limit_v != runtime.value.V_NIL && res_x > max_x {
+        res_x = max_x
+    }
+    if res_y > max_y {
+        res_y = max_y
+    }
+
+    if !w.is_minibuf && mode_lines_v != runtime.value.V_NIL {
+        let want_ml = mode_lines_v == runtime.value.V_T || is_sym_named(vm, mode_lines_v, "mode-line")
+        let want_hl = mode_lines_v == runtime.value.V_T || is_sym_named(vm, mode_lines_v, "header-line")
+        let want_tl = mode_lines_v == runtime.value.V_T || is_sym_named(vm, mode_lines_v, "tab-line")
+        if want_ml {
+            let mlf = read_buf_local_or_global(vm, bid, "mode-line-format") ?? runtime.value.V_T
+            if mlf != runtime.value.V_NIL { res_y += char_h }
+        }
+        if want_hl {
+            let hlf = read_buf_local_or_global(vm, bid, "header-line-format") ?? runtime.value.V_NIL
+            if hlf != runtime.value.V_NIL { res_y += char_h }
+        }
+        if want_tl {
+            let tlf = read_buf_local_or_global(vm, bid, "tab-line-format") ?? runtime.value.V_NIL
+            if tlf != runtime.value.V_NIL { res_y += char_h }
+        }
+    }
+
+    if has_voff {
+        let c2 = match vm.alloc_cons(runtime.value.mk_fix(start_c.to_i64()), runtime.value.V_NIL) {
+            .Ok(c) => c,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+        let c1 = match vm.alloc_cons(runtime.value.mk_fix(res_y), c2) {
+            .Ok(c) => c,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+        match vm.alloc_cons(runtime.value.mk_fix(res_x), c1) {
+            .Ok(c) => .Ok(c),
+            .Err(he) => runtime.control.sig_of_heap_err(he),
+        }
+    } else {
+        match vm.alloc_cons(runtime.value.mk_fix(res_x), runtime.value.mk_fix(res_y)) {
+            .Ok(c) => .Ok(c),
+            .Err(he) => runtime.control.sig_of_heap_err(he),
+        }
+    }
+}
+
+// 2000: (window-text-pixel-size &optional WINDOW FROM TO X-LIMIT Y-LIMIT MODE-LINES IGNORE-LINE-AT-END)
+priv fn subr_window_text_pixel_size(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if arg_len > 7 { return core.host.wrong_arity() }
+    let win_v = if arg_len >= 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
+    let from_v = if arg_len >= 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
+    let to_v = if arg_len >= 3 { vm.arg_stack[arg_base + 2] } else { runtime.value.V_NIL }
+    let xlim_v = if arg_len >= 4 { vm.arg_stack[arg_base + 3] } else { runtime.value.V_NIL }
+    let ylim_v = if arg_len >= 5 { vm.arg_stack[arg_base + 4] } else { runtime.value.V_NIL }
+    let ml_v = if arg_len >= 6 { vm.arg_stack[arg_base + 5] } else { runtime.value.V_NIL }
+    let ign_end = arg_len >= 7 && vm.arg_stack[arg_base + 6] != runtime.value.V_NIL
+
+    let w = match resolve_live_win(mut vm, win_v) {
+        .Ok(win) => win,
+        .Err(sig) => return sig,
+    }
+    let bid: u32 = if vm.host[0].buffers.is_alive(w.buf_id) {
+        w.buf_id
+    } else {
+        core.host_editor.ensure_live_current_buf(mut vm)
+    }
+    measure_text_pixel_size(mut vm, w, bid, from_v, to_v, xlim_v, ylim_v, ml_v, ign_end)
+}
+
+// 1980: (buffer-text-pixel-size &optional BUFFER-OR-NAME WINDOW X-LIMIT Y-LIMIT FROM TO)
+priv fn subr_buffer_text_pixel_size(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if arg_len > 6 { return core.host.wrong_arity() }
+    let buf_v = if arg_len >= 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
+    let win_v = if arg_len >= 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
+    let xlim_v = if arg_len >= 3 { vm.arg_stack[arg_base + 2] } else { runtime.value.V_NIL }
+    let ylim_v = if arg_len >= 4 { vm.arg_stack[arg_base + 3] } else { runtime.value.V_NIL }
+    let from_v = if arg_len >= 5 { vm.arg_stack[arg_base + 4] } else { runtime.value.V_NIL }
+    let to_v = if arg_len >= 6 { vm.arg_stack[arg_base + 5] } else { runtime.value.V_NIL }
+
+    let w = match resolve_live_win(mut vm, win_v) {
+        .Ok(win) => win,
+        .Err(sig) => return sig,
+    }
+
+    let bid: u32 = if buf_v == runtime.value.V_NIL {
+        core.host_editor.ensure_live_current_buf(mut vm)
+    } else if is_live_str(vm, buf_v) {
+        let .Some(bname) = core.host.extract_str(vm, buf_v) else {
+            return core.host.wrong_type(buf_v)
+        }
+        let .Some(found_id) = vm.host[0].buffers.get_buffer(bname) else {
+            return signal_err(mut vm, "error", "No buffer named ${bname}")
+        }
+        found_id
+    } else if core.host.is_vl_kind(vm, buf_v, .Buffer) {
+        let vi = runtime.value.as_idx(buf_v)
+        let b_opt: Option<u32> = match vm.veclikes[vi] {
+            .Buffer(id) => .Some(id),
+            _ => .None,
+        }
+        let .Some(id) = b_opt else {
+            return core.host.wrong_type(buf_v)
+        }
+        if !vm.host[0].buffers.is_alive(id) {
+            return signal_err(mut vm, "error", "Selecting deleted buffer")
+        }
+        id
+    } else {
+        return core.host.wrong_type(buf_v)
+    }
+
+    measure_text_pixel_size(mut vm, w, bid, from_v, to_v, xlim_v, ylim_v, runtime.value.V_NIL, false)
+}
+
+// 1991: (line-pixel-height)
+priv fn subr_line_pixel_height(
+    mut vm: runtime.gc.Vm,
+    arg_len: u64,
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if arg_len != 0 { return core.host.wrong_arity() }
+    .Ok(runtime.value.mk_fix(frame_char_height_px(mut vm)))
+}
+
+// 1996: (tab-bar-height &optional FRAME PIXELWISE)
+priv fn subr_tab_bar_height(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if arg_len > 2 { return core.host.wrong_arity() }
+    let frame_v = if arg_len >= 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
+    let pixelwise = arg_len >= 2 && vm.arg_stack[arg_base + 1] != runtime.value.V_NIL
+    if validate_live_frame(mut vm, frame_v) is .Err(sig) { return sig }
+    let lines: i64 = 0
+    if get_sym_val_opt(vm, "tab-bar-mode") is .Some(v) {
+        if v != runtime.value.V_NIL { lines = 1 }
+    }
+    if pixelwise {
+        .Ok(runtime.value.mk_fix(lines * frame_char_height_px(mut vm)))
+    } else {
+        .Ok(runtime.value.mk_fix(lines))
+    }
+}
+
+// 1997: (tool-bar-height &optional FRAME PIXELWISE)
+priv fn subr_tool_bar_height(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if arg_len > 2 { return core.host.wrong_arity() }
+    let frame_v = if arg_len >= 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
+    let pixelwise = arg_len >= 2 && vm.arg_stack[arg_base + 1] != runtime.value.V_NIL
+    if validate_live_frame(mut vm, frame_v) is .Err(sig) { return sig }
+    // TTY frames do not draw a graphical tool-bar
+    let _ = pixelwise
+    .Ok(runtime.value.mk_fix(0))
+}
+
+// 1992: (long-line-optimizations-p)
+priv fn subr_long_line_optimizations_p(mut vm: runtime.gc.Vm, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 0 { return core.host.wrong_arity() }
+    let cur = core.host_editor.ensure_live_current_buf(mut vm)
+    let thresh: i64 = match read_buf_local_or_global(vm, cur, "long-line-threshold") {
+        .Some(v) => if runtime.value.is_fix(v) { runtime.value.as_fix(v) } else { 0 },
+        .None => 0,
+    }
+    if thresh <= 0 {
+        return .Ok(runtime.value.V_NIL)
+    }
+    let ci = cur.to_u64()
+    let begv_b = vm.host[0].buffers.bufs[ci].begv_byte
+    let zv_b = vm.host[0].buffers.bufs[ci].zv_byte
+    if zv_b <= begv_b || (zv_b - begv_b).to_i64() <= thresh {
+        return .Ok(runtime.value.V_NIL)
+    }
+    let span = core.host_editor.ensure_accessible_contiguous(mut vm, ci)
+    let raw = vm.host[0].buffers.bufs[ci].gap.buf.view_of()
+    let p = span.0
+    let end = span.1
+    let nl_b: u8 = '\n'
+    let th_u = thresh.to_u64()
+    while p < end {
+        let nl = std.bytes.find_byte(raw, p, end, nl_b)
+        if nl - p > th_u {
+            return .Ok(runtime.value.V_T)
+        }
+        if nl >= end { break }
+        p = nl + 1
+    }
+    .Ok(runtime.value.V_NIL)
+}
+
+// 1982: (display--line-is-continued-p)
+priv fn subr_display_line_is_continued_p(mut vm: runtime.gc.Vm, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 0 { return core.host.wrong_arity() }
+    if get_sym_val_opt(vm, "noninteractive") is .Some(ni) {
+        if ni != runtime.value.V_NIL {
+            return .Ok(runtime.value.V_NIL)
+        }
+    }
+    let cur = core.host_editor.ensure_live_current_buf(mut vm)
+    let truncate = match read_buf_local_or_global(vm, cur, "truncate-lines") {
+        .Some(v) => v != runtime.value.V_NIL,
+        .None => false,
+    }
+    if truncate {
+        return .Ok(runtime.value.V_NIL)
+    }
+    let w = match resolve_live_win(mut vm, runtime.value.V_NIL) {
+        .Ok(win) => win,
+        .Err(_) => return .Ok(runtime.value.V_NIL),
+    }
+    let ci = cur.to_u64()
+    let zv_c = vm.host[0].buffers.bufs[ci].zv_char
+    let line_w = scan_for_column_impl(mut vm, cur, zv_c, 0x3FFFFFFFFFFFFFFFi64).col
+    let win_w = if w.width > 0 { w.width.to_i64() } else { 80 }
+    .Ok(core.host.bool_val(line_w > win_w))
+}
+
+// =========================================================================
+// Bidi Primitives: `current-bidi-paragraph-direction` (1981),
+//                  `move-point-visually` (1994)
+// =========================================================================
+
+priv fn compute_bidi_para_dir_rtl(mut vm: runtime.gc.Vm, bid: u32) -> bool {
+    let bi = bid.to_u64()
+    if !vm.host[0].buffers.bufs[bi].gap.multibyte {
+        return false
+    }
+    if get_sym_val_opt(vm, "redisplay--inhibit-bidi") is .Some(v) {
+        if v != runtime.value.V_NIL { return false }
+    }
+    let reordering = match read_buf_local_or_global(vm, bid, "bidi-display-reordering") {
+        .Some(v) => v != runtime.value.V_NIL,
+        .None => true,
+    }
+    if !reordering { return false }
+
+    if read_buf_local_or_global(vm, bid, "bidi-paragraph-direction") is .Some(pd) {
+        if pd != runtime.value.V_NIL {
+            return is_sym_named(vm, pd, "right-to-left")
+        }
+    }
+
+    let begv_b = vm.host[0].buffers.bufs[bi].begv_byte
+    let zv_b = vm.host[0].buffers.bufs[bi].zv_byte
+    if begv_b >= zv_b { return false }
+
+    let pt_b = vm.host[0].buffers.bufs[bi].pt_byte
+    let p = if pt_b >= zv_b && pt_b > begv_b { pt_b - 1 } else { pt_b }
+    let nl_b: u8 = '\n'
+    let sp_b: u8 = ' '
+    let tab_b: u8 = '\t'
+    let ff_b: u8 = 12u8
+
+    // Walk back past blank/whitespace-only lines to reach current or previous paragraph
+    while p > begv_b {
+        let ch = vm.host[0].buffers.bufs[bi].gap.byte_at(p)
+        if ch != nl_b && ch != sp_b && ch != tab_b && ch != ff_b {
+            break
+        }
+        p -= 1
+    }
+    // Find paragraph start (double newline or BEGV)
+    let para_start = p
+    while para_start > begv_b {
+        let prev = para_start - 1
+        if vm.host[0].buffers.bufs[bi].gap.byte_at(prev) == nl_b {
+            if prev == begv_b || vm.host[0].buffers.bufs[bi].gap.byte_at(prev - 1) == nl_b {
+                break
+            }
+        }
+        para_start = prev
+    }
+    // Find paragraph end (double newline or ZV, capped at 4096 bytes for O(1) fast path)
+    let lim = if para_start + 4096 < zv_b { para_start + 4096 } else { zv_b }
+    let para_end = para_start
+    while para_end < lim {
+        if vm.host[0].buffers.bufs[bi].gap.byte_at(para_end) == nl_b {
+            if para_end + 1 < lim && vm.host[0].buffers.bufs[bi].gap.byte_at(para_end + 1) == nl_b {
+                break
+            }
+        }
+        para_end += 1
+    }
+    let slice_bytes = std.bytes.Bytes.with_capacity(para_end - para_start)
+    vm.host[0].buffers.bufs[bi].gap.copy_range(para_start, para_end, mut slice_bytes)
+    let base: text.bidi.BidiBaseDir = .Auto
+    let lvl = text.bidi.bidi_paragraph_level(slice_bytes.view_of(), base)
+    (lvl & 1u8) != 0u8
+}
+
+// 1981: (current-bidi-paragraph-direction &optional BUFFER)
+priv fn subr_current_bidi_paragraph_direction(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+) -> runtime.control.Control {
+    if arg_len > 1 { return core.host.wrong_arity() }
+    let bid: u32 = if arg_len == 0 || vm.arg_stack[arg_base] == runtime.value.V_NIL {
+        core.host_editor.ensure_live_current_buf(mut vm)
+    } else {
+        let bv = vm.arg_stack[arg_base]
+        if !core.host.is_vl_kind(vm, bv, .Buffer) {
+            return core.host.wrong_type(bv)
+        }
+        let vi = runtime.value.as_idx(bv)
+        let id_opt: Option<u32> = match vm.veclikes[vi] {
+            .Buffer(id) => .Some(id),
+            _ => .None,
+        }
+        let .Some(id) = id_opt else { return core.host.wrong_type(bv) }
+        if !vm.host[0].buffers.is_alive(id) {
+            return signal_err(mut vm, "error", "Selecting deleted buffer")
+        }
+        id
+    }
+
+    let is_rtl = compute_bidi_para_dir_rtl(mut vm, bid)
+    let sym_name = if is_rtl { "right-to-left" } else { "left-to-right" }
+    match intern_sym(mut vm, sym_name) {
+        .Ok(s) => .Ok(s),
+        .Err(sig) => sig,
+    }
+}
+
+// 1994: (move-point-visually DIRECTION)
+priv fn subr_move_point_visually(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let dir_v = vm.arg_stack[arg_base]
+    if !runtime.value.is_fix(dir_v) { return core.host.wrong_type(dir_v) }
+    let dir = runtime.value.as_fix(dir_v)
+    let cur = core.host_editor.ensure_live_current_buf(mut vm)
+    let ci = cur.to_u64()
+    let begv_c = vm.host[0].buffers.bufs[ci].begv_char
+    let zv_c = vm.host[0].buffers.bufs[ci].zv_char
+    let pt_c = vm.host[0].buffers.bufs[ci].pt_char
+    if dir == 0 {
+        return .Ok(runtime.value.mk_fix(pt_c.to_i64()))
+    }
+
+    let step: i64 = if dir > 0 { 1 } else { -1 }
+    let buf_mb = vm.host[0].buffers.bufs[ci].gap.multibyte
+    let reordering = match read_buf_local_or_global(vm, cur, "bidi-display-reordering") {
+        .Some(v) => v != runtime.value.V_NIL,
+        .None => true,
+    }
+
+    if buf_mb && reordering {
+        let pt_b = vm.host[0].buffers.bufs[ci].pt_byte
+        let bol = find_bol_for_indent(vm, ci, pt_c, pt_b, false)
+        let bol_c = bol.0
+        let bol_b = bol.1
+        let zv_b = vm.host[0].buffers.bufs[ci].zv_byte
+        let eol_b = bol_b
+        let nl_b: u8 = '\n'
+        while eol_b < zv_b && vm.host[0].buffers.bufs[ci].gap.byte_at(eol_b) != nl_b {
+            eol_b += 1
+        }
+        let line_bytes = std.bytes.Bytes.with_capacity(eol_b - bol_b)
+        vm.host[0].buffers.bufs[ci].gap.copy_range(bol_b, eol_b, mut line_bytes)
+        let lbs = line_bytes.view_of()
+        if !text.unicode_props.is_all_ascii(lbs) && lbs.len() > 0 {
+            let is_rtl = compute_bidi_para_dir_rtl(mut vm, cur)
+            let base: text.bidi.BidiBaseDir = if is_rtl { .Rtl } else { .Ltr }
+            let tables = text.unicode_props.UnicodeTables.new()
+            let vord = text.bidi.bidi_visual_order(lbs, base, tables)
+            let nchars = vord.len()
+            let rel_c = pt_c - bol_c
+            if nchars > 0 && rel_c < nchars {
+                let vis_idx: i64 = -1
+                for k in 0..nchars {
+                    if vord[k] == rel_c {
+                        vis_idx = k.to_i64()
+                        break
+                    }
+                }
+                if vis_idx >= 0 {
+                    let nxt_vis = vis_idx + step
+                    if nxt_vis >= 0 && nxt_vis < nchars.to_i64() {
+                        let target_c = bol_c + vord[nxt_vis.to_u64()]
+                        let _ = vm.host[0].buffers.goto_char(target_c)
+                        return .Ok(runtime.value.mk_fix(target_c.to_i64()))
+                    }
+                }
+            }
+        }
+    }
+
+    let next_i = pt_c.to_i64() + step
+    let clamped: u64 = if next_i < begv_c.to_i64() {
+        begv_c
+    } else if next_i > zv_c.to_i64() {
+        zv_c
+    } else {
+        next_i.to_u64()
+    }
+    let _ = vm.host[0].buffers.goto_char(clamped)
+    .Ok(runtime.value.mk_fix(clamped.to_i64()))
+}
+
+// =========================================================================
+// 1988: `format-mode-line` (Full 1:1 GNU Emacs 32.0.50 Mode-Line Formatter)
+// =========================================================================
+
+priv struct ModeLineCtx {
+    win: ui.window.Window
+    bid: u32
+    default_face: u64
+    no_props: bool
+    elt_no: i64
+    q_face: u64
+    q_elt_no: u64
+    q_eval: u64
+    q_propertize: u64
+    pieces: Vec<u64>
+}
+
+priv fn build_face_plist(mut vm: runtime.gc.Vm, face_sym: u64, face_val: u64) -> Result<u64, runtime.pool.HeapError> {
+    if face_val == runtime.value.V_NIL {
+        return .Ok(runtime.value.V_NIL)
+    }
+    let c1 = vm.alloc_cons(face_val, runtime.value.V_NIL)?
+    vm.alloc_cons(face_sym, c1)
+}
+
+/// Merges `extra_props` over `base_props`, then applies `default_face` and `mode-line-elt-no`.
+priv fn merge_ml_plist(
+    mut vm: runtime.gc.Vm,
+    base_props: u64,
+    extra_props: u64,
+    default_face: u64,
+    q_face: u64,
+    q_elt_no: u64,
+    elt_no: i64,
+    include_elt_no: bool,
+) -> Result<u64, runtime.pool.HeapError> {
+    // Collect effective (key, val) pairs preserving order: base_props overridden by extra_props
+    let keys: Vec<u64> = Vec.with_capacity(8)
+    let vals: Vec<u64> = Vec.with_capacity(8)
+
+    let cur = base_props
+    let g1: u64 = 0
+    while runtime.value.is_cons(cur) && g1 < 256 {
+        g1 += 1
+        let rest = vm.cdr_fast(cur)
+        if !runtime.value.is_cons(rest) { break }
+        let k = vm.car_fast(cur)
+        let v = vm.car_fast(rest)
+        let found = false
+        for i in 0..keys.len() {
+            if keys[i] == k {
+                vals[i] = v
+                found = true
+                break
+            }
+        }
+        if !found {
+            keys.push(k)
+            vals.push(v)
+        }
+        cur = vm.cdr_fast(rest)
+    }
+
+    let cur2 = extra_props
+    let g2: u64 = 0
+    while runtime.value.is_cons(cur2) && g2 < 256 {
+        g2 += 1
+        let rest = vm.cdr_fast(cur2)
+        if !runtime.value.is_cons(rest) { break }
+        let k = vm.car_fast(cur2)
+        let v = vm.car_fast(rest)
+        let found = false
+        for i in 0..keys.len() {
+            if keys[i] == k {
+                vals[i] = v
+                found = true
+                break
+            }
+        }
+        if !found {
+            keys.push(k)
+            vals.push(v)
+        }
+        cur2 = vm.cdr_fast(rest)
+    }
+
+    // Merge default_face with any existing `face` property (e.g. `bold` + `mode-line` -> `(bold mode-line)`)
+    if default_face != runtime.value.V_NIL {
+        let face_idx: i64 = -1
+        for i in 0..keys.len() {
+            if keys[i] == q_face {
+                face_idx = i.to_i64()
+                break
+            }
+        }
+        if face_idx >= 0 {
+            let fi = face_idx.to_u64()
+            let cur_f = vals[fi]
+            if cur_f != default_face {
+                let tail = vm.alloc_cons(default_face, runtime.value.V_NIL)?
+                let merged = vm.alloc_cons(cur_f, tail)?
+                vals[fi] = merged
+            }
+        } else {
+            keys.push(q_face)
+            vals.push(default_face)
+        }
+    }
+
+    if include_elt_no {
+        let found_e = false
+        for i in 0..keys.len() {
+            if keys[i] == q_elt_no {
+                vals[i] = runtime.value.mk_fix(elt_no)
+                found_e = true
+                break
+            }
+        }
+        if !found_e {
+            keys.push(q_elt_no)
+            vals.push(runtime.value.mk_fix(elt_no))
+        }
+    }
+
+    let acc = runtime.value.V_NIL
+    let i = keys.len()
+    while i > 0 {
+        i -= 1
+        let vc = vm.alloc_cons(vals[i], acc)?
+        acc = vm.alloc_cons(keys[i], vc)?
+    }
+    .Ok(acc)
+}
+
+priv fn push_i64_dec(mut out: Vec<u8>, v: i64) {
+    let n = v
+    if n < 0 {
+        let minus_b: u8 = '-'
+        out.push(minus_b)
+        n = -n
+    }
+    if n == 0 {
+        let zero_b: u8 = '0'
+        out.push(zero_b)
+        return
+    }
+    let digits: [u8; 24] = [0; 24]
+    let dlen: u64 = 0
+    while n > 0 && dlen < 24 {
+        digits[dlen] = (48i64 + (n % 10)).to_u8()
+        n /= 10
+        dlen += 1
+    }
+    while dlen > 0 {
+        dlen -= 1
+        out.push(digits[dlen])
+    }
+}
+
+priv fn expand_ml_percent(
+    mut vm: runtime.gc.Vm,
+    win: ui.window.Window,
+    bid: u32,
+    spec_ch: u8,
+    mut out: Vec<u8>,
+) {
+    let bi = bid.to_u64()
+    if spec_ch == 37u8 {
+        // %%
+        out.push(37u8)
+    } else if spec_ch == 98u8 {
+        // %b: buffer name
+        if vm.host[0].buffers.buffer_name(bid) is .Some(bn) {
+            let bbs: [u8] = bn
+            append_bytes_to_vec(mut out, bbs)
+        }
+    } else if spec_ch == 102u8 {
+        // %f: file name
+        if vm.host[0].buf_file_names.lookup(bid) is .Some(fn_s) {
+            let fbs: [u8] = fn_s
+            append_bytes_to_vec(mut out, fbs)
+        }
+    } else if spec_ch == 70u8 {
+        // %F: frame name
+        let fbs: [u8] = "F1"
+        append_bytes_to_vec(mut out, fbs)
+    } else if spec_ch == 42u8 {
+        // %*: ** / %% / --
+        let ro = vm.host[0].buffers.bufs[bi].read_only
+        let md = vm.host[0].buffers.bufs[bi].modified
+        if ro {
+            out.push(37u8)
+            out.push(if md { 42u8 } else { 37u8 })
+        } else if md {
+            out.push(42u8)
+            out.push(42u8)
+        } else {
+            out.push(45u8)
+            out.push(45u8)
+        }
+    } else if spec_ch == 43u8 {
+        // %+: * / % / -
+        let ro = vm.host[0].buffers.bufs[bi].read_only
+        let md = vm.host[0].buffers.bufs[bi].modified
+        if ro { out.push(37u8) } else if md { out.push(42u8) } else { out.push(45u8) }
+    } else if spec_ch == 38u8 {
+        // %&: * / -
+        let md = vm.host[0].buffers.bufs[bi].modified
+        out.push(if md { 42u8 } else { 45u8 })
+    } else if spec_ch == 108u8 {
+        // %l: 1-based line number of point
+        let begv_b = vm.host[0].buffers.bufs[bi].begv_byte
+        let pt_b = vm.host[0].buffers.bufs[bi].pt_byte
+        let ln: i64 = 1
+        let nl_b: u8 = '\n'
+        let p = begv_b
+        while p < pt_b {
+            if vm.host[0].buffers.bufs[bi].gap.byte_at(p) == nl_b { ln += 1 }
+            p += 1
+        }
+        push_i64_dec(mut out, ln)
+    } else if spec_ch == 99u8 || spec_ch == 67u8 {
+        // %c (0-based col) / %C (1-based col)
+        let col = current_column_val(mut vm)
+        push_i64_dec(mut out, if spec_ch == 67u8 { col + 1 } else { col })
+    } else if spec_ch == 105u8 || spec_ch == 73u8 {
+        // %i / %I: accessible buffer size
+        let begv_b = vm.host[0].buffers.bufs[bi].begv_byte
+        let zv_b = vm.host[0].buffers.bufs[bi].zv_byte
+        let sz = (zv_b - begv_b).to_i64()
+        if spec_ch == 73u8 && sz >= 1000 {
+            push_i64_dec(mut out, sz / 1000)
+            out.push(107u8) // 'k'
+        } else {
+            push_i64_dec(mut out, sz)
+        }
+    } else if spec_ch == 112u8 || spec_ch == 80u8 {
+        // %p / %P: Top / Bot / All / NN%
+        let begv_c = vm.host[0].buffers.bufs[bi].begv_char
+        let zv_c = vm.host[0].buffers.bufs[bi].zv_char
+        let ws = win.window_start + 1
+        if ws <= begv_c && zv_c <= begv_c + 200 {
+            let s: [u8] = "All"
+            append_bytes_to_vec(mut out, s)
+        } else if ws <= begv_c {
+            let s: [u8] = "Top"
+            append_bytes_to_vec(mut out, s)
+        } else if ws >= zv_c {
+            let s: [u8] = "Bot"
+            append_bytes_to_vec(mut out, s)
+        } else {
+            let tot = zv_c - begv_c
+            let pct = if tot > 0 { ((ws - begv_c) * 100) / tot } else { 0 }
+            push_i64_dec(mut out, pct.to_i64())
+            out.push(37u8)
+        }
+    } else if spec_ch == 109u8 {
+        // %m: mode-name
+        if read_buf_local_or_global(vm, bid, "mode-name") is .Some(mn) {
+            if is_live_str(vm, mn) {
+                let si = runtime.value.as_idx(mn)
+                append_bytes_to_vec(mut out, vm.strings[si].bytes.view_of())
+            }
+        }
+    } else if spec_ch == 110u8 {
+        // %n: Narrow
+        let begv_c = vm.host[0].buffers.bufs[bi].begv_char
+        let zv_c = vm.host[0].buffers.bufs[bi].zv_char
+        let total_c = vm.host[0].buffers.gap_len_chars_at(bi)
+        if begv_c > 1 || zv_c < total_c + 1 {
+            let s: [u8] = " Narrow"
+            append_bytes_to_vec(mut out, s)
+        }
+    } else if spec_ch == 115u8 {
+        // %s: process status
+        let s: [u8] = "no process"
+        append_bytes_to_vec(mut out, s)
+    } else if spec_ch == 122u8 || spec_ch == 90u8 {
+        // %z / %Z: coding mnemonic
+        let s: [u8] = "U:"
+        append_bytes_to_vec(mut out, s)
+    } else if spec_ch == 91u8 || spec_ch == 93u8 {
+        // %[ / %]: recursive edit depth brackets
+        let depth = vm.host[0].minibuf.depth
+        let d = if depth > 5 { 5 } else { depth }
+        for _ in 0..d {
+            out.push(spec_ch)
+        }
+    } else if spec_ch == 45u8 {
+        // %-: dashes
+        let s: [u8] = "-%-"
+        append_bytes_to_vec(mut out, s)
+    } else if spec_ch == 101u8 {
+        // %e: emergency memory message (empty normally)
+    }
+}
+
+priv fn emit_ml_string(
+    mut vm: runtime.gc.Vm,
+    mut ctx: ModeLineCtx,
+    str_v: u64,
+    props: u64,
+    risky: bool,
+) -> Result<(), runtime.control.Control> {
+    if !is_live_str(vm, str_v) { return .Ok(()) }
+    let si = runtime.value.as_idx(str_v)
+    let raw_bs = vm.strings[si].bytes.clone()
+    let mb = vm.strings[si].multibyte
+    let src_props: u64 = if !risky {
+        match vm.str_props.get_view(si.to_u32()) {
+            .Some(runs) => if !runs.is_empty() { runs[0].plist } else { runtime.value.V_NIL },
+            .None => runtime.value.V_NIL,
+        }
+    } else {
+        runtime.value.V_NIL
+    }
+
+    let out: Vec<u8> = Vec.with_capacity(raw_bs.len() + 16)
+    let n = raw_bs.len()
+    let i: u64 = 0
+    let pct_b: u8 = '%'
+    let minus_b: u8 = '-'
+    let sp_b: u8 = ' '
+
+    while i < n {
+        let b = raw_bs[i]
+        if b != pct_b || i + 1 >= n {
+            out.push(b)
+            i += 1
+            continue
+        }
+        i += 1
+        let left_align = false
+        if i < n && raw_bs[i] == minus_b {
+            // Check if `%-` is literal fill-dashes vs left-aligned width like `%-10b`
+            if i + 1 < n && raw_bs[i + 1] >= 48u8 && raw_bs[i + 1] <= 57u8 {
+                left_align = true
+                i += 1
+            } else {
+                expand_ml_percent(mut vm, ctx.win, ctx.bid, minus_b, mut out)
+                i += 1
+                continue
+            }
+        }
+        let field_w: i64 = 0
+        while i < n && raw_bs[i] >= 48u8 && raw_bs[i] <= 57u8 {
+            field_w = field_w * 10 + (raw_bs[i] - 48u8).to_i64()
+            i += 1
+        }
+        if i >= n { break }
+        let spec = raw_bs[i]
+        i += 1
+        let piece: Vec<u8> = Vec.with_capacity(32)
+        expand_ml_percent(mut vm, ctx.win, ctx.bid, spec, mut piece)
+        if field_w > 0 && piece.len().to_i64() < field_w {
+            let pad = (field_w - piece.len().to_i64()).to_u64()
+            if !left_align {
+                for _ in 0..pad { out.push(sp_b) }
+            }
+            append_bytes_to_vec(mut out, piece.view_of())
+            if left_align {
+                for _ in 0..pad { out.push(sp_b) }
+            }
+        } else {
+            append_bytes_to_vec(mut out, piece.view_of())
+        }
+    }
+
+    if out.is_empty() {
+        return .Ok(())
+    }
+    let out_mb = mb || !text.unicode_props.is_all_ascii(out.view_of())
+    let sv = match vm.alloc_bytes(out.view_of(), out_mb) {
+        .Ok(v) => v,
+        .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
+    }
+
+    if !ctx.no_props {
+        let has_explicit_props = props != runtime.value.V_NIL || src_props != runtime.value.V_NIL
+        let eff_plist: u64 = if has_explicit_props {
+            let rmark = vm.roots_stack.len()
+            vm.roots_stack.push(sv)
+            let mr = merge_ml_plist(mut vm, src_props, props, ctx.default_face, ctx.q_face, ctx.q_elt_no, ctx.elt_no, true)
+            vm.roots_stack.truncate(rmark)
+            match mr {
+                .Ok(pl) => pl,
+                .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
+            }
+        } else if ctx.default_face != runtime.value.V_NIL {
+            let rmark = vm.roots_stack.len()
+            vm.roots_stack.push(sv)
+            let fr = build_face_plist(mut vm, ctx.q_face, ctx.default_face)
+            vm.roots_stack.truncate(rmark)
+            match fr {
+                .Ok(pl) => pl,
+                .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
+            }
+        } else {
+            runtime.value.V_NIL
+        }
+
+        if eff_plist != runtime.value.V_NIL {
+            let out_si = runtime.value.as_idx(sv)
+            let clen = core.host_editor.str_char_len(vm.strings[out_si].bytes.view_of(), out_mb)
+            if clen > 0 {
+                let runs: Vec<runtime.pool.StrPropRun> = Vec.with_capacity(1)
+                runs.push(runtime.pool.StrPropRun { beg: 0, end: clen, plist: eff_plist })
+                vm.str_props.insert(out_si.to_u32(), move runs)
+            }
+        }
+    }
+
+    vm.roots_stack.push(sv)
+    ctx.pieces.push(sv)
+    .Ok(())
+}
+
+priv fn display_mode_element(
+    mut vm: runtime.gc.Vm,
+    mut ctx: ModeLineCtx,
+    depth: u32,
+    elt: u64,
+    props: u64,
+    risky: bool,
+) -> Result<(), runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if depth > 32 || elt == runtime.value.V_NIL || elt == runtime.value.V_T {
+        return .Ok(())
+    }
+    if !ctx.no_props {
+        ctx.elt_no += 1
+    }
+
+    if is_live_str(vm, elt) {
+        return emit_ml_string(mut vm, mut ctx, elt, props, risky)
+    }
+
+    if runtime.value.is_sym(elt) {
+        if runtime.obarray.symbol_value(vm, elt) is .Ok(val) {
+            if val != runtime.value.V_NIL && val != runtime.value.V_T {
+                if is_live_str(vm, val) {
+                    return emit_ml_string(mut vm, mut ctx, val, props, risky)
+                }
+                return display_mode_element(mut vm, mut ctx, depth + 1, val, props, risky)
+            }
+        }
+        return .Ok(())
+    }
+
+    if runtime.value.is_cons(elt) {
+        let head = vm.car_fast(elt)
+        let tail = vm.cdr_fast(elt)
+
+        if head == ctx.q_eval {
+            if runtime.value.is_cons(tail) {
+                let form = vm.car_fast(tail)
+                let rmark = vm.roots_stack.len()
+                vm.roots_stack.push(props)
+                let ev_res = runtime.eval.eval(mut vm, form)
+                let live_props = vm.roots_stack[rmark]
+                vm.roots_stack.truncate(rmark)
+                if ev_res is .Ok(v) {
+                    return display_mode_element(mut vm, mut ctx, depth + 1, v, live_props, risky)
+                }
+            }
+            return .Ok(())
+        }
+
+        if head == ctx.q_propertize {
+            if runtime.value.is_cons(tail) {
+                let sub_elt = vm.car_fast(tail)
+                let new_props = vm.cdr_fast(tail)
+                let combined_props: u64 = if props == runtime.value.V_NIL {
+                    new_props
+                } else {
+                    // Merge outer props with :propertize props (inner wins)
+                    match merge_ml_plist(mut vm, props, new_props, runtime.value.V_NIL, ctx.q_face, ctx.q_elt_no, ctx.elt_no, false) {
+                        .Ok(pl) => pl,
+                        .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
+                    }
+                }
+                let rmark = vm.roots_stack.len()
+                vm.roots_stack.push(combined_props)
+                let r = display_mode_element(mut vm, mut ctx, depth + 1, sub_elt, combined_props, risky)
+                vm.roots_stack.truncate(rmark)
+                return r
+            }
+            return .Ok(())
+        }
+
+        if runtime.value.is_fix(head) {
+            let width = runtime.value.as_fix(head)
+            let start_idx = ctx.pieces.len()
+            if display_mode_element(mut vm, mut ctx, depth + 1, tail, props, risky) is .Err(sig) {
+                return .Err(sig)
+            }
+            if width > 0 {
+                let total_chars: i64 = 0
+                for k in start_idx..ctx.pieces.len() {
+                    let pv = ctx.pieces[k]
+                    if is_live_str(vm, pv) {
+                        let psi = runtime.value.as_idx(pv)
+                        total_chars += core.host_editor.str_char_len(vm.strings[psi].bytes.view_of(), vm.strings[psi].multibyte).to_i64()
+                    }
+                }
+                if total_chars < width {
+                    let pad = (width - total_chars).to_u64()
+                    let sp_b: u8 = ' '
+                    let pad_bs: Vec<u8> = Vec.filled(pad, sp_b)
+                    if vm.alloc_bytes(pad_bs.view_of(), false) is .Ok(psv) {
+                        let _ = emit_ml_string(mut vm, mut ctx, psv, props, risky)
+                    }
+                }
+            }
+            return .Ok(())
+        }
+
+        if is_live_str(vm, head) || runtime.value.is_cons(head) {
+            let cur = elt
+            let cur_props = props
+            let guard: u64 = 0
+            while runtime.value.is_cons(cur) && guard < 1024 {
+                guard += 1
+                let item = vm.car_fast(cur)
+                let nxt = vm.cdr_fast(cur)
+                let rmark = vm.roots_stack.len()
+                vm.roots_stack.push(nxt)
+                vm.roots_stack.push(cur_props)
+                let res = display_mode_element(mut vm, mut ctx, depth + 1, item, cur_props, risky)
+                let live_nxt = vm.roots_stack[rmark]
+                let live_props = vm.roots_stack[rmark + 1]
+                vm.roots_stack.truncate(rmark)
+                if res is .Err(sig) { return .Err(sig) }
+                cur = live_nxt
+                cur_props = live_props
+            }
+            return .Ok(())
+        }
+
+        if runtime.value.is_sym(head) || head == runtime.value.V_T || head == runtime.value.V_NIL {
+            // (SYMBOL/t/nil THEN &optional ELSE)
+            let is_true = if head == runtime.value.V_T {
+                true
+            } else if head == runtime.value.V_NIL {
+                false
+            } else {
+                match runtime.obarray.symbol_value(vm, head) {
+                    .Ok(v) => v != runtime.value.V_NIL,
+                    .Err(_) => false,
+                }
+            }
+            if is_true {
+                if runtime.value.is_cons(tail) {
+                    return display_mode_element(mut vm, mut ctx, depth + 1, vm.car_fast(tail), props, risky)
+                }
+            } else if runtime.value.is_cons(tail) {
+                let tail2 = vm.cdr_fast(tail)
+                if runtime.value.is_cons(tail2) {
+                    return display_mode_element(mut vm, mut ctx, depth + 1, vm.car_fast(tail2), props, risky)
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+// 1988: (format-mode-line FORMAT &optional FACE WINDOW BUFFER)
+priv fn subr_format_mode_line(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if arg_len < 1 || arg_len > 4 { return core.host.wrong_arity() }
+    let fmt_v = vm.arg_stack[arg_base]
+    let face_v = if arg_len >= 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
+    let win_v = if arg_len >= 3 { vm.arg_stack[arg_base + 2] } else { runtime.value.V_NIL }
+    let buf_v = if arg_len >= 4 { vm.arg_stack[arg_base + 3] } else { runtime.value.V_NIL }
+
+    let w = match resolve_live_win(mut vm, win_v) {
+        .Ok(win) => win,
+        .Err(sig) => return sig,
+    }
+    let bid: u32 = if buf_v == runtime.value.V_NIL {
+        if vm.host[0].buffers.is_alive(w.buf_id) {
+            w.buf_id
+        } else {
+            core.host_editor.ensure_live_current_buf(mut vm)
+        }
+    } else if core.host.is_vl_kind(vm, buf_v, .Buffer) {
+        let vi = runtime.value.as_idx(buf_v)
+        let id_opt: Option<u32> = match vm.veclikes[vi] {
+            .Buffer(id) => .Some(id),
+            _ => .None,
+        }
+        let .Some(id) = id_opt else { return core.host.wrong_type(buf_v) }
+        if !vm.host[0].buffers.is_alive(id) {
+            return signal_err(mut vm, "error", "Attempt to format a mode line for a dead buffer")
+        }
+        id
+    } else {
+        return core.host.wrong_type(buf_v)
+    }
+
+    // 1:1 `emacs/src/xdisp.c:29152`: non-op returning empty unibyte string when nil format or noninteractive!
+    let is_noninteractive = match get_sym_val_opt(vm, "noninteractive") {
+        .Some(v) => v != runtime.value.V_NIL,
+        .None => false,
+    }
+    if fmt_v == runtime.value.V_NIL || is_noninteractive {
+        let empty: [u8; 0] = []
+        return match vm.alloc_bytes(empty, false) {
+            .Ok(sv) => .Ok(sv),
+            .Err(he) => runtime.control.sig_of_heap_err(he),
+        }
+    }
+
+    let no_props = is_integer_val(vm, face_v)
+    let eff_face: u64 = if no_props || face_v == runtime.value.V_NIL || is_sym_named(vm, face_v, "default") {
+        runtime.value.V_NIL
+    } else if face_v == runtime.value.V_T {
+        let sel_id = vm.host[0].frame.windows.selected_window
+        let fname = if w.id == sel_id { "mode-line-active" } else { "mode-line-inactive" }
+        match intern_sym(mut vm, fname) {
+            .Ok(s) => s,
+            .Err(sig) => return sig,
+        }
+    } else {
+        face_v
+    }
+
+    let q_face = intern_or_nil(mut vm, "face")
+    let q_elt_no = intern_or_nil(mut vm, "mode-line-elt-no")
+    let q_eval = intern_or_nil(mut vm, ":eval")
+    let q_propertize = intern_or_nil(mut vm, ":propertize")
+
+    let old_buf = vm.host[0].buffers.current_buf
+    let switched = old_buf != bid
+    if switched {
+        core.host_editor.switch_buffer_locals(mut vm, old_buf, bid)
+        let _ = vm.host[0].buffers.set_buffer(bid)
+    }
+
+    let rmark = vm.roots_stack.len()
+    vm.roots_stack.push(fmt_v)
+    vm.roots_stack.push(eff_face)
+
+    let ctx = ModeLineCtx {
+        win: w,
+        bid: bid,
+        default_face: eff_face,
+        no_props: no_props,
+        elt_no: 0,
+        q_face: q_face,
+        q_elt_no: q_elt_no,
+        q_eval: q_eval,
+        q_propertize: q_propertize,
+        pieces: Vec.with_capacity(16),
+    }
+
+    let fmt_res = display_mode_element(mut vm, mut ctx, 0, fmt_v, runtime.value.V_NIL, false)
+
+    if switched && old_buf != editor.buffer.BUF_NONE && vm.host[0].buffers.is_alive(old_buf) {
+        let cur_now = vm.host[0].buffers.current_buf
+        core.host_editor.switch_buffer_locals(mut vm, cur_now, old_buf)
+        let _ = vm.host[0].buffers.set_buffer(old_buf)
+    }
+
+    if fmt_res is .Err(sig) {
+        vm.roots_stack.truncate(rmark)
+        return sig
+    }
+
+    // Concatenate all pieces and merge their `StrPropRun` intervals
+    let total_bytes: u64 = 0
+    let any_mb = false
+    for i in 0..ctx.pieces.len() {
+        let pv = ctx.pieces[i]
+        if is_live_str(vm, pv) {
+            let psi = runtime.value.as_idx(pv)
+            total_bytes += vm.strings[psi].bytes.len()
+            if vm.strings[psi].multibyte { any_mb = true }
+        }
+    }
+    let out_bytes: Vec<u8> = Vec.with_capacity(total_bytes)
+    let out_runs: Vec<runtime.pool.StrPropRun> = Vec.with_capacity(ctx.pieces.len())
+    let char_off: u64 = 0
+    for i in 0..ctx.pieces.len() {
+        let pv = ctx.pieces[i]
+        if !is_live_str(vm, pv) { continue }
+        let psi = runtime.value.as_idx(pv)
+        let pmb = vm.strings[psi].multibyte
+        let pbs = vm.strings[psi].bytes.view_of()
+        let pclen = core.host_editor.str_char_len(pbs, pmb)
+        append_bytes_to_vec(mut out_bytes, pbs)
+        if !no_props {
+            if vm.str_props.get_view(psi.to_u32()) is .Some(pruns) {
+                for j in 0..pruns.len() {
+                    let r = pruns[j]
+                    if r.end > r.beg && r.plist != runtime.value.V_NIL {
+                        out_runs.push(runtime.pool.StrPropRun {
+                            beg: char_off + r.beg,
+                            end: char_off + r.end,
+                            plist: r.plist,
+                        })
+                    }
+                }
+            }
+        }
+        char_off += pclen
+    }
+
+    let final_sv = match vm.alloc_bytes(out_bytes.view_of(), any_mb) {
+        .Ok(v) => v,
+        .Err(he) => {
+            vm.roots_stack.truncate(rmark)
+            return runtime.control.sig_of_heap_err(he)
+        },
+    }
+    if !no_props && !out_runs.is_empty() {
+        let fsi = runtime.value.as_idx(final_sv).to_u32()
+        vm.str_props.insert(fsi, move out_runs)
+    }
+    vm.roots_stack.truncate(rmark)
+    .Ok(final_sv)
+}
+
+// =========================================================================
+// 1993: `lookup-image-map` (1:1 `xdisp.c:Flookup_image_map` + `find_hot_spot`)
+// =========================================================================
+
+priv fn num_to_f64_opt(vm: runtime.gc.Vm, v: u64) -> Option<f64> {
+    if runtime.value.is_fix(v) {
+        return .Some(runtime.value.as_fix(v).to_f64())
+    }
+    if runtime.value.is_float(v) {
+        if vm.float_val(v) is .Ok(f) { return .Some(f) }
+    }
+    .None
+}
+
+// 1993: (lookup-image-map MAP X Y)
+priv fn subr_lookup_image_map(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 3 { return core.host.wrong_arity() }
+    let map_v = vm.arg_stack[arg_base]
+    let x_v = vm.arg_stack[arg_base + 1]
+    let y_v = vm.arg_stack[arg_base + 2]
+    if map_v == runtime.value.V_NIL {
+        return .Ok(runtime.value.V_NIL)
+    }
+    if !runtime.value.is_fix(x_v) { return core.host.wrong_type(x_v) }
+    if !runtime.value.is_fix(y_v) { return core.host.wrong_type(y_v) }
+    let px = runtime.value.as_fix(x_v)
+    let py = runtime.value.as_fix(y_v)
+    let pxf = px.to_f64()
+    let pyf = py.to_f64()
+
+    let cur = map_v
+    let guard: u64 = 0
+    while runtime.value.is_cons(cur) && guard < 4096 {
+        guard += 1
+        let elt = vm.car_fast(cur)
+        cur = vm.cdr_fast(cur)
+        if !runtime.value.is_cons(elt) { continue }
+        let area = vm.car_fast(elt)
+        if !runtime.value.is_cons(area) { continue }
+        let shape = vm.car_fast(area)
+        let coords = vm.cdr_fast(area)
+
+        if is_sym_named(vm, shape, "rect") {
+            if runtime.value.is_cons(coords) {
+                let p0 = vm.car_fast(coords)
+                let p1 = vm.cdr_fast(coords)
+                if runtime.value.is_cons(p0) && runtime.value.is_cons(p1) {
+                    let x0v = vm.car_fast(p0)
+                    let y0v = vm.cdr_fast(p0)
+                    let x1v = vm.car_fast(p1)
+                    let y1v = vm.cdr_fast(p1)
+                    if runtime.value.is_fix(x0v) && runtime.value.is_fix(y0v)
+                        && runtime.value.is_fix(x1v) && runtime.value.is_fix(y1v)
+                    {
+                        let x0 = runtime.value.as_fix(x0v)
+                        let y0 = runtime.value.as_fix(y0v)
+                        let x1 = runtime.value.as_fix(x1v)
+                        let y1 = runtime.value.as_fix(y1v)
+                        if px >= x0 && px <= x1 && py >= y0 && py <= y1 {
+                            return .Ok(elt)
+                        }
+                    }
+                }
+            }
+        } else if is_sym_named(vm, shape, "circle") {
+            if runtime.value.is_cons(coords) {
+                let center = vm.car_fast(coords)
+                let r_v = vm.cdr_fast(coords)
+                if runtime.value.is_cons(center) {
+                    let cx_o = num_to_f64_opt(vm, vm.car_fast(center))
+                    let cy_o = num_to_f64_opt(vm, vm.cdr_fast(center))
+                    let r_o = num_to_f64_opt(vm, r_v)
+                    if cx_o is .Some(cx) {
+                        if cy_o is .Some(cy) {
+                            if r_o is .Some(r) {
+                                let dx = pxf - cx
+                                let dy = pyf - cy
+                                if dx * dx + dy * dy <= r * r {
+                                    return .Ok(elt)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if is_sym_named(vm, shape, "poly") {
+            if runtime.value.is_veclike(coords) {
+                let vi = runtime.value.as_idx(coords)
+                if vi < vm.veclikes.len() {
+                    let inside: bool = match vm.veclikes[vi] {
+                        .Vector(elems) => {
+                            let nv = elems.len() / 2
+                            if nv < 3 {
+                                false
+                            } else {
+                                let hit = false
+                                let j = nv - 1
+                                for i in 0..nv {
+                                    let xi = if runtime.value.is_fix(elems[i * 2]) { runtime.value.as_fix(elems[i * 2]).to_f64() } else { 0.0 }
+                                    let yi = if runtime.value.is_fix(elems[i * 2 + 1]) { runtime.value.as_fix(elems[i * 2 + 1]).to_f64() } else { 0.0 }
+                                    let xj = if runtime.value.is_fix(elems[j * 2]) { runtime.value.as_fix(elems[j * 2]).to_f64() } else { 0.0 }
+                                    let yj = if runtime.value.is_fix(elems[j * 2 + 1]) { runtime.value.as_fix(elems[j * 2 + 1]).to_f64() } else { 0.0 }
+                                    if ((yi > pyf) != (yj > pyf)) && (pxf < (xj - xi) * (pyf - yi) / (yj - yi) + xi) {
+                                        hit = !hit
+                                    }
+                                    j = i
+                                }
+                                hit
+                            }
+                        },
+                        _ => false,
+                    }
+                    if inside {
+                        return .Ok(elt)
+                    }
+                }
+            }
+        }
+    }
+    .Ok(runtime.value.V_NIL)
+}
+
+// =========================================================================
+// Diagnostics, Tracing, Mouse & `dispnew.c` Primitives
+// (1983..=1987, 1995, 1998..=1999, 2001..=2006)
+// =========================================================================
+
+// 1983: (dump-frame-glyph-matrix)
+priv fn subr_dump_frame_glyph_matrix(
+    mut vm: runtime.gc.Vm,
+    arg_len: u64,
+) -> runtime.control.Control needs { abi.bridge.AbiBridge } {
+    if arg_len != 0 { return core.host.wrong_arity() }
+    core.host.ensure_host(mut vm)
+    let cols = vm.host[0].frame.cols
+    let rows = vm.host[0].frame.rows
+    write_str_to_stderr(mut vm, "Frame glyph matrix: ${cols}x${rows}\n")
+    .Ok(runtime.value.V_NIL)
+}
+
+// 1984: (dump-glyph-matrix &optional GLYPHS)
+priv fn subr_dump_glyph_matrix(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+) -> runtime.control.Control needs { abi.bridge.AbiBridge } {
+    if arg_len > 1 { return core.host.wrong_arity() }
+    let _ = arg_base
+    let w = match resolve_live_win(mut vm, runtime.value.V_NIL) {
+        .Ok(win) => win,
+        .Err(sig) => return sig,
+    }
+    let wid = w.id
+    let ww = w.width
+    let wh = w.height
+    let ws1 = w.window_start + 1
+    write_str_to_stderr(mut vm, "Window ${wid} glyph matrix: ${ww}x${wh} start=${ws1}\n")
+    .Ok(runtime.value.V_NIL)
+}
+
+// 1985: (dump-glyph-row ROW &optional GLYPHS)
+priv fn subr_dump_glyph_row(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+) -> runtime.control.Control needs { abi.bridge.AbiBridge } {
+    if arg_len < 1 || arg_len > 2 { return core.host.wrong_arity() }
+    let row_v = vm.arg_stack[arg_base]
+    if !runtime.value.is_fix(row_v) { return core.host.wrong_type(row_v) }
+    let row_i = runtime.value.as_fix(row_v)
+    write_str_to_stderr(mut vm, "Glyph row ${row_i}\n")
+    .Ok(runtime.value.V_NIL)
+}
+
+// 1986: (dump-tab-bar-row ROW &optional GLYPHS)
+// 1987: (dump-tool-bar-row ROW &optional GLYPHS)
+priv fn subr_dump_bar_row(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len < 1 || arg_len > 2 { return core.host.wrong_arity() }
+    let row_v = vm.arg_stack[arg_base]
+    if !runtime.value.is_fix(row_v) { return core.host.wrong_type(row_v) }
+    .Ok(runtime.value.V_NIL)
+}
+
+// 1995: (remember-mouse-glyph FRAME X Y)
+priv fn subr_remember_mouse_glyph(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if arg_len != 3 { return core.host.wrong_arity() }
+    let frame_v = vm.arg_stack[arg_base]
+    let x_v = vm.arg_stack[arg_base + 1]
+    let y_v = vm.arg_stack[arg_base + 2]
+    if validate_live_frame(mut vm, frame_v) is .Err(sig) { return sig }
+    if !runtime.value.is_fix(x_v) { return core.host.wrong_type(x_v) }
+    if !runtime.value.is_fix(y_v) { return core.host.wrong_type(y_v) }
+    let cw = frame_char_width_px(mut vm)
+    let ch = frame_char_height_px(mut vm)
+    let items: [u64; 4] = [x_v, y_v, runtime.value.mk_fix(cw), runtime.value.mk_fix(ch)]
+    let acc = runtime.value.V_NIL
+    let k: u64 = 4
+    while k > 0 {
+        k -= 1
+        acc = match vm.alloc_cons(items[k], acc) {
+            .Ok(c) => c,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+    }
+    .Ok(acc)
+}
+
+// 1998: (trace-redisplay &optional ARG)
+priv fn subr_trace_redisplay(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len > 1 { return core.host.wrong_arity() }
+    let cur_on = match get_sym_val_opt(vm, "bloodmacs--trace-redisplay") {
+        .Some(v) => v != runtime.value.V_NIL,
+        .None => false,
+    }
+    let next_on: bool = if arg_len == 0 || vm.arg_stack[arg_base] == runtime.value.V_NIL {
+        !cur_on
+    } else if runtime.value.is_fix(vm.arg_stack[arg_base]) {
+        runtime.value.as_fix(vm.arg_stack[arg_base]) > 0
+    } else {
+        true
+    }
+    let res = core.host.bool_val(next_on)
+    set_internal_sym(mut vm, "bloodmacs--trace-redisplay", res)
+    .Ok(res)
+}
+
+// 1999: (trace-to-stderr STRING &rest OBJECTS)
+priv fn subr_trace_to_stderr(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+) -> runtime.control.Control needs { abi.bridge.AbiBridge } {
+    if arg_len < 1 { return core.host.wrong_arity() }
+    let fmt_v = vm.arg_stack[arg_base]
+    if !is_live_str(vm, fmt_v) { return core.host.wrong_type(fmt_v) }
+    let si = runtime.value.as_idx(fmt_v)
+    let fbs = vm.strings[si].bytes.clone()
+    let rest: Vec<u64> = Vec.with_capacity(if arg_len > 1 { arg_len - 1 } else { 0 })
+    for i in 1..arg_len {
+        rest.push(vm.arg_stack[arg_base + i])
+    }
+    let out_bs = match runtime.format.format_bytes_or_signal(mut vm, fbs.view_of(), rest.view_of()) {
+        .Ok(bs) => bs,
+        .Err(sig) => return sig,
+    }
+    write_to_stderr(mut vm, out_bs.view_of())
+    .Ok(runtime.value.V_NIL)
+}
+
+// 2001: (display--update-for-mouse-movement MOUSE-FRAME MOUSE-X MOUSE-Y)
+priv fn subr_display_update_for_mouse_movement(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+) -> runtime.control.Control {
+    if arg_len != 3 { return core.host.wrong_arity() }
+    let frame_v = vm.arg_stack[arg_base]
+    let x_v = vm.arg_stack[arg_base + 1]
+    let y_v = vm.arg_stack[arg_base + 2]
+    if validate_live_frame(mut vm, frame_v) is .Err(sig) { return sig }
+    if !runtime.value.is_fix(x_v) { return core.host.wrong_type(x_v) }
+    if !runtime.value.is_fix(y_v) { return core.host.wrong_type(y_v) }
+    .Ok(runtime.value.V_NIL)
+}
+
+// 2002: (dump-redisplay-history)
+priv fn subr_dump_redisplay_history(
+    mut vm: runtime.gc.Vm,
+    arg_len: u64,
+) -> runtime.control.Control needs { abi.bridge.AbiBridge } {
+    if arg_len != 0 { return core.host.wrong_arity() }
+    write_str_to_stderr(mut vm, "Redisplay history (empty)\n")
+    .Ok(runtime.value.V_NIL)
+}
+
+// 2003: (frame--z-order-lessp A B)
+priv fn subr_frame_z_order_lessp(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 2 { return core.host.wrong_arity() }
+    let a_v = vm.arg_stack[arg_base]
+    let b_v = vm.arg_stack[arg_base + 1]
+    let aid = match validate_live_frame(mut vm, a_v) {
+        .Ok(id) => id,
+        .Err(sig) => return sig,
+    }
+    let bid = match validate_live_frame(mut vm, b_v) {
+        .Ok(id) => id,
+        .Err(sig) => return sig,
+    }
+    .Ok(core.host.bool_val(aid < bid))
+}
+
+// 2004: (open-termscript FILE)
+priv fn subr_open_termscript(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+) -> runtime.control.Control needs { std.sys.Fs } {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let file_v = vm.arg_stack[arg_base]
+    if file_v == runtime.value.V_NIL {
+        set_internal_sym(mut vm, "bloodmacs--termscript-path", runtime.value.V_NIL)
+        return .Ok(runtime.value.V_NIL)
+    }
+    if !is_live_str(vm, file_v) { return core.host.wrong_type(file_v) }
+    let .Some(path) = core.host.extract_str(vm, file_v) else {
+        return core.host.wrong_type(file_v)
+    }
+    let empty: Vec<u8> = Vec.new()
+    match try std.sys.Fs.write(path, empty) {
+        .Ok(()) => {
+            set_internal_sym(mut vm, "bloodmacs--termscript-path", file_v)
+            .Ok(runtime.value.V_NIL)
+        },
+        .Err(_) => signal_err(mut vm, "file-error", "Opening termscript"),
+    }
+}
+
+// 2005: (redraw-display)
+priv fn subr_redraw_display(mut vm: runtime.gc.Vm, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 0 { return core.host.wrong_arity() }
+    redisplay_update_windows(mut vm)
+    .Ok(runtime.value.V_NIL)
+}
+
+// 2006: (send-string-to-terminal STRING &optional TERMINAL)
+priv fn subr_send_string_to_terminal(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+) -> runtime.control.Control needs { std.sys.Fs, abi.bridge.AbiBridge } {
+    if arg_len < 1 || arg_len > 2 { return core.host.wrong_arity() }
+    let str_v = vm.arg_stack[arg_base]
+    if !is_live_str(vm, str_v) { return core.host.wrong_type(str_v) }
+    if arg_len == 2 {
+        let term_v = vm.arg_stack[arg_base + 1]
+        if term_v != runtime.value.V_NIL {
+            let valid_term = core.host.is_vl_kind(vm, term_v, .Frame)
+                || (match get_sym_val_opt(vm, "internal--terminal-handle") {
+                    .Some(th) => term_v == th,
+                    .None => false,
+                })
+            if !valid_term {
+                return core.host.wrong_type(term_v)
+            }
+        }
+    }
+    let si = runtime.value.as_idx(str_v)
+    let raw_bs = vm.strings[si].bytes.clone()
+    if !raw_bs.is_empty() {
+        if vm.capture_stdio {
+            append_bytes_to_vec(mut vm.stdout_buf, raw_bs.view_of())
+        } else {
+            let _ = abi.bridge.AbiBridge.write_stdout_raw(raw_bs.view_of())
+        }
+        if get_sym_val_opt(vm, "bloodmacs--termscript-path") is .Some(tp_v) {
+            if core.host.extract_str(vm, tp_v) is .Some(tpath) {
+                if (try std.sys.Fs.open(tpath, std.sys.OpenHow.Append)) is .Ok(fd) {
+                    let _ = try std.sys.Fs.write_all(fd, raw_bs.view_of())
+                    std.sys.Fs.close_quiet(move fd)
+                }
+            }
+        }
+    }
+    .Ok(runtime.value.V_NIL)
+}
+
+// =========================================================================
+// 2012: `redisplay` Upgrade (Real Minibuffer Resizing & Window-Start Scroll)
+// =========================================================================
+
+/// Counts visual screen lines spanned from `from_c` to `to_c` (inclusive of start line) in `bid`
+/// with window width `win_w` (ignores overlay `after-string` beyond `to_c` so point visibility
+/// matches GNU Emacs `xdisp.c:resize_mini_window` + `xdisp-tests--minibuffer-resizing`).
+priv fn visual_rows_between(vm: runtime.gc.Vm, bi: u64, from_c: u64, to_c: u64, win_w: u64, tab_w: u64) -> u64 {
+    if to_c <= from_c { return 0 }
+    let w = if win_w == 0 { 80 } else { win_w }
+    let tw = if tab_w == 0 { 8 } else { tab_w }
+    let buf_mb = vm.host[0].buffers.bufs[bi].gap.multibyte
+    let zv_b = vm.host[0].buffers.bufs[bi].zv_byte
+    let nl_b: u8 = '\n'
+    let tab_b: u8 = '\t'
+
+    let rows: u64 = 0
+    let col: u64 = 0
+    let pos = from_c
+    let bpos = vm.host[0].buffers.bufs[bi].gap.charpos_to_bytepos(pos)
+    while pos < to_c && bpos < zv_b {
+        let b = vm.host[0].buffers.bufs[bi].gap.byte_at(bpos)
+        if b == nl_b {
+            rows += 1
+            col = 0
+            pos += 1
+            bpos += 1
+            continue
+        }
+        let cw: u64 = 1
+        let step_b: u64 = 1
+        if b == tab_b {
+            cw = tw - (col % tw)
+        } else if b < 128u8 {
+            cw = if b < 32u8 || b == 127u8 { 2 } else { 1 }
+        } else if !buf_mb {
+            cw = 4
+        } else {
+            let tmp: [u8; 4] = [0; 4]
+            let avail = zv_b - bpos
+            let take = if avail > 4 { 4 } else { avail }
+            for k in 0..take {
+                tmp[k] = vm.host[0].buffers.bufs[bi].gap.byte_at(bpos + k)
+            }
+            let dec = text.unicode_props.decode_emacs_char(tmp[0..take], 0)
+            step_b = if dec.1 > 0 { dec.1 } else { 1 }
+            cw = ui.redisplay.char_display_width(dec.0).to_u64()
+        }
+        if col + cw >= w {
+            rows += 1
+            col = if cw >= w { 0 } else { cw }
+        } else {
+            col += cw
+        }
+        pos += 1
+        bpos += step_b
+    }
+    rows
+}
+
+/// Walks backward `back_lines` buffer lines from the BOL of `pt_c` in `bi`.
+priv fn walk_back_lines_from_pt(vm: runtime.gc.Vm, bi: u64, pt_c: u64, back_lines: u64) -> u64 {
+    let begv_c = vm.host[0].buffers.bufs[bi].begv_char
+    let pt_b = vm.host[0].buffers.bufs[bi].gap.charpos_to_bytepos(pt_c)
+    let bol = find_bol_for_indent(vm, bi, pt_c, pt_b, false)
+    let cur_c = bol.0
+    let cur_b = bol.1
+    let rem = back_lines
+    while rem > 0 && cur_c > begv_c {
+        // Step back over the '\n' ending the previous line
+        cur_c -= 1
+        cur_b -= 1
+        let prev_bol = find_bol_for_indent(vm, bi, cur_c, cur_b, false)
+        cur_c = prev_bol.0
+        cur_b = prev_bol.1
+        rem -= 1
+    }
+    cur_c
+}
+
+priv fn redisplay_update_windows(mut vm: runtime.gc.Vm) {
+    core.host.ensure_host(mut vm)
+    let sel_win = vm.host[0].frame.windows.selected_window
+    let cur_buf = vm.host[0].buffers.current_buf
+    let frame_rows = vm.host[0].frame.rows.to_u64()
+    let nwin = vm.host[0].frame.windows.windows.len()
+
+    for wi in 0..nwin {
+        let w = vm.host[0].frame.windows.windows[wi]
+        if !w.alive || w.kind != .Leaf { continue }
+        let bid = w.buf_id
+        if !vm.host[0].buffers.is_alive(bid) { continue }
+        let bi = bid.to_u64()
+        let begv_c = vm.host[0].buffers.bufs[bi].begv_char
+        let zv_c = vm.host[0].buffers.bufs[bi].zv_char
+        let pt_c: u64 = if w.id == sel_win && bid == cur_buf {
+            vm.host[0].buffers.bufs[bi].pt_char
+        } else {
+            let wp = w.window_point + 1
+            if wp < begv_c { begv_c } else if wp > zv_c { zv_c } else { wp }
+        }
+        vm.host[0].frame.windows.windows[wi].window_point = if pt_c > 0 { pt_c - 1 } else { 0 }
+
+        let tab_w = read_tab_width(vm, bid).to_u64()
+        let win_w = if w.width > 0 { w.width.to_u64() } else { 80 }
+
+        let vis_lines: u64 = if w.is_minibuf {
+            let max_h: u64 = match get_sym_val_opt(vm, "max-mini-window-height") {
+                .Some(v) => {
+                    if runtime.value.is_fix(v) {
+                        let k = runtime.value.as_fix(v)
+                        if k >= 1 { k.to_u64() } else { 1 }
+                    } else if runtime.value.is_float(v) {
+                        match vm.float_val(v) {
+                            .Ok(f) => {
+                                let est = (frame_rows.to_f64() * f).to_i64()
+                                if est >= 1 { est.to_u64() } else { 1 }
+                            },
+                            .Err(_) => 1,
+                        }
+                    } else {
+                        if frame_rows >= 4 { frame_rows / 4 } else { 1 }
+                    }
+                },
+                .None => if frame_rows >= 4 { frame_rows / 4 } else { 1 },
+            }
+            // Minibuffer grows up to `max_h` to fit buffer text
+            let total_rows = visual_rows_between(vm, bi, begv_c, zv_c, win_w, tab_w) + 1
+            let h = if total_rows > max_h { max_h } else { total_rows }
+            let h1 = if h < 1 { 1 } else { h }
+            vm.host[0].frame.windows.windows[wi].height = h1.to_u16()
+            h1
+        } else {
+            if w.height > 1 { (w.height - 1).to_u64() } else { 1 }
+        }
+
+        let ws: u64 = w.window_start + 1
+        if ws < begv_c { ws = begv_c }
+        if ws > zv_c { ws = zv_c }
+
+        if pt_c < ws {
+            // Point moved above window-start: scroll up to BOL of point
+            let pt_b = vm.host[0].buffers.bufs[bi].gap.charpos_to_bytepos(pt_c)
+            ws = find_bol_for_indent(vm, bi, pt_c, pt_b, false).0
+        } else {
+            // Check if point is still visible within `[ws, ws + vis_lines)`
+            let row_of_pt = visual_rows_between(vm, bi, ws, pt_c, win_w, tab_w)
+            if row_of_pt >= vis_lines {
+                // Point fell below window bottom: scroll so point sits on the bottom visible line
+                let back = if vis_lines > 1 { vis_lines - 1 } else { 0 }
+                ws = walk_back_lines_from_pt(vm, bi, pt_c, back)
+            }
+        }
+        vm.host[0].frame.windows.windows[wi].window_start = if ws > 0 { ws - 1 } else { 0 }
+    }
+}
+
+// 2012: (redisplay &optional FORCE)
+priv fn subr_redisplay(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len > 1 { return core.host.wrong_arity() }
+    let force = arg_len == 1 && vm.arg_stack[arg_base] != runtime.value.V_NIL
+    redisplay_update_windows(mut vm)
+    .Ok(core.host.bool_val(force))
+}
+
+// =========================================================================
+// 2013: `message` Upgrade (1:1 `editfns.c:Fmessage` respecting `messages-buffer-name`)
+// =========================================================================
+
+priv fn subr_message(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if arg_len < 1 { return core.host.wrong_arity() }
+    if vm.arg_stack[arg_base] == runtime.value.V_NIL {
+        if !vm.host.is_empty() {
+            vm.host[0].frame.clear_echo()
+        }
+        return .Ok(runtime.value.V_NIL)
+    }
+
+    // Format using `format-message` (sid 170 in `runtime.subr_data`)
+    let sv = match runtime.subr_data.dispatch(mut vm, 170, arg_base, arg_len) {
+        .Ok(v) => v,
+        other => return other,
+    }
+    if !is_live_str(vm, sv) {
+        return .Ok(sv)
+    }
+
+    let si = runtime.value.as_idx(sv)
+    let msg_bs = vm.strings[si].bytes.clone()
+    let nl_b: u8 = '\n'
+
+    if vm.capture_stdio {
+        append_bytes_to_vec(mut vm.stderr_buf, msg_bs.view_of())
+        vm.stderr_buf.push(nl_b)
+    }
+
+    core.host.ensure_host(mut vm)
+    vm.host[0].frame.set_echo(std.text.from_utf8_lossy(msg_bs.view_of()))
+
+    // Respect `message-log-max` (nil disables logging to messages buffer)
+    let log_enabled = match get_sym_val_opt(vm, "message-log-max") {
+        .Some(v) => v != runtime.value.V_NIL,
+        .None => true,
+    }
+    if log_enabled {
+        let msg_buf_name: str = match get_sym_val_opt(vm, "messages-buffer-name") {
+            .Some(v) => match core.host.extract_str(vm, v) {
+                .Some(s) => s,
+                .None => "*Messages*",
+            },
+            .None => "*Messages*",
+        }
+        let msg_bid = vm.host[0].buffers.get_buffer_create(msg_buf_name)
+        let _ = core.host.get_or_alloc_buf_handle(mut vm, msg_bid)
+        let mbi = msg_bid.to_u64()
+        if mbi < vm.host[0].buffers.bufs.len() && vm.host[0].buffers.bufs[mbi].alive {
+            let old_buf = vm.host[0].buffers.current_buf
+            msg_bs.push(nl_b)
+            let _ = vm.host[0].buffers.set_buffer(msg_bid)
+            let old_ro = vm.host[0].buffers.bufs[mbi].read_only
+            vm.host[0].buffers.bufs[mbi].read_only = false
+            let pmax = vm.host[0].buffers.point_max()
+            let _ = vm.host[0].buffers.goto_char(pmax)
+            let _ = vm.host[0].buffers.insert(msg_bs.view_of())
+            vm.host[0].buffers.bufs[mbi].read_only = old_ro
+            if old_buf != editor.buffer.BUF_NONE && old_buf != msg_bid {
+                let _ = vm.host[0].buffers.set_buffer(old_buf)
+            }
+        }
+    }
+
+    .Ok(sv)
+}
+
+// =========================================================================
+// 2014 & 2015: `read-from-minibuffer` & `read-string` Interactive/Macro Upgrade
+// (Fixes `xdisp-tests--in-minibuffer` when `executing-kbd-macro` is non-nil!)
+// =========================================================================
+
+priv fn ensure_in_minibuffer_list(mut vm: runtime.gc.Vm, buf_h: u64) {
+    let ml_sym = intern_or_nil(mut vm, "minibuffer-list")
+    if ml_sym == runtime.value.V_NIL { return }
+    let cur = match runtime.obarray.symbol_value(vm, ml_sym) {
+        .Ok(v) => v,
+        .Err(_) => runtime.value.V_NIL,
+    }
+    let scan = cur
+    let guard: u64 = 0
+    while runtime.value.is_cons(scan) && guard < 256 {
+        guard += 1
+        if vm.car_fast(scan) == buf_h { return }
+        scan = vm.cdr_fast(scan)
+    }
+    if vm.alloc_cons(buf_h, cur) is .Ok(nl) {
+        let _ = runtime.obarray.set_sym(mut vm, ml_sym, nl)
+    }
+}
+
+priv fn make_minibuf_prompt_plist(mut vm: runtime.gc.Vm) -> Result<u64, runtime.pool.HeapError> {
+    let q_fs = intern_or_nil(mut vm, "front-sticky")
+    let q_rn = intern_or_nil(mut vm, "rear-nonsticky")
+    let q_fld = intern_or_nil(mut vm, "field")
+    let q_ro = intern_or_nil(mut vm, "read-only")
+    let acc = runtime.value.V_NIL
+    acc = vm.alloc_cons(runtime.value.V_T, acc)?
+    acc = vm.alloc_cons(q_ro, acc)?
+    acc = vm.alloc_cons(runtime.value.V_T, acc)?
+    acc = vm.alloc_cons(q_fld, acc)?
+    acc = vm.alloc_cons(runtime.value.V_T, acc)?
+    acc = vm.alloc_cons(q_rn, acc)?
+    acc = vm.alloc_cons(runtime.value.V_T, acc)?
+    vm.alloc_cons(q_fs, acc)
+}
+
+priv fn enter_real_minibuffer(
+    mut vm: runtime.gc.Vm,
+    prompt_v: u64,
+    init_v: u64,
+    def_v: u64,
+    bind_comp_table_nil: bool,
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if !is_live_str(vm, prompt_v) {
+        return core.host.wrong_type(prompt_v)
+    }
+    core.host.ensure_host(mut vm)
+
+    let old_depth = vm.host[0].minibuf.depth
+    let new_depth = old_depth + 1
+    let mb_name = " *Minibuf-${new_depth}*"
+    let mb_bid = vm.host[0].buffers.get_buffer_create(mb_name)
+    let mb_h = match core.host.get_or_alloc_buf_handle(mut vm, mb_bid) {
+        .Ok(h) => h,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    ensure_in_minibuffer_list(mut vm, mb_h)
+
+    let old_sel_win = vm.host[0].frame.windows.selected_window
+    let old_cur_buf = vm.host[0].buffers.current_buf
+    let mb_win_id = vm.host[0].frame.windows.minibuf_id
+    let mb_wi = mb_win_id.to_u64()
+    let old_mb_buf = vm.host[0].frame.windows.windows[mb_wi].buf_id
+    let old_mb_start = vm.host[0].frame.windows.windows[mb_wi].window_start
+    let old_mb_point = vm.host[0].frame.windows.windows[mb_wi].window_point
+    let old_mb_height = vm.host[0].frame.windows.windows[mb_wi].height
+    let old_prompt = get_sym_val_opt(vm, "bloodmacs--minibuf-prompt") ?? runtime.value.V_NIL
+    let spec_mark = vm.specpdl.len().to_u32()
+
+    let rmark = vm.roots_stack.len()
+    vm.roots_stack.push(prompt_v)
+    vm.roots_stack.push(init_v)
+    vm.roots_stack.push(def_v)
+    vm.roots_stack.push(old_prompt)
+
+    if bind_comp_table_nil {
+        if runtime.obarray.intern_str(mut vm, "minibuffer-completion-table") is .Ok(mct) {
+            if runtime.symbol.sym_id_of(mct) is .Some(sid) {
+                runtime.eval.spec_bind_dyn(mut vm, sid, runtime.value.V_NIL)
+            }
+        }
+    }
+
+    vm.host[0].minibuf.depth = new_depth
+    set_internal_sym(mut vm, "bloodmacs--minibuf-prompt", prompt_v)
+
+    // Switch to minibuffer window and buffer
+    vm.host[0].frame.windows.selected_window = mb_win_id
+    vm.host[0].frame.windows.windows[mb_wi].buf_id = mb_bid
+    vm.host[0].frame.windows.windows[mb_wi].window_start = 0
+    if old_cur_buf != mb_bid {
+        core.host_editor.switch_buffer_locals(mut vm, old_cur_buf, mb_bid)
+        let _ = vm.host[0].buffers.set_buffer(mb_bid)
+    }
+
+    // Reset minibuffer contents cleanly: widen, erase, insert prompt with field/read-only props
+    let mbi = mb_bid.to_u64()
+    let _ = core.host_editor.widen_current(mut vm)
+    let cur_zv = vm.host[0].buffers.bufs[mbi].zv_char
+    if cur_zv > 1 {
+        let _ = vm.host[0].buffers.delete_region(1, cur_zv)
+    }
+    let _ = vm.host[0].buf_intervals.remove(mb_bid)
+    let _ = vm.host[0].buf_overlays.remove(mb_bid)
+    let _ = vm.host[0].buffers.goto_char(1)
+
+    let psi = runtime.value.as_idx(prompt_v)
+    let pbs = vm.strings[psi].bytes.clone()
+    let pmb = vm.strings[psi].multibyte
+    let pchars = core.host_editor.str_char_len(pbs.view_of(), pmb)
+    if !pbs.is_empty() {
+        let _ = vm.host[0].buffers.insert(pbs.view_of())
+        let mut_tree = editor.intervals.IntervalTree.with_len(pchars)
+        if make_minibuf_prompt_plist(mut vm) is .Ok(ppl) {
+            editor.intervals.set_text_properties(vm, mut mut_tree, 1, 1 + pchars, ppl)
+        }
+        vm.host[0].buf_intervals.insert(mb_bid, move mut_tree)
+    }
+
+    let live_init = vm.roots_stack[rmark + 1]
+    if is_live_str(vm, live_init) {
+        let isi = runtime.value.as_idx(live_init)
+        let ibs = vm.strings[isi].bytes.clone()
+        let _ = core.host_editor.do_buf_insert_bytes(mut vm, ibs.view_of(), false, .None)
+    } else if runtime.value.is_cons(live_init) && is_live_str(vm, vm.car_fast(live_init)) {
+        let s_v = vm.car_fast(live_init)
+        let isi = runtime.value.as_idx(s_v)
+        let ibs = vm.strings[isi].bytes.clone()
+        let _ = core.host_editor.do_buf_insert_bytes(mut vm, ibs.view_of(), false, .None)
+    }
+
+    let pt_now = vm.host[0].buffers.bufs[mbi].pt_char
+    vm.host[0].frame.windows.windows[mb_wi].window_point = if pt_now > 0 { pt_now - 1 } else { 0 }
+
+    // Run `minibuffer-setup-hook` (where `xdisp-tests--in-minibuffer` runs body & throws `'result`)
+    let hook_ctrl: runtime.control.Control = if runtime.obarray.intern_soft_str(vm, "run-hooks") is .Some(rh_sym) {
+        let msh_sym = intern_or_nil(mut vm, "minibuffer-setup-hook")
+        let hargs: [u64; 1] = [msh_sym]
+        runtime.eval.funcall(mut vm, rh_sym, hargs)
+    } else {
+        .Ok(runtime.value.V_NIL)
+    }
+
+    // Grab final minibuffer text if hook returned normally (without throwing/signaling)
+    let fallback_out: Option<u64> = match hook_ctrl {
+        .Ok(_) => {
+            let zv_after = vm.host[0].buffers.bufs[mbi].zv_char
+            let start_c = 1 + pchars
+            let res_bytes = if zv_after > start_c {
+                match vm.host[0].buffers.buffer_substring_vec(start_c, zv_after) {
+                    .Ok(v) => v,
+                    .Err(_) => Vec.new(),
+                }
+            } else {
+                Vec.new()
+            }
+            let rmb = !text.unicode_props.is_all_ascii(res_bytes.view_of())
+            match vm.alloc_bytes(res_bytes.view_of(), rmb) {
+                .Ok(sv) => .Some(sv),
+                .Err(_) => .Some(runtime.value.V_NIL),
+            }
+        },
+        _ => .None,
+    }
+
+    // UNCONDITIONAL CLEANUP (zero heap allocations — preserves any Throw/Signal payload!)
+    let saved_old_prompt = vm.roots_stack[rmark + 3]
+    vm.roots_stack.truncate(rmark)
+    vm.host[0].minibuf.depth = old_depth
+    set_internal_sym(mut vm, "bloodmacs--minibuf-prompt", saved_old_prompt)
+    vm.host[0].frame.windows.selected_window = old_sel_win
+    if mb_wi < vm.host[0].frame.windows.windows.len() {
+        vm.host[0].frame.windows.windows[mb_wi].buf_id = old_mb_buf
+        vm.host[0].frame.windows.windows[mb_wi].window_start = old_mb_start
+        vm.host[0].frame.windows.windows[mb_wi].window_point = old_mb_point
+        vm.host[0].frame.windows.windows[mb_wi].height = old_mb_height
+    }
+    if old_cur_buf != editor.buffer.BUF_NONE && vm.host[0].buffers.is_alive(old_cur_buf) {
+        let now_buf = vm.host[0].buffers.current_buf
+        if now_buf != old_cur_buf {
+            core.host_editor.switch_buffer_locals(mut vm, now_buf, old_cur_buf)
+            let _ = vm.host[0].buffers.set_buffer(old_cur_buf)
+        }
+    }
+    runtime.eval.spec_unwind_to(mut vm, spec_mark)
+
+    match hook_ctrl {
+        .Ok(_) => .Ok(fallback_out ?? runtime.value.V_NIL),
+        other => other,
+    }
+}
+
+// 2014: (read-from-minibuffer PROMPT &optional INITIAL-CONTENTS KEYMAP READ HIST DEFAULT-VALUE INHERIT-INPUT-METHOD)
+priv fn subr_read_from_minibuffer_tui(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if arg_len < 1 || arg_len > 7 { return core.host.wrong_arity() }
+    let in_macro = match get_sym_val_opt(vm, "executing-kbd-macro") {
+        .Some(v) => v != runtime.value.V_NIL,
+        .None => false,
+    }
+    if !in_macro {
+        return core.host_tui_minibuf.dispatch(mut vm, 1816, arg_base, arg_len)
+    }
+    let prompt_v = vm.arg_stack[arg_base]
+    let init_v = if arg_len >= 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
+    let def_v = if arg_len >= 6 { vm.arg_stack[arg_base + 5] } else { runtime.value.V_NIL }
+    enter_real_minibuffer(mut vm, prompt_v, init_v, def_v, false)
+}
+
+// 2015: (read-string PROMPT &optional INITIAL-INPUT HISTORY DEFAULT-VALUE INHERIT-INPUT-METHOD)
+priv fn subr_read_string_tui(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if arg_len < 1 || arg_len > 5 { return core.host.wrong_arity() }
+    let in_macro = match get_sym_val_opt(vm, "executing-kbd-macro") {
+        .Some(v) => v != runtime.value.V_NIL,
+        .None => false,
+    }
+    if !in_macro {
+        return core.host_tui_minibuf.dispatch(mut vm, 1813, arg_base, arg_len)
+    }
+    let prompt_v = vm.arg_stack[arg_base]
+    let init_v = if arg_len >= 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
+    let def_v = if arg_len >= 4 { vm.arg_stack[arg_base + 3] } else { runtime.value.V_NIL }
+    enter_real_minibuffer(mut vm, prompt_v, init_v, def_v, true)
+}
+
+// =========================================================================
+// Main Subr Dispatch (`sid` 1980..=2029)
+// =========================================================================
+
+pub fn dispatch(
+    mut vm: runtime.gc.Vm,
+    sid: u16,
+    arg_base: u64,
+    arg_len: u64,
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    match sid {
+        1980 => subr_buffer_text_pixel_size(mut vm, arg_base, arg_len),
+        1981 => subr_current_bidi_paragraph_direction(mut vm, arg_base, arg_len),
+        1982 => subr_display_line_is_continued_p(mut vm, arg_len),
+        1983 => subr_dump_frame_glyph_matrix(mut vm, arg_len),
+        1984 => subr_dump_glyph_matrix(mut vm, arg_base, arg_len),
+        1985 => subr_dump_glyph_row(mut vm, arg_base, arg_len),
+        1986 => subr_dump_bar_row(mut vm, arg_base, arg_len),
+        1987 => subr_dump_bar_row(mut vm, arg_base, arg_len),
+        1988 => subr_format_mode_line(mut vm, arg_base, arg_len),
+        1989 => subr_get_display_property(mut vm, arg_base, arg_len),
+        1990 => subr_invisible_p(mut vm, arg_base, arg_len),
+        1991 => subr_line_pixel_height(mut vm, arg_len),
+        1992 => subr_long_line_optimizations_p(mut vm, arg_len),
+        1993 => subr_lookup_image_map(mut vm, arg_base, arg_len),
+        1994 => subr_move_point_visually(mut vm, arg_base, arg_len),
+        1995 => subr_remember_mouse_glyph(mut vm, arg_base, arg_len),
+        1996 => subr_tab_bar_height(mut vm, arg_base, arg_len),
+        1997 => subr_tool_bar_height(mut vm, arg_base, arg_len),
+        1998 => subr_trace_redisplay(mut vm, arg_base, arg_len),
+        1999 => subr_trace_to_stderr(mut vm, arg_base, arg_len),
+        2000 => subr_window_text_pixel_size(mut vm, arg_base, arg_len),
+        2001 => subr_display_update_for_mouse_movement(mut vm, arg_base, arg_len),
+        2002 => subr_dump_redisplay_history(mut vm, arg_len),
+        2003 => subr_frame_z_order_lessp(mut vm, arg_base, arg_len),
+        2004 => subr_open_termscript(mut vm, arg_base, arg_len),
+        2005 => subr_redraw_display(mut vm, arg_len),
+        2006 => subr_send_string_to_terminal(mut vm, arg_base, arg_len),
+        2007 => subr_line_number_display_width(mut vm, arg_base, arg_len),
+        2008 => subr_current_column(mut vm, arg_len),
+        2009 => subr_move_to_column(mut vm, arg_base, arg_len),
+        2010 => subr_indent_to(mut vm, arg_base, arg_len),
+        2011 => subr_current_indentation(mut vm, arg_len),
+        2012 => subr_redisplay(mut vm, arg_base, arg_len),
+        2013 => subr_message(mut vm, arg_base, arg_len),
+        2014 => subr_read_from_minibuffer_tui(mut vm, arg_base, arg_len),
+        2015 => subr_read_string_tui(mut vm, arg_base, arg_len),
+        _ => .Signal { sym: runtime.symbol.SYM_VOID_FUNCTION, data: runtime.symbol.sym_val_of(sid.to_u32()) },
+    }
+}

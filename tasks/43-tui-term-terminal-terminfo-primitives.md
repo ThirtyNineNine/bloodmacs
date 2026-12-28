@@ -2,13 +2,13 @@
 id: "43"
 title: "TUI term.c, terminal.c, cm.c & terminfo primitives (term-tests.el 100%)"
 priority: "P0"
-status: pending
+status: done
 depends_on: ["G40"]
 gate_out: "G43"
 tz: ["FR-06", "FR-11", "NFR-01", "NFR-02"]
 scenarios: ["scenarios/43-tui-term-terminal-terminfo-primitives.feature"]
 contracts: ["docs/contracts/display.md", "docs/contracts/oracle.md"]
-files: ["core/ui/tty.blood", "core/host_ui.blood"]
+files: ["core/ui/tty.blood", "core/host_tui_term.blood"]
 ---
 
 ## Outcome
@@ -33,4 +33,5 @@ Wire 100% of `term.c`, `terminal.c`, `cm.c`, and `tparam.c` primitives (TTY capa
 
 ## Verification evidence
 
-pending
+
+- timeout 120 python3 scripts/judge.py run --wave tui --strict | TUI 369/369 DEFUNs (100%), 8/8 TUI suites FAIL=0 (148 ERT), terminal-tests 1/1 PASS | Interactive TTY command loop wired in Task 45

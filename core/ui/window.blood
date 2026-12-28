@@ -372,6 +372,209 @@ pub fn WindowTree.split_window(mut tree: WindowTree, id: u32, vertical: bool) ->
     .Ok(new_id)
 }
 
+/// Splits any valid non-minibuffer window `id` (leaf OR internal combination) with explicit
+/// direction (`vertical`), placement (`new_before` for `above`/`left`), and pixel/cell `new_size`.
+pub fn WindowTree.split_window_sized(
+    mut tree: WindowTree,
+    id: u32,
+    vertical: bool,
+    new_before: bool,
+    new_size: u16,
+) -> Result<u32, str> {
+    let wi = id.to_u64()
+    if wi >= tree.windows.len() {
+        return .Err("invalid window id")
+    }
+    let w = tree.windows[wi]
+    if !w.alive {
+        return .Err("window is not live")
+    }
+    if w.is_minibuf {
+        return .Err("Attempt to split minibuffer window")
+    }
+
+    let orig_dim = if vertical { w.height } else { w.width }
+    let min_new: u16 = if vertical { 1 } else { 2 }
+    let req_new: u16 = if new_size == 0 { orig_dim / 2 } else { new_size }
+    if req_new < min_new || orig_dim <= req_new {
+        return .Err("Window too small for splitting")
+    }
+    let old_new_dim = orig_dim - req_new
+
+    // Pick buffer/start/point/hscroll from `w` if leaf, else from `selected_window`.
+    let ref_w = if w.kind == .Leaf {
+        w
+    } else {
+        let seli = tree.selected_window.to_u64()
+        if seli < tree.windows.len() && tree.windows[seli].alive {
+            tree.windows[seli]
+        } else {
+            w
+        }
+    }
+
+    let old_parent = w.parent
+    let split_kind: SplitKind = if vertical { .Vertical } else { .Horizontal }
+    let parent_id = alloc_node(mut tree, Window {
+        id: 0,
+        buf_id: 0,
+        left: w.left,
+        top: w.top,
+        width: w.width,
+        height: w.height,
+        window_start: 0,
+        window_point: 0,
+        hscroll: 0,
+        alive: true,
+        is_minibuf: false,
+        kind: split_kind,
+        parent: old_parent,
+        first_child: NO_NODE,
+        second_child: NO_NODE,
+    })
+
+    let new_left: u16 = if vertical {
+        w.left
+    } else if new_before {
+        w.left
+    } else {
+        w.left + old_new_dim
+    }
+    let new_top: u16 = if !vertical {
+        w.top
+    } else if new_before {
+        w.top
+    } else {
+        w.top + old_new_dim
+    }
+    let new_w: u16 = if vertical { w.width } else { req_new }
+    let new_h: u16 = if vertical { req_new } else { w.height }
+
+    let old_left: u16 = if vertical {
+        w.left
+    } else if new_before {
+        w.left + req_new
+    } else {
+        w.left
+    }
+    let old_top: u16 = if !vertical {
+        w.top
+    } else if new_before {
+        w.top + req_new
+    } else {
+        w.top
+    }
+    let old_w: u16 = if vertical { w.width } else { old_new_dim }
+    let old_h: u16 = if vertical { old_new_dim } else { w.height }
+
+    let new_id = alloc_node(mut tree, Window {
+        id: 0,
+        buf_id: ref_w.buf_id,
+        left: new_left,
+        top: new_top,
+        width: new_w,
+        height: new_h,
+        window_start: ref_w.window_start,
+        window_point: ref_w.window_point,
+        hscroll: ref_w.hscroll,
+        alive: true,
+        is_minibuf: false,
+        kind: .Leaf,
+        parent: parent_id,
+        first_child: NO_NODE,
+        second_child: NO_NODE,
+    })
+
+    let pi = parent_id.to_u64()
+    if new_before {
+        tree.windows[pi].first_child = new_id
+        tree.windows[pi].second_child = id
+    } else {
+        tree.windows[pi].first_child = id
+        tree.windows[pi].second_child = new_id
+    }
+    tree.windows[wi].parent = parent_id
+    replace_in_parent(mut tree, old_parent, id, parent_id)
+
+    if w.kind == .Leaf {
+        tree.windows[wi].left = old_left
+        tree.windows[wi].top = old_top
+        tree.windows[wi].width = old_w
+        tree.windows[wi].height = old_h
+    } else {
+        layout_subtree(mut tree, id, old_left, old_top, old_w, old_h)
+    }
+
+    .Ok(new_id)
+}
+
+/// Deletes every window inside `root_id`'s subtree except `keep_id` (and `keep_id`'s subtree),
+/// replacing `root_id` with `keep_id` and expanding `keep_id` to `root_id`'s exact rectangle.
+pub fn WindowTree.delete_other_windows_in_root(
+    mut tree: WindowTree,
+    keep_id: u32,
+    root_id: u32,
+) -> bool {
+    let ki = keep_id.to_u64()
+    let ri = root_id.to_u64()
+    if ki >= tree.windows.len() || ri >= tree.windows.len() { return false }
+    let kw = tree.windows[ki]
+    let rw = tree.windows[ri]
+    if !kw.alive || kw.is_minibuf || !rw.alive || rw.is_minibuf { return false }
+    if keep_id == root_id { return true }
+    if !subtree_contains(tree, root_id, keep_id) { return false }
+
+    // Walk up from `keep_id` to `root_id`, killing sibling subtrees and intermediate parents.
+    let cur = keep_id
+    let guard: u32 = 0
+    while cur != root_id && guard < 256 {
+        guard += 1
+        let ci = cur.to_u64()
+        let p_id = tree.windows[ci].parent
+        if p_id == NO_NODE || p_id.to_u64() >= tree.windows.len() { break }
+        let pi = p_id.to_u64()
+        let p = tree.windows[pi]
+        let sib = if p.first_child == cur { p.second_child } else { p.first_child }
+        if sib != NO_NODE {
+            kill_subtree(mut tree, sib)
+        }
+        tree.windows[pi].alive = false
+        tree.windows[pi].parent = NO_NODE
+        tree.windows[pi].first_child = NO_NODE
+        tree.windows[pi].second_child = NO_NODE
+        cur = p_id
+    }
+
+    let r_parent = rw.parent
+    replace_in_parent(mut tree, r_parent, root_id, keep_id)
+    if kw.kind == .Leaf {
+        tree.windows[ki].left = rw.left
+        tree.windows[ki].top = rw.top
+        tree.windows[ki].width = rw.width
+        tree.windows[ki].height = rw.height
+    } else {
+        layout_subtree(mut tree, keep_id, rw.left, rw.top, rw.width, rw.height)
+    }
+
+    // Keep `selected_window` guaranteed live.
+    let seli = tree.selected_window.to_u64()
+    if seli >= tree.windows.len() || !tree.windows[seli].alive || tree.windows[seli].kind != .Leaf {
+        tree.selected_window = first_live_leaf(tree, keep_id)
+    }
+    true
+}
+
+/// Updates the geometry rectangle of window `id` directly (used by `window-resize-apply*`).
+pub fn WindowTree.set_rect(mut tree: WindowTree, id: u32, left: u16, top: u16, width: u16, height: u16) {
+    let wi = id.to_u64()
+    if wi < tree.windows.len() && tree.windows[wi].alive {
+        tree.windows[wi].left = left
+        tree.windows[wi].top = top
+        tree.windows[wi].width = width
+        tree.windows[wi].height = height
+    }
+}
+
 /// Deletes leaf window `id`, keeping at least 1 live leaf window and always keeping `selected_window` live.
 pub fn WindowTree.delete_window(mut tree: WindowTree, id: u32) -> bool {
     if id.to_u64() >= tree.windows.len() { return false }

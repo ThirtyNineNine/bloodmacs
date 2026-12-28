@@ -1,0 +1,1619 @@
+namespace core.host_tui_term
+
+// Wave 2 Task 43: GNU Emacs 32.0.50 `term.c`, `terminal.c` & `cm.c` C-primitives (`sid` 2030..=2069).
+// Registered AFTER `core.host_ui` so all 22 missing primitives are added and upgraded
+// `terminal.c` / `term.c` primitives win cleanly on the same GC-rooted terminal state.
+//
+// SubrId allocation (`2030..=2058` within reserved `2030..=2069`):
+//   18 missing `term.c` DEFUNs (`2030..=2047`):
+//     2030: controlling-tty-p            (0 . 1)
+//     2031: gpm-mouse-start              (0 . 0)
+//     2032: gpm-mouse-stop               (0 . 0)
+//     2033: resume-tty                   (0 . 1)
+//     2034: suspend-tty                  (0 . 1)
+//     2035: tty--output-buffer-size      (0 . 1)
+//     2036: tty--set-output-buffer-size  (1 . 2)
+//     2037: tty-display-pixel-height     (0 . 1)
+//     2038: tty-display-pixel-width      (0 . 1)
+//     2039: tty-enable-overline          (1 . 2)
+//     2040: tty-frame-at                 (2 . 2)
+//     2041: tty-frame-edges              (0 . 2)
+//     2042: tty-frame-geometry           (0 . 1)
+//     2043: tty-frame-list-z-order       (0 . 1)
+//     2044: tty-frame-restack            (2 . 3)
+//     2045: tty-no-underline             (0 . 1)
+//     2046: tty-top-frame                (0 . 1)
+//     2047: tty-type                     (0 . 1)
+//   4 missing `terminal.c` DEFUNs (`2048..=2051`):
+//     2048: delete-terminal              (0 . 2)
+//     2049: frame-initial-p              (0 . 1)
+//     2050: terminal-list                (0 . 0)
+//     2051: terminal-parameters          (0 . 1)
+//   7 upgraded `terminal.c` & `term.c` overrides (`2052..=2058`):
+//     2052: terminal-name                (0 . 1)
+//     2053: terminal-live-p              (1 . 1)
+//     2054: frame-terminal               (0 . 1)
+//     2055: terminal-parameter           (2 . 2)
+//     2056: set-terminal-parameter       (3 . 3)
+//     2057: tty-display-color-cells      (0 . 1)
+//     2058: tty-display-color-p          (0 . 1)
+
+// Terminal record vector layout (10 slots, stored GC-rooted in `internal--terminal-records`):
+priv const TREC_HANDLE: u64 = 0     // #s(terminal TID)
+priv const TREC_LIVE: u64 = 1       // t or nil
+priv const TREC_KIND: u64 = 2       // symbol: auto, initial, or tty
+priv const TREC_NAME: u64 = 3       // Lisp string or nil (auto: "initial_terminal" / "/dev/tty")
+priv const TREC_TTY_TYPE: u64 = 4   // Lisp string or nil (auto: nil / TERM)
+priv const TREC_PARAMS: u64 = 5     // parameter alist ((PARAM . VAL) ...)
+priv const TREC_SUSPENDED: u64 = 6  // nil (active) or t (suspended)
+priv const TREC_OUTBUF_SZ: u64 = 7  // fixnum >= 0 (default 0)
+priv const TREC_NO_UL: u64 = 8      // nil or t (tty-no-underline)
+priv const TREC_OVERLINE: u64 = 9   // nil or t (tty-enable-overline)
+priv const TREC_LEN: u64 = 10
+
+priv const MAX_LIST_STEPS: u32 = 4096
+
+// =========================================================================
+// Registration (ZERO heap allocations — safe for tiny `Vm.new(16)` tests!)
+// =========================================================================
+
+pub fn register(mut vm: runtime.gc.Vm) {
+    // 18 missing `term.c` DEFUNs (`2030..=2047`)
+    runtime.obarray.register_subr(mut vm, "controlling-tty-p", 2030)
+    runtime.obarray.register_subr(mut vm, "gpm-mouse-start", 2031)
+    runtime.obarray.register_subr(mut vm, "gpm-mouse-stop", 2032)
+    runtime.obarray.register_subr(mut vm, "resume-tty", 2033)
+    runtime.obarray.register_subr(mut vm, "suspend-tty", 2034)
+    runtime.obarray.register_subr(mut vm, "tty--output-buffer-size", 2035)
+    runtime.obarray.register_subr(mut vm, "tty--set-output-buffer-size", 2036)
+    runtime.obarray.register_subr(mut vm, "tty-display-pixel-height", 2037)
+    runtime.obarray.register_subr(mut vm, "tty-display-pixel-width", 2038)
+    runtime.obarray.register_subr(mut vm, "tty-enable-overline", 2039)
+    runtime.obarray.register_subr(mut vm, "tty-frame-at", 2040)
+    runtime.obarray.register_subr(mut vm, "tty-frame-edges", 2041)
+    runtime.obarray.register_subr(mut vm, "tty-frame-geometry", 2042)
+    runtime.obarray.register_subr(mut vm, "tty-frame-list-z-order", 2043)
+    runtime.obarray.register_subr(mut vm, "tty-frame-restack", 2044)
+    runtime.obarray.register_subr(mut vm, "tty-no-underline", 2045)
+    runtime.obarray.register_subr(mut vm, "tty-top-frame", 2046)
+    runtime.obarray.register_subr(mut vm, "tty-type", 2047)
+
+    // 4 missing `terminal.c` DEFUNs (`2048..=2051`)
+    runtime.obarray.register_subr(mut vm, "delete-terminal", 2048)
+    runtime.obarray.register_subr(mut vm, "frame-initial-p", 2049)
+    runtime.obarray.register_subr(mut vm, "terminal-list", 2050)
+    runtime.obarray.register_subr(mut vm, "terminal-parameters", 2051)
+
+    // 7 upgraded `terminal.c` & `term.c` overrides (`2052..=2058`)
+    runtime.obarray.register_subr(mut vm, "terminal-name", 2052)
+    runtime.obarray.register_subr(mut vm, "terminal-live-p", 2053)
+    runtime.obarray.register_subr(mut vm, "frame-terminal", 2054)
+    runtime.obarray.register_subr(mut vm, "terminal-parameter", 2055)
+    runtime.obarray.register_subr(mut vm, "set-terminal-parameter", 2056)
+    runtime.obarray.register_subr(mut vm, "tty-display-color-cells", 2057)
+    runtime.obarray.register_subr(mut vm, "tty-display-color-p", 2058)
+}
+
+// =========================================================================
+// Low-Level Value, Symbol, Error, Alist & Vector Helpers
+// =========================================================================
+
+priv fn intern_sym(mut vm: runtime.gc.Vm, name: str) -> Result<u64, runtime.control.Control> {
+    match runtime.obarray.intern_str(mut vm, name) {
+        .Ok(v) => .Ok(v),
+        .Err(he) => .Err(runtime.control.sig_of_heap_err(he)),
+    }
+}
+
+priv fn sig_err(mut vm: runtime.gc.Vm, msg: str) -> runtime.control.Control {
+    let bs: [u8] = msg
+    match vm.alloc_bytes(bs, true) {
+        .Ok(ms) => match vm.alloc_cons(ms, runtime.value.V_NIL) {
+            .Ok(cell) => .Signal { sym: runtime.symbol.SYM_ERROR, data: cell },
+            .Err(he) => runtime.control.sig_of_heap_err(he),
+        },
+        .Err(he) => runtime.control.sig_of_heap_err(he),
+    }
+}
+
+priv fn sig_wta(mut vm: runtime.gc.Vm, pred_name: str, val: u64) -> runtime.control.Control {
+    let psym = match runtime.obarray.intern_str(mut vm, pred_name) {
+        .Ok(s) => s,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let tail = match vm.alloc_cons(val, runtime.value.V_NIL) {
+        .Ok(c) => c,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    match vm.alloc_cons(psym, tail) {
+        .Ok(data) => .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: data },
+        .Err(he) => runtime.control.sig_of_heap_err(he),
+    }
+}
+
+priv fn alloc_cons_ctrl(mut vm: runtime.gc.Vm, car: u64, cdr: u64) -> Result<u64, runtime.control.Control> {
+    match vm.alloc_cons(car, cdr) {
+        .Ok(c) => .Ok(c),
+        .Err(he) => .Err(runtime.control.sig_of_heap_err(he)),
+    }
+}
+
+priv fn get_sym_val_opt(vm: runtime.gc.Vm, name: str) -> Option<u64> {
+    if runtime.obarray.intern_soft_str(vm, name) is .Some(sv) {
+        if runtime.symbol.sym_id_of(sv) is .Some(sid) {
+            let si = sid.to_u64()
+            if si < vm.syms.len() && (vm.syms[si].flags & runtime.symbol.SYM_BOUND) != 0 {
+                return .Some(vm.syms[si].val)
+            }
+        }
+    }
+    .None
+}
+
+priv fn set_internal_sym(mut vm: runtime.gc.Vm, name: str, val: u64) {
+    if runtime.obarray.intern_str(mut vm, name) is .Ok(sv) {
+        if runtime.symbol.sym_id_of(sv) is .Some(sid) {
+            let si = sid.to_u64()
+            if si < vm.syms.len() {
+                vm.syms[si].val = val
+                vm.syms[si].flags = vm.syms[si].flags | runtime.symbol.SYM_BOUND
+            }
+        }
+    }
+}
+
+priv fn is_sym_named(vm: runtime.gc.Vm, v: u64, target: str) -> bool {
+    if runtime.symbol.sym_id_of(v) is .Some(sid) {
+        let si = sid.to_u64()
+        return si < vm.syms.len() && vm.syms[si].name == target
+    }
+    false
+}
+
+priv fn alist_get_eq(vm: runtime.gc.Vm, alist: u64, key: u64) -> Option<u64> {
+    let cur = alist
+    let steps: u32 = 0
+    while runtime.value.is_cons(cur) && steps < MAX_LIST_STEPS {
+        let pair = vm.car_fast(cur)
+        if runtime.value.is_cons(pair) && vm.car_fast(pair) == key {
+            return .Some(vm.cdr_fast(pair))
+        }
+        cur = vm.cdr_fast(cur)
+        steps += 1
+    }
+    .None
+}
+
+priv fn alist_set_eq(mut vm: runtime.gc.Vm, alist: u64, key: u64, val: u64) -> Result<u64, runtime.control.Control> {
+    let cur = alist
+    let steps: u32 = 0
+    while runtime.value.is_cons(cur) && steps < MAX_LIST_STEPS {
+        let pair = vm.car_fast(cur)
+        if runtime.value.is_cons(pair) && vm.car_fast(pair) == key {
+            let pi = runtime.value.as_cons_idx(pair)
+            vm.cons[pi].cdr = val
+            return .Ok(alist)
+        }
+        cur = vm.cdr_fast(cur)
+        steps += 1
+    }
+    let root_mark = vm.roots_stack.len()
+    vm.roots_stack.push(alist)
+    vm.roots_stack.push(key)
+    vm.roots_stack.push(val)
+    let cell = match vm.alloc_cons(vm.roots_stack[root_mark + 1], vm.roots_stack[root_mark + 2]) {
+        .Ok(c) => c,
+        .Err(he) => {
+            vm.roots_stack.truncate(root_mark)
+            return .Err(runtime.control.sig_of_heap_err(he))
+        },
+    }
+    let head = match vm.alloc_cons(cell, vm.roots_stack[root_mark]) {
+        .Ok(c) => c,
+        .Err(he) => {
+            vm.roots_stack.truncate(root_mark)
+            return .Err(runtime.control.sig_of_heap_err(he))
+        },
+    }
+    vm.roots_stack.truncate(root_mark)
+    .Ok(head)
+}
+
+priv fn copy_alist_val(mut vm: runtime.gc.Vm, alist: u64) -> Result<u64, runtime.control.Control> {
+    if !runtime.value.is_cons(alist) {
+        return .Ok(runtime.value.V_NIL)
+    }
+    let root_mark = vm.roots_stack.len()
+    let cur = alist
+    let count: u64 = 0
+    let steps: u32 = 0
+    while runtime.value.is_cons(cur) && steps < MAX_LIST_STEPS {
+        vm.roots_stack.push(vm.car_fast(cur))
+        count += 1
+        cur = vm.cdr_fast(cur)
+        steps += 1
+    }
+    let acc = runtime.value.V_NIL
+    let i = count
+    while i > 0 {
+        i -= 1
+        let elt = vm.roots_stack[root_mark + i]
+        let copied_elt = if runtime.value.is_cons(elt) {
+            let k = vm.car_fast(elt)
+            let v = vm.cdr_fast(elt)
+            let acc_slot = vm.roots_stack.len()
+            vm.roots_stack.push(acc)
+            let c = match vm.alloc_cons(k, v) {
+                .Ok(nc) => nc,
+                .Err(he) => {
+                    vm.roots_stack.truncate(root_mark)
+                    return .Err(runtime.control.sig_of_heap_err(he))
+                },
+            }
+            acc = vm.roots_stack[acc_slot]
+            vm.roots_stack.truncate(acc_slot)
+            c
+        } else {
+            elt
+        }
+        let next_acc = match vm.alloc_cons(copied_elt, acc) {
+            .Ok(nc) => nc,
+            .Err(he) => {
+                vm.roots_stack.truncate(root_mark)
+                return .Err(runtime.control.sig_of_heap_err(he))
+            },
+        }
+        acc = next_acc
+    }
+    vm.roots_stack.truncate(root_mark)
+    .Ok(acc)
+}
+
+priv fn vec_get(vm: runtime.gc.Vm, vec_v: u64, idx: u64) -> u64 {
+    if !runtime.value.is_veclike(vec_v) { return runtime.value.V_NIL }
+    let vi = runtime.value.as_idx(vec_v)
+    if vi >= vm.veclikes.len() { return runtime.value.V_NIL }
+    match vm.veclikes[vi] {
+        .Vector(elems) => if idx < elems.len() { elems[idx] } else { runtime.value.V_NIL },
+        _ => runtime.value.V_NIL,
+    }
+}
+
+priv fn vec_set(mut vm: runtime.gc.Vm, vec_v: u64, idx: u64, val: u64) {
+    if !runtime.value.is_veclike(vec_v) { return }
+    let vi = runtime.value.as_idx(vec_v)
+    if vi >= vm.veclikes.len() { return }
+    let old = std.Vec.replace(mut vm.veclikes, vi, move runtime.pool.VecLikeData.Free) ?? runtime.pool.VecLikeData.Free
+    match move old {
+        .Vector(elems) => {
+            if idx < elems.len() {
+                elems[idx] = val
+            }
+            let _ = std.Vec.replace(mut vm.veclikes, vi, move runtime.pool.VecLikeData.Vector(elems)) ?? runtime.pool.VecLikeData.Free
+            vm.note_veclike_mut(vi)
+        },
+        other => {
+            let _ = std.Vec.replace(mut vm.veclikes, vi, move other) ?? runtime.pool.VecLikeData.Free
+        },
+    }
+}
+
+priv fn lookup_process_env(vm: runtime.gc.Vm, var_name: str) -> Option<str> {
+    let list = get_sym_val_opt(vm, "process-environment") ?? runtime.value.V_NIL
+    let vlen = var_name.len()
+    let slow = list
+    let fast = list
+    let step: u64 = 0
+    while runtime.value.is_cons(fast) {
+        let item = vm.car_fast(fast)
+        if core.host.extract_str(vm, item) is .Some(entry) {
+            let elen = entry.len()
+            if elen == vlen && entry == var_name {
+                return .None
+            }
+            if elen > vlen && entry.byte(vlen) == '=' && entry.starts_with(var_name) {
+                let tail: view str = entry[vlen + 1..elen]
+                return .Some(tail.to_owned())
+            }
+        }
+        fast = vm.cdr_fast(fast)
+        step += 1
+        if (step & 1) == 0 && runtime.value.is_cons(slow) {
+            slow = vm.cdr_fast(slow)
+            if fast == slow { return .None }
+        }
+    }
+    .None
+}
+
+priv fn call_lisp_if_bound(
+    mut vm: runtime.gc.Vm,
+    fn_name: str,
+    args: [u64],
+) -> Result<Option<u64>, runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let .Some(sv) = runtime.obarray.intern_soft_str(vm, fn_name) else {
+        return .Ok(.None)
+    }
+    let .Some(sid) = runtime.symbol.sym_id_of(sv) else {
+        return .Ok(.None)
+    }
+    let si = sid.to_u64()
+    if si >= vm.syms.len() || (vm.syms[si].flags & runtime.symbol.SYM_FBOUND) == 0 {
+        return .Ok(.None)
+    }
+    match runtime.eval.funcall(mut vm, sv, args) {
+        .Ok(v) => .Ok(.Some(v)),
+        other => .Err(other),
+    }
+}
+
+priv fn run_hook_1(
+    mut vm: runtime.gc.Vm,
+    hook_name: str,
+    arg: u64,
+) -> Result<(), runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let .Some(run_sym) = runtime.obarray.intern_soft_str(vm, "run-hook-with-args") else {
+        return .Ok(())
+    }
+    let .Some(rsid) = runtime.symbol.sym_id_of(run_sym) else {
+        return .Ok(())
+    }
+    let rsi = rsid.to_u64()
+    if rsi >= vm.syms.len() || (vm.syms[rsi].flags & runtime.symbol.SYM_FBOUND) == 0 {
+        return .Ok(())
+    }
+    let root_mark = vm.roots_stack.len()
+    vm.roots_stack.push(arg)
+    let hsym = match intern_sym(mut vm, hook_name) {
+        .Ok(s) => s,
+        .Err(c) => {
+            vm.roots_stack.truncate(root_mark)
+            return .Err(c)
+        },
+    }
+    let saved_arg = vm.roots_stack[root_mark]
+    vm.roots_stack.truncate(root_mark)
+    let call_args: Vec<u64> = Vec.with_capacity(2)
+    call_args.push(hsym)
+    call_args.push(saved_arg)
+    match runtime.eval.funcall(mut vm, run_sym, call_args.view_of()) {
+        .Ok(_) => .Ok(()),
+        other => .Err(other),
+    }
+}
+
+// =========================================================================
+// Frame & Terminal Model (GC-Rooted, Multi-Frame & Multi-Terminal Compatible)
+// =========================================================================
+
+priv fn is_noninteractive(vm: runtime.gc.Vm) -> bool {
+    match get_sym_val_opt(vm, "noninteractive") {
+        .Some(v) => v != runtime.value.V_NIL,
+        .None => false,
+    }
+}
+
+priv fn is_daemon_mode(mut vm: runtime.gc.Vm) -> bool needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let empty: Vec<u64> = Vec.new()
+    match call_lisp_if_bound(mut vm, "daemonp", empty.view_of()) {
+        .Ok(.Some(v)) => v != runtime.value.V_NIL,
+        _ => false,
+    }
+}
+
+priv fn get_or_alloc_frame_handle_fallback(mut vm: runtime.gc.Vm, frame_id: u32) -> Result<u64, runtime.control.Control> {
+    let key = runtime.value.mk_fix(frame_id.to_i64())
+    let alist = get_sym_val_opt(vm, "internal--frame-handles") ?? runtime.value.V_NIL
+    if alist_get_eq(vm, alist, key) is .Some(h) {
+        return .Ok(h)
+    }
+    let handle = match vm.alloc_veclike(move runtime.pool.VecLikeData.Frame(frame_id)) {
+        .Ok(v) => v,
+        .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
+    }
+    let updated = alist_set_eq(mut vm, alist, key, handle)?
+    set_internal_sym(mut vm, "internal--frame-handles", updated)
+    .Ok(handle)
+}
+
+priv fn current_selected_frame(mut vm: runtime.gc.Vm) -> Result<u64, runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let empty: Vec<u64> = Vec.new()
+    if call_lisp_if_bound(mut vm, "selected-frame", empty.view_of())? is .Some(f) {
+        if core.host.is_vl_kind(vm, f, .Frame) {
+            return .Ok(f)
+        }
+    }
+    core.host.ensure_host(mut vm)
+    let fid = vm.host[0].frame.id
+    get_or_alloc_frame_handle_fallback(mut vm, fid)
+}
+
+priv fn current_frame_list(mut vm: runtime.gc.Vm) -> Result<u64, runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let empty: Vec<u64> = Vec.new()
+    if call_lisp_if_bound(mut vm, "frame-list", empty.view_of())? is .Some(fl) {
+        if runtime.value.is_cons(fl) || fl == runtime.value.V_NIL {
+            return .Ok(fl)
+        }
+    }
+    let sf = current_selected_frame(mut vm)?
+    alloc_cons_ctrl(mut vm, sf, runtime.value.V_NIL)
+}
+
+priv fn frame_id_of(vm: runtime.gc.Vm, v: u64) -> Option<u32> {
+    if !runtime.value.is_veclike(v) { return .None }
+    let vi = runtime.value.as_idx(v)
+    if vi >= vm.veclikes.len() { return .None }
+    match vm.veclikes[vi] {
+        .Frame(fid) => .Some(fid),
+        _ => .None,
+    }
+}
+
+priv fn is_frame_live(mut vm: runtime.gc.Vm, v: u64) -> Result<bool, runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let .Some(fid) = frame_id_of(vm, v) else {
+        return .Ok(false)
+    }
+    let args: Vec<u64> = Vec.with_capacity(1)
+    args.push(v)
+    if call_lisp_if_bound(mut vm, "frame-live-p", args.view_of())? is .Some(res) {
+        return .Ok(res != runtime.value.V_NIL)
+    }
+    core.host.ensure_host(mut vm)
+    .Ok(fid == vm.host[0].frame.id)
+}
+
+priv fn decode_live_frame(mut vm: runtime.gc.Vm, frame_arg: u64) -> Result<u64, runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let f = if frame_arg == runtime.value.V_NIL {
+        current_selected_frame(mut vm)?
+    } else {
+        frame_arg
+    }
+    let live = is_frame_live(mut vm, f)?
+    if !live {
+        return .Err(sig_wta(mut vm, "frame-live-p", f))
+    }
+    .Ok(f)
+}
+
+priv fn is_terminal_obj(vm: runtime.gc.Vm, v: u64) -> Option<i64> {
+    if !runtime.value.is_veclike(v) { return .None }
+    let vi = runtime.value.as_idx(v)
+    if vi >= vm.veclikes.len() { return .None }
+    match vm.veclikes[vi] {
+        .Record(elems) => {
+            if elems.len() >= 2 && is_sym_named(vm, elems[0], "terminal") && runtime.value.is_fix(elems[1]) {
+                let tid = runtime.value.as_fix(elems[1])
+                if tid >= 0 { .Some(tid) } else { .None }
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn get_or_alloc_terminal_0_handle(mut vm: runtime.gc.Vm) -> Result<u64, runtime.control.Control> {
+    if get_sym_val_opt(vm, "internal--terminal-handle") is .Some(h) {
+        if is_terminal_obj(vm, h) is .Some(_) {
+            return .Ok(h)
+        }
+    }
+    let sym_term = intern_sym(mut vm, "terminal")?
+    let elems: Vec<u64> = Vec.with_capacity(2)
+    elems.push(sym_term)
+    elems.push(runtime.value.mk_fix(0))
+    let h = match vm.alloc_veclike(move runtime.pool.VecLikeData.Record(elems)) {
+        .Ok(v) => v,
+        .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
+    }
+    set_internal_sym(mut vm, "internal--terminal-handle", h)
+    .Ok(h)
+}
+
+priv fn alloc_terminal_record(
+    mut vm: runtime.gc.Vm,
+    tid: i64,
+    handle: u64,
+    kind_name: str,
+) -> Result<u64, runtime.control.Control> {
+    let root_mark = vm.roots_stack.len()
+    vm.roots_stack.push(handle)
+    let kind_sym = match intern_sym(mut vm, kind_name) {
+        .Ok(s) => s,
+        .Err(c) => {
+            vm.roots_stack.truncate(root_mark)
+            return .Err(c)
+        },
+    }
+    let saved_h = vm.roots_stack[root_mark]
+    vm.roots_stack.truncate(root_mark)
+
+    let elems: Vec<u64> = Vec.with_capacity(TREC_LEN)
+    elems.push(saved_h)                      // 0: handle
+    elems.push(runtime.value.V_T)            // 1: live
+    elems.push(kind_sym)                     // 2: kind ('auto / 'initial / 'tty)
+    elems.push(runtime.value.V_NIL)          // 3: name (nil => auto)
+    elems.push(runtime.value.V_NIL)          // 4: tty_type (nil => auto)
+    elems.push(runtime.value.V_NIL)          // 5: param_alist
+    elems.push(runtime.value.V_NIL)          // 6: suspended
+    elems.push(runtime.value.mk_fix(0))      // 7: output_buffer_size
+    elems.push(runtime.value.V_NIL)          // 8: no_underline
+    elems.push(runtime.value.V_NIL)          // 9: overline
+    let rec = match vm.alloc_vector(move elems) {
+        .Ok(v) => v,
+        .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
+    }
+    let recs = get_sym_val_opt(vm, "internal--terminal-records") ?? runtime.value.V_NIL
+    let updated = alist_set_eq(mut vm, recs, runtime.value.mk_fix(tid), rec)?
+    set_internal_sym(mut vm, "internal--terminal-records", updated)
+    .Ok(rec)
+}
+
+priv fn ensure_default_terminal(mut vm: runtime.gc.Vm) -> Result<u64, runtime.control.Control> {
+    let recs = get_sym_val_opt(vm, "internal--terminal-records") ?? runtime.value.V_NIL
+    if alist_get_eq(vm, recs, runtime.value.mk_fix(0)) is .Some(rec) {
+        return .Ok(rec)
+    }
+    let h0 = get_or_alloc_terminal_0_handle(mut vm)?
+    alloc_terminal_record(mut vm, 0, h0, "auto")
+}
+
+priv fn lookup_terminal_record(mut vm: runtime.gc.Vm, tid: i64) -> Result<Option<u64>, runtime.control.Control> {
+    let _ = ensure_default_terminal(mut vm)?
+    let recs = get_sym_val_opt(vm, "internal--terminal-records") ?? runtime.value.V_NIL
+    .Ok(alist_get_eq(vm, recs, runtime.value.mk_fix(tid)))
+}
+
+priv fn frame_terminal_id(mut vm: runtime.gc.Vm, frame_v: u64) -> Result<Option<i64>, runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let .Some(fid) = frame_id_of(vm, frame_v) else {
+        return .Ok(.None)
+    }
+    let live = is_frame_live(mut vm, frame_v)?
+    if !live {
+        return .Ok(.None)
+    }
+    if get_sym_val_opt(vm, "internal--frame-terminal-map") is .Some(fmap) {
+        if alist_get_eq(vm, fmap, runtime.value.mk_fix(fid.to_i64())) is .Some(tv) {
+            if runtime.value.is_fix(tv) {
+                let tid = runtime.value.as_fix(tv)
+                if tid >= 0 { return .Ok(.Some(tid)) }
+            }
+        }
+    }
+    .Ok(.Some(0))
+}
+
+/// 1:1 `terminal.c:decode_terminal`: returns `Some((tid, rec))` if `obj` resolves to a live terminal, else `None`.
+priv fn decode_terminal(mut vm: runtime.gc.Vm, obj: u64) -> Result<Option<(i64, u64)>, runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let _ = ensure_default_terminal(mut vm)?
+    let target = if obj == runtime.value.V_NIL {
+        current_selected_frame(mut vm)?
+    } else {
+        obj
+    }
+    let tid_opt: Option<i64> = if is_terminal_obj(vm, target) is .Some(tid) {
+        .Some(tid)
+    } else {
+        frame_terminal_id(mut vm, target)?
+    }
+    let .Some(tid) = tid_opt else {
+        return .Ok(.None)
+    }
+    let .Some(rec) = lookup_terminal_record(mut vm, tid)? else {
+        return .Ok(.None)
+    }
+    if vec_get(vm, rec, TREC_LIVE) == runtime.value.V_NIL {
+        return .Ok(.None)
+    }
+    .Ok(.Some((tid, rec)))
+}
+
+/// 1:1 `terminal.c:decode_live_terminal`: signals `(wrong-type-argument terminal-live-p OBJ)` if invalid/deleted.
+priv fn decode_live_terminal(mut vm: runtime.gc.Vm, obj: u64) -> Result<(i64, u64), runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if decode_terminal(mut vm, obj)? is .Some(pair) {
+        return .Ok(pair)
+    }
+    .Err(sig_wta(mut vm, "terminal-live-p", obj))
+}
+
+priv fn terminal_is_initial_cached(vm: runtime.gc.Vm, tid: i64, rec: u64, daemon: bool) -> bool {
+    let kind = vec_get(vm, rec, TREC_KIND)
+    if is_sym_named(vm, kind, "initial") {
+        return true
+    }
+    if is_sym_named(vm, kind, "tty") {
+        return false
+    }
+    // `'auto` (default terminal 0): initial in batch mode (`noninteractive`) or daemon mode,
+    // real TTY (`output_termcap`) in non-daemon interactive mode!
+    if tid != 0 {
+        return false
+    }
+    is_noninteractive(vm) || daemon
+}
+
+priv fn terminal_is_initial(mut vm: runtime.gc.Vm, tid: i64, rec: u64) -> bool needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let kind = vec_get(vm, rec, TREC_KIND)
+    if is_sym_named(vm, kind, "initial") {
+        return true
+    }
+    if is_sym_named(vm, kind, "tty") {
+        return false
+    }
+    if tid != 0 {
+        return false
+    }
+    if is_noninteractive(vm) {
+        return true
+    }
+    is_daemon_mode(mut vm)
+}
+
+/// 1:1 `terminal.c:decode_tty_terminal`: signals `terminal-live-p` if invalid; returns `None` for initial/non-tty.
+priv fn decode_tty_terminal(mut vm: runtime.gc.Vm, obj: u64) -> Result<Option<(i64, u64)>, runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let pair = decode_live_terminal(mut vm, obj)?
+    if terminal_is_initial(mut vm, pair.0, pair.1) {
+        return .Ok(.None)
+    }
+    .Ok(.Some(pair))
+}
+
+priv fn terminal_device_name_str(mut vm: runtime.gc.Vm, tid: i64, rec: u64) -> str needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let nv = vec_get(vm, rec, TREC_NAME)
+    if core.host.extract_str(vm, nv) is .Some(s) {
+        return s
+    }
+    if terminal_is_initial(mut vm, tid, rec) {
+        return "initial_terminal"
+    }
+    "/dev/tty"
+}
+
+priv fn terminal_tty_type_str(vm: runtime.gc.Vm, rec: u64) -> str {
+    let tv = vec_get(vm, rec, TREC_TTY_TYPE)
+    if core.host.extract_str(vm, tv) is .Some(s) {
+        if !s.is_empty() { return s }
+    }
+    if lookup_process_env(vm, "TERM") is .Some(env_term) {
+        if !env_term.is_empty() { return env_term }
+    }
+    "dumb"
+}
+
+priv fn is_frame_initial_impl(mut vm: runtime.gc.Vm, frame_v: u64) -> Result<bool, runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let .Some(fid) = frame_id_of(vm, frame_v) else {
+        return .Ok(false)
+    }
+    let live = is_frame_live(mut vm, frame_v)?
+    if !live || fid != 0 {
+        return .Ok(false)
+    }
+    if decode_terminal(mut vm, frame_v)? is .Some(pair) {
+        return .Ok(terminal_is_initial(mut vm, pair.0, pair.1))
+    }
+    .Ok(false)
+}
+
+priv fn get_frame_int_param(
+    mut vm: runtime.gc.Vm,
+    frame_v: u64,
+    param_name: str,
+    default_val: i64,
+) -> Result<i64, runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let root_mark = vm.roots_stack.len()
+    vm.roots_stack.push(frame_v)
+    let psym = match intern_sym(mut vm, param_name) {
+        .Ok(s) => s,
+        .Err(c) => {
+            vm.roots_stack.truncate(root_mark)
+            return .Err(c)
+        },
+    }
+    let saved_f = vm.roots_stack[root_mark]
+    vm.roots_stack.truncate(root_mark)
+    let args: Vec<u64> = Vec.with_capacity(2)
+    args.push(saved_f)
+    args.push(psym)
+    if call_lisp_if_bound(mut vm, "frame-parameter", args.view_of())? is .Some(v) {
+        if runtime.value.is_fix(v) {
+            return .Ok(runtime.value.as_fix(v))
+        }
+    }
+    .Ok(default_val)
+}
+
+priv fn frame_pixel_dims(
+    mut vm: runtime.gc.Vm,
+    frame_v: u64,
+) -> Result<(i64, i64), runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if is_frame_initial_impl(mut vm, frame_v)? {
+        // 1:1 `term.c:5302`: initial frame has 80x25 dimensions.
+        return .Ok((80, 25))
+    }
+    core.host.ensure_host(mut vm)
+    let def_w = vm.host[0].frame.cols.to_i64()
+    let def_h = vm.host[0].frame.rows.to_i64()
+    let args: Vec<u64> = Vec.with_capacity(1)
+    args.push(frame_v)
+    let w = match call_lisp_if_bound(mut vm, "frame-width", args.view_of())? {
+        .Some(v) => if runtime.value.is_fix(v) && runtime.value.as_fix(v) > 0 { runtime.value.as_fix(v) } else { def_w },
+        .None => def_w,
+    }
+    let args2: Vec<u64> = Vec.with_capacity(1)
+    args2.push(frame_v)
+    let h = match call_lisp_if_bound(mut vm, "frame-height", args2.view_of())? {
+        .Some(v) => if runtime.value.is_fix(v) && runtime.value.as_fix(v) > 0 { runtime.value.as_fix(v) } else { def_h },
+        .None => def_h,
+    }
+    .Ok((w, h))
+}
+
+priv fn frames_on_terminal(
+    mut vm: runtime.gc.Vm,
+    target_tid: i64,
+) -> Result<u64, runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let fl = current_frame_list(mut vm)?
+    let root_mark = vm.roots_stack.len()
+    let cur = fl
+    let steps: u32 = 0
+    while runtime.value.is_cons(cur) && steps < MAX_LIST_STEPS {
+        let f = vm.car_fast(cur)
+        vm.roots_stack.push(f)
+        cur = vm.cdr_fast(cur)
+        steps += 1
+    }
+    let total = vm.roots_stack.len() - root_mark
+    let matched: Vec<u64> = Vec.with_capacity(total)
+    for i in 0..total {
+        let f = vm.roots_stack[root_mark + i]
+        match frame_terminal_id(mut vm, f) {
+            .Ok(.Some(ftid)) => if ftid == target_tid { matched.push(f) },
+            .Ok(.None) => (),
+            .Err(c) => {
+                vm.roots_stack.truncate(root_mark)
+                return .Err(c)
+            },
+        }
+    }
+    vm.roots_stack.truncate(root_mark)
+    let acc = runtime.value.V_NIL
+    let k = matched.len()
+    while k > 0 {
+        k -= 1
+        acc = alloc_cons_ctrl(mut vm, matched[k], acc)?
+    }
+    .Ok(acc)
+}
+
+// =========================================================================
+// Shared Suspend / Resume & Geometry Implementations
+// =========================================================================
+
+priv fn suspend_tty_impl(
+    mut vm: runtime.gc.Vm,
+    tty_arg: u64,
+) -> Result<u64, runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let .Some(pair) = decode_tty_terminal(mut vm, tty_arg)? else {
+        return .Err(sig_err(mut vm, "Attempt to suspend a non-text terminal device"))
+    }
+    let rec = pair.1
+    if vec_get(vm, rec, TREC_SUSPENDED) != runtime.value.V_NIL {
+        return .Ok(runtime.value.V_NIL)
+    }
+    let term_handle = vec_get(vm, rec, TREC_HANDLE)
+    let root_mark = vm.roots_stack.len()
+    vm.roots_stack.push(rec)
+    let hook_res = run_hook_1(mut vm, "suspend-tty-functions", term_handle)
+    let saved_rec = vm.roots_stack[root_mark]
+    vm.roots_stack.truncate(root_mark)
+    match hook_res {
+        .Ok(_) => (),
+        .Err(c) => return .Err(c),
+    }
+    vec_set(mut vm, saved_rec, TREC_SUSPENDED, runtime.value.V_T)
+    .Ok(runtime.value.V_NIL)
+}
+
+priv fn has_other_active_named_tty(
+    mut vm: runtime.gc.Vm,
+    exclude_tid: i64,
+    target_name: str,
+) -> bool needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let daemon = is_daemon_mode(mut vm)
+    let recs = get_sym_val_opt(vm, "internal--terminal-records") ?? runtime.value.V_NIL
+    let cur = recs
+    let steps: u32 = 0
+    while runtime.value.is_cons(cur) && steps < MAX_LIST_STEPS {
+        let pair = vm.car_fast(cur)
+        if runtime.value.is_cons(pair) && runtime.value.is_fix(vm.car_fast(pair)) {
+            let tid = runtime.value.as_fix(vm.car_fast(pair))
+            let rec = vm.cdr_fast(pair)
+            if tid != exclude_tid
+                && vec_get(vm, rec, TREC_LIVE) != runtime.value.V_NIL
+                && vec_get(vm, rec, TREC_SUSPENDED) == runtime.value.V_NIL
+                && !terminal_is_initial_cached(vm, tid, rec, daemon)
+            {
+                let nv = vec_get(vm, rec, TREC_NAME)
+                let nm = match core.host.extract_str(vm, nv) {
+                    .Some(s) => s,
+                    .None => "/dev/tty",
+                }
+                if nm == target_name {
+                    return true
+                }
+            }
+        }
+        cur = vm.cdr_fast(cur)
+        steps += 1
+    }
+    false
+}
+
+priv fn resume_tty_impl(
+    mut vm: runtime.gc.Vm,
+    tty_arg: u64,
+) -> Result<u64, runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let .Some(pair) = decode_tty_terminal(mut vm, tty_arg)? else {
+        return .Err(sig_err(mut vm, "Attempt to resume a non-text terminal device"))
+    }
+    let tid = pair.0
+    let rec = pair.1
+    if vec_get(vm, rec, TREC_SUSPENDED) == runtime.value.V_NIL {
+        return .Ok(runtime.value.V_NIL)
+    }
+    let dev_name = terminal_device_name_str(mut vm, tid, rec)
+    if has_other_active_named_tty(mut vm, tid, dev_name) {
+        return .Err(sig_err(mut vm, "Cannot resume display while another display is active on the same device"))
+    }
+    vec_set(mut vm, rec, TREC_SUSPENDED, runtime.value.V_NIL)
+    let term_handle = vec_get(vm, rec, TREC_HANDLE)
+    run_hook_1(mut vm, "resume-tty-functions", term_handle)?
+    .Ok(runtime.value.V_NIL)
+}
+
+priv fn make_list4_ints(mut vm: runtime.gc.Vm, a: i64, b: i64, c: i64, d: i64) -> Result<u64, runtime.control.Control> {
+    let c3 = alloc_cons_ctrl(mut vm, runtime.value.mk_fix(d), runtime.value.V_NIL)?
+    let c2 = alloc_cons_ctrl(mut vm, runtime.value.mk_fix(c), c3)?
+    let c1 = alloc_cons_ctrl(mut vm, runtime.value.mk_fix(b), c2)?
+    alloc_cons_ctrl(mut vm, runtime.value.mk_fix(a), c1)
+}
+
+priv fn push_alist_pair(
+    mut vm: runtime.gc.Vm,
+    acc: u64,
+    key_name: str,
+    val: u64,
+) -> Result<u64, runtime.control.Control> {
+    let root_mark = vm.roots_stack.len()
+    vm.roots_stack.push(acc)
+    vm.roots_stack.push(val)
+    let ks = match intern_sym(mut vm, key_name) {
+        .Ok(s) => s,
+        .Err(c) => {
+            vm.roots_stack.truncate(root_mark)
+            return .Err(c)
+        },
+    }
+    let saved_val = vm.roots_stack[root_mark + 1]
+    let pair = match vm.alloc_cons(ks, saved_val) {
+        .Ok(p) => p,
+        .Err(he) => {
+            vm.roots_stack.truncate(root_mark)
+            return .Err(runtime.control.sig_of_heap_err(he))
+        },
+    }
+    let saved_acc = vm.roots_stack[root_mark]
+    let next = match vm.alloc_cons(pair, saved_acc) {
+        .Ok(n) => n,
+        .Err(he) => {
+            vm.roots_stack.truncate(root_mark)
+            return .Err(runtime.control.sig_of_heap_err(he))
+        },
+    }
+    vm.roots_stack.truncate(root_mark)
+    .Ok(next)
+}
+
+priv fn push_alist_int_pair(
+    mut vm: runtime.gc.Vm,
+    acc: u64,
+    key_name: str,
+    a: i64,
+    b: i64,
+) -> Result<u64, runtime.control.Control> {
+    let root_mark = vm.roots_stack.len()
+    vm.roots_stack.push(acc)
+    let val = match vm.alloc_cons(runtime.value.mk_fix(a), runtime.value.mk_fix(b)) {
+        .Ok(c) => c,
+        .Err(he) => {
+            vm.roots_stack.truncate(root_mark)
+            return .Err(runtime.control.sig_of_heap_err(he))
+        },
+    }
+    let saved_acc = vm.roots_stack[root_mark]
+    vm.roots_stack.truncate(root_mark)
+    push_alist_pair(mut vm, saved_acc, key_name, val)
+}
+
+/// 1:1 `term.c:tty_frame_geometry (frame, attribute)`.
+priv fn tty_frame_geometry_impl(
+    mut vm: runtime.gc.Vm,
+    frame_arg: u64,
+    attribute: u64,
+) -> Result<u64, runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let f = decode_live_frame(mut vm, frame_arg)?
+    if is_frame_initial_impl(mut vm, f)? {
+        return .Ok(runtime.value.V_NIL)
+    }
+    let dims = frame_pixel_dims(mut vm, f)?
+    let native_width = dims.0
+    let native_height = dims.1
+
+    let outer_left = get_frame_int_param(mut vm, f, "left", 0)?
+    let outer_top = get_frame_int_param(mut vm, f, "top", 0)?
+    let outer_right = outer_left + native_width
+    let outer_bottom = outer_top + native_height
+
+    let native_left = outer_left
+    let native_top = outer_top
+    let native_right = outer_right
+    let native_bottom = outer_bottom
+
+    let ibw_raw = get_frame_int_param(mut vm, f, "internal-border-width", 0)?
+    let ibw: i64 = if ibw_raw < 0 { 0 } else { ibw_raw }
+    let inner_left = native_left + ibw
+    let inner_top = native_top + ibw
+    let inner_right = native_right - ibw
+    let inner_bottom = native_bottom - ibw
+
+    let mb_raw = get_frame_int_param(mut vm, f, "menu-bar-lines", 0)?
+    let menu_bar_height: i64 = if mb_raw > 0 { mb_raw } else { 0 }
+    inner_top += menu_bar_height
+    let menu_bar_width: i64 = if menu_bar_height > 0 { native_width } else { 0 }
+
+    let tb_raw = get_frame_int_param(mut vm, f, "tab-bar-lines", 0)?
+    let tab_bar_height: i64 = if tb_raw > 0 { tb_raw } else { 0 }
+    let tab_bar_width: i64 = if tab_bar_height > 0 { native_width - 2 * ibw } else { 0 }
+    inner_top += tab_bar_height
+
+    let tlb_raw = get_frame_int_param(mut vm, f, "tool-bar-lines", 0)?
+    let tool_bar_height: i64 = if tlb_raw > 0 { tlb_raw } else { 0 }
+    let tool_bar_width: i64 = if tool_bar_height > 0 { native_width - 2 * ibw } else { 0 }
+
+    let tb_pos_sym = intern_sym(mut vm, "top")?
+    let tbp_key = intern_sym(mut vm, "tool-bar-position")?
+    let fp_args: Vec<u64> = Vec.with_capacity(2)
+    fp_args.push(f)
+    fp_args.push(tbp_key)
+    let tool_bar_pos = match call_lisp_if_bound(mut vm, "frame-parameter", fp_args.view_of())? {
+        .Some(v) => if v != runtime.value.V_NIL { v } else { tb_pos_sym },
+        .None => tb_pos_sym,
+    }
+    if is_sym_named(vm, tool_bar_pos, "top") {
+        inner_top += tool_bar_height
+    } else {
+        inner_bottom -= tool_bar_height
+    }
+
+    if is_sym_named(vm, attribute, "outer-edges") {
+        return make_list4_ints(mut vm, outer_left, outer_top, outer_right, outer_bottom)
+    }
+    if is_sym_named(vm, attribute, "native-edges") {
+        return make_list4_ints(mut vm, native_left, native_top, native_right, native_bottom)
+    }
+    if is_sym_named(vm, attribute, "inner-edges") {
+        return make_list4_ints(mut vm, inner_left, inner_top, inner_right, inner_bottom)
+    }
+
+    // Build the exact 12-entry `tty-frame-geometry` alist in order (`term.c:5228-5253`)
+    let acc = runtime.value.V_NIL
+    acc = push_alist_pair(mut vm, acc, "internal-border-width", runtime.value.mk_fix(ibw))?
+    acc = push_alist_int_pair(mut vm, acc, "tool-bar-size", tool_bar_width, tool_bar_height)?
+    acc = push_alist_pair(mut vm, acc, "tool-bar-position", tool_bar_pos)?
+    acc = push_alist_pair(mut vm, acc, "tool-bar-external", runtime.value.V_NIL)?
+    acc = push_alist_int_pair(mut vm, acc, "tab-bar-size", tab_bar_width, tab_bar_height)?
+    acc = push_alist_int_pair(mut vm, acc, "menu-bar-size", menu_bar_width, menu_bar_height)?
+    acc = push_alist_pair(mut vm, acc, "menu-bar-external", runtime.value.V_NIL)?
+    acc = push_alist_int_pair(mut vm, acc, "title-bar-size", 0, 0)?
+    acc = push_alist_int_pair(mut vm, acc, "external-border-size", 0, 0)?
+    acc = push_alist_pair(mut vm, acc, "outer-border-width", runtime.value.mk_fix(0))?
+    acc = push_alist_int_pair(mut vm, acc, "outer-size", outer_right - outer_left, outer_bottom - outer_top)?
+    acc = push_alist_int_pair(mut vm, acc, "outer-position", outer_left, outer_top)?
+    .Ok(acc)
+}
+
+// =========================================================================
+// Dispatch (`sid` 2030..=2058)
+// =========================================================================
+
+pub fn dispatch(
+    mut vm: runtime.gc.Vm,
+    sid: u16,
+    arg_base: u64,
+    arg_len: u64,
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    match sid {
+        // 2030: (controlling-tty-p &optional TERMINAL)
+        2030 => {
+            if arg_len > 1 { return core.host.wrong_arity() }
+            let term_arg = if arg_len == 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
+            match decode_tty_terminal(mut vm, term_arg) {
+                .Ok(.Some(pair)) => {
+                    let dev = terminal_device_name_str(mut vm, pair.0, pair.1)
+                    .Ok(core.host.bool_val(dev == "/dev/tty"))
+                },
+                .Ok(.None) => .Ok(runtime.value.V_NIL),
+                .Err(sig) => sig,
+            }
+        },
+
+        // 2031: (gpm-mouse-start)
+        2031 => {
+            if arg_len != 0 { return core.host.wrong_arity() }
+            match decode_tty_terminal(mut vm, runtime.value.V_NIL) {
+                .Ok(.None) => sig_err(mut vm, "Gpm-mouse only works in the GNU/Linux console"),
+                .Ok(.Some(_)) => sig_err(mut vm, "Gpm-mouse failed to connect to the gpm daemon"),
+                .Err(sig) => sig,
+            }
+        },
+
+        // 2032: (gpm-mouse-stop)
+        2032 => {
+            if arg_len != 0 { return core.host.wrong_arity() }
+            .Ok(runtime.value.V_NIL)
+        },
+
+        // 2033: (resume-tty &optional TTY)
+        2033 => {
+            if arg_len > 1 { return core.host.wrong_arity() }
+            let tty_arg = if arg_len == 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
+            match resume_tty_impl(mut vm, tty_arg) {
+                .Ok(v) => .Ok(v),
+                .Err(sig) => sig,
+            }
+        },
+
+        // 2034: (suspend-tty &optional TTY)
+        2034 => {
+            if arg_len > 1 { return core.host.wrong_arity() }
+            let tty_arg = if arg_len == 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
+            match suspend_tty_impl(mut vm, tty_arg) {
+                .Ok(v) => .Ok(v),
+                .Err(sig) => sig,
+            }
+        },
+
+        // 2035: (tty--output-buffer-size &optional TTY)
+        2035 => {
+            if arg_len > 1 { return core.host.wrong_arity() }
+            let tty_arg = if arg_len == 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
+            match decode_tty_terminal(mut vm, tty_arg) {
+                .Ok(.Some(pair)) => .Ok(vec_get(vm, pair.1, TREC_OUTBUF_SZ)),
+                .Ok(.None) => sig_err(mut vm, "Not a tty terminal"),
+                .Err(sig) => sig,
+            }
+        },
+
+        // 2036: (tty--set-output-buffer-size SIZE &optional TTY)
+        2036 => {
+            if arg_len < 1 || arg_len > 2 { return core.host.wrong_arity() }
+            let size_v = vm.arg_stack[arg_base]
+            if !runtime.value.is_fix(size_v) || runtime.value.as_fix(size_v) < 0 {
+                return sig_err(mut vm, "Invalid output buffer size")
+            }
+            let tty_arg = if arg_len == 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
+            match suspend_tty_impl(mut vm, tty_arg) {
+                .Ok(_) => (),
+                .Err(sig) => return sig,
+            }
+            match decode_tty_terminal(mut vm, tty_arg) {
+                .Ok(.Some(pair)) => {
+                    vec_set(mut vm, pair.1, TREC_OUTBUF_SZ, size_v)
+                },
+                .Ok(.None) => return sig_err(mut vm, "Not a tty terminal"),
+                .Err(sig) => return sig,
+            }
+            match resume_tty_impl(mut vm, tty_arg) {
+                .Ok(v) => .Ok(v),
+                .Err(sig) => sig,
+            }
+        },
+
+        // 2037: (tty-display-pixel-height &optional DISPLAY)
+        2037 => {
+            if arg_len > 1 { return core.host.wrong_arity() }
+            let disp = if arg_len == 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
+            let frame_v = if core.host.is_vl_kind(vm, disp, .Frame) {
+                disp
+            } else {
+                match current_selected_frame(mut vm) {
+                    .Ok(f) => f,
+                    .Err(sig) => return sig,
+                }
+            }
+            match frame_pixel_dims(mut vm, frame_v) {
+                .Ok(dims) => .Ok(runtime.value.mk_fix(dims.1)),
+                .Err(sig) => sig,
+            }
+        },
+
+        // 2038: (tty-display-pixel-width &optional DISPLAY)
+        2038 => {
+            if arg_len > 1 { return core.host.wrong_arity() }
+            let disp = if arg_len == 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
+            let frame_v = if core.host.is_vl_kind(vm, disp, .Frame) {
+                disp
+            } else {
+                match current_selected_frame(mut vm) {
+                    .Ok(f) => f,
+                    .Err(sig) => return sig,
+                }
+            }
+            match frame_pixel_dims(mut vm, frame_v) {
+                .Ok(dims) => .Ok(runtime.value.mk_fix(dims.0)),
+                .Err(sig) => sig,
+            }
+        },
+
+        // 2039: (tty-enable-overline FLAG &optional TERMINAL)
+        2039 => {
+            if arg_len < 1 || arg_len > 2 { return core.host.wrong_arity() }
+            let flag = vm.arg_stack[arg_base]
+            let term_arg = if arg_len == 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
+            match decode_live_terminal(mut vm, term_arg) {
+                .Ok(pair) => {
+                    if !terminal_is_initial(mut vm, pair.0, pair.1) {
+                        vec_set(mut vm, pair.1, TREC_OVERLINE, core.host.bool_val(flag != runtime.value.V_NIL))
+                    }
+                    .Ok(runtime.value.V_NIL)
+                },
+                .Err(sig) => sig,
+            }
+        },
+
+        // 2040: (tty-frame-at X Y)
+        2040 => {
+            if arg_len != 2 { return core.host.wrong_arity() }
+            let xv = vm.arg_stack[arg_base]
+            let yv = vm.arg_stack[arg_base + 1]
+            if !runtime.value.is_fix(xv) || !runtime.value.is_fix(yv) {
+                return .Ok(runtime.value.V_NIL)
+            }
+            let x = runtime.value.as_fix(xv)
+            let y = runtime.value.as_fix(yv)
+            let sf = match current_selected_frame(mut vm) {
+                .Ok(f) => f,
+                .Err(sig) => return sig,
+            }
+            let tid = match frame_terminal_id(mut vm, sf) {
+                .Ok(.Some(t)) => t,
+                .Ok(.None) => return .Ok(runtime.value.V_NIL),
+                .Err(sig) => return sig,
+            }
+            let frames = match frames_on_terminal(mut vm, tid) {
+                .Ok(fl) => fl,
+                .Err(sig) => return sig,
+            }
+            let root_mark = vm.roots_stack.len()
+            let cur = frames
+            let steps: u32 = 0
+            while runtime.value.is_cons(cur) && steps < MAX_LIST_STEPS {
+                vm.roots_stack.push(vm.car_fast(cur))
+                cur = vm.cdr_fast(cur)
+                steps += 1
+            }
+            let total = vm.roots_stack.len() - root_mark
+            for i in 0..total {
+                let f = vm.roots_stack[root_mark + i]
+                let fx = match get_frame_int_param(mut vm, f, "left", 0) {
+                    .Ok(v) => v,
+                    .Err(sig) => {
+                        vm.roots_stack.truncate(root_mark)
+                        return sig
+                    },
+                }
+                let fy = match get_frame_int_param(mut vm, f, "top", 0) {
+                    .Ok(v) => v,
+                    .Err(sig) => {
+                        vm.roots_stack.truncate(root_mark)
+                        return sig
+                    },
+                }
+                let dims = match frame_pixel_dims(mut vm, f) {
+                    .Ok(d) => d,
+                    .Err(sig) => {
+                        vm.roots_stack.truncate(root_mark)
+                        return sig
+                    },
+                }
+                let pw = dims.0
+                let ph = dims.1
+                // 1:1 `term.c:2902`: inclusive bounds `[fx, fx + pw]` x `[fy, fy + ph]`.
+                if fx <= x && x <= fx + pw && fy <= y && y <= fy + ph {
+                    let saved_f = vm.roots_stack[root_mark + i]
+                    vm.roots_stack.truncate(root_mark)
+                    let c2 = match alloc_cons_ctrl(mut vm, runtime.value.mk_fix(y - fy), runtime.value.V_NIL) {
+                        .Ok(c) => c,
+                        .Err(sig) => return sig,
+                    }
+                    let c1 = match alloc_cons_ctrl(mut vm, runtime.value.mk_fix(x - fx), c2) {
+                        .Ok(c) => c,
+                        .Err(sig) => return sig,
+                    }
+                    return match alloc_cons_ctrl(mut vm, saved_f, c1) {
+                        .Ok(c) => .Ok(c),
+                        .Err(sig) => sig,
+                    }
+                }
+            }
+            vm.roots_stack.truncate(root_mark)
+            .Ok(runtime.value.V_NIL)
+        },
+
+        // 2041: (tty-frame-edges &optional FRAME TYPE)
+        2041 => {
+            if arg_len > 2 { return core.host.wrong_arity() }
+            let frame_arg = if arg_len >= 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
+            let type_arg = if arg_len == 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
+            let attr = if is_sym_named(vm, type_arg, "outer-edges") || is_sym_named(vm, type_arg, "inner-edges") {
+                type_arg
+            } else {
+                match intern_sym(mut vm, "native-edges") {
+                    .Ok(s) => s,
+                    .Err(sig) => return sig,
+                }
+            }
+            match tty_frame_geometry_impl(mut vm, frame_arg, attr) {
+                .Ok(v) => .Ok(v),
+                .Err(sig) => sig,
+            }
+        },
+
+        // 2042: (tty-frame-geometry &optional FRAME)
+        2042 => {
+            if arg_len > 1 { return core.host.wrong_arity() }
+            let frame_arg = if arg_len == 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
+            match tty_frame_geometry_impl(mut vm, frame_arg, runtime.value.V_NIL) {
+                .Ok(v) => .Ok(v),
+                .Err(sig) => sig,
+            }
+        },
+
+        // 2043: (tty-frame-list-z-order &optional FRAME)
+        2043 => {
+            if arg_len > 1 { return core.host.wrong_arity() }
+            let frame_arg = if arg_len == 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
+            let f = match decode_live_frame(mut vm, frame_arg) {
+                .Ok(fr) => fr,
+                .Err(sig) => return sig,
+            }
+            let tid = match frame_terminal_id(mut vm, f) {
+                .Ok(.Some(t)) => t,
+                .Ok(.None) => return .Ok(runtime.value.V_NIL),
+                .Err(sig) => return sig,
+            }
+            let list = match frames_on_terminal(mut vm, tid) {
+                .Ok(fl) => fl,
+                .Err(sig) => return sig,
+            }
+            if list == runtime.value.V_NIL {
+                return match alloc_cons_ctrl(mut vm, f, runtime.value.V_NIL) {
+                    .Ok(c) => .Ok(c),
+                    .Err(sig) => sig,
+                }
+            }
+            .Ok(list)
+        },
+
+        // 2044: (tty-frame-restack FRAME1 FRAME2 &optional ABOVE)
+        2044 => {
+            if arg_len < 2 || arg_len > 3 { return core.host.wrong_arity() }
+            sig_err(mut vm, "tty-frame-restack is not implemented")
+        },
+
+        // 2045: (tty-no-underline &optional TERMINAL)
+        2045 => {
+            if arg_len > 1 { return core.host.wrong_arity() }
+            let term_arg = if arg_len == 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
+            match decode_live_terminal(mut vm, term_arg) {
+                .Ok(pair) => {
+                    if !terminal_is_initial(mut vm, pair.0, pair.1) {
+                        vec_set(mut vm, pair.1, TREC_NO_UL, runtime.value.V_T)
+                    }
+                    .Ok(runtime.value.V_NIL)
+                },
+                .Err(sig) => sig,
+            }
+        },
+
+        // 2046: (tty-top-frame &optional TERMINAL)
+        2046 => {
+            if arg_len > 1 { return core.host.wrong_arity() }
+            let term_arg = if arg_len == 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
+            let pair = match decode_live_terminal(mut vm, term_arg) {
+                .Ok(p) => p,
+                .Err(sig) => return sig,
+            }
+            if terminal_is_initial(mut vm, pair.0, pair.1) {
+                return .Ok(runtime.value.V_NIL)
+            }
+            let sf = match current_selected_frame(mut vm) {
+                .Ok(f) => f,
+                .Err(sig) => return sig,
+            }
+            if frame_terminal_id(mut vm, sf) is .Ok(.Some(st)) {
+                if st == pair.0 {
+                    return .Ok(sf)
+                }
+            }
+            match frames_on_terminal(mut vm, pair.0) {
+                .Ok(fl) => if runtime.value.is_cons(fl) { .Ok(vm.car_fast(fl)) } else { .Ok(runtime.value.V_NIL) },
+                .Err(sig) => sig,
+            }
+        },
+
+        // 2047: (tty-type &optional TERMINAL)
+        2047 => {
+            if arg_len > 1 { return core.host.wrong_arity() }
+            let term_arg = if arg_len == 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
+            match decode_tty_terminal(mut vm, term_arg) {
+                .Ok(.Some(pair)) => {
+                    let tname = terminal_tty_type_str(vm, pair.1)
+                    core.host.alloc_str_ctrl(mut vm, tname)
+                },
+                .Ok(.None) => .Ok(runtime.value.V_NIL),
+                .Err(sig) => sig,
+            }
+        },
+
+        // 2048: (delete-terminal &optional TERMINAL FORCE)
+        2048 => {
+            if arg_len > 2 { return core.host.wrong_arity() }
+            let term_arg = if arg_len >= 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
+            let force = if arg_len == 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
+            let pair = match decode_terminal(mut vm, term_arg) {
+                .Ok(.Some(p)) => p,
+                .Ok(.None) => return .Ok(runtime.value.V_NIL),
+                .Err(sig) => return sig,
+            }
+            let target_tid = pair.0
+            let target_rec = pair.1
+            if force == runtime.value.V_NIL {
+                let has_other_active = false
+                let recs = get_sym_val_opt(vm, "internal--terminal-records") ?? runtime.value.V_NIL
+                let cur = recs
+                let steps: u32 = 0
+                while runtime.value.is_cons(cur) && steps < MAX_LIST_STEPS {
+                    let entry = vm.car_fast(cur)
+                    if runtime.value.is_cons(entry) && runtime.value.is_fix(vm.car_fast(entry)) {
+                        let otid = runtime.value.as_fix(vm.car_fast(entry))
+                        let orec = vm.cdr_fast(entry)
+                        if otid != target_tid
+                            && vec_get(vm, orec, TREC_LIVE) != runtime.value.V_NIL
+                            && vec_get(vm, orec, TREC_SUSPENDED) == runtime.value.V_NIL
+                        {
+                            has_other_active = true
+                            break
+                        }
+                    }
+                    cur = vm.cdr_fast(cur)
+                    steps += 1
+                }
+                if !has_other_active {
+                    return sig_err(mut vm, "Attempt to delete the sole active display terminal")
+                }
+            }
+            let root_mark = vm.roots_stack.len()
+            vm.roots_stack.push(target_rec)
+            if !is_sym_named(vm, force, "noelisp") {
+                let hook_arg = if term_arg != runtime.value.V_NIL {
+                    term_arg
+                } else {
+                    vec_get(vm, target_rec, TREC_HANDLE)
+                }
+                let _ = run_hook_1(mut vm, "delete-terminal-functions", hook_arg)
+            }
+            let saved_rec = vm.roots_stack[root_mark]
+            vm.roots_stack.truncate(root_mark)
+            vec_set(mut vm, saved_rec, TREC_LIVE, runtime.value.V_NIL)
+            .Ok(runtime.value.V_NIL)
+        },
+
+        // 2049: (frame-initial-p &optional FRAME)
+        2049 => {
+            if arg_len > 1 { return core.host.wrong_arity() }
+            let arg = if arg_len == 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
+            let target = if arg == runtime.value.V_NIL {
+                match current_selected_frame(mut vm) {
+                    .Ok(f) => f,
+                    .Err(sig) => return sig,
+                }
+            } else {
+                arg
+            }
+            if frame_id_of(vm, target) is .Some(_) {
+                return match is_frame_initial_impl(mut vm, target) {
+                    .Ok(b) => .Ok(core.host.bool_val(b)),
+                    .Err(sig) => sig,
+                }
+            }
+            match decode_terminal(mut vm, target) {
+                .Ok(.Some(pair)) => .Ok(core.host.bool_val(terminal_is_initial(mut vm, pair.0, pair.1))),
+                .Ok(.None) => .Ok(runtime.value.V_NIL),
+                .Err(sig) => sig,
+            }
+        },
+
+        // 2050: (terminal-list)
+        2050 => {
+            if arg_len != 0 { return core.host.wrong_arity() }
+            match ensure_default_terminal(mut vm) {
+                .Ok(_) => (),
+                .Err(sig) => return sig,
+            }
+            let recs = get_sym_val_opt(vm, "internal--terminal-records") ?? runtime.value.V_NIL
+            let root_mark = vm.roots_stack.len()
+            let cur = recs
+            let steps: u32 = 0
+            while runtime.value.is_cons(cur) && steps < MAX_LIST_STEPS {
+                let entry = vm.car_fast(cur)
+                if runtime.value.is_cons(entry) {
+                    let rec = vm.cdr_fast(entry)
+                    if vec_get(vm, rec, TREC_LIVE) != runtime.value.V_NIL {
+                        vm.roots_stack.push(vec_get(vm, rec, TREC_HANDLE))
+                    }
+                }
+                cur = vm.cdr_fast(cur)
+                steps += 1
+            }
+            let count = vm.roots_stack.len() - root_mark
+            let acc = runtime.value.V_NIL
+            let i = count
+            while i > 0 {
+                i -= 1
+                let h = vm.roots_stack[root_mark + i]
+                acc = match alloc_cons_ctrl(mut vm, h, acc) {
+                    .Ok(c) => c,
+                    .Err(sig) => {
+                        vm.roots_stack.truncate(root_mark)
+                        return sig
+                    },
+                }
+            }
+            vm.roots_stack.truncate(root_mark)
+            .Ok(acc)
+        },
+
+        // 2051: (terminal-parameters &optional TERMINAL)
+        2051 => {
+            if arg_len > 1 { return core.host.wrong_arity() }
+            let term_arg = if arg_len == 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
+            let pair = match decode_live_terminal(mut vm, term_arg) {
+                .Ok(p) => p,
+                .Err(sig) => return sig,
+            }
+            let params = vec_get(vm, pair.1, TREC_PARAMS)
+            match copy_alist_val(mut vm, params) {
+                .Ok(cp) => .Ok(cp),
+                .Err(sig) => sig,
+            }
+        },
+
+        // 2052: (terminal-name &optional TERMINAL) [upgraded override of 1060]
+        2052 => {
+            if arg_len > 1 { return core.host.wrong_arity() }
+            let term_arg = if arg_len == 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
+            let pair = match decode_live_terminal(mut vm, term_arg) {
+                .Ok(p) => p,
+                .Err(sig) => return sig,
+            }
+            let nm = terminal_device_name_str(mut vm, pair.0, pair.1)
+            core.host.alloc_str_ctrl(mut vm, nm)
+        },
+
+        // 2053: (terminal-live-p OBJECT) [upgraded override of 1061]
+        2053 => {
+            if arg_len != 1 { return core.host.wrong_arity() }
+            let obj = vm.arg_stack[arg_base]
+            match decode_terminal(mut vm, obj) {
+                .Ok(.Some(_)) => .Ok(runtime.value.V_T),
+                .Ok(.None) => .Ok(runtime.value.V_NIL),
+                .Err(sig) => sig,
+            }
+        },
+
+        // 2054: (frame-terminal &optional FRAME) [upgraded override of 1062]
+        2054 => {
+            if arg_len > 1 { return core.host.wrong_arity() }
+            let frame_arg = if arg_len == 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
+            let f = match decode_live_frame(mut vm, frame_arg) {
+                .Ok(fr) => fr,
+                .Err(sig) => return sig,
+            }
+            match decode_terminal(mut vm, f) {
+                .Ok(.Some(pair)) => .Ok(vec_get(vm, pair.1, TREC_HANDLE)),
+                .Ok(.None) => .Ok(runtime.value.V_NIL),
+                .Err(sig) => sig,
+            }
+        },
+
+        // 2055: (terminal-parameter TERMINAL PARAMETER) [upgraded override of 1165]
+        2055 => {
+            if arg_len != 2 { return core.host.wrong_arity() }
+            let term_arg = vm.arg_stack[arg_base]
+            let param = vm.arg_stack[arg_base + 1]
+            if runtime.symbol.sym_id_of(param) is .None {
+                return sig_wta(mut vm, "symbolp", param)
+            }
+            let pair = match decode_live_terminal(mut vm, term_arg) {
+                .Ok(p) => p,
+                .Err(sig) => return sig,
+            }
+            let params = vec_get(vm, pair.1, TREC_PARAMS)
+            match alist_get_eq(vm, params, param) {
+                .Some(v) => .Ok(v),
+                .None => .Ok(runtime.value.V_NIL),
+            }
+        },
+
+        // 2056: (set-terminal-parameter TERMINAL PARAMETER VALUE) [upgraded override of 1166]
+        2056 => {
+            if arg_len != 3 { return core.host.wrong_arity() }
+            let term_arg = vm.arg_stack[arg_base]
+            let param = vm.arg_stack[arg_base + 1]
+            let val = vm.arg_stack[arg_base + 2]
+            let pair = match decode_live_terminal(mut vm, term_arg) {
+                .Ok(p) => p,
+                .Err(sig) => return sig,
+            }
+            let rec = pair.1
+            let params = vec_get(vm, rec, TREC_PARAMS)
+            let prev = alist_get_eq(vm, params, param) ?? runtime.value.V_NIL
+            let root_mark = vm.roots_stack.len()
+            vm.roots_stack.push(rec)
+            vm.roots_stack.push(prev)
+            let updated = match alist_set_eq(mut vm, params, param, val) {
+                .Ok(u) => u,
+                .Err(sig) => {
+                    vm.roots_stack.truncate(root_mark)
+                    return sig
+                },
+            }
+            let saved_rec = vm.roots_stack[root_mark]
+            let saved_prev = vm.roots_stack[root_mark + 1]
+            vm.roots_stack.truncate(root_mark)
+            vec_set(mut vm, saved_rec, TREC_PARAMS, updated)
+            .Ok(saved_prev)
+        },
+
+        // 2057: (tty-display-color-cells &optional TERMINAL) [upgraded override of 1167]
+        2057 => {
+            if arg_len > 1 { return core.host.wrong_arity() }
+            let term_arg = if arg_len == 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
+            match decode_tty_terminal(mut vm, term_arg) {
+                .Ok(.Some(pair)) => {
+                    let tname = terminal_tty_type_str(vm, pair.1)
+                    .Ok(runtime.value.mk_fix(ui.tty.tty_color_cells_for_term(tname)))
+                },
+                .Ok(.None) => .Ok(runtime.value.mk_fix(0)),
+                .Err(sig) => sig,
+            }
+        },
+
+        // 2058: (tty-display-color-p &optional TERMINAL) [upgraded override of 1168]
+        2058 => {
+            if arg_len > 1 { return core.host.wrong_arity() }
+            let term_arg = if arg_len == 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
+            match decode_tty_terminal(mut vm, term_arg) {
+                .Ok(.Some(pair)) => {
+                    let tname = terminal_tty_type_str(vm, pair.1)
+                    .Ok(core.host.bool_val(ui.tty.tty_color_cells_for_term(tname) > 0))
+                },
+                .Ok(.None) => .Ok(runtime.value.V_NIL),
+                .Err(sig) => sig,
+            }
+        },
+
+        _ => .Signal { sym: runtime.symbol.SYM_VOID_FUNCTION, data: runtime.symbol.sym_val_of(sid.to_u32()) },
+    }
+}

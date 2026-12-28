@@ -2,13 +2,13 @@
 id: "42"
 title: "TUI xdisp.c, dispnew.c, indent.c & bidi.c primitives (bidi-tests.el / xdisp-tests.el 100%)"
 priority: "P0"
-status: pending
+status: done
 depends_on: ["G40"]
 gate_out: "G42"
 tz: ["FR-06", "FR-11", "NFR-01", "NFR-02"]
 scenarios: ["scenarios/42-tui-xdisp-indent-bidi-primitives.feature"]
 contracts: ["docs/contracts/display.md", "docs/contracts/text-buffer.md"]
-files: ["core/ui/redisplay.blood", "core/host_ui.blood"]
+files: ["core/ui/redisplay.blood", "core/host_tui_xdisp.blood"]
 ---
 
 ## Outcome
@@ -33,4 +33,5 @@ Wire 100% of `xdisp.c`, `dispnew.c`, `indent.c`, `scroll.c`, and `bidi.c` TUI pr
 
 ## Verification evidence
 
-pending
+
+- EMACS_TEST_DIRECTORY=$PWD/emacs/test timeout 30 ./artifacts/tools/bloodmacs --batch -l ert -l emacs/test/src/indent-tests.el -l emacs/test/src/xdisp-tests.el -f ert-run-tests-batch-and-exit | indent 4+1skip, xdisp 11+1skip (0 unexpected, 1:1 Oracle) | GUI pixel font metrics deferred to Wave 3 Task 49

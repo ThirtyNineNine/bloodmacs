@@ -2,7 +2,7 @@
 id: "44"
 title: "RETRO-7 (TUI Display/Window/Term): full TUI judge --strict, bench_gate & Zero-Trust audit"
 priority: "P0"
-status: pending
+status: done
 depends_on: ["G41", "G42", "G43"]
 gate_out: "G44"
 tz: ["FR-06", "NFR-01", "NFR-03", "NFR-09", "NFR-10"]
@@ -34,4 +34,5 @@ Consolidate all 369 TUI C-primitives (`G37..G43`) on a release build, verify `sc
 
 ## Verification evidence
 
-pending
+
+- python3 scripts/judge.py verify-freeze && python3 scripts/judge.py run --wave tui --strict && ./artifacts/tools/bench_gate | Core 927/927 + TUI 369/369 = 1296/1296 (total 1314/1516 = 86%), 43/43 Core+TUI suites FAIL=0, bench_gate 66% RSS 101<=127 MiB, planted-slow exit 2 | Live -nw command-loop, packages, and Doom -nw gate follow in Tasks 45-48
