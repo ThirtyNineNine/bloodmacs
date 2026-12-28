@@ -1,6 +1,6 @@
 ---
 id: "12"
-title: "Двусторонний `.elc` Gate (`Blood <-> Emacs 32`) и выход MVP-2"
+title: "Bidirectional `.elc` Gate (`Blood <-> Emacs 32`) and MVP-2 exit"
 priority: "P0"
 status: done
 depends_on: ["G11"]
@@ -13,25 +13,25 @@ files: ["compiler/diag.blood", "tests/mvp2-compiler"]
 
 ## Outcome
 
-Выход полноценного компилятора Elisp (MVP-2): перекрёстная проверка `.elc` в обе стороны (`Blood компилирует -> GNU Emacs 32 исполняет` и `GNU Emacs 32 компилирует -> Blood исполняет`) на чистых модулях `emacs/lisp/emacs-lisp/*.el`, 1:1 диагностика предупреждений (`byte-compile-error-on-warn`) и `bench-gate` всего контура. *(Буферная часть `bytecomp-tests.el` с `with-temp-buffer` подключается в G19 после готовности буферов G13.)*
+Full Elisp compiler release (MVP-2): bidirectional `.elc` cross-verification (`Blood compiles -> GNU Emacs 32 executes` and `GNU Emacs 32 compiles -> Blood executes`) on pure `emacs/lisp/emacs-lisp/*.el` modules, 1:1 warning diagnostics (`byte-compile-error-on-warn`), and `bench-gate` for the entire pipeline. *(The buffer-dependent part of `bytecomp-tests.el` using `with-temp-buffer` is enabled in G19 once G13 buffers are ready.)*
 
 ## Architecture & Budgets
 
 - **Stage:** P0.B
-- **C/Elisp источники оракула:** `emacs/lisp/emacs-lisp/bytecomp.el; emacs/lisp/emacs-lisp/comp-common.el`
-- **Эталонные ERT-тесты:** `перекрёстный тест .elc Blood<->Emacs 32 + non-buffer bytecomp/byte-opt/bytecode ERT`
-- **Архитектура, data flow и перф-бюджет:** Пакетная компиляция модулей `emacs/lisp/emacs-lisp/*.el` в изолированный temp-каталог и перекрёстный прогон тестов на обоих рантаймах. Бюджет MVP-2 (`bench-gate`): время `batch-byte-compile` и время прогона `.elc` строго `< 1,0x` vs GNU Emacs 32 (цель `<= 0,5x`).
+- **Oracle C/Elisp sources:** `emacs/lisp/emacs-lisp/bytecomp.el; emacs/lisp/emacs-lisp/comp-common.el`
+- **Reference ERT tests:** `bidirectional Blood<->Emacs 32 .elc gate + non-buffer bytecomp/byte-opt/bytecode ERT`
+- **Architecture, data flow, and perf budget:** Batch compilation of `emacs/lisp/emacs-lisp/*.el` modules into an isolated temp directory and cross-execution of tests on both runtimes. MVP-2 budget (`bench-gate`): `batch-byte-compile` time and `.elc` execution time strictly `< 1.0x` vs GNU Emacs 32 (target `<= 0.5x`).
 
 ## Subtasks
 
-- Bad path: набор модулей emacs/lisp/emacs-lisp/*.el, скомпилированных bloodmacs -> загружаются и исполняются в эталонном GNU Emacs 32.0.50; then ошибка формата .elc или расхождение результата; invariant: 100% двусторонняя бинарная совместимость .elc между Blood и GNU Emacs 32.
-- Bad path: файлы с предупреждениями при byte-compile-error-on-warn nil/t -> выполняется batch-byte-compile; then exit code или диагностика отличается от оракула; invariant: exit code и предупреждения 1:1 с GNU Emacs.
-- Bad path: bench-gate компиляции и исполнения набора .elc -> сравниваются bloodmacs и oracle emacs; then любой замер >= 1,0x vs Emacs; invariant: компиляция и исполнение строго < 1,0x vs Emacs по времени и RSS.
-- Happy path: **MVP-2 готов**: полноценный нативный компилятор Elisp и байткод-VM работают в обе стороны с GNU Emacs 32 и быстрее него.
+- Bad path: emacs/lisp/emacs-lisp/*.el modules compiled by bloodmacs -> loaded and executed in reference GNU Emacs 32.0.50; then an .elc format error or result divergence occurs; invariant: 100% bidirectional binary .elc compatibility between Blood and GNU Emacs 32.
+- Bad path: files with warnings under byte-compile-error-on-warn nil/t -> batch-byte-compile runs; then exit code or diagnostics differ from the oracle; invariant: exit code and warnings match GNU Emacs 1:1.
+- Bad path: bench-gate compiling and executing a set of .elc files -> bloodmacs is compared against oracle emacs; then any measurement is >= 1.0x vs Emacs; invariant: compilation and execution are strictly < 1.0x vs Emacs in both time and RSS.
+- Happy path: **MVP-2 ready**: the full native Elisp compiler and bytecode VM interoperate bidirectionally with GNU Emacs 32 and run faster than it.
 
 ## Exit gate
 
-G12: перекрёстный `.elc` Gate `Blood <-> Emacs` 100% зелёный, `bench-gate` exit 0 (< 1,0x vs Emacs), ревью и 2 чистых прохода.
+G12: bidirectional `Blood <-> Emacs` `.elc` gate is 100% green, `bench-gate` exits 0 (< 1.0x vs Emacs), review, and 2 clean passes.
 
 ## Verification evidence
 
@@ -41,4 +41,3 @@ G12: перекрёстный `.elc` Gate `Blood <-> Emacs` 100% зелёный,
 - Independent adversarial audit (`22327df3`, initial REJECT with 2 Critical + 7 Major + Minors -> all fixed -> Re-Audit **`VERDICT: ACCEPT`**) + 2 consecutive clean passes.
 - Limits: buffer-dependent `bytecomp-tests.el` + full `loadup.el`/`.bdmp` P0 exit gate follow in Task 19 (`G19`).
 - blood test && ./artifacts/tools/bench_gate | 219/219 tests (8/8 mvp2_compiler_tests 4-way Blood<->Emacs on range/backquote/compat + CLI batch-byte-compile), 0 lint, 53/53 bench_gate PASS (batch_compile_3mod=954us vs 25064us 3% 26.3x, planted_rc=2, leaked_tmp=0), audit 22327df3 ACCEPT | buffer bytecomp-tests & full loadup/.bdmp P0 exit in Task 19
-

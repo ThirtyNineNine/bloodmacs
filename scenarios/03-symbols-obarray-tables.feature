@@ -1,39 +1,39 @@
 # src: emacs/src/lread.c; emacs/src/fns.c; emacs/src/chartab.c; emacs/src/data.c
 # tests: emacs/test/src/fns-tests.el; emacs/test/src/chartab-tests.el; emacs/test/src/data-tests.el
-Feature: P0.A-03 Символы с битовыми флагами, Obarray, `hash-table`, `char-table` и `purecopy`
+Feature: P0.A-03 Bit-Flagged Symbols, Obarray, `hash-table`, `char-table`, and `purecopy`
   @bad @P0
-  Scenario: Нарушен статус константы, keyword или uninterned-символа
-    Given set на nil/t/:kw и unintern символа с живыми ссылками
-    When выполняются set, makunbound, intern-soft и unintern
-    Then константа изменена или живая ссылка на uninterned сломана
-    And invariant: setting-constant 1:1 с оракулом, uninterned-ячейка жива пока достижима
+  Scenario: Constant, keyword, or uninterned symbol semantics are violated
+    Given set on nil/t/:kw and unintern on a symbol with live references
+    When set, makunbound, intern-soft, and unintern are executed
+    Then a constant is mutated or a live reference to an uninterned symbol is broken
+    And invariant: setting-constant matches the oracle 1:1, and an uninterned cell stays alive while reachable
   @bad @P0
-  Scenario: Коллизии, циклические ключи и слабые режимы hash-table расходятся с оракулом
-    Given hash-table с eq/eql/equal, циклами и weakness key/value/key-or-value/key-and-value
-    When выполняются puthash/gethash/remhash/maphash и GC
-    Then бесконечный цикл, неверный хэш или сбой при rehash
-    And invariant: семантика равенства, rehash и слабость 1:1 с GNU Emacs 32.0.50
+  Scenario: Collisions, cyclic keys, and weak hash-table modes diverge from the oracle
+    Given a hash-table with eq/eql/equal, cyclic keys, and key/value/key-or-value/key-and-value weakness
+    When puthash/gethash/remhash/maphash and GC are executed
+    Then an infinite loop, wrong hash, or rehash failure occurs
+    And invariant: equality semantics, rehash, and weakness match GNU Emacs 32.0.50 1:1
   @bad @P0
-  Scenario: Перекрытие диапазонов, parent-наследование и extra-slots в char-table
-    Given char-table с parent, перекрывающимися диапазонами и границами 0..MAX_CHAR
-    When выполняются set-char-table-range, char-table-range и map-char-table
-    Then неверный приоритет диапазонов или пропуск выхода за MAX_CHAR
-    And invariant: диапазоны, наследование и ошибки 1:1 с оракулом
+  Scenario: Range overlaps, parent inheritance, and extra-slots in char-table
+    Given a char-table with a parent, overlapping ranges, and 0..MAX_CHAR bounds
+    When set-char-table-range, char-table-range, and map-char-table are executed
+    Then range precedence is wrong or out-of-bounds characters beyond MAX_CHAR are not rejected
+    And invariant: ranges, inheritance, and errors match the oracle 1:1
   @bad @P0
-  Scenario: Перфоманс таблиц или проверка флагов символа >= 1,0x vs C
-    Given bench-gate на intern, gethash/puthash 100k и char-table range
-    When сравниваются Blood и GNU Emacs C
-    Then любой замер >= 1,0x vs C или используются Set<str>
-    And invariant: все замеры < 1,0x vs C, все флаги символов — битовые маски
+  Scenario: Table performance or symbol flag checks are >= 1.0x vs C
+    Given bench-gate on intern, gethash/puthash 100k, and char-table range
+    When Blood is compared against GNU Emacs C
+    Then any measurement is >= 1.0x vs C or Set<str> is used for symbol flags
+    And invariant: all measurements are < 1.0x vs C, and all symbol flags use bitmasks
   @bad @P0
-  Scenario: Ретроспектива и профилирование (P0.A-03)
-    Given пара задач завершена кандидатами на приёмку
-    When выполняется RETRO-1 после пары 02–03: аудит пулов/GC/таблиц, `blood profile --alloc` и `bench-gate` против C.
-    Then остаются открытые находки, непрофилированный горячий путь или bench-gate >= 1,0x vs C
-    And invariant: нет открытых дефектов, профиль до/после зафиксирован и bench-gate exit 0
+  Scenario: Retrospective and profiling (P0.A-03)
+    Given the task pair is complete as acceptance candidates
+    When RETRO-1 runs after tasks 02-03: pool/GC/table audit, `blood profile --alloc`, and `bench-gate` against C
+    Then open findings, an unprofiled hot path, or bench-gate >= 1.0x vs C remain
+    And invariant: zero open defects, before/after profiles recorded, and bench-gate exits 0
   @happy @P0
-  Scenario: Символы с битовыми флагами, Obarray, `hash-table`, `char-table` и `purecopy` — паритет 1:1 и перфоманс < 1,0x vs C
-    Given замороженный оракул GNU Emacs 32.0.50 и эталонные входы/ERT (emacs/test/src/fns-tests.el; emacs/test/src/chartab-tests.el; emacs/test/src/data-tests.el)
-    When выполняются дифференциальные тесты и bench-gate --opt 3 --lto thin
-    Then Символы, obarray, hash-table и char-table проходят 1:1 тесты и строго `< 1,0x` против C.
-    And bench-gate возвращает 0 (все показатели времени < 1,0x vs C, RSS <= C)
+  Scenario: Bit-Flagged Symbols, Obarray, `hash-table`, `char-table`, and `purecopy` — 1:1 parity and < 1.0x vs C performance
+    Given the frozen GNU Emacs 32.0.50 oracle and reference inputs/ERT (emacs/test/src/fns-tests.el; emacs/test/src/chartab-tests.el; emacs/test/src/data-tests.el)
+    When differential tests and bench-gate --opt 3 --lto thin are executed
+    Then symbols, obarray, hash-table, and char-table pass 1:1 tests and run strictly `< 1.0x` vs C.
+    And bench-gate returns 0 (all timing metrics < 1.0x vs C, RSS <= C)

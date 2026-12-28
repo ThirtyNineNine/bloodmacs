@@ -1,8 +1,8 @@
 # Contract: oracle and TDD corpus
 
-- Оракул: GNU Emacs 32.0.50, commit 6e3df2a4b3e, исходники в `emacs/`.
-- Корпус: `emacs/test/` (709 `.el`, 6914 ERT, `test/src/`), заморожен по содержимому; существующие файлы не редактируются.
-- Каждый прогон фиксирует команду, хэши бинарника/дерева тестов, stdout/stderr, exit code, длительность и пиковую память.
-- Bad-path тест должен падать на заведомо неверной реализации до исправления.
-- Новый сценарий добавляется только новым файлом в `scenarios/` или новым тестом; эталон не ослабляется.
-- Дифференциальный прогон Blood против оракула: одинаковые входы, окружение, locale, файлы и временные каталоги.
+- Oracle: GNU Emacs 32.0.50, commit 6e3df2a4b3e, sources in `emacs/`.
+- Corpus: `emacs/test/` (709 `.el`, 6914 ERT, `test/src/`), frozen in content; existing files are never edited.
+- Every run records the command, binary/test-tree hashes, stdout/stderr, exit code, duration, and peak memory.
+- A bad-path test must fail on a deliberately wrong implementation before the fix.
+- A new scenario is added only as a new file in `scenarios/` or a new test; the baseline is never weakened.
+- Differential run of Blood against the oracle: identical inputs, environment, locale, files, and temporary directories.

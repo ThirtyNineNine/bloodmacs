@@ -1,7 +1,7 @@
 # Contract: packages and Doom
 
-- package.el, package-vc, use-package, straight.el и autoloads сохраняют поведение GNU Emacs 32.0.50.
-- Установка и активация пакета атомарны: обрыв/ошибка не оставляет частично активированных пакетов и битых autoloads.
-- load-path, `package-alist`, `package-activated-list`, `load-history` и хуки совпадают с оракулом.
-- Doom Emacs запускается без правок Doom: DOOMDIR, модули, doom sync/doctor/install, native-comp fallback работают.
-- Внешние пакеты и Doom не редактируются; все обходы только через совместимость Blood.
+- package.el, package-vc, use-package, straight.el, and autoloads preserve GNU Emacs 32.0.50 behavior.
+- Package installation and activation are atomic: interruption/error leaves no partially activated packages or broken autoloads.
+- load-path, `package-alist`, `package-activated-list`, `load-history`, and hooks match the oracle.
+- Doom Emacs runs without modifications to Doom: DOOMDIR, modules, doom sync/doctor/install, and native-comp fallback all work.
+- External packages and Doom are never edited; all workarounds go strictly through Blood compatibility.

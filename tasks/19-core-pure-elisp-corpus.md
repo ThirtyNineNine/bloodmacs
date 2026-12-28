@@ -1,6 +1,6 @@
 ---
 id: "19"
-title: "Верификация чистого Elisp: `emacs/test/lisp/emacs-lisp/*-tests.el` (1 161 ERT без правок)"
+title: "Pure Elisp verification: `emacs/test/lisp/emacs-lisp/*-tests.el` (1,161 unmodified ERT)"
 priority: P0
 status: done
 depends_on: ["G18"]
@@ -12,22 +12,22 @@ files: ["bootstrap/dump.blood", "core/host.blood", "core/host_editor.blood", "co
 verify: ["python3 scripts/judge.py verify-freeze", "python3 scripts/judge.py run --wave core --strict"]
 ---
 
-# 19 -- Верификация чистого Elisp: `emacs/test/lisp/emacs-lisp/*-tests.el` (1 161 ERT без правок)
+# 19 -- Pure Elisp verification: `emacs/test/lisp/emacs-lisp/*-tests.el` (1,161 unmodified ERT)
 
 ## Outcome
 
-Доказать на деле ревизию `FR-11`: неизменённые стандартные библиотеки `emacs/lisp/emacs-lisp/` (`cl-lib`, `seq`, `pcase`, `gv`, `eieio`, `nadvice`, `rx`, `bytecomp`, `macroexp`, `ert`) проходят реальный корпус `emacs/test/lisp/emacs-lisp/*-tests.el` (1 161 ERT) из коробки без `compat/` и без переписывания `.el` на Blood.
+Prove revision `FR-11` in practice: unmodified standard `emacs/lisp/emacs-lisp/` libraries (`cl-lib`, `seq`, `pcase`, `gv`, `eieio`, `nadvice`, `rx`, `bytecomp`, `macroexp`, `ert`) pass the real `emacs/test/lisp/emacs-lisp/*-tests.el` corpus (1,161 ERT) out of the box with zero `compat/` shims and without rewriting `.el` in Blood.
 
 ## Subtasks
 
-### 19.1 Прогон неизменённого корпуса `emacs/test/lisp/emacs-lisp/*-tests.el`
+### 19.1 Run the unmodified `emacs/test/lisp/emacs-lisp/*-tests.el` corpus
 
-- **Bad path -- any failure fixed only in C-core/VM, never by cloning `.**el`. Given a failing test in `cl-lib`/`seq`/`pcase`/`eieio`/`nadvice`/`rx`/`bytecomp`, when diagnosed, then only the missing/divergent C-primitive or bytecode op is fixed in Blood; invariant: zero files added to clone `emacs/lisp/`. `[FR-11, NFR-02]`
+- **Bad path -- any failure fixed only in C-core/VM, never by cloning `.el`.** Given a failing test in `cl-lib`/`seq`/`pcase`/`eieio`/`nadvice`/`rx`/`bytecomp`, when diagnosed, then only the missing/divergent C-primitive or bytecode op is fixed in Blood; invariant: zero files added to clone `emacs/lisp/`. `[FR-11, NFR-02]`
 - **Happy path -- unmodified pure-Elisp corpus passes on live `bloodmacs`.** Given `emacs/test/lisp/emacs-lisp/*-tests.el`, when executed via `./artifacts/tools/bloodmacs -Q --batch`, then all non-GUI Core Elisp suites pass with `0 unexpected`; invariant: 1:1 behavior against GNU Emacs 32.0.50. `[FR-11, NFR-01, NFR-06]`
 
 ## Exit gate G19
 
-Корпус `emacs/test/lisp/emacs-lisp/*-tests.el` (`cl-lib`, `seq`, `pcase`, `gv`, `eieio`, `nadvice`, `rx`, `bytecomp`, `macroexp`) проходит `0 unexpected` на неизменённом `emacs/lisp/`; `bench_gate <= 0,80x`; `todo.py validate` = 0.
+The `emacs/test/lisp/emacs-lisp/*-tests.el` corpus (`cl-lib`, `seq`, `pcase`, `gv`, `eieio`, `nadvice`, `rx`, `bytecomp`, `macroexp`) passes with `0 unexpected` on unmodified `emacs/lisp/`; `bench_gate <= 0.80x`; `todo.py validate` = 0.
 
 ## RETRO-2 Baseline Probe (Task 18.2, 2026-12-28)
 
@@ -49,4 +49,3 @@ Live probe on `./artifacts/tools/bloodmacs` across all 68 unmodified `emacs/test
 - `blood test tests/runtime-load tests/runtime-eval tests/runtime-reader` | PASS (19/19 passed, failed=0, refused=0) | none
 - `./artifacts/tools/bench_gate && ./artifacts/tools/bench_gate --planted-slow` | PASS (exit 0; `--planted-slow` exit 2): Wave 1-2 NFR-03 geomean=68% (<= 80%), 45/66 strictly < 1.0x, post-GC VmRSS 106,876 <= 124,300 KiB, cold start < 20 ms, 5/5 `[micro-internal]` PASS (`slab_cons_alloc_1M=0.5 ns/op`, `bdmp_mmap_load=508 us`, `eval_rss_kib=8952 KiB`) | 19-21/66 tracked for Wave 3 `--pgo`/`comp.c`
 - judge verify-freeze && judge run --wave core --strict && bench_gate && lisp/emacs-lisp 68-suite probe | 927/927 Core DEFUNs, 35/35 Core src-tests FAIL=0, 39/68 & 1,193 unmodified pure-Elisp ERT PASS (bytecomp 93%), geomean 68% <= 80%, RSS <= C, Zero-Trust ACCEPT (9845f7f9) | TUI/edebug/package-vc suites deferred to Wave 2
-

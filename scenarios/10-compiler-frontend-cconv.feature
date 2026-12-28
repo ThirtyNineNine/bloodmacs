@@ -1,33 +1,33 @@
 # src: emacs/lisp/emacs-lisp/cconv.el; emacs/lisp/emacs-lisp/macroexp.el; emacs/lisp/emacs-lisp/bytecomp.el
-# tests: прямые дифф-тесты cconv/macroexp/warnings против GNU Emacs (без буферной зависимости)
-Feature: P0.B-10 Нативный Blood-фронтенд компилятора Elisp: macroexp, `cconv` и IR
+# tests: direct differential cconv/macroexp/warnings tests against GNU Emacs (without buffer dependency)
+Feature: P0.B-10 Native Blood Elisp Compiler Frontend: macroexp, `cconv`, and IR
   @bad @P0
-  Scenario: Мутируемая захваченная переменная или special классифицирована неверно
-    Given замыкания с setq по внешней переменной, смешанный lexical/dynamic и defvar
-    When выполняется cconv-анализ
-    Then мутируемая переменная не обёрнута в cell или special попала в лексический слот
-    And invariant: таблица захватов и предупреждения 1:1 с cconv.el GNU Emacs 32.0.50
+  Scenario: Mutable captured variable or special variable is misclassified
+    Given closures with setq on an outer variable, mixed lexical/dynamic bindings, and defvar
+    When cconv analysis runs
+    Then a mutable captured variable is not boxed in a cell or a special variable is placed in a lexical slot
+    And invariant: capture table and warnings match GNU Emacs 32.0.50 cconv.el 1:1
   @bad @P0
-  Scenario: Неверный порядок eval-when-compile / eval-and-compile / define-inline
-    Given макрос, определённый в eval-when-compile, используется в том же файле
-    When фронтенд раскрывает файл
-    Then макрос не виден при компиляции или утекает в рантайм вопреки контракту
-    And invariant: compile-time область видимости и эффекты 1:1 с оракулом
+  Scenario: Wrong evaluation order for eval-when-compile / eval-and-compile / define-inline
+    Given a macro defined in eval-when-compile and used within the same file
+    When the frontend macro-expands the file
+    Then the macro is invisible at compile time or leaks into runtime in violation of the contract
+    And invariant: compile-time scope and side effects match the oracle 1:1
   @bad @P0
-  Scenario: Циклический макрос или битая сигнатура arglist в компилируемом файле
-    Given битый defun, бесконечное раскрытие, некорректный arglist
-    When запускается фронтенд
-    Then зависание или пропуск диагностики
-    And invariant: диагностика и код ошибки 1:1 с оракулом, утечек состояния нет
+  Scenario: Cyclic macro or malformed arglist signature in a compiled file
+    Given a malformed defun, infinite macro expansion, or invalid arglist
+    When the frontend runs
+    Then a hang or missed diagnostic occurs
+    And invariant: diagnostics and error codes match the oracle 1:1 with no state leaks
   @bad @P0
-  Scenario: Время фронтенда >= 1,0x vs bytecomp.el GNU Emacs
-    Given bench-gate прохода macroexp+cconv на файлах emacs/lisp/emacs-lisp/
-    When сравнивается время с GNU Emacs
-    Then фронтенд >= 1,0x vs Emacs
-    And invariant: время фронтенда строго < 1,0x vs Emacs
+  Scenario: Frontend runtime >= 1.0x vs GNU Emacs bytecomp.el
+    Given bench-gate running macroexp+cconv over emacs/lisp/emacs-lisp/ files
+    When timing is compared against GNU Emacs
+    Then the frontend is >= 1.0x vs Emacs
+    And invariant: frontend runtime is strictly < 1.0x vs Emacs
   @happy @P0
-  Scenario: Нативный Blood-фронтенд компилятора Elisp: macroexp, `cconv` и IR — паритет 1:1 и перфоманс < 1,0x vs C
-    Given замороженный оракул GNU Emacs 32.0.50 и эталонные входы/ERT (прямые дифф-тесты cconv/macroexp/warnings против GNU Emacs (без буферной зависимости))
-    When выполняются дифференциальные тесты и bench-gate --opt 3 --lto thin
-    Then Нативный Blood-фронтенд и `cconv` строят точный IR и предупреждения 1:1 значительно быстрее `bytecomp.el`.
-    And bench-gate возвращает 0 (все показатели времени < 1,0x vs C, RSS <= C)
+  Scenario: Native Blood Elisp Compiler Frontend: macroexp, `cconv`, and IR — 1:1 parity and < 1.0x vs C performance
+    Given the frozen GNU Emacs 32.0.50 oracle and reference inputs/ERT (direct differential cconv/macroexp/warnings tests against GNU Emacs without buffer dependency)
+    When differential tests and bench-gate --opt 3 --lto thin are executed
+    Then the native Blood frontend and `cconv` build exact IR and 1:1 warnings significantly faster than `bytecomp.el`.
+    And bench-gate returns 0 (all timing metrics < 1.0x vs C, RSS <= C)

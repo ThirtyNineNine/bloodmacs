@@ -1,54 +1,84 @@
-# TODO — bloodmacs (Zero-Trust план, 30 задач, 3 волны)
+# TODO — bloodmacs (Zero-Trust Atomic Plan, 55 Tasks, 4 Waves)
 
-> **Единственный источник правды:** проверяется детерминированно `todo.py validate` + `todo.py audit-links` + `./scripts/parity_report.sh`.
-> **Политика Zero Trust:** каждый модуль подключён как живой `subr` в `./artifacts/tools/bloodmacs`, проверен реальным оракулом `emacs/test/`, закрыт 2 различными чистыми проходами и независимым 6-пунктовым ревью. `RETRO` и `WAVE-EXIT` — обязательные блокирующие узлы графа.
-
----
-
-## Фундамент (подтверждён и закрыт: `01`–`12`, база VM + компилятор + `.elc` Gate)
-
-- [x] 01 Оракул, TDD-корпус, стенд 1:1 и каркас сборки -- `tasks/01-oracle-tdd.md` -- no deps -> G01 -- `scenarios/01-oracle-tdd.feature`
-- [x] 02 8Б tagged Value (62-bit Fixnum), типизированные пулы, точный GC и `bench-gate` -- `tasks/02-value-slabs-gc-benchgate.md` -- G01 -> G02 -- `scenarios/02-value-slabs-gc-benchgate.feature`
-- [x] 03 Символы с битовыми флагами, Obarray, `hash-table`, `char-table` и `purecopy` -- `tasks/03-symbols-obarray-tables.md` -- G02 -> G03 -- `scenarios/03-symbols-obarray-tables.feature`
-- [x] 04 Zero-copy `[u8]` Reader, `Bytes` Printer, `format` и компактный Unicode -- `tasks/04-reader-printer-format.md` -- G03 -> G04 -- `scenarios/04-reader-printer-format.feature`
-- [x] 05 Гибридный zero-alloc вычислитель, `lex_stack`/`specpdl` и единый `HandlerStack` -- `tasks/05-evaluator-control-hybrid.md` -- G04 -> G05 -- `scenarios/05-evaluator-control-hybrid.feature`
-- [x] 06 Базовые встроенные функции C-ядра (`data`, `fns`, `arith`, списки, векторы, строки) -- `tasks/06-core-subrs-builtins.md` -- G05 -> G06 -- `scenarios/06-core-subrs-builtins.feature`
-- [x] 07 Макросы, backquote, `macroexp`, `load`/`require`/`autoload` и `load-history` -- `tasks/07-macros-load-env.md` -- G06 -> G07 -- `scenarios/07-macros-load-env.feature`
-- [x] 08 CLI `--batch`/`--eval` и выход MVP-1: реальные ERT оракула быстрее C -- `tasks/08-cli-batch-mvp1-gate.md` -- G07 -> G08 -- `scenarios/08-cli-batch-mvp1-gate.feature`
-- [x] 09 Байткод-VM (все опкоды Emacs 32, общий `HandlerStack`) и `.elc` loader -- `tasks/09-bytecode-vm-elc-loader.md` -- G08 -> G09 -- `scenarios/09-bytecode-vm-elc-loader.feature`
-- [x] 10 Нативный Blood-фронтенд компилятора Elisp: macroexp, `cconv` и IR -- `tasks/10-compiler-frontend-cconv.md` -- G09 -> G10 -- `scenarios/10-compiler-frontend-cconv.feature`
-- [x] 11 Кодогенерация байткода, оптимизатор (`byte-opt`) и атомарный `.elc` эмиттер -- `tasks/11-compiler-codegen-opt-elc.md` -- G10 -> G11 -- `scenarios/11-compiler-codegen-opt-elc.feature`
-- [x] 12 Двусторонний `.elc` Gate (`Blood <-> Emacs 32`) и выход MVP-2 -- `tasks/12-compiler-cross-elc-mvp2-gate.md` -- G11 -> G12 -- `scenarios/12-compiler-cross-elc-mvp2-gate.feature`
+> **Single Source of Truth:** deterministically verified by `todo.py validate` + `todo.py audit-links` + `scripts/judge.py verify-freeze` + `./scripts/parity_report.sh`.
+> **Zero-Trust Policy:** every module is wired as live `subr` primitives in `./artifacts/tools/bloodmacs`, verified against real read-only `emacs/test/`, closed by 2 distinct clean passes and an independent 6-point Zero-Trust review. `RETRO` and `WAVE-EXIT` are mandatory blocking DAG nodes. All repository artifacts are strictly English.
 
 ---
 
-## Волна 1 — Core Checkpoint (`937 DEFUN`, `loadup.el` 108/108, `.bdmp`, Core `src-tests` + `lisp/emacs-lisp`)
+## Foundation (Verified & Closed: `01`–`12`, VM Core + Compiler + `.elc` Gate)
 
-- [x] 13 PoC-конвейер Core: `loadup.el` 108/108 и компактный `.bdmp` (<= 20 МБ, <= 20 мс) -- `tasks/13-core-loadup-and-dump.md` -- G12 -> G13 -- `scenarios/13-core-loadup-and-dump.feature`
+- [x] 01 Oracle, TDD corpus, 1:1 testbed, and build scaffold -- `tasks/01-oracle-tdd.md` -- no deps -> G01 -- `scenarios/01-oracle-tdd.feature`
+- [x] 02 8B tagged Value (62-bit Fixnum), typed pools, exact GC, and `bench-gate` -- `tasks/02-value-slabs-gc-benchgate.md` -- G01 -> G02 -- `scenarios/02-value-slabs-gc-benchgate.feature`
+- [x] 03 Bit-flagged symbols, Obarray, `hash-table`, `char-table`, and `purecopy` -- `tasks/03-symbols-obarray-tables.md` -- G02 -> G03 -- `scenarios/03-symbols-obarray-tables.feature`
+- [x] 04 Zero-copy `[u8]` Reader, `Bytes` Printer, `format`, and compact Unicode -- `tasks/04-reader-printer-format.md` -- G03 -> G04 -- `scenarios/04-reader-printer-format.feature`
+- [x] 05 Hybrid zero-alloc evaluator, `lex_stack`/`specpdl`, and unified `HandlerStack` -- `tasks/05-evaluator-control-hybrid.md` -- G04 -> G05 -- `scenarios/05-evaluator-control-hybrid.feature`
+- [x] 06 Core C built-ins (`data`, `fns`, `arith`, lists, vectors, strings) -- `tasks/06-core-subrs-builtins.md` -- G05 -> G06 -- `scenarios/06-core-subrs-builtins.feature`
+- [x] 07 Macros, backquote, `macroexp`, `load`/`require`/`autoload`, and `load-history` -- `tasks/07-macros-load-env.md` -- G06 -> G07 -- `scenarios/07-macros-load-env.feature`
+- [x] 08 CLI `--batch`/`--eval` and MVP-1 gate: real oracle ERT faster than C -- `tasks/08-cli-batch-mvp1-gate.md` -- G07 -> G08 -- `scenarios/08-cli-batch-mvp1-gate.feature`
+- [x] 09 Bytecode VM (all Emacs 32 opcodes, shared `HandlerStack`) and `.elc` loader -- `tasks/09-bytecode-vm-elc-loader.md` -- G08 -> G09 -- `scenarios/09-bytecode-vm-elc-loader.feature`
+- [x] 10 Native Blood Elisp compiler frontend: macroexp, `cconv`, and IR -- `tasks/10-compiler-frontend-cconv.md` -- G09 -> G10 -- `scenarios/10-compiler-frontend-cconv.feature`
+- [x] 11 Bytecode codegen, optimizer (`byte-opt`), and atomic `.elc` emitter -- `tasks/11-compiler-codegen-opt-elc.md` -- G10 -> G11 -- `scenarios/11-compiler-codegen-opt-elc.feature`
+- [x] 12 Bidirectional `.elc` Gate (`Blood <-> Emacs 32`) and MVP-2 exit -- `tasks/12-compiler-cross-elc-mvp2-gate.md` -- G11 -> G12 -- `scenarios/12-compiler-cross-elc-mvp2-gate.feature`
+
+---
+
+## Wave 1 — Core Checkpoint (Verified & Closed: `13`–`20`, 927 Core DEFUNs, `loadup.el` 108/108, `.bdmp`, 35/35 Core `src-tests`)
+
+- [x] 13 Core PoC pipeline: `loadup.el` 108/108 and compact `.bdmp` (<= 20 MiB, <= 20 ms) -- `tasks/13-core-loadup-and-dump.md` -- G12 -> G13 -- `scenarios/13-core-loadup-and-dump.feature`
 - [x] 14 Core Runtime & Data 100%: `eval`, `data`, `fns`, `lread`, `print`, `bignum`, `bytecode` -- `tasks/14-core-runtime-data-parity.md` -- G13 -> G14 -- `scenarios/14-core-runtime-data-parity.feature`
-- [x] 15 RETRO-1 (Core Runtime): переоценка курса, Zero-Trust аудит, профиль и долг -- `tasks/15-retro-core-runtime.md` -- G14 -> G15 -- `scenarios/15-retro-core-runtime.feature`
+- [x] 15 RETRO-1 (Core Runtime): course reassessment, Zero-Trust audit, profiling, and debt -- `tasks/15-retro-core-runtime.md` -- G14 -> G15 -- `scenarios/15-retro-core-runtime.feature`
 - [x] 16 Core Editor & Search 100%: `buffer`, `editfns`, `marker`, `intervals`, `undo`, `search`, `regex`, `syntax` -- `tasks/16-core-editor-search-parity.md` -- G15 -> G16 -- `scenarios/16-core-editor-search-parity.feature`
 - [x] 17 Core OS, Codings & Formats 100%: `fileio`, `process`, `coding`, `charset`, `inotify`, `json`, `zlib`, `sqlite`, `emacs-module` -- `tasks/17-core-os-formats-parity.md` -- G15 -> G17 -- `scenarios/17-core-os-formats-parity.feature`
-- [x] 18 RETRO-2 (Core Editor + OS): переоценка курса, Zero-Trust аудит, профиль и регрессии -- `tasks/18-retro-core-editor-os.md` -- G16, G17 -> G18 -- `scenarios/18-retro-core-editor-os.feature`
-- [x] 19 Верификация чистого Elisp: `emacs/test/lisp/emacs-lisp/*-tests.el` (1 161 ERT без правок) -- `tasks/19-core-pure-elisp-corpus.md` -- G18 -> G19 -- `scenarios/19-core-pure-elisp-corpus.feature`
-- [x] 20 WAVE-EXIT Core Checkpoint: сквозная приёмка ядра, честный `bench-gate`, отчёт владельцу -- `tasks/20-wave-exit-core-checkpoint.md` -- G19 -> G20 -- `scenarios/20-wave-exit-core-checkpoint.feature`
+- [x] 18 RETRO-2 (Core Editor + OS): course reassessment, Zero-Trust audit, profiling, and regressions -- `tasks/18-retro-core-editor-os.md` -- G16, G17 -> G18 -- `scenarios/18-retro-core-editor-os.feature`
+- [x] 19 Pure Elisp verification: `emacs/test/lisp/emacs-lisp/*-tests.el` (1,161 unmodified ERT) -- `tasks/19-core-pure-elisp-corpus.md` -- G18 -> G19 -- `scenarios/19-core-pure-elisp-corpus.feature`
+- [x] 20 WAVE-EXIT Core Checkpoint: end-to-end core acceptance, honest `bench-gate`, owner report -- `tasks/20-wave-exit-core-checkpoint.md` -- G19 -> G20 -- `scenarios/20-wave-exit-core-checkpoint.feature`
 
 ---
 
-## Волна 2 — TUI Checkpoint (`+372 DEFUN = 1 309`, живой `-nw`, пакеты и внутренний гейт Doom)
+## Wave 1.5 — Sterile Core 100% (Atomic Core Parity: `21`–`36`, `bytecomp` 111/111, `gv`, `eieio`, `cl-*`, `multisession`, `syntax`, `track-changes`)
 
-- [ ] 21 TUI C-примитивы 100%: `keymap`, `keyboard`, `minibuf`, `window`, `frame`, `xdisp`, `term`, `bidi` -- `tasks/21-tui-primitives-parity.md` -- G20 -> G21 -- `scenarios/21-tui-primitives-parity.feature`
-- [ ] 22 Живой интерактивный `bloodmacs -nw` поверх `Vm` (удаление автономной заглушки `cli/tty_app.blood`) -- `tasks/22-tui-live-nw-command-loop.md` -- G21 -> G22 -- `scenarios/22-tui-live-nw-command-loop.feature`
-- [ ] 23 RETRO-3 (TUI): живая проверка терминала, профиль редисплея, Zero-Trust аудит и переоценка -- `tasks/23-retro-tui.md` -- G22 -> G23 -- `scenarios/23-retro-tui.feature`
-- [ ] 24 Экосистема пакетов и внутренний гейт Doom `-nw`: `startup`, `package`, `use-package`, `straight`, `doom` -- `tasks/24-tui-packages-and-doom-gate.md` -- G23 -> G24 -- `scenarios/24-tui-packages-and-doom-gate.feature`
-- [ ] 25 WAVE-EXIT TUI Checkpoint: сквозная приёмка терминального Emacs и `bench-gate < 1,0x`, показ владельцу -- `tasks/25-wave-exit-tui-checkpoint.md` -- G24 -> G25 -- `scenarios/25-wave-exit-tui-checkpoint.feature`
+- [ ] 21 Core eval_spill & eval_builtin_inner parity (aliases, :success, SymWithPos, bt_frames) -- `tasks/21-core-eval-spill-parity.md` -- G20 -> G21 -- `scenarios/21-core-eval-spill-parity.feature`
+- [ ] 22 Core read-positioning-symbols uninterned (#:foo/#_foo) & char-literal reader parity -- `tasks/22-core-reader-sympos-uninterned.md` -- G20 -> G22 -- `scenarios/22-core-reader-sympos-uninterned.feature`
+- [ ] 23 Core SQLite UPSERT (ON CONFLICT DO UPDATE) & multisession-tests.el 5/5 parity -- `tasks/23-core-sqlite-upsert-multisession.md` -- G20 -> G23 -- `scenarios/23-core-sqlite-upsert-multisession.feature`
+- [ ] 24 RETRO-3 (Sterile Core Batch A): release build, bench_gate, Zero-Trust & regression audit -- `tasks/24-retro-3-sterile-core-batch-a.md` -- G21, G22, G23 -> G24 -- `scenarios/24-retro-3-sterile-core-batch-a.feature`
+- [ ] 25 Core bytecode stack-set & lexbind parity (bytecomp-tests-lexbind) -- `tasks/25-core-bytecomp-stack-set-lexbind.md` -- G24 -> G25 -- `scenarios/25-core-bytecomp-stack-set-lexbind.feature`
+- [ ] 26 Core bytecomp resolve_fun SymWithPos, byte-op-error-backtrace & fun-value-as-head -- `tasks/26-core-bytecomp-sympos-backtrace-head.md` -- G25 -> G26 -- `scenarios/26-core-bytecomp-sympos-backtrace-head.feature`
+- [ ] 27 Core function-put, function-attributes, mountpoint & gv-tests.el 10/10 (bytecomp 111/111) -- `tasks/27-core-bytecomp-gv-function-put-100.md` -- G26 -> G27 -- `scenarios/27-core-bytecomp-gv-function-put-100.feature`
+- [ ] 28 RETRO-4 (Bytecomp 100% & gv): release build, bench_gate, README 100% & Zero-Trust audit -- `tasks/28-retro-4-bytecomp-100-and-gv.md` -- G27 -> G28 -- `scenarios/28-retro-4-bytecomp-100-and-gv.feature`
+- [ ] 29 Core macroexp (6/6), cconv (18/18) & nadvice (13/13) closure/advice parity -- `tasks/29-core-macroexp-cconv-nadvice-100.md` -- G28 -> G29 -- `scenarios/29-core-macroexp-cconv-nadvice-100.feature`
+- [ ] 30 Core cl-macs (79/79), cl-seq (61/61) & cl-generic Core parity -- `tasks/30-core-cl-macs-seq-generic-100.md` -- G28 -> G30 -- `scenarios/30-core-cl-macs-seq-generic-100.feature`
+- [ ] 31 Core eieio-tests.el (46/46) Record type-error & cl-struct/oclosure parity -- `tasks/31-core-eieio-record-dispatch-100.md` -- G28 -> G31 -- `scenarios/31-core-eieio-record-dispatch-100.feature`
+- [ ] 32 RETRO-5 (Core Stdlib & EIEIO): release build, bench_gate, Zero-Trust & regression audit -- `tasks/32-retro-5-core-stdlib-eieio.md` -- G29, G30, G31 -> G32 -- `scenarios/32-retro-5-core-stdlib-eieio.feature`
+- [ ] 33 Core syntax (1/1), lisp (36/36) & lisp-mode (25/25) parse-partial-sexp parity -- `tasks/33-core-syntax-lisp-mode-100.md` -- G32 -> G33 -- `scenarios/33-core-syntax-lisp-mode-100.feature`
+- [ ] 34 Core pp (5/5), unsafep (5/5) & copyright (4/4) printer/editing parity -- `tasks/34-core-pp-unsafep-copyright-100.md` -- G32 -> G34 -- `scenarios/34-core-pp-unsafep-copyright-100.feature`
+- [ ] 35 Core track-changes (1/1) & before/after-change-functions hook parity -- `tasks/35-core-track-changes-hooks-100.md` -- G32 -> G35 -- `scenarios/35-core-track-changes-hooks-100.feature`
+- [ ] 36 WAVE-EXIT Sterile Core 100%: 100% Core src-tests & pure-Elisp corpus, honest bench_gate, owner demo -- `tasks/36-wave-exit-sterile-core-100.md` -- G33, G34, G35 -> G36 -- `scenarios/36-wave-exit-sterile-core-100.feature`
 
 ---
 
-## Волна 3 — UI Checkpoint (`+326 DEFUN = 1 635`, Linux GUI, расширения, полный паритет и выпуск)
+## Wave 2 — TUI Checkpoint (Atomic TUI Parity: `37`–`48`, +369 TUI DEFUNs = 1,296, live `-nw` over `Vm`, packages & internal Doom `-nw` gate)
 
-- [ ] 26 Linux GUI: реальный `pgtk` (Wayland/X11) + `xfaces` + `font` + `image` -- `tasks/26-ui-linux-pgtk-fonts-images.md` -- G25 -> G26 -- `scenarios/26-ui-linux-pgtk-fonts-images.feature`
-- [ ] 27 Расширения ядра: `comp.c` (нативная компиляция) + `treesit.c` + `--daemon`/`emacsclient`/`lib-src` -- `tasks/27-ui-native-comp-treesit-daemon.md` -- G25 -> G27 -- `scenarios/27-ui-native-comp-treesit-daemon.feature`
-- [ ] 28 RETRO-4 (UI + Extensions): переоценка курса, проверка графики/компиляции, профиль и долг -- `tasks/28-retro-ui-extensions.md` -- G26, G27 -> G28 -- `scenarios/28-retro-ui-extensions.feature`
-- [ ] 29 Полный паритет `emacs/test/` (6 914 ERT), PGO/LTO и адаптеры macOS/Windows -- `tasks/29-ui-full-parity-pgo-cross-os.md` -- G28 -> G29 -- `scenarios/29-ui-full-parity-pgo-cross-os.feature`
-- [ ] 30 WAVE-EXIT UI Checkpoint & Final Cutover: итоговая приёмка карточки, откат, выпуск -- `tasks/30-wave-exit-ui-final-cutover.md` -- G29 -> G30 -- `scenarios/30-wave-exit-ui-final-cutover.feature`
+- [ ] 37 TUI keymap.c primitives & keymap-tests.el 100% parity -- `tasks/37-tui-keymap-primitives.md` -- G36 -> G37 -- `scenarios/37-tui-keymap-primitives.feature`
+- [ ] 38 TUI keyboard.c & kbd primitives (keyboard-tests.el / kbd-tests.el 100%) -- `tasks/38-tui-keyboard-input-primitives.md` -- G36 -> G38 -- `scenarios/38-tui-keyboard-input-primitives.feature`
+- [ ] 39 TUI minibuf.c & completion primitives (minibuf-tests.el 100%) -- `tasks/39-tui-minibuf-completion-primitives.md` -- G36 -> G39 -- `scenarios/39-tui-minibuf-completion-primitives.feature`
+- [ ] 40 RETRO-6 (TUI Input/Keymap/Minibuf): release build, bench_gate & Zero-Trust audit -- `tasks/40-retro-6-tui-input-keymap-minibuf.md` -- G37, G38, G39 -> G40 -- `scenarios/40-retro-6-tui-input-keymap-minibuf.feature`
+- [ ] 41 TUI window.c & frame.c primitives (window-tests.el / frame-tests.el 100%) -- `tasks/41-tui-window-frame-primitives.md` -- G40 -> G41 -- `scenarios/41-tui-window-frame-primitives.feature`
+- [ ] 42 TUI xdisp.c, dispnew.c, indent.c & bidi.c primitives (bidi-tests.el / xdisp-tests.el 100%) -- `tasks/42-tui-xdisp-indent-bidi-primitives.md` -- G40 -> G42 -- `scenarios/42-tui-xdisp-indent-bidi-primitives.feature`
+- [ ] 43 TUI term.c, terminal.c, cm.c & terminfo primitives (term-tests.el 100%) -- `tasks/43-tui-term-terminal-terminfo-primitives.md` -- G40 -> G43 -- `scenarios/43-tui-term-terminal-terminfo-primitives.feature`
+- [ ] 44 RETRO-7 (TUI Display/Window/Term): full TUI judge --strict, bench_gate & Zero-Trust audit -- `tasks/44-retro-7-tui-display-window-term.md` -- G41, G42, G43 -> G44 -- `scenarios/44-retro-7-tui-display-window-term.feature`
+- [ ] 45 TUI live interactive bloodmacs -nw command-loop over Vm (remove cli/tty_app.blood stub) -- `tasks/45-tui-live-nw-command-loop.md` -- G44 -> G45 -- `scenarios/45-tui-live-nw-command-loop.feature`
+- [ ] 46 TUI unmodified startup.el, package.el, use-package.el, straight.el & TUI emacs-lisp tests -- `tasks/46-tui-packages-and-remaining-elisp-tests.md` -- G45 -> G46 -- `scenarios/46-tui-packages-and-remaining-elisp-tests.feature`
+- [ ] 47 TUI internal unmodified Doom Emacs -nw gate (doom sync/doctor/-nw & subprocess bench_gate) -- `tasks/47-tui-doom-emacs-nw-internal-gate.md` -- G46 -> G47 -- `scenarios/47-tui-doom-emacs-nw-internal-gate.feature`
+- [ ] 48 WAVE-EXIT TUI Checkpoint: 100% TUI src-tests, live -nw, packages, Doom -nw & bench_gate, owner demo -- `tasks/48-wave-exit-tui-checkpoint.md` -- G47 -> G48 -- `scenarios/48-wave-exit-tui-checkpoint.feature`
+
+---
+
+## Wave 3 — UI Checkpoint & Final Cutover (Atomic UI: `49`–`55`, +220 UI DEFUNs = 1,516, Linux `pgtk`, `comp.c`, `treesit.c`, `--daemon`, 6,914 ERT, PGO, macOS/Windows)
+
+- [ ] 49 UI Linux pgtk GUI (Wayland/X11) + xfaces + font + image primitives -- `tasks/49-ui-linux-pgtk-faces-fonts-images.md` -- G48 -> G49 -- `scenarios/49-ui-linux-pgtk-faces-fonts-images.feature`
+- [ ] 50 UI native Elisp compilation (comp.c) & bench_gate --strict-all 66/66 < 1.0x -- `tasks/50-ui-native-comp-strict-bench.md` -- G48 -> G50 -- `scenarios/50-ui-native-comp-strict-bench.feature`
+- [ ] 51 UI treesit.c, --daemon / emacsclient, D-Bus & lib-src tools -- `tasks/51-ui-treesit-daemon-dbus-libsrc.md` -- G48 -> G51 -- `scenarios/51-ui-treesit-daemon-dbus-libsrc.feature`
+- [ ] 52 RETRO-8 (UI, Native Comp & Daemon): full 1,516 DEFUN judge --all --strict & Zero-Trust audit -- `tasks/52-retro-8-ui-gui-comp-daemon.md` -- G49, G50, G51 -> G52 -- `scenarios/52-retro-8-ui-gui-comp-daemon.feature`
+- [ ] 53 UI full emacs/test/ corpus (6,914 ERT unmodified) & PGO/LTO release optimization -- `tasks/53-ui-full-emacs-test-corpus-pgo.md` -- G52 -> G53 -- `scenarios/53-ui-full-emacs-test-corpus-pgo.feature`
+- [ ] 54 UI cross-OS adapters (macOS Cocoa/NS & Windows W32) & rollback verification -- `tasks/54-ui-cross-os-macos-windows-adapters.md` -- G52 -> G54 -- `scenarios/54-ui-cross-os-macos-windows-adapters.feature`
+- [ ] 55 WAVE-EXIT UI Checkpoint & Final Cutover: 6,914 ERT, --strict-all < 1.0x, rollback & release -- `tasks/55-wave-exit-ui-final-cutover.md` -- G53, G54 -> G55 -- `scenarios/55-wave-exit-ui-final-cutover.feature`

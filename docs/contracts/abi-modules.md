@@ -1,7 +1,7 @@
 # Contract: dynamic modules ABI
 
-- Поддерживается ABI `emacs-module.h` GNU Emacs 32.0.50 и таблицы env версий 25..32 в объёме оракула.
-- `emacs_value`, env-handle, global refs и non-local exit валидируются на границе; неверный модуль не роняет процесс.
-- Модуль может вызывать Lisp, бросать ошибки и регистрировать функции; ошибки идут через условие оракула.
-- Жизненный цикл модуля, finalizer, global ref и GC не дают use-after-free и утечек.
-- C-слой допускается только как FFI-адаптер объявленного сервиса, не как ядро редактора.
+- Supports the GNU Emacs 32.0.50 `emacs-module.h` ABI and env tables for versions 25..32 to the extent of the oracle.
+- `emacs_value`, env handles, global refs, and non-local exits are validated at the boundary; an invalid module does not crash the process.
+- A module can call Lisp, signal errors, and register functions; errors propagate through the oracle's condition system.
+- Module lifecycle, finalizers, global refs, and GC produce no use-after-free and no leaks.
+- A C layer is allowed only as an FFI adapter for a declared service, not as the editor core.

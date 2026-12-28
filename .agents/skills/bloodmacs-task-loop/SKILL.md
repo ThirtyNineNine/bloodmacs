@@ -94,10 +94,15 @@ Every `DEFUN` has a unique `u16` `SubrId` registered in `register_core_host_subr
 
 ## 3. Canonical Commands (Copy-Paste Runbook)
 
-### A. Build Binary + Regenerate `bloodmacs.bdmp` (STRICT sequential, `nice -n 19`)
-NEVER run parallel `blood` builds! Always run strictly single-threaded at lowest priority:
+### A. Two-Tier Build (`--dev` 2s inner loop + `--opt 3 --lto thin` gate) & `bloodmacs.bdmp`
+NEVER run parallel `blood` builds! Always run strictly one build at a time at lowest priority (`nice -n 19`):
 ```sh
+# 1. Fast inner dev loop (~2s incremental) + single targeted ERT test (< 0.3s):
 ulimit -s 8192 && BLOOD_JOBS=1 BLOOD_THREADS=1 BLOOD_CPU=native nice -n 19 \
+  blood build cli.main --dev -o artifacts/tools/bloodmacs-dev
+
+# 2. Release gate build (4 threads, sequential single-build, lowest priority):
+ulimit -s 8192 && BLOOD_JOBS=4 BLOOD_THREADS=4 BLOOD_CPU=native nice -n 19 \
   blood build cli.main --opt 3 --lto thin -o artifacts/tools/bloodmacs
 ```
 Regenerate `artifacts/tools/bloodmacs.bdmp` using unmodified `emacs/lisp/loadup.el` (`108/108` byte-compiled `.elc` files, `~9.8 MiB`), expand `emacs/lisp/subdirs.el` (`25` `load-path` dirs), and restore `load-suffixes` to `(".so" ".elc" ".el")` so dynamic modules and runtime autoloads work 1:1 with GNU Emacs 32:
@@ -138,13 +143,13 @@ python3 scripts/judge.py run --task NN --strict
 ### C. Core Blood Tests, Lint & Honest `bench_gate`
 ```sh
 # Core Blood unit/integration tests + lint:
-ulimit -s 8192 && BLOOD_JOBS=1 BLOOD_THREADS=1 BLOOD_CPU=native nice -n 19 blood test core
-ulimit -s 8192 && BLOOD_JOBS=1 BLOOD_THREADS=1 BLOOD_CPU=native nice -n 19 blood lint
+ulimit -s 8192 && BLOOD_JOBS=4 BLOOD_THREADS=4 BLOOD_CPU=native nice -n 19 blood test core
+ulimit -s 8192 && BLOOD_JOBS=4 BLOOD_THREADS=4 BLOOD_CPU=native nice -n 19 blood lint
 
 # Rebuild and run honest end-to-end bench_gate (BOTH commands required):
-ulimit -s 8192 && BLOOD_JOBS=1 BLOOD_THREADS=1 BLOOD_CPU=native nice -n 19 \
+ulimit -s 8192 && BLOOD_JOBS=4 BLOOD_THREADS=4 BLOOD_CPU=native nice -n 19 \
   blood build bench_gate.main --opt 3 --lto thin -o artifacts/tools/bench_gate
-BLOOD_THREADS=1 nice -n 19 ./artifacts/tools/bench_gate                  # MUST exit 0 (< 1.0x, RSS <= C)
+BLOOD_THREADS=1 nice -n 19 ./artifacts/tools/bench_gate                  # MUST exit 0 (<= 0.80x geomean, RSS <= C)
 BLOOD_THREADS=1 nice -n 19 ./artifacts/tools/bench_gate --planted-slow   # MUST exit 2
 ```
 
@@ -162,15 +167,15 @@ git add -N path/to/new_file.blood
 # Before closing task NN:
 # 1. Update tasks/NN-*.md `files:` and `## Verification evidence` with observed command outputs.
 # 2. Record 2 distinct clean passes (check code + whole-class sweep + re-run tests):
-$TODO clean NN "pass1: <summary of what was verified>"
-$TODO clean NN "pass2: <distinct second check, e.g. regressions + bench_gate + lint>"
+$TODO pass NN "clean: pass1 — <summary of what was verified>"
+$TODO pass NN "clean: pass2 — <distinct second check, e.g. regressions + bench_gate + lint>"
 # 3. Run independent adversarial 6-point Zero-Trust review (separate fresh reviewer / subagent):
 #    (1) Live link into ./artifacts/tools/bloodmacs, (2) Real oracle tests 100% PASS,
-#    (3) Honest bench_gate < 1.0x & RSS <= C, (4) 100% requirements & bad paths,
+#    (3) Honest bench_gate <= 0.80x & RSS <= C, (4) 100% requirements & bad paths,
 #    (5) todo.py validate = 0 & audit-links = 0 & verify-freeze PASS, (6) Whole-class sweep.
 $TODO review NN "accept: <independent reviewer verdict + evidence>"
-# 4. Close task (auto-runs task verify: commands + validate):
-$TODO done NN "<concise completion summary>"
+# 4. Close task (auto-runs task verify: commands + validate; 3 pipe-separated fields):
+$TODO done NN "<command> | <observed result> | <limits>"
 # 5. Commit with exact author, merge --no-ff into main, push origin:
 git add -A && git commit --author="Oleg Veschin <veschindev@gmail.com>" -m "task NN: <title>"
 git checkout main && git merge --no-ff task/NN-... -m "Merge task NN: <title>"

@@ -1,6 +1,6 @@
 ---
 id: "09"
-title: "Байткод-VM (все опкоды Emacs 32, общий `HandlerStack`) и `.elc` loader"
+title: "Bytecode VM (all Emacs 32 opcodes, shared `HandlerStack`) and `.elc` loader"
 priority: "P0"
 status: done
 depends_on: ["G08"]
@@ -13,27 +13,27 @@ files: ["vm/bytecode.blood", "vm/elc_loader.blood", "tests/vm-bytecode"]
 
 ## Outcome
 
-Стековая байткод-VM, 1:1 совместимая с GNU Emacs 32.0.50 (`#[arglist bytecode constants maxdepth doc interactive]`, все опкоды 0..255, `byte-code`, динамическая/лексическая арность, байткодные `condition-case`/`catch`/`unwind-protect` поверх **общего с `05` `HandlerStack`/`specpdl`**) и загрузчик `.elc` с проверкой версии и ленивыми docstrings.
+Stack-based bytecode VM, 1:1 compatible with GNU Emacs 32.0.50 (`#[arglist bytecode constants maxdepth doc interactive]`, all opcodes 0..255, `byte-code`, dynamic/lexical arity, bytecode `condition-case`/`catch`/`unwind-protect` on top of the **shared `HandlerStack`/`specpdl` from `05`**) plus `.elc` loader with version validation and lazy docstrings.
 
 ## Architecture & Budgets
 
 - **Stage:** P0.B
-- **C/Elisp источники оракула:** `emacs/src/bytecode.c; emacs/src/lread.c (.elc); emacs/lisp/emacs-lisp/byte-run.el`
-- **Эталонные ERT-тесты:** `emacs/test/src/bytecode-tests.el; реальные .elc из emacs/lisp/emacs-lisp/`
-- **Архитектура, data flow и перф-бюджет:** Предвыделенный стек `Vec<u64>` (проверка `maxdepth` 1 раз на входе, `@overflow(wrap)`, 0 аллокаций в цикле); единый `HandlerStack`/`specpdl` с `05`; **loader-time 64-битный quickening-декодер** (доказан в PoC-4: `.elc` на диске остаётся 100% стандартным GNU Emacs 32, а загрузчик декодирует его в фиксированные 64-битные слова с фьюзингом суперинструкций и предрезолвом `fn_id`, обгоняя GCC computed-goto `bytecode.c` в 2,0–2,4×!). Бюджет (`bench-gate`): исполнение реальных `.elc` от GNU Emacs 32 строго `< 0,8x` vs `emacs/src/bytecode.c`.
+- **Oracle C/Elisp sources:** `emacs/src/bytecode.c; emacs/src/lread.c (.elc); emacs/lisp/emacs-lisp/byte-run.el`
+- **Reference ERT tests:** `emacs/test/src/bytecode-tests.el; real .elc files from emacs/lisp/emacs-lisp/`
+- **Architecture, data flow, and perf budget:** Preallocated `Vec<u64>` stack (single `maxdepth` check on entry, `@overflow(wrap)`, zero allocations in the loop); shared `HandlerStack`/`specpdl` with `05`; **loader-time 64-bit quickening decoder** (proven in PoC-4: `.elc` on disk remains 100% standard GNU Emacs 32 while the loader decodes it into fixed 64-bit words with superinstruction fusion and pre-resolved `fn_id`, beating GCC computed-goto `bytecode.c` by 2.0-2.4x). Budget (`bench-gate`): executing real GNU Emacs 32 `.elc` files strictly `< 0.8x` vs `emacs/src/bytecode.c`.
 
 ## Subtasks
 
-- Bad path: повреждённый .elc, невалидный опкод, jump мимо массива, stack underflow/overflow -> вызывается byte-code или load .elc; then выход за пределы памяти, trap или частичное исполнение; invariant: валидатор байткода отвергает битый вход с ошибкой оракула без порчи памяти.
-- Bad path: вложенные байткодные и интерпретируемые condition-case/catch/unwind-protect -> выбрасывается сигнал или throw; then утечка стека VM или specpdl; invariant: общий HandlerStack и specpdl восстанавливаются 1:1 с оракулом.
-- Bad path: набор .elc из emacs/lisp/emacs-lisp/ (subr, macroexp, gv, seq) -> загружаются и исполняются на Blood VM; then неподдержанный опкод или расхождение результата; invariant: все опкоды и замыкания .elc Emacs 32 исполняются 1:1.
-- Bad path: bench-gate на байткодных циклах, замыканиях и вызовах -> сравниваются нс/оп и RSS против GNU Emacs C; then VM >= 1,0x vs C; invariant: VM строго < 1,0x vs C (цель < 0,8x).
-- Retro: RETRO-4 после пары 08–09: аудит MVP-1 и VM, `blood profile --asm` цикла диспетчеризации байткода.
-- Happy path: Байткод-VM исполняет `.elc` от GNU Emacs 32.0.50 1:1 и быстрее `bytecode.c`.
+- Bad path: corrupt .elc, invalid opcode, out-of-bounds jump, stack underflow/overflow -> byte-code or load .elc is called; then out-of-bounds memory access, trap, or partial execution occurs; invariant: the bytecode validator rejects malformed input with the oracle error and zero memory corruption.
+- Bad path: nested bytecode and interpreted condition-case/catch/unwind-protect -> signal or throw is raised; then VM stack or specpdl leaks; invariant: shared HandlerStack and specpdl restore 1:1 with the oracle.
+- Bad path: .elc files from emacs/lisp/emacs-lisp/ (subr, macroexp, gv, seq) -> loaded and executed on the Blood VM; then an unsupported opcode or result divergence occurs; invariant: all Emacs 32 .elc opcodes and closures execute 1:1.
+- Bad path: bench-gate on bytecode loops, closures, and calls -> ns/op and RSS are compared against GNU Emacs C; then VM is >= 1.0x vs C; invariant: VM is strictly < 1.0x vs C (target < 0.8x).
+- Retro: RETRO-4 after the 08-09 pair: audit MVP-1 and VM, run `blood profile --asm` on the bytecode dispatch loop.
+- Happy path: The bytecode VM executes GNU Emacs 32.0.50 `.elc` files 1:1 and faster than `bytecode.c`.
 
 ## Exit gate
 
-G09: `bytecode-tests.el` + реальные `.elc` Emacs 32 зелёные, `bench-gate` < 0,8x vs C, RETRO-4 (08–09).
+G09: `bytecode-tests.el` + real Emacs 32 `.elc` files are green, `bench-gate` < 0.8x vs C, RETRO-4 (08-09).
 
 ## Verification evidence
 
@@ -44,4 +44,3 @@ G09: `bytecode-tests.el` + реальные `.elc` Emacs 32 зелёные, `ben
 - `RETRO-4`: `blood profile bench_gate.main --prove` -> `100.0% loop-proved` (`493 proved, 57 checked`), PMU `IPC = 4.92`, `copy=0` across all static alloc sites
 - Independent adversarial audit + re-audit (`7317e4a3` -> `382e266f`) -> `VERDICT: ACCEPT`; 2 consecutive clean passes (`task-3271`, `task-3279`)
 - blood check && blood lint runtime vm tests/vm-bytecode && blood test && ./artifacts/tools/bench_gate | 197/197 tests, 0 lint, 49/49 bench_gate PASS (bc_loop=54%, bc_fib=62%, bc_clos=75%, RSS 46.9 vs 116.5 MiB), RETRO-4 IPC=4.92 100% loop-proved copy=0, VERDICT: ACCEPT | buffer opcodes dispatch to bound Lisp fns (editor/buffer bridge in Task 19)
-

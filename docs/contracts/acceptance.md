@@ -1,8 +1,8 @@
 # Contract: acceptance, evidence and retirement
 
-- Полный паритет: emacs/test, test/src, сторонние пакеты, Doom, платформенные сценарии; пропуски совпадают с оракулом.
-- Каждая задача имеет воспроизводимый сценарий и evidence: `command | observed result | limits`.
-- Два последовательных чистых прохода и принятое независимое ревью после последнего изменения.
-- Ретроспектива RETRO обязательна после каждой пары задач: повторный прогон, code review, профили, исправление дефектов.
-- Сборка воспроизводима без сети; три сборки дают одинаковые хэши; установка проверена на чистом окружении.
-- Миграция с GNU Emacs/Doom сохраняет данные и имеет рабочий откат; вывод GNU Emacs только после чистого аудита.
+- Full parity: emacs/test, test/src, third-party packages, Doom, platform scenarios; skips match the oracle.
+- Every task has a reproducible scenario and evidence: `command | observed result | limits`.
+- Two consecutive clean passes and an accepted independent review after the last change.
+- A RETRO retrospective is mandatory after every pair of tasks: re-run, code review, profiles, defect fixes.
+- The build is reproducible offline; three builds yield identical hashes; installation is verified in a clean environment.
+- Migration from GNU Emacs/Doom preserves data and has a working rollback; GNU Emacs retirement occurs only after a clean audit.

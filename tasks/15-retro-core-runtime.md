@@ -1,6 +1,6 @@
 ---
 id: "15"
-title: "RETRO-1 (Core Runtime): переоценка курса, Zero-Trust аудит, профиль и долг"
+title: "RETRO-1 (Core Runtime): course reassessment, Zero-Trust audit, profiling, and debt"
 priority: P0
 status: done
 depends_on: ["G14"]
@@ -12,27 +12,27 @@ files: ["scripts/parity_report.sh", "README.md", "TODO.md"]
 verify: ["python3 scripts/judge.py verify-freeze", "python3 /home/veschin/.gemini/config/skills/rdd/scripts/todo.py --root . audit-links"]
 ---
 
-# 15 -- RETRO-1 (Core Runtime): переоценка курса, Zero-Trust аудит, профиль и долг
+# 15 -- RETRO-1 (Core Runtime): course reassessment, Zero-Trust audit, profiling, and debt
 
 ## Outcome
 
-Обязательная блокирующая точка переоценки после задач 13–14: проверка соответствия бизнес-цели (движемся ли по кратчайшему пути к `Core Checkpoint`), Zero-Trust аудит (`todo.py validate`, `todo.py audit-links`, 0 сиротских файлов/заглушек), профиль горячих путей и обновление измеренных цифр в `README.md`.
+Mandatory blocking reassessment checkpoint after tasks 13-14: verify business-goal alignment (are we on the shortest path to `Core Checkpoint`?), Zero-Trust audit (`todo.py validate`, `todo.py audit-links`, zero orphan files/stubs), hot-path profiling, and updating measured figures in `README.md`.
 
 ## Subtasks
 
-### 15.1 Технический Zero-Trust аудит и профилирование
+### 15.1 Technical Zero-Trust audit and profiling
 
-- **Bad path -- regression, orphan file, or unverified number blocks wave progression.** Given any failing `todo.py audit-links`, `bench_gate >= 1,0x`, or hand-edited metric in `README.md`, when RETRO-1 runs, then G15 stays closed and affected tasks reopen; invariant: no defect or unlinked artifact crosses a RETRO gate. `[NFR-03, NFR-09, NFR-10]`
+- **Bad path -- regression, orphan file, or unverified number blocks wave progression.** Given any failing `todo.py audit-links`, `bench_gate >= 1.0x`, or hand-edited metric in `README.md`, when RETRO-1 runs, then G15 stays closed and affected tasks reopen; invariant: no defect or unlinked artifact crosses a RETRO gate. `[NFR-03, NFR-09, NFR-10]`
 - **Happy path -- clean technical audit and fresh measurements recorded.** Given `parity_report.sh`, `bench_gate`, and `todo.py validate && todo.py audit-links`, when all run sequentially, then all pass cleanly and `README.md` reflects exact machine-measured percentages; invariant: single source of truth verified. `[NFR-01, NFR-09, NFR-10]`
 
-### 15.2 Бизнес-переоценка курса перед задачами 16–17
+### 15.2 Business course reassessment before tasks 16-17
 
-- **Bad path -- scope drift or wrong dependency priority detected.** Given remaining Core tasks 16–17, when actual `parity_report.sh` failure list contradicts task scope, then `TODO.md`/task cards are updated before starting 16–17; invariant: next tasks target real measured blockers only. `[NFR-09, NFR-10]`
-- **Happy path -- validated scope and owner summary published.** Given verified Runtime parity and profiling numbers, when RETRO-1 closes, then concise manager summary is posted and tasks 16–17 unlock; invariant: zero unverified claims. `[NFR-09, NFR-10]`
+- **Bad path -- scope drift or wrong dependency priority detected.** Given remaining Core tasks 16-17, when actual `parity_report.sh` failure list contradicts task scope, then `TODO.md`/task cards are updated before starting 16-17; invariant: next tasks target real measured blockers only. `[NFR-09, NFR-10]`
+- **Happy path -- validated scope and owner summary published.** Given verified Runtime parity and profiling numbers, when RETRO-1 closes, then concise manager summary is posted and tasks 16-17 unlock; invariant: zero unverified claims. `[NFR-09, NFR-10]`
 
 ## Exit gate G15
 
-`todo.py validate` = 0; `todo.py audit-links` = 0; `./scripts/parity_report.sh` и `bench_gate` пройдены и занесены в evidence; обновлён `README.md` без ручной меты; проведён независимый аудит.
+`todo.py validate` = 0; `todo.py audit-links` = 0; `./scripts/parity_report.sh` and `bench_gate` passed and recorded in evidence; `README.md` updated without hand-written metadata; independent audit completed.
 
 ## RETRO-1 Findings & Action Items (2026-12-26)
 
@@ -50,4 +50,3 @@ verify: ["python3 scripts/judge.py verify-freeze", "python3 /home/veschin/.gemin
 - python3 scripts/judge.py verify-freeze && python3 scripts/defun_diff.py && ./scripts/parity_report.sh | 809 live subrs post-.bdmp (921 pre-dump; 801/1516 Linux DEFUN = 52%), Core Runtime 403/403 (100%), 12/49 PASS + 4 skip-only (508 expected, 417 unexpected, 68 skipped), subr.el rc=0 | remaining 33 suites belong to Tasks 16-27
 - ./artifacts/tools/bench_gate && python3 /home/veschin/.gemini/config/skills/rdd/scripts/todo.py --root . validate && python3 /home/veschin/.gemini/config/skills/rdd/scripts/todo.py --root . audit-links | bench_gate 68/68 PASS (RSS 52.3 MiB vs 120.0 MiB, cold_start 9.0 ms vs 13.7 ms = 0.65x); todo validate=0; audit-links missing_files_on_done=0; README.md synced from machine output (0 Doom mentions, clean Name column) | none
 - python3 scripts/judge.py verify-freeze && ./scripts/parity_report.sh && ./artifacts/tools/bench_gate && todo.py audit-links | 809 live subrs post-.bdmp (801/1516 Linux DEFUN=52%), 12/49 PASS + 4 skip-only (508 expected), bench_gate 68/68 PASS, README.md synced with uniform rule (Core=54%, TUI=10%, UI=12%), Round 3 ACCEPT (6902b9ac) | remaining 33 suites belong to Tasks 16-27
-

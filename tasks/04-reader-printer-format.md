@@ -1,6 +1,6 @@
 ---
 id: "04"
-title: "Zero-copy `[u8]` Reader, `Bytes` Printer, `format` и компактный Unicode"
+title: "Zero-copy `[u8]` Reader, `Bytes` Printer, `format`, and compact Unicode"
 priority: "P0"
 status: done
 depends_on: ["G03"]
@@ -13,31 +13,30 @@ files: ["core/runtime/reader.blood", "core/runtime/printer.blood", "core/runtime
 
 ## Outcome
 
-Zero-copy сканер по `[u8]` (без копии в `Vec<u32>`), полностью итеративные reader и printer (глубина 10000+ при стеке 8 МБ), единый буфер `std.bytes.Bytes`, быстрый `format` (raw multibyte/unibyte `Vec<u8>` без подмены суррогатов на U+FFFD!) и компактная упакованная таблица Unicode-имён (~200 КБ вместо 2,25 МБ кода).
+Zero-copy scanner over `[u8]` (no copy to `Vec<u32>`), fully iterative reader and printer (depth 10,000+ under an 8 MiB stack), single reusable `std.bytes.Bytes` buffer, fast `format` (raw multibyte/unibyte `Vec<u8>` without replacing surrogates with U+FFFD), and a compact packed Unicode names table (~200 KiB instead of 2.25 MiB of code).
 
 ## Architecture & Budgets
 
 - **Stage:** P0.A
-- **C/Elisp источники оракула:** `emacs/src/lread.c; emacs/src/print.c; emacs/src/editfns.c (Fformat); emacs/src/character.c`
-- **Эталонные ERT-тесты:** `emacs/test/src/lread-tests.el; emacs/test/src/print-tests.el; emacs/test/src/editfns-tests.el`
-- **Архитектура, data flow и перф-бюджет:** Reader сканирует `b: [u8]` с ASCII fast-path, создаёт `labels` лениво только при `#n=`; строки — Emacs raw `Vec<u8>` (1:1 поддержка raw-байтов и суррогатов). Printer пишет срезами в один переиспользуемый `Bytes` (`push_bytes`/`push_i64`), детекция циклов O(N) через плотный stamp-массив (без линейного `active_pos`). Пороги `bench-gate`: read `< 3475 нс`, print-20vec `< 2537 нс`, `format` `< 357 нс`, `print-circle` `< 2000 нс`, Unicode `< 8000 нс`, deep-10k `< 3,625 мс`, RSS `< 30 МиБ`.
+- **Oracle C/Elisp sources:** `emacs/src/lread.c; emacs/src/print.c; emacs/src/editfns.c (Fformat); emacs/src/character.c`
+- **Reference ERT tests:** `emacs/test/src/lread-tests.el; emacs/test/src/print-tests.el; emacs/test/src/editfns-tests.el`
+- **Architecture, data flow, and perf budget:** Reader scans `b: [u8]` with an ASCII fast path and allocates `labels` lazily only on `#n=`; strings are Emacs raw `Vec<u8>` (1:1 support for raw bytes and surrogates). Printer writes slices into a single reusable `Bytes` (`push_bytes`/`push_i64`), with O(N) cycle detection via a dense stamp array (no linear `active_pos`). `bench-gate` thresholds: read `< 3475 ns`, print-20vec `< 2537 ns`, `format` `< 357 ns`, `print-circle` `< 2000 ns`, Unicode `< 8000 ns`, deep-10k `< 3.625 ms`, RSS `< 30 MiB`.
 
 ## Subtasks
 
-- Bad path: незакрытые скобки/строки, битые escape, невалидные #n#, raw-байты и суррогаты -> выполняются read-from-string, prin1-to-string и format; then неверный тип ошибки, паника UTF-8 или подмена байтов на U+FFFD; invariant: ошибки и сырые байты строк 1:1 с GNU Emacs 32.0.50.
-- Bad path: список глубины 10000 и 100000 при ulimit -s 8192 -> выполняются чтение и печать; then stack overflow или рекурсивный обход; invariant: reader и printer итеративны, 10000 читается < 3,625 мс и печатает 20001 символ.
-- Bad path: графы с разделяемыми поддеревьями и циклами через cons/vector/record -> печатаются с print-circle=t/nil, print-level и print-length; then зацикливание, неверная нумерация #1=/#1# или O(N^2); invariant: вывод 1:1 с оракулом, детектор циклов O(N).
-- Bad path: сложные формат-строки, флаги ширины/точности, нехватка/неверный тип аргументов -> вызывается format; then форматирование или условие ошибки отличается от оракула; invariant: вывод и ошибки format 1:1 с GNU Emacs 32.0.50.
-- Bad path: bench-gate по всем 6 кейсам чтения/печати/format/Unicode/deep10k -> сравниваются нс/оп и RSS против GNU Emacs C; then любой замер >= 1,0x vs C или RSS >= 30 МиБ; invariant: все 6 замеров строго < 1,0x vs C, нет 2МБ-монолита unicode_names.
-- Happy path: Reader, printer, format и компактный Unicode проходят 1:1 тесты, deep10k и строго `< 1,0x` против C.
+- Bad path: unclosed parens/strings, malformed escapes, invalid #n#, raw bytes, and surrogates -> read-from-string, prin1-to-string, and format run; then wrong error type, UTF-8 panic, or byte substitution with U+FFFD occurs; invariant: errors and raw string bytes match GNU Emacs 32.0.50 1:1.
+- Bad path: list of depth 10,000 and 100,000 under ulimit -s 8192 -> reading and printing run; then stack overflow or recursive traversal occurs; invariant: reader and printer are iterative, 10,000 reads in < 3.625 ms and prints 20,001 chars.
+- Bad path: graphs with shared subtrees and cycles across cons/vector/record -> printed with print-circle=t/nil, print-level, and print-length; then infinite loop, wrong #1=/#1# numbering, or O(N^2) behavior occurs; invariant: output matches the oracle 1:1 and cycle detection is O(N).
+- Bad path: complex format strings, width/precision flags, missing or wrong-type arguments -> format is called; then formatting or the error condition differs from the oracle; invariant: format output and errors match GNU Emacs 32.0.50 1:1.
+- Bad path: bench-gate across all 6 read/print/format/Unicode/deep10k cases -> ns/op and RSS are compared against GNU Emacs C; then any measurement is >= 1.0x vs C or RSS >= 30 MiB; invariant: all 6 measurements are strictly < 1.0x vs C with no 2 MiB unicode_names monolith.
+- Happy path: Reader, printer, format, and compact Unicode pass 1:1 tests, deep10k, and run strictly `< 1.0x` against C.
 
 ## Exit gate
 
-G04: дифф-тесты и deep10k при стеке 8 МБ зелёные, `bench-gate` exit 0 (< 1,0x по всем 6 замерам), ревью и 2 чистых прохода.
+G04: differential tests and deep10k under an 8 MiB stack are green, `bench-gate` exits 0 (< 1.0x across all 6 workloads), review, and 2 clean passes.
 
 ## Verification evidence
 
 
 - pending
 - ulimit -s 8192 && blood check && blood lint && blood test && ./artifacts/tools/bench_gate (+ --planted-slow) on main | 62/62 tests pass (incl deep 10k & 100k), 0 lint, 188 proved (100.0% loop-proved), all 16 workloads < 1.0x vs byte-compiled Emacs 32 (read+print 433ns 31%, print-20vec 576ns 33%, print-circle 144ns 13%, format 107ns 48%, unicode 25ns 13%, deep10k 42us 74%, RSS 23.2MiB < 30MiB vs 92.9MiB), independent review ACCEPT + 2 clean passes | single-host Zen 5 x86_64 Linux, Tasks 02-04 only
-

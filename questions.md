@@ -1,3 +1,3 @@
-# Вопросы
+# Open Questions
 
-Открытых вопросов нет. Все неоднозначности зафиксированы как предположения в `card.json` и контрактах `docs/contracts/`.
+No open questions. All resolved assumptions and engineering policies are pinned in `card.json`, `TZ.md`, and `docs/contracts/`.

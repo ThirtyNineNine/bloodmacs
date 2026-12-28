@@ -1,4 +1,4 @@
-Feature: 15 RETRO-1 (Core Runtime): переоценка курса, Zero-Trust аудит, профиль и долг
+Feature: 15 RETRO-1 (Core Runtime): Course Re-evaluation, Zero-Trust Audit, Profiling, and Debt
 
   @P0 @bad
   Scenario: Unlinked artifact or performance regression blocks RETRO-1

@@ -1,7 +1,7 @@
 # Contract: GUI and platform backends
 
-- Единый внутренний контракт frame/window/face/font/image/event для всех платформ.
-- X11/Xft, PGTK/Wayland, macOS, Windows, Haiku, Android и MS-DOS: отсутствие библиотеки/протокола даёт fallback или ошибку оракула, не падение.
-- Ресурсы (XID, Wayland fd, Cocoa объекты, HWND, потоки, шрифты, изображения) освобождаются при удалении кадра и GC.
-- Платформенные различия документируются и проверяются отдельными сценариями; TTY-контракт не деградирует.
-- Хвостовые возможности (tree-sitter, media, D-Bus, xwidget, notifications) следуют тем же правилам ресурсов и ошибок.
+- Single internal frame/window/face/font/image/event contract across all platforms.
+- X11/Xft, PGTK/Wayland, macOS, Windows, Haiku, Android, and MS-DOS: missing library/protocol produces a fallback or the oracle's error, never a crash.
+- Resources (XID, Wayland fd, Cocoa objects, HWND, threads, fonts, images) are freed on frame deletion and GC.
+- Platform differences are documented and verified by dedicated scenarios; the TTY contract must not degrade.
+- Long-tail features (tree-sitter, media, D-Bus, xwidget, notifications) follow the same resource and error rules.

@@ -1,33 +1,33 @@
 # src: emacs/src/data.c; emacs/src/fns.c; emacs/src/floatfns.c; emacs/src/bignum.c
 # tests: emacs/test/src/data-tests.el; emacs/test/src/fns-tests.el; emacs/test/src/floatfns-tests.el
-Feature: P0.A-06 Базовые встроенные функции C-ядра (`data`, `fns`, `arith`, списки, векторы, строки)
+Feature: P0.A-06 Core C Built-in Primitives (`data`, `fns`, `arith`, Lists, Vectors, Strings)
   @bad @P0
-  Scenario: Деструктивные операции (nconc, nreverse, sort, aset) на циклах или выходе за границы
-    Given циклический список, improper list, индекс вне диапазона или неверный тип
-    When вызываются nconc, nreverse, sort, nth, aref, aset, substring
-    Then зависание, паника по индексу или неверный тип ошибки
-    And invariant: circular-list/args-out-of-range/wrong-type-argument 1:1 с оракулом
+  Scenario: Destructive operations (nconc, nreverse, sort, aset) on cycles or out-of-bounds indices
+    Given a cyclic list, improper list, out-of-range index, or wrong type
+    When nconc, nreverse, sort, nth, aref, aset, and substring are called
+    Then a hang, out-of-bounds panic, or wrong error symbol occurs
+    And invariant: circular-list/args-out-of-range/wrong-type-argument match the oracle 1:1
   @bad @P0
-  Scenario: Деление на ноль, сдвиги и смешанная арифметика fixnum/bignum/float
-    Given 0, отрицательные сдвиги, bignum+float, Inf/NaN, mod/%/floor/ceiling/truncate/round
-    When вызываются арифметические и математические примитивы
-    Then trap компилятора Blood или расхождение округления/знака с оракулом
-    And invariant: arith-error/range-error и округление 1:1 с GNU Emacs 32.0.50
+  Scenario: Division by zero, bit shifts, and mixed fixnum/bignum/float arithmetic
+    Given 0, negative shifts, bignum+float, Inf/NaN, and mod/%/floor/ceiling/truncate/round
+    When arithmetic and math primitives are called
+    Then a Blood compiler trap or rounding/sign divergence from the oracle occurs
+    And invariant: arith-error/range-error and rounding match GNU Emacs 32.0.50 1:1
   @bad @P0
-  Scenario: equal на глубоких и циклических графах
-    Given два циклических графа cons/vector/string/hash-table
-    When вызывается equal
-    Then stack overflow или зависание
-    And invariant: equal завершается за конечное время и 1:1 с оракулом
+  Scenario: equal on deep and cyclic graphs
+    Given two cyclic cons/vector/string/hash-table graphs
+    When equal is called
+    Then a stack overflow or hang occurs
+    And invariant: equal terminates in finite time and matches the oracle 1:1
   @bad @P0
-  Scenario: Скорость базовых примитивов >= 1,0x vs GNU Emacs C
-    Given bench-gate на sort 10k, assq/memq, concat, mapcar и arith loop
-    When сравниваются время и аллокации с GNU Emacs C
-    Then любой примитив >= 1,0x vs C
-    And invariant: все измеряемые примитивы строго < 1,0x vs C
+  Scenario: Core primitive speed >= 1.0x vs GNU Emacs C
+    Given bench-gate on sort 10k, assq/memq, concat, mapcar, and arith loop
+    When timing and allocations are compared against GNU Emacs C
+    Then any primitive is >= 1.0x vs C
+    And invariant: all measured primitives are strictly < 1.0x vs C
   @happy @P0
-  Scenario: Базовые встроенные функции C-ядра (`data`, `fns`, `arith`, списки, векторы, строки) — паритет 1:1 и перфоманс < 1,0x vs C
-    Given замороженный оракул GNU Emacs 32.0.50 и эталонные входы/ERT (emacs/test/src/data-tests.el; emacs/test/src/fns-tests.el; emacs/test/src/floatfns-tests.el)
-    When выполняются дифференциальные тесты и bench-gate --opt 3 --lto thin
-    Then Базовые C-примитивы готовы, проходят дифф-тесты 1:1 и быстрее GNU Emacs C.
-    And bench-gate возвращает 0 (все показатели времени < 1,0x vs C, RSS <= C)
+  Scenario: Core C Built-in Primitives (`data`, `fns`, `arith`, Lists, Vectors, Strings) — 1:1 parity and < 1.0x vs C performance
+    Given the frozen GNU Emacs 32.0.50 oracle and reference inputs/ERT (emacs/test/src/data-tests.el; emacs/test/src/fns-tests.el; emacs/test/src/floatfns-tests.el)
+    When differential tests and bench-gate --opt 3 --lto thin are executed
+    Then core C primitives are ready, pass 1:1 differential tests, and run faster than GNU Emacs C.
+    And bench-gate returns 0 (all timing metrics < 1.0x vs C, RSS <= C)

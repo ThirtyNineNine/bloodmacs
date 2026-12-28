@@ -1,4 +1,4 @@
-Feature: 13 PoC-конвейер Core: `loadup.el` 108/108 и компактный `.bdmp` (<= 20 МБ, <= 20 мс)
+Feature: 13 Core PoC Pipeline: `loadup.el` 108/108 and Compact `.bdmp` (<= 20 MiB, <= 20 ms)
 
   @P0 @bad
   Scenario: Corrupt or truncated dump is rejected cleanly

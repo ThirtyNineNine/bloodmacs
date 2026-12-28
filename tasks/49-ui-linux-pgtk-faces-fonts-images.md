@@ -1,0 +1,36 @@
+---
+id: "49"
+title: "UI Linux pgtk GUI (Wayland/X11) + xfaces + font + image primitives"
+priority: "P0"
+status: pending
+depends_on: ["G48"]
+gate_out: "G49"
+tz: ["FR-06", "FR-12", "NFR-01", "NFR-02"]
+scenarios: ["scenarios/49-ui-linux-pgtk-faces-fonts-images.feature"]
+contracts: ["docs/contracts/gui-platforms.md", "docs/contracts/display.md"]
+files: ["core/ui/pgtk.blood", "core/ui/font.blood", "core/ui/image.blood", "core/host_ui.blood"]
+---
+
+## Outcome
+
+Implement native Linux GUI (`pgtk` Wayland/X11), `xfaces`, `font`/`ftfont`/`harfbuzz`, and `image` C-primitives wired into `./artifacts/tools/bloodmacs` and pass GUI `src-tests` (`xfaces-tests.el`, `font-tests.el`, `image-tests.el`).
+
+### Paths
+
+- Bad path: when Missing `DISPLAY`/`WAYLAND_DISPLAY`, corrupt image file, or unknown font family, then falls back cleanly to TTY or signals exact Emacs 32 error without crashing GUI loop; invariant: GUI resource handles (surfaces, fonts, images) are freed cleanly on frame delete or GC.
+- Happy path: when Graphical `bloodmacs` frame opens on Wayland/X11, renders faces/fonts/images, and passes GUI `src-tests`, then all UI display DEFUNs wired and tests green.
+
+## Subtasks
+
+1. Audit missing GUI DEFUNs/DEFVARs (`pgtk*.c`, `xfaces.c`, `font.c`, `image.c`) via `scripts/defun_diff.py --task 26 --list-missing`.
+2. Implement live `pgtk`, `xfaces`, `font`, and `image` backends in `core/ui/`.
+3. Verify GUI `src-tests` and live graphical frame launch.
+
+## Exit gate G49
+
+- Command: `python3 scripts/judge.py run --task 26 --strict`
+- Two distinct clean verification passes and an independent 6-point Zero-Trust review recorded in `ledger.jsonl`.
+
+## Verification evidence
+
+pending

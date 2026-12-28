@@ -1,8 +1,8 @@
 # Contract: text, buffer and file layer
 
-- Буфер -- линейная последовательность символов/байтов с явным gap/rope-представлением; позиции и маркеры инвалидируются при правке по правилам оракула.
-- Text properties, overlays, intervals, undo-boundary, narrowing и buffer-locals сохраняют наблюдаемое поведение GNU Emacs 32.0.50.
-- Multibyte-инвариант не нарушается; сырые байты проходят через `coding-system` и `unibyte`.
-- Запись файла атомарна: временный файл, fsync, rename; при ENOSPC/ошибке исходник, backup и autosave не повреждаются.
-- Lock/autosave/backup и symlink-проверки не перезаписывают чужие файлы и снимают блокировки после выхода.
-- Файловые дескрипторы -- линейные handles; утечка FD и зомби-процесс запрещены.
+- A buffer is a linear sequence of characters/bytes with an explicit gap/rope representation; positions and markers are invalidated on edits according to the oracle's rules.
+- Text properties, overlays, intervals, undo-boundary, narrowing, and buffer-locals preserve GNU Emacs 32.0.50 observable behavior.
+- The multibyte invariant is never violated; raw bytes pass through `coding-system` and `unibyte`.
+- File writes are atomic: temporary file, fsync, rename; on ENOSPC/error, the original file, backup, and autosave are not corrupted.
+- Lock/autosave/backup and symlink checks never overwrite foreign files and release locks upon exit.
+- File descriptors are linear handles; FD leaks and zombie processes are forbidden.

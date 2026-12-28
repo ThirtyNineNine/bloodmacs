@@ -1,4 +1,4 @@
-Feature: 20 WAVE-EXIT Core Checkpoint: сквозная приёмка ядра, честный `bench-gate`, отчёт владельцу
+Feature: 20 WAVE-EXIT Core Checkpoint: End-to-End Core Acceptance, Honest `bench-gate`, Owner Report
 
   @P0 @bad
   Scenario: Any unmet Core threshold blocks opening Wave 2 TUI

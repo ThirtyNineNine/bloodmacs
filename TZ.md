@@ -1,53 +1,54 @@
-# TZ -- bloodmacs: нативное переписывание ядра GNU Emacs 32.0.50 на Blood
+# TZ — bloodmacs: Native Rewrite of GNU Emacs 32.0.50 Core in Blood
 
-Продукт: bloodmacs. Полная замена исполняемого C-ядра GNU Emacs 32.0.50 (commit `6e3df2a4b3e`, `emacs/src/*.c`) на языке Blood.
-Границы: на Blood реализуются нативные C-примитивы (`DEFUN`: 937 Core + 372 TUI + 326 UI для Linux) и байткод-VM/компилятор; штатная библиотека `emacs/lisp/`, внешние `.el`/`.elc` пакеты и немодифицированный Doom Emacs исполняются напрямую без правок.
-Не-цель: `.bel`, второй диалект, фейковые `compat/`-клоны и переписывание `.el`-библиотек/режимов на Blood.
+Product: `bloodmacs`. Clean-room native replacement of the GNU Emacs 32.0.50 C core (commit `6e3df2a4b3e`, `emacs/src/*.c`) in the Blood 0.0.22 programming language.
+Boundaries: Blood implements native C primitives (`DEFUN`: 927 Core + 369 TUI + 220 UI = 1,516 unique Linux DEFUNs across 73 active C files) and the bytecode VM/compiler; unmodified `emacs/lisp/`, external `.el`/`.elc` packages, and unmodified Doom Emacs execute directly on top without changes.
+Non-goals: `.bel` dialect, secondary Lisp dialect, fake `compat/` shims, and rewriting `.el` libraries/modes in Blood.
 
-## Функциональные требования
+## Functional Requirements
 
-- FR-01. Рантайм Elisp: 8Б tagged Value, символы, таблицы, чтение, печать, вычисление, макросы, замыкания, управление и диагностика.
-- FR-02. Компилятор Elisp и байткод-VM: макрораскрытие, лексический анализ, оптимизация, байткод `.elc` с двусторонней совместимостью с GNU Emacs 32.0.50.
-- FR-03. Текст и буферы: позиции, свойства, оверлеи, маркеры, undo, narrowing, multibyte и кодировки/наборы символов.
-- FR-04. Поиск, регулярные выражения, синтаксические таблицы, регистр и замена.
-- FR-05. Файлы, каталоги, обработчики имён файлов, уведомления (`inotify`), процессы, PTY, сеть, TLS, таймеры, потоки и ОС-сервисы.
-- FR-06. Командный цикл, keymaps, минибуфер, окна/фреймы, `bidi`, TTY-redisplay (`-nw`) и графический интерфейс (`pgtk`).
-- FR-07. Сборка, штатный `emacs/lisp/loadup.el` (108 файлов), CLI, `--batch`, компактный дамп `.bdmp`, демон `--daemon`, `emacsclient` и `lib-src`.
-- FR-08. Пакеты: штатные `startup.el`, `package.el`, `use-package.el`, `straight.el`, autoloads и `load-path` без модификаций.
-- FR-09. Внутренний контрольный гейт немодифицированного Doom Emacs (`bin/doom sync`, `bin/doom doctor`, `-nw`, модули) без правок Doom и без упоминания в публичном `README.md`.
-- FR-10. Динамические модули C ABI (`emacs-module.h`) и нативная компиляция Elisp (`comp.c`).
-- FR-11. Стандартная библиотека `emacs/lisp/` исполняется без модификаций поверх нативных C-примитивов ядра и байткод-VM Bloodmacs (ревизия 2026-12-26: переписывание `.el`-библиотек и режимов на Blood отменено и запрещено).
-- FR-12. Графический интерфейс Linux (`pgtk`, `xfaces`/`font`, `image`), инкрементальный `treesit.c`, D-Bus, медиа и кросс-платформенные адаптеры (macOS, Windows).
+- FR-01. Elisp runtime: 8-byte tagged `Value` (62-bit fixnum), symbols, obarray, hash/char tables, zero-copy reader, printer, `format`, evaluator, macros, closures, control flow, and backtrace diagnostics.
+- FR-02. Elisp compiler and bytecode VM: macro expansion, lexical closure conversion (`cconv`), optimization, and `.elc` bytecode with bidirectional compatibility against GNU Emacs 32.0.50.
+- FR-03. Text and buffers: positions, text properties, overlays, markers, undo, narrowing, multibyte internal encoding, coding systems, and charsets.
+- FR-04. Search, regular expressions, syntax tables, case folding, and text replacement.
+- FR-05. Files, directories, file name handlers, filesystem notifications (`inotify`), processes, PTYs, networking, TLS, timers, threads, and OS services.
+- FR-06. Command loop, keymaps, minibuffer, windows/frames, `bidi`, TTY redisplay (`-nw`), and graphical UI (`pgtk`).
+- FR-07. Build, unmodified `emacs/lisp/loadup.el` (108 files), CLI, `--batch`, compact `.bdmp` dump, `--daemon`, `emacsclient`, and `lib-src`.
+- FR-08. Packages: unmodified `startup.el`, `package.el`, `use-package.el`, `straight.el`, autoloads, and `load-path`.
+- FR-09. Internal verification gate on unmodified Doom Emacs (`bin/doom sync`, `bin/doom doctor`, `-nw`, modules) without modifying Doom and without mentioning personal checkpoints in public `README.md`.
+- FR-10. Dynamic C ABI modules (`emacs-module.h`) and native Elisp compilation (`comp.c`).
+- FR-11. Unmodified `emacs/lisp/` standard library executes directly on top of Bloodmacs native C primitives and bytecode VM (2026-12-26 revision: rewriting `.el` libraries and modes in Blood is permanently canceled and prohibited).
+- FR-12. Linux GUI (`pgtk`, `xfaces`/`font`, `image`), incremental `treesit.c`, D-Bus, media, and cross-platform adapters (macOS, Windows).
 
-## Нефункциональные требования
+## Non-Functional Requirements
 
-- NFR-01. 100% совместимость поведения с GNU Emacs 32.0.50 на неизменённых `emacs/test/src/*-tests.el`, `emacs/test/lisp/`, пакетах и контрольных сценариях.
-- NFR-02. Только Blood в нативном ядре; без C-ядра, без `.bel`, без `compat/`-заглушек и без неподключённых к VM библиотек.
-- NFR-03. Честные сквозные перфоманс-бюджеты против байткод-скомпилированного GNU Emacs 32.0.50 на том же хосте (`< 1,0x` по времени, цель `<= 0,80x`, `RSS <= C`).
-- NFR-04. Сохранность данных при `kill -9`, `ENOSPC`, read-only, обрыве сети, битой кодировке и миграции.
-- NFR-05. Безопасность памяти и явное владение; точный GC с полным рутингом `Vm` и `HostState`, без use-after-free.
-- NFR-06. Оракул и TDD-корпус: `emacs/test` (49 `src/*-tests.el` = 1 012 ERT, `lisp/emacs-lisp` = 1 161 ERT, всего 6 914 ERT) заморожен и проверяется 1:1.
-- NFR-07. Три волны приёмки (`Core Checkpoint` -> `TUI Checkpoint` -> `UI Checkpoint`) с жёсткими `WAVE-EXIT` гейтами, откатом и блокировкой при открытом дефекте.
-- NFR-08. Воспроизводимая оффлайн-сборка на Blood 0.0.22 (последовательно, `nice -n 19`, `BLOOD_JOBS=1`, `BLOOD_THREADS=1`).
-- NFR-09. Обязательные блокирующие `RETRO`-задачи прямо в графе `TODO.md` каждые 2–3 задачи (проверка бизнес-курса, сценариев, профиля, Zero-Trust ссылок и долга).
-- NFR-10. Политика Zero Trust: каждый файл/модуль/цифра имеют причину (`TZ`), проверяются живой командой, подключены в живой продукт и подтверждены `todo.py validate` = 0, двумя различными чистыми проходами и независимым анти-фейк ревью.
+- NFR-01. 100% behavioral parity with GNU Emacs 32.0.50 on unmodified `emacs/test/src/*-tests.el`, `emacs/test/lisp/`, packages, and negative/edge scenarios.
+- NFR-02. Pure Blood in the native core; zero C core, zero `.bel`, zero `compat/` shims, and zero unwired libraries outside the live VM.
+- NFR-03. Honest end-to-end performance budgets against byte-compiled GNU Emacs 32.0.50 on the same host (`< 1.0x` wall time, target `<= 0.80x`, `RSS <= C`).
+- NFR-04. Data durability under `kill -9`, `ENOSPC`, read-only filesystems, dropped network connections, invalid encodings, and migration.
+- NFR-05. Memory safety and explicit ownership; precise GC with complete rooting of `Vm` and `HostState`, zero use-after-free.
+- NFR-06. Oracle and TDD corpus: `emacs/test` (49 `src/*-tests.el` = 1,012 ERT, `lisp/emacs-lisp` = 1,161+ ERT, 6,914 ERT total) is read-only and verified 1:1.
+- NFR-07. Sequential acceptance waves (`Core Checkpoint` -> `Sterile Core 100%` -> `TUI Checkpoint` -> `UI Checkpoint`) with mandatory `WAVE-EXIT` gates, rollback paths, and blocking on open defects.
+- NFR-08. Reproducible offline builds on Blood 0.0.22: two-tier sequential host discipline — fast `--dev` (`~2s` incremental) for inner dev loops and sequential single-build `BLOOD_JOBS=4 BLOOD_THREADS=4 BLOOD_CPU=native nice -n 19` for `--opt 3 --lto thin` gate builds (never parallel builds across agents).
+- NFR-09. Mandatory blocking `RETRO` tasks embedded in the `TODO.md` DAG every 2-3 implementation tasks (auditing course alignment, scenarios, performance profile, Zero-Trust links, and debt).
+- NFR-10. Zero-Trust engineering policy: every file, module, and metric has a documented reason (`TZ`), runnable verification command, live link into `./artifacts/tools/bloodmacs`, `todo.py validate` exit 0, two distinct clean passes, and an independent anti-theater review. All repository artifacts (`TZ.md`, `TODO.md`, `tasks/`, `scenarios/`, `docs/`, `rnd/`, `card.json`) are maintained strictly in English.
 
-## 2026-12-25 — Архитектурная ревизия платформ и гейтов
+## 2026-12-25 — Platform and Gate Architecture Revision
 
-- Уточнение FR-12: целевые релизные платформы — **Linux, macOS и Windows**; Haiku, Android, MS-DOS и Xwidgets выведены из релизных блокеров до появления таргетов Blood.
-- Уточнение NFR-03: автоматический `bench-gate` (`blood build --opt 3 --lto thin`, медиана 5 запусков) блокирует закрытие с exit code 2 при замере `>= 1,0x` vs GNU Emacs 32.0.50 или росте RSS.
+- FR-12 scope: target release platforms are **Linux, macOS, and Windows**; Haiku, Android, MS-DOS, and Xwidgets remain out of release blockers until Blood targets exist.
+- NFR-03 gate: automated `bench_gate` (`blood build --opt 3 --lto thin`, median of 5 runs) blocks closure with exit code 2 on `>= 1.0x` slowdown vs GNU Emacs 32.0.50 or RSS regression.
 
-## 2026-12-26 — Ревизия Zero Trust, отказ от переписывания `.el` и 3 волны приёмки
+## 2026-12-26 — Zero-Trust Revision, Cancellation of `.el` Rewrites, and Acceptance Waves
 
-- Ревизия FR-11: переписывание встроенных `.el`-библиотек и режимов (`subr`, `simple`, `Org`, `Dired`, `VC`, `Calc`) на Blood **отменено**. Переписывается строго C-ядро (`emacs/src/*.c`: `937 Core + 372 TUI + 326 UI = 1 635` Linux `DEFUN`), а штатный `emacs/lisp/` работает поверх него без модификаций.
-- Введена политика **Zero Trust** (`NFR-10`): любой модуль обязан быть подключён как живой `subr` в `./artifacts/tools/bloodmacs`, проверен на реальных тестах оракула и связан в `todo.py validate` / `todo.py audit-links`.
-- План пересобран в 3 последовательные волны с явными блокирующими `RETRO` (каждые 2–3 задачи) и `WAVE-EXIT` гейтами:
-  - **Волна 1 (`Core Checkpoint`, 937 `DEFUN`):** `loadup.el` 108/108, `.bdmp <= 20 МБ` / старт `<= 20 мс`, 100% Core `emacs/test/src/*-tests.el`, 100% `emacs/test/lisp/emacs-lisp/*-tests.el`.
-  - **Волна 2 (`TUI Checkpoint`, +372 `DEFUN`):** 100% TUI `emacs/test/src/*-tests.el`, живой `bloodmacs -nw` поверх `Vm` (удаление заглушки `cli/tty_app.blood`), `startup.el`/`package.el`/`use-package`/`straight.el` и внутренний гейт Doom `-nw`.
-  - **Волна 3 (`UI Checkpoint`, +326 `DEFUN`):** `pgtk`/`xfaces`/`font`/`image`, `comp.c`/`treesit.c`/`--daemon`/`emacsclient`, полный корпус `emacs/test/` (6 914 ERT), PGO/LTO, адаптеры macOS/Windows.
+- FR-11 revision: rewriting built-in `.el` libraries/modes (`subr`, `simple`, `Org`, `Dired`, `VC`, `Calc`) in Blood is **canceled**. Only the C core (`emacs/src/*.c`: `927 Core + 369 TUI + 220 UI = 1,516` Linux `DEFUN`s) is implemented in Blood; unmodified `emacs/lisp/` runs on top.
+- Zero-Trust policy (`NFR-10`): every module must be wired as live `subr` primitives in `./artifacts/tools/bloodmacs`, verified against real oracle tests, and linked in `todo.py validate` / `todo.py audit-links`.
+- Plan organized into sequential acceptance waves with blocking `RETRO` and `WAVE-EXIT` gates.
 
-## 2026-12-28 — Ревизия честного сквозного `bench-gate` (Wave 1–2 vs Wave 3 `.eln`/PGO)
+## 2026-12-28 — Honest End-to-End `bench_gate`, Sterile Core 100% Atomic Decomposition, and Fast Build Loop
 
-- После переписывания `scripts/bench_gate/main.blood` в 100% честный подпроцессный формат (66 идентичных byte-compiled Elisp/CLI ворклоадов + post-GC `VmRSS` на `./artifacts/tools/bloodmacs` против read-only оракула `artifacts/oracle/install/bin/emacs`, который собран с `--with-native-compilation` и содержит ~3 070 `.eln` нативных функций) зафиксировано разделение по волнам без скрытия замеров:
-  - **На Волнах 1–2 (`./artifacts/tools/bench_gate`, без флагов):** прогоняются и печатаются **все 66** честных сквозных замеров + `VmRSS` + 5 `[micro-internal]` бюджетов; гейт требует 100% совпадения контрольных сумм, `post_gc_rss_kib <= C`, `mvp1_cold_start < 20 мс` и `< C`, `geomean <= 0,80x` (`<= 80%`) по всем 66 ворклоадам, отсутствие регрессий и гарантированный `exit 2` на `--planted-slow`.
-  - **На Волне 3 (`G27` `comp.c` + `G29` `--pgo`, `./artifacts/tools/bench_gate --strict-all`):** жёсткий порог `< 1,0x` на **каждом** из 66/66 ворклоадов (включая 5 `.eln`-зависимых компиляторных/stdlib ворклоадов и 10 плотных C-subr ворклоадов `103–128%`, ожидающих `comp.c` и релизный `--pgo`).
+- Honest subprocess `bench_gate` (`scripts/bench_gate/main.blood`): runs and prints **all 66** identical byte-compiled Elisp/CLI workloads + post-GC `VmRSS` on `./artifacts/tools/bloodmacs` vs read-only `artifacts/oracle/install/bin/emacs` (which ships with ~3,070 `.eln` native-compiled functions):
+  - **Waves 1–2 (`./artifacts/tools/bench_gate`):** requires 100% checksum match, `post_gc_rss_kib <= C`, `mvp1_cold_start < 20 ms` and `< C`, `geomean <= 0.80x` (`<= 80%`) across all 66 workloads, zero regressions, and guaranteed `exit 2` on `--planted-slow`.
+  - **Wave 3 (`G50` `comp.c` + `G53` `--pgo`, `./artifacts/tools/bench_gate --strict-all`):** strict `< 1.0x` on **every** individual workload (66/66).
+- **Sterile Core 100% & Atomic Decomposition (Owner Directive 2026-12-28):**
+  - Monolithic open tasks (`21..30`) are decomposed into atomic, single-concern tasks (`21..55`) starting with **Wave 1.5 — Sterile Core 100%** (`21..36`) to eliminate every remaining Core runtime, reader, bytecode, SQLite, EIEIO/CL, and syntax/editing parity gap before Wave 2 TUI (`37..48`) and Wave 3 UI (`49..55`).
+  - All project artifacts are standardized to **English only**.
+  - Build workflow adopts two-tier discipline (`NFR-08`): `blood build --dev` (`~2s` incremental) for rapid inner debugging and sequential `BLOOD_JOBS=4 BLOOD_THREADS=4 BLOOD_CPU=native nice -n 19` for `--opt 3 --lto thin` gate builds.

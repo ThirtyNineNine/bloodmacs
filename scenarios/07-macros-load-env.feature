@@ -1,39 +1,39 @@
 # src: emacs/src/lread.c; emacs/src/eval.c; emacs/lisp/emacs-lisp/macroexp.el; emacs/lisp/emacs-lisp/backquote.el
 # tests: emacs/test/src/lread-tests.el; emacs/test/lisp/emacs-lisp/macroexp-tests.el; emacs/test/lisp/emacs-lisp/backquote-tests.el
-Feature: P0.A-07 Макросы, backquote, `macroexp`, `load`/`require`/`autoload` и `load-history`
+Feature: P0.A-07 Macros, Backquote, `macroexp`, `load`/`require`/`autoload`, and `load-history`
   @bad @P0
-  Scenario: Ошибка или циклический require оставляет полузагруженную feature или битый load-history
-    Given отсутствующий файл, цикл A->B->A или ошибка посередине файла
-    When выполняются load и require
-    Then feature помечена загруженной или load-history повреждён
-    And invariant: ошибка 1:1 с оракулом, полузагруженного состояния нет
+  Scenario: Error or cyclic require leaves a half-loaded feature or corrupted load-history
+    Given a missing file, an A->B->A cycle, or an error mid-file
+    When load and require are executed
+    Then the feature is marked as loaded or load-history is corrupted
+    And invariant: errors match the oracle 1:1 with no half-loaded state
   @bad @P0
-  Scenario: Неверный выбор .el vs .elc при load-prefer-newer и load-suffixes
-    Given пара .el/.elc с разными mtime при load-prefer-newer nil/t
-    When вызывается load
-    Then загружается не тот файл или нарушен порядок load-path
-    And invariant: выбор файла и mtime-логика 1:1 с GNU Emacs 32.0.50
+  Scenario: Wrong .el vs .elc selection under load-prefer-newer and load-suffixes
+    Given a .el/.elc pair with different mtimes under load-prefer-newer nil/t
+    When load is called
+    Then the wrong file is loaded or load-path order is violated
+    And invariant: file selection and mtime logic match GNU Emacs 32.0.50 1:1
   @bad @P0
-  Scenario: Бесконечное раскрытие макроса или сбой autoload
-    Given рекурсивный defmacro и autoload на отсутствующий/битый файл
-    When выполняется macroexpand или вызов autoload
-    Then зависание, stack overflow или порча autoload-определения
-    And invariant: лимит/ошибка и сохранность autoload 1:1 с оракулом
+  Scenario: Infinite macro expansion or autoload failure
+    Given a recursive defmacro and an autoload targeting a missing/corrupt file
+    When macroexpand or an autoload call is executed
+    Then a hang, stack overflow, or corruption of the autoload definition occurs
+    And invariant: expansion limit/error and autoload preservation match the oracle 1:1
   @bad @P0
-  Scenario: Скорость load и macroexpand >= 1,0x vs GNU Emacs C
-    Given bench-gate загрузки и раскрытия макросов на реальных файлах emacs/lisp/emacs-lisp/
-    When сравнивается время с GNU Emacs C
-    Then Blood >= 1,0x vs C
-    And invariant: load и macroexpand строго < 1,0x vs C
+  Scenario: load and macroexpand speed >= 1.0x vs GNU Emacs C
+    Given bench-gate loading and macro-expanding real files from emacs/lisp/emacs-lisp/
+    When timing is compared against GNU Emacs C
+    Then Blood is >= 1.0x vs C
+    And invariant: load and macroexpand are strictly < 1.0x vs C
   @bad @P0
-  Scenario: Ретроспектива и профилирование (P0.A-07)
-    Given пара задач завершена кандидатами на приёмку
-    When выполняется RETRO-3 после пары 06–07: профиль примитивов, `load` и `macroexpand` против C, устранение всех аллокаций.
-    Then остаются открытые находки, непрофилированный горячий путь или bench-gate >= 1,0x vs C
-    And invariant: нет открытых дефектов, профиль до/после зафиксирован и bench-gate exit 0
+  Scenario: Retrospective and profiling (P0.A-07)
+    Given the task pair is complete as acceptance candidates
+    When RETRO-3 runs after tasks 06-07: profile primitives, `load`, and `macroexpand` against C and eliminate hot allocations
+    Then open findings, an unprofiled hot path, or bench-gate >= 1.0x vs C remain
+    And invariant: zero open defects, before/after profiles recorded, and bench-gate exits 0
   @happy @P0
-  Scenario: Макросы, backquote, `macroexp`, `load`/`require`/`autoload` и `load-history` — паритет 1:1 и перфоманс < 1,0x vs C
-    Given замороженный оракул GNU Emacs 32.0.50 и эталонные входы/ERT (emacs/test/src/lread-tests.el; emacs/test/lisp/emacs-lisp/macroexp-tests.el; emacs/test/lisp/emacs-lisp/backquote-tests.el)
-    When выполняются дифференциальные тесты и bench-gate --opt 3 --lto thin
-    Then Макросы, backquote, `load`/`require`/`autoload` и `load-history` совпадают с оракулом и быстрее C.
-    And bench-gate возвращает 0 (все показатели времени < 1,0x vs C, RSS <= C)
+  Scenario: Macros, Backquote, `macroexp`, `load`/`require`/`autoload`, and `load-history` — 1:1 parity and < 1.0x vs C performance
+    Given the frozen GNU Emacs 32.0.50 oracle and reference inputs/ERT (emacs/test/src/lread-tests.el; emacs/test/lisp/emacs-lisp/macroexp-tests.el; emacs/test/lisp/emacs-lisp/backquote-tests.el)
+    When differential tests and bench-gate --opt 3 --lto thin are executed
+    Then macros, backquote, `load`/`require`/`autoload`, and `load-history` match the oracle and run faster than C.
+    And bench-gate returns 0 (all timing metrics < 1.0x vs C, RSS <= C)

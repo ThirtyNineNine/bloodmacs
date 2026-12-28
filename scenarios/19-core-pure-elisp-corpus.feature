@@ -1,4 +1,4 @@
-Feature: 19 Верификация чистого Elisp: `emacs/test/lisp/emacs-lisp/*-tests.el` (1 161 ERT без правок)
+Feature: 19 Pure Elisp Verification: `emacs/test/lisp/emacs-lisp/*-tests.el` (1,161 Unmodified ERT Tests)
 
   @P0 @bad
   Scenario: Any attempt to paper over Elisp failures with compat clones is rejected

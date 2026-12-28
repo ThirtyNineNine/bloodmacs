@@ -1,4 +1,4 @@
-Feature: 18 RETRO-2 (Core Editor + OS): переоценка курса, Zero-Trust аудит, профиль и регрессии
+Feature: 18 RETRO-2 (Core Editor + OS): Course Re-evaluation, Zero-Trust Audit, Profiling, and Regressions
 
   @P0 @bad
   Scenario: Any Core src-test regression or orphan file blocks RETRO-2

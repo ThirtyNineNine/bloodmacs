@@ -1,8 +1,8 @@
 # Contract: command loop, TTY and display
 
-- Командный цикл: события, prefix arg, keymaps, remap, function-key-map, минибуфер, completion и history совпадают с оракулом.
-- Redisplay TTY: screen-сетка, курсор, mode line, echo area, faces, scrolling, resize и SIGWINCH соответствуют оракулу.
-- **Сверхдлинные строки (O(viewport), без `so-long-mode`):** рендер и раскладка читают строго видимый срез окна `[hscroll .. hscroll + cols]` за O(viewport), никогда не сканируя 500k-символьные строки целиком; `bidi` включается лениво только при наличии реальных RTL-символов (`>= 0x0590`), обеспечивая 0 затрат на LTR-коде.
-- Выход/падение терминала и SIGTSTP/SIGCONT оставляют терминал в корректном режиме.
-- GUI-слои X11/PGTK/macOS/Windows имеют единый контракт frame/window/face/font/image и не ломают TTY.
-- Все PTY/GUI проверки идут с реальными окнами/эмуляторами и снимками, а не с заглушками.
+- Command loop: events, prefix arg, keymaps, remap, function-key-map, minibuffer, completion, and history match the oracle.
+- TTY redisplay: screen grid, cursor, mode line, echo area, faces, scrolling, resize, and SIGWINCH match the oracle.
+- **Ultra-long lines (O(viewport), without `so-long-mode`):** rendering and layout read strictly the visible window slice `[hscroll .. hscroll + cols]` in O(viewport), never scanning 500k-character lines in full; `bidi` is enabled lazily only when actual RTL characters (`>= 0x0590`) are present, ensuring 0 overhead on LTR code.
+- Terminal exit/crash and SIGTSTP/SIGCONT leave the terminal in a valid mode.
+- GUI layers X11/PGTK/macOS/Windows share a single frame/window/face/font/image contract and do not break TTY.
+- All PTY/GUI checks run against real windows/emulators and snapshots, not stubs.

@@ -18,6 +18,7 @@ Hard prohibitions (automatic reject):
 - **Zero Toy Mocks & Honest End-to-End Benchmarks (`.agents/skills/bloodmacs-bench/SKILL.md`):** never benchmark an in-process Blood struct against Emacs executing Elisp or spawning an OS process; never mock `loadup.el`, `emacs/test/`, or Doom Emacs.
 - **Zero Hand-Written Parity / Zero Private Leaks in `README.md`:** `README.md` parity numbers MUST come from `./scripts/parity_report.sh`. The `Name` column in `README.md` contains ONLY clean module names (no parenthetical metadata). NEVER mention personal checkpoints (Doom Emacs) in public `README.md`.
 - **Single Source of Truth & Tracker Gate:** before closing any task, `python3 /home/veschin/.gemini/config/skills/rdd/scripts/todo.py --root /home/veschin/work/bloodmacs validate` MUST exit `0`.
+- **English-Only Repository Artifacts:** ALL project artifacts (`TZ.md`, `TODO.md`, `card.json`, `00_index.md`, `questions.md`, `tasks/*.md`, `scenarios/*.feature`, `docs/**/*.md`, `rnd/**/*.md`, `README.md`) MUST be written strictly in English (zero Cyrillic outside Unicode/casefold test strings in code/tests).
 - **Whole-Class Fix Rule:** whenever a defect or doc error is caught, audit and fix the entire class of that defect across the repository, never just the single reported line.
 
 ---
@@ -75,10 +76,15 @@ No wave advances until its blocking `WAVE-EXIT` task passes and is demonstrated 
 
 ## 5. Execution, Host Resource & Git Discipline
 
-- **Sequential Single-Threaded Lowest-Priority Builds (STRICT):**
-  ```sh
-  ulimit -s 8192 && BLOOD_JOBS=1 BLOOD_THREADS=1 BLOOD_CPU=native nice -n 19 blood ...
-  ```
+- **Two-Tier Sequential Lowest-Priority Builds (STRICT — never run two builds concurrently):**
+  - **Fast inner dev loop (~2s incremental):**
+    ```sh
+    ulimit -s 8192 && BLOOD_JOBS=1 BLOOD_THREADS=1 BLOOD_CPU=native nice -n 19 blood build cli.main --dev -o artifacts/tools/bloodmacs-dev
+    ```
+  - **Release / gate / `bench_gate` builds (single build at a time, 4 threads, lowest priority):**
+    ```sh
+    ulimit -s 8192 && BLOOD_JOBS=4 BLOOD_THREADS=4 BLOOD_CPU=native nice -n 19 blood build cli.main --opt 3 --lto thin -o artifacts/tools/bloodmacs
+    ```
 - **Subagent Authors:** NEVER run `blood build/check/test` in parallel authoring subagents. Only the coordinator builds/tests sequentially.
 - **Git Identity & Hygiene:** `Oleg Veschin <veschindev@gmail.com>`. Track new files immediately (`git add -N`/`git add`), merge `--no-ff` into `main` after closed gates, push `origin`.
 - **Project Skills:** Read `.agents/skills/bloodmacs-task-loop/SKILL.md`, `.agents/skills/bloodmacs-orchestrator/SKILL.md` (when orchestrating GLM-5.4 workers from Opus/Gemini), `.agents/skills/bloodmacs-glm-worker/SKILL.md` (when running as a GLM-5.4 worker), `.agents/skills/bloodmacs-integrity/SKILL.md`, `.agents/skills/emacs-parity/SKILL.md`, and `.agents/skills/bloodmacs-bench/SKILL.md` before authoring or reviewing code.

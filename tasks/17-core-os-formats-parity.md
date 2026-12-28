@@ -16,28 +16,28 @@ verify: ["python3 scripts/judge.py verify-freeze", "python3 scripts/judge.py run
 
 ## Outcome
 
-Довести до 100% прохождения все эталонные тесты ОС, кодировок, нативных форматов и C ABI в `emacs/test/src/`: `callproc`, `coding`, `decompress`, `emacs-module`, `fileio`, `filelock`, `inotify`, `json`, `process`, `sqlite`, `timefns`, `xml` (`0 unexpected`, реальные ОС-вызовы и FFI).
+Bring all reference tests for OS integration, coding systems, native formats, and C ABI in `emacs/test/src/` to 100% pass: `callproc`, `coding`, `decompress`, `emacs-module`, `fileio`, `filelock`, `inotify`, `json`, `process`, `sqlite`, `timefns`, `xml` (`0 unexpected`, real OS calls and FFI).
 
 ## Subtasks
 
-### 17.1 Файлы, процессы, время, уведомления и кодировки
+### 17.1 Files, processes, time, notifications, and coding systems
 
 - **Bad path -- missing files, symlink loops, ENOSPC/permission errors, broken coding sequences, non-zero subprocess exit.** Given negative cases in `fileio-tests.el`, `filelock-tests.el`, `process-tests.el`, `coding-tests.el`, `timefns-tests.el`, when executed on `bloodmacs`, then exact POSIX/Emacs signals fire with atomic writes intact and zero leaked FDs or temp files; invariant: data durability and POSIX symlink semantics hold. `[FR-03, FR-05, NFR-04]`
 - **Happy path -- 100% ERT pass on OS/coding suites.** Given unmodified `callproc`, `coding`, `fileio`, `filelock`, `inotify`, `process`, `timefns` tests, when executed on `bloodmacs`, then all pass with `0 unexpected`; invariant: real OS process/fs calls with zero mocks. `[FR-05, NFR-01, NFR-06]`
 
-### 17.2 Нативные форматы (`json`, `xml`, `decompress`, `sqlite`) и динамические модули (`emacs-module`)
+### 17.2 Native formats (`json`, `xml`, `decompress`, `sqlite`) and dynamic modules (`emacs-module`)
 
 - **Bad path -- malformed JSON/XML/gzip/SQL, invalid dynamic module ABI version or non-local exit across FFI.** Given negative tests in `json-tests.el`, `xml-tests.el`, `decompress-tests.el`, `sqlite-tests.el`, `emacs-module-tests.el`, when executed on `bloodmacs`, then exact error symbols are signaled with zero crashes or leaks; invariant: FFI boundary preserves GC and unwind safety. `[FR-10, NFR-04, NFR-05]`
-- **Happy path -- 100% ERT pass on format & module suites under perf budget.** Given unmodified oracle suites and `bench_gate`, when run sequentially, then all pass with `0 unexpected` and `bench_gate <= 0,80x`; invariant: `decompress-tests.el` resolves real test resources via `load-file-name`. `[FR-10, NFR-03, NFR-10]`
+- **Happy path -- 100% ERT pass on format & module suites under perf budget.** Given unmodified oracle suites and `bench_gate`, when run sequentially, then all pass with `0 unexpected` and `bench_gate <= 0.80x`; invariant: `decompress-tests.el` resolves real test resources via `load-file-name`. `[FR-10, NFR-03, NFR-10]`
 
 ## Exit gate G17
 
-Все 12 файлов `emacs/test/src/{callproc,coding,decompress,emacs-module,fileio,filelock,inotify,json,process,sqlite,timefns,xml}-tests.el` проходят `0 unexpected`; `bench_gate <= 0,80x`; `todo.py validate` = 0.
+All 12 files `emacs/test/src/{callproc,coding,decompress,emacs-module,fileio,filelock,inotify,json,process,sqlite,timefns,xml}-tests.el` pass with `0 unexpected`; `bench_gate <= 0.80x`; `todo.py validate` = 0.
 
 
-**Машинный манифест задачи (`scripts/defun_diff.py --task 17 --strict`):**
-- C-файлы (19): `atimer.c, callproc.c, ccl.c, charset.c, coding.c, decompress.c, dired.c, emacs-module.c, fileio.c, filelock.c, gnutls.c, inotify.c, json.c, process.c, sqlite.c, sysdep.c, thread.c, timefns.c, xml.c`
-- Тесты `emacs/test/src/` (14): `callproc-tests.el, charset-tests.el, coding-tests.el, decompress-tests.el, emacs-module-tests.el, fileio-tests.el, filelock-tests.el, inotify-tests.el, json-tests.el, process-tests.el, sqlite-tests.el, thread-tests.el, timefns-tests.el, xml-tests.el`
+**Machine task manifest (`scripts/defun_diff.py --task 17 --strict`):**
+- C files (19): `atimer.c, callproc.c, ccl.c, charset.c, coding.c, decompress.c, dired.c, emacs-module.c, fileio.c, filelock.c, gnutls.c, inotify.c, json.c, process.c, sqlite.c, sysdep.c, thread.c, timefns.c, xml.c`
+- `emacs/test/src/` tests (14): `callproc-tests.el, charset-tests.el, coding-tests.el, decompress-tests.el, emacs-module-tests.el, fileio-tests.el, filelock-tests.el, inotify-tests.el, json-tests.el, process-tests.el, sqlite-tests.el, thread-tests.el, timefns-tests.el, xml-tests.el`
 
 ## Verification evidence
 
@@ -47,4 +47,3 @@ verify: ["python3 scripts/judge.py verify-freeze", "python3 scripts/judge.py run
 - ./artifacts/tools/bench_gate && ./artifacts/tools/bench_gate --planted-slow | PASS (exit 0; --planted-slow exit 2): Wave 1-2 NFR-03 geomean=68% (<= 80%), 47/66 strictly < 1.0x (file_io_50mb=95%, dir_files_10k=33%, expand_fname_100k=74%, xml_parse_10mb=56%, sqlite_select_100k=58%, proc_pipe_100mb=15%, proc_call_500=77%, proc_timers_1k=63%, coding_50mb_utf8=15%, coding_bidi_pass=49%, jka_compr_4mb=80%, post_gc_rss_kib=106896 KiB vs 125796 KiB PASS, 5/5 [micro-internal] PASS); Round 3 Zero-Trust ACCEPT (e39a18e2) verified T17-A datagram address & T17-B process-tests.el 37 expected 0 unexpected 4 skipped (1:1 Emacs 32) | 2026-12-28 NFR-03 revision in TZ.md & docs/contracts/perf.md
 - blood lint core bootstrap compiler vm cli scripts/bench_gate | exit 0 (0 errors, 0 warnings) | advice only
 - judge verify-freeze && judge run --task 17 --strict && bench_gate | 285/285 DEFUNs, 85/85 DEFVARs, 14/14 suites 0 unexpected (process-tests 37/41 1:1 Emacs 32), geomean=68% <= 80%, RSS<=C, Round 3 ACCEPT (e39a18e2) | upstream platform skips matching Emacs 32
-
