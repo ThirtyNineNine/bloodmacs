@@ -2313,7 +2313,21 @@ priv fn find_interactive_in_body(vm: runtime.gc.Vm, body: u64) -> Option<u64> {
     .None
 }
 
-priv fn extract_interactive_form(mut vm: runtime.gc.Vm, cmd: u64) -> Result<Option<u64>, runtime.control.Control> {
+priv fn is_valid_docstring_val(vm: runtime.gc.Vm, v: u64) -> bool {
+    if v == runtime.value.V_NIL || runtime.value.is_str(v) || runtime.value.is_fix(v) {
+        return true
+    }
+    if runtime.value.is_cons(v) {
+        let a = vm.car_fast(v)
+        let d = vm.cdr_fast(v)
+        if runtime.value.is_str(a) && runtime.value.is_fix(d) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn extract_interactive_form(mut vm: runtime.gc.Vm, cmd: u64) -> Result<Option<u64>, runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     let cur = cmd
     let hops: u32 = 0
     while hops < 64 {
@@ -2330,6 +2344,18 @@ priv fn extract_interactive_form(mut vm: runtime.gc.Vm, cmd: u64) -> Result<Opti
             continue
         }
         break
+    }
+    // 1:1 GNU Emacs `data.c:Finteractive_form`: resolve autoload before inspecting interactive spec!
+    if runtime.value.is_cons(cur) && is_sym_named(vm, vm.car_fast(cur), "autoload") {
+        let ab = vm.arg_stack.len()
+        vm.arg_stack.push(cur)
+        vm.arg_stack.push(cmd)
+        let res = dispatch(mut vm, 1142, ab, 2)
+        vm.arg_stack.truncate(ab)
+        match res {
+            .Ok(loaded) => return extract_interactive_form(mut vm, loaded),
+            other => return .Err(other),
+        }
     }
     if runtime.value.is_cons(cur) {
         let head = vm.car_fast(cur)
@@ -2358,28 +2384,61 @@ priv fn extract_interactive_form(mut vm: runtime.gc.Vm, cmd: u64) -> Result<Opti
         }
         let vi = runtime.value.as_idx(cur)
         if vi < vm.veclikes.len() {
-            if runtime.bytecode.is_bytecode_closure(vm, cur) {
-                let ispec = match vm.veclikes[vi] {
-                    .Closure(elems) => if elems.len() >= 6 { elems[5] } else { runtime.value.V_NIL },
-                    _ => runtime.value.V_NIL,
-                }
-                if ispec != runtime.value.V_NIL {
-                    let sym_int = runtime.symbol.sym_val_of(runtime.symbol.SYM_INTERACTIVE)
-                    let c2 = match vm.alloc_cons(ispec, runtime.value.V_NIL) {
-                        .Ok(c) => c,
-                        .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
+            let has_slot5 = false
+            let slot5_val = runtime.value.V_NIL
+            let is_oclosure = false
+            let body_opt: Option<u64> = .None
+            match vm.veclikes[vi] {
+                .Closure(elems) => {
+                    if elems.len() >= 6 {
+                        has_slot5 = true
+                        slot5_val = elems[5]
+                    } else if elems.len() >= 5 {
+                        if !is_valid_docstring_val(vm, elems[4]) {
+                            is_oclosure = true
+                        }
                     }
-                    let c1 = match vm.alloc_cons(sym_int, c2) {
-                        .Ok(c) => c,
-                        .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
+                    if elems.len() >= 2 && !runtime.value.is_str(elems[1]) {
+                        body_opt = .Some(elems[1])
                     }
-                    return .Ok(.Some(c1))
-                }
-                return .Ok(.None)
+                },
+                _ => (),
             }
-            let body_opt: Option<u64> = match vm.veclikes[vi] {
-                .Closure(elems) => if elems.len() >= 2 { .Some(elems[1]) } else { .None },
-                _ => .None,
+            if has_slot5 {
+                // `data.c:1174`: vector form `[spec modes]` stores spec in slot 0.
+                let spec_v = if runtime.value.is_veclike(slot5_val) {
+                    let svi = runtime.value.as_idx(slot5_val)
+                    if svi < vm.veclikes.len() {
+                        match vm.veclikes[svi] {
+                            .Vector(ve) => if ve.len() >= 1 { ve[0] } else { slot5_val },
+                            _ => slot5_val,
+                        }
+                    } else { slot5_val }
+                } else { slot5_val }
+                let sym_int = runtime.symbol.sym_val_of(runtime.symbol.SYM_INTERACTIVE)
+                let c2 = match vm.alloc_cons(spec_v, runtime.value.V_NIL) {
+                    .Ok(c) => c,
+                    .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
+                }
+                let c1 = match vm.alloc_cons(sym_int, c2) {
+                    .Ok(c) => c,
+                    .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
+                }
+                return .Ok(.Some(c1))
+            }
+            if is_oclosure {
+                if runtime.obarray.intern_soft_str(vm, "oclosure-interactive-form") is .Some(oif_sym) {
+                    if runtime.symbol.sym_id_of(oif_sym) is .Some(oif_sid) {
+                        let osi = oif_sid.to_u64()
+                        if osi < vm.syms.len() && (vm.syms[osi].flags & runtime.symbol.SYM_FBOUND) != 0 {
+                            let oargs: [u64; 1] = [cur]
+                            match runtime.eval.funcall(mut vm, oif_sym, oargs) {
+                                .Ok(v) => return .Ok(if v != runtime.value.V_NIL { .Some(v) } else { .None }),
+                                other => return .Err(other),
+                            }
+                        }
+                    }
+                }
             }
             if body_opt is .Some(body) {
                 return .Ok(find_interactive_in_body(vm, body))
@@ -2847,7 +2906,7 @@ priv fn subr_command_remapping(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u6
     .Ok(found)
 }
 
-priv fn subr_commandp(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+priv fn subr_commandp(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len < 1 || arg_len > 2 { return core.host.wrong_arity() }
     let fun = vm.arg_stack[arg_base]
     let for_call = arg_len >= 2 && vm.arg_stack[arg_base + 1] != runtime.value.V_NIL
@@ -2897,7 +2956,7 @@ priv fn subr_commandp(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> run
     }
 }
 
-priv fn subr_interactive_form(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+priv fn subr_interactive_form(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len != 1 { return core.host.wrong_arity() }
     match extract_interactive_form(mut vm, vm.arg_stack[arg_base]) {
         .Ok(.Some(f)) => .Ok(f),
@@ -3224,6 +3283,19 @@ priv fn subr_recursive_edit(
 
 priv fn subr_call_interactively(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len < 1 || arg_len > 3 { return core.host.wrong_arity() }
+    let orig_fun = vm.arg_stack[arg_base]
+    let ci_sym = match intern_sym(mut vm, "funcall-interactively") {
+        .Ok(s) => s,
+        .Err(sig) => return sig,
+    }
+    let ci_bt_args: [u64; 1] = [orig_fun]
+    let ci_btm = runtime.eval.bt_push(mut vm, ci_sym, ci_bt_args, true)
+    let ci_res = subr_call_interactively_inner(mut vm, arg_base, arg_len)
+    runtime.eval.bt_pop(mut vm, ci_btm)
+    ci_res
+}
+
+priv fn subr_call_interactively_inner(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     let fun = match load_autoload_for_call(mut vm, vm.arg_stack[arg_base]) {
         .Ok(f) => f,
         .Err(sig) => return sig,
@@ -3233,7 +3305,19 @@ priv fn subr_call_interactively(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u
         .Err(sig) => return sig,
     }
     let .Some(iform) = iform_opt else {
-        return core.host.wrong_type(fun)
+        let pred_sym = match intern_sym(mut vm, "commandp") {
+            .Ok(s) => s,
+            .Err(sig) => return sig,
+        }
+        let d2 = match vm.alloc_cons(fun, runtime.value.V_NIL) {
+            .Ok(c) => c,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+        let d1 = match vm.alloc_cons(pred_sym, d2) {
+            .Ok(c) => c,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+        return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: d1 }
     }
     let spec_tail = if runtime.value.is_cons(iform) { vm.cdr_fast(iform) } else { runtime.value.V_NIL }
     if spec_tail == runtime.value.V_NIL {
@@ -3311,10 +3395,49 @@ priv fn subr_call_interactively(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u
         }
         return runtime.eval.funcall(mut vm, fun, call_args.view_of())
     }
-    // Lisp expression `(interactive (list ...))`: evaluate and `apply`!
-    let eval_args = match runtime.eval.eval(mut vm, spec_val) {
-        .Ok(v) => v,
-        other => return other,
+    // Lisp expression `(interactive (list ...))`: evaluate in closure lexical env (`callint.c:320`) and `apply`!
+    let funval = fun
+    let hops_e: u32 = 0
+    while hops_e < 64 {
+        if runtime.symbol.sym_id_of(funval) is .Some(fsid) {
+            let fsi = fsid.to_u64()
+            if fsi < vm.syms.len() && (vm.syms[fsi].flags & runtime.symbol.SYM_FBOUND) != 0 {
+                funval = vm.syms[fsi].func
+                hops_e += 1
+                continue
+            }
+        }
+        break
+    }
+    let eval_env = runtime.value.V_NIL
+    if runtime.value.is_veclike(funval) {
+        let fvi = runtime.value.as_idx(funval)
+        if fvi < vm.veclikes.len() {
+            match vm.veclikes[fvi] {
+                .Closure(elems) => {
+                    if elems.len() >= 3 && runtime.value.is_cons(elems[1]) {
+                        eval_env = elems[2]
+                    }
+                },
+                _ => (),
+            }
+        }
+    }
+    let eval_args = if eval_env != runtime.value.V_NIL {
+        let eval_sym = match intern_sym(mut vm, "eval") {
+            .Ok(s) => s,
+            .Err(sig) => return sig,
+        }
+        let ea: [u64; 2] = [spec_val, eval_env]
+        match runtime.eval.funcall(mut vm, eval_sym, ea) {
+            .Ok(v) => v,
+            other => return other,
+        }
+    } else {
+        match runtime.eval.eval(mut vm, spec_val) {
+            .Ok(v) => v,
+            other => return other,
+        }
     }
     let apply_slice: [u64; 1] = [eval_args]
     runtime.eval.apply(mut vm, fun, apply_slice)
@@ -3323,12 +3446,19 @@ priv fn subr_call_interactively(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u
 priv fn subr_funcall_interactively(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len < 1 { return core.host.wrong_arity() }
     let fun = vm.arg_stack[arg_base]
+    let fi_sym = match intern_sym(mut vm, "funcall-interactively") {
+        .Ok(s) => s,
+        .Err(sig) => return sig,
+    }
+    let fi_btm = runtime.eval.bt_push_from_arg_stack(mut vm, fi_sym, arg_base, arg_len, true)
     let nargs = arg_len - 1
     let args: Vec<u64> = Vec.with_capacity(nargs)
     for i in 0..nargs {
         args.push(vm.arg_stack[arg_base + 1 + i])
     }
-    runtime.eval.funcall(mut vm, fun, args.view_of())
+    let res = runtime.eval.funcall(mut vm, fun, args.view_of())
+    runtime.eval.bt_pop(mut vm, fi_btm)
+    res
 }
 
 priv fn completion_key_str(vm: runtime.gc.Vm, v: u64) -> Option<str> {
@@ -4478,11 +4608,13 @@ pub fn dispatch(
             } else {
                 return core.host.wrong_type(sv)
             }
+            if run_due_lisp_timers(mut vm) is .Err(sig) { return sig }
             let ms: i32 = if secs <= 0.0 { 0 } else if secs > 60.0 { 60000 } else { (secs * 1000.0).to_i32() }
-            match core.host_os.poll_processes_for_ms(mut vm, ms) {
-                .Ok(_) => .Ok(runtime.value.V_T),
-                .Err(sig) => sig,
+            if ms > 0 {
+                if core.host_os.poll_processes_for_ms(mut vm, ms) is .Err(sig) { return sig }
+                if run_due_lisp_timers(mut vm) is .Err(sig) { return sig }
             }
+            .Ok(runtime.value.V_T)
         },
         1078 => {
             if arg_len < 1 || arg_len > 2 { return core.host.wrong_arity() }
@@ -4515,6 +4647,9 @@ pub fn dispatch(
         },
         1079 => {
             if arg_len > 1 { return core.host.wrong_arity() }
+            if arg_len == 1 && vm.arg_stack[arg_base] != runtime.value.V_NIL {
+                if run_due_lisp_timers(mut vm) is .Err(sig) { return sig }
+            }
             .Ok(runtime.value.V_NIL)
         },
         1080 => {
@@ -5397,7 +5532,7 @@ pub fn dispatch(
             if arg_len < 1 || arg_len > 5 { return core.host.wrong_arity() }
             .Ok(runtime.value.V_NIL)
         },
-        1196 => .Ok(runtime.value.V_NIL), // backtrace-frame--internal
+        1196 => runtime.eval.subr_backtrace_frame_internal(mut vm, arg_base, arg_len), // backtrace-frame--internal
         1197 => .Ok(runtime.value.V_NIL), // frame-or-buffer-changed-p
         1198 => {
             // (assoc-string KEY LIST &optional CASE-FOLD) — 1:1 `fns.c:Fassoc_string`
@@ -5633,6 +5768,8 @@ priv fn subr_documentation(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -
             if slot4 is .Some(d) {
                 if runtime.value.is_str(d) {
                     doc = d
+                } else if runtime.value.is_fix(d) {
+                    doc = d
                 } else if runtime.value.is_cons(d) {
                     if is_sym_named(vm, vm.car_fast(d), ":documentation") && runtime.value.is_cons(vm.cdr_fast(d)) {
                         match runtime.eval.eval(mut vm, vm.car_fast(vm.cdr_fast(d))) {
@@ -5641,6 +5778,21 @@ priv fn subr_documentation(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -
                         }
                     } else if runtime.value.is_str(vm.car_fast(d)) && runtime.value.is_fix(vm.cdr_fast(d)) {
                         doc = d
+                    }
+                } else if d != runtime.value.V_NIL {
+                    // 1:1 GNU Emacs `doc.c:359` (`Fdocumentation`): OClosure or custom closure descriptor
+                    // delegates to `(function-documentation fun)`.
+                    if runtime.obarray.intern_soft_str(vm, "function-documentation") is .Some(fd_sym) {
+                        if runtime.symbol.sym_id_of(fd_sym) is .Some(fd_sid) {
+                            let fdsi = fd_sid.to_u64()
+                            if fdsi < vm.syms.len() && (vm.syms[fdsi].flags & runtime.symbol.SYM_FBOUND) != 0 {
+                                let fd_args: [u64; 1] = [fun]
+                                match runtime.eval.funcall(mut vm, fd_sym, fd_args) {
+                                    .Ok(ev) => { doc = ev },
+                                    other => return other,
+                                }
+                            }
+                        }
                     }
                 }
             }

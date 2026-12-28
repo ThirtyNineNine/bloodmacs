@@ -254,6 +254,17 @@ priv fn push_list_elems_rev(vm: runtime.gc.Vm, list: u64, mut work: Vec<(u64, u6
 /// body invokes a macro (in which case the caller conservatively captures all active lexical
 /// bindings so macro-expanded free references are never lost).
 priv fn collect_referenced_sids(vm: runtime.gc.Vm, body_forms: u64, mut refs: Set<u32>) -> bool {
+    // 1:1 GNU Emacs `cconv.el`: leading `:closure-dont-trim-context` followed by at least one
+    // more body form disables lexical context trimming (`cconv-safe-for-space`).
+    if runtime.value.is_cons(body_forms) && runtime.value.is_cons(vm.cdr_fast(body_forms)) {
+        let first = vm.car_fast(body_forms)
+        if runtime.symbol.sym_id_of(first) is .Some(fsid) {
+            let fsi = fsid.to_u64()
+            if fsi < vm.syms.len() && vm.syms[fsi].name == ":closure-dont-trim-context" {
+                return false
+            }
+        }
+    }
     // Work item: (val, kind): kind==0 -> expr; kind==1 -> pop shadow to val; kind==2 -> push shadow sid=val.to_u32()
     let work: Vec<(u64, u64)> = Vec.with_capacity(64)
     let shadow: Vec<u32> = Vec.with_capacity(16)
@@ -500,12 +511,26 @@ pub fn lex_capture_env_for_closure(
     params: u64,
     body: u64
 ) -> Result<u64, runtime.pool.HeapError> {
+    lex_capture_env_for_closure2(mut vm, base, params, body, runtime.value.V_NIL)
+}
+
+pub fn lex_capture_env_for_closure2(
+    mut vm: runtime.gc.Vm,
+    base: u64,
+    params: u64,
+    body: u64,
+    extra_form: u64
+) -> Result<u64, runtime.pool.HeapError> {
     let top = vm.lex_stack.len()
     if base >= top {
         return .Ok(runtime.value.V_NIL)
     }
     let refs: Set<u32> = Set.new()
     let exact = collect_referenced_sids(vm, body, mut refs)
+    if exact && extra_form != runtime.value.V_NIL {
+        let extra_list = vm.alloc_cons(extra_form, runtime.value.V_NIL)?
+        exact = collect_referenced_sids(vm, extra_list, mut refs)
+    }
     if exact && refs.is_empty() {
         return .Ok(runtime.value.V_NIL)
     }

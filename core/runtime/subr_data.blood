@@ -146,7 +146,7 @@ priv fn unwrap_sym_val(vm: runtime.gc.Vm, v: u64) -> Option<u64> {
     .None
 }
 
-priv fn unwrap_sym_id(vm: runtime.gc.Vm, v: u64) -> Option<u32> {
+pub fn unwrap_sym_id(vm: runtime.gc.Vm, v: u64) -> Option<u32> {
     if runtime.symbol.sym_id_of(v) is .Some(sid) { return .Some(sid) }
     if runtime.value.is_veclike(v) && swp_enabled(vm) {
         let vi = runtime.value.as_idx(v)
@@ -303,6 +303,7 @@ priv fn plist_put_sym(mut vm: runtime.gc.Vm, sym: u64, prop: u64, val: u64) -> r
     if si >= vm.syms.len() { return wrong_type(sym) }
     let plist = vm.syms[si].plist
     let cur = plist
+    let prev_val_cell = runtime.value.V_NIL
     let tort = cur
     let step: u64 = 0
     while runtime.value.is_cons(cur) {
@@ -315,6 +316,7 @@ priv fn plist_put_sym(mut vm: runtime.gc.Vm, sym: u64, prop: u64, val: u64) -> r
             vm.cons[runtime.value.as_cons_idx(rest)].car = val
             return .Ok(val)
         }
+        prev_val_cell = rest
         cur = vm.cdr_fast(rest)
         step += 1
         if cur == tort {
@@ -327,7 +329,7 @@ priv fn plist_put_sym(mut vm: runtime.gc.Vm, sym: u64, prop: u64, val: u64) -> r
     if cur != runtime.value.V_NIL {
         return wrong_type(plist)
     }
-    let c2 = match vm.alloc_cons(val, plist) {
+    let c2 = match vm.alloc_cons(val, runtime.value.V_NIL) {
         .Ok(c) => c,
         .Err(he) => return sig_heap_err(he),
     }
@@ -335,7 +337,11 @@ priv fn plist_put_sym(mut vm: runtime.gc.Vm, sym: u64, prop: u64, val: u64) -> r
         .Ok(c) => c,
         .Err(he) => return sig_heap_err(he),
     }
-    vm.syms[si].plist = c1
+    if prev_val_cell == runtime.value.V_NIL {
+        vm.syms[si].plist = c1
+    } else {
+        vm.cons[runtime.value.as_cons_idx(prev_val_cell)].cdr = c1
+    }
     .Ok(val)
 }
 
@@ -458,7 +464,7 @@ priv fn subr_intern_soft(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> 
         if obarray_ht(vm, ob) is .Some(ht) {
             let key_v = if runtime.value.is_str(v) {
                 v
-            } else if runtime.symbol.sym_id_of(v) is .Some(sid) {
+            } else if unwrap_sym_id(vm, v) is .Some(sid) {
                 let si = sid.to_u64()
                 if si < vm.syms.len() {
                     if (vm.syms[si].flags & runtime.symbol.SYM_UNIBYTE) != 0 {
@@ -493,8 +499,10 @@ priv fn subr_intern_soft(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> 
             return match runtime.tables.gethash(vm, ht, key_v, runtime.value.V_UNBOUND) {
                 .Ok(found) => {
                     if found == runtime.value.V_UNBOUND { .Ok(runtime.value.V_NIL) }
-                    else if !runtime.value.is_str(v) && found != v { .Ok(runtime.value.V_NIL) }
-                    else { .Ok(found) }
+                    else if !runtime.value.is_str(v) {
+                        let bare = if unwrap_sym_id(vm, v) is .Some(bsid) { runtime.symbol.sym_val_of(bsid) } else { v }
+                        if found != bare { .Ok(runtime.value.V_NIL) } else { .Ok(found) }
+                    } else { .Ok(found) }
                 },
                 .Err(he) => sig_heap_err(he),
             }
@@ -520,20 +528,21 @@ priv fn subr_intern_soft(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> 
             .None => .Ok(runtime.value.V_NIL),
         }
     }
-    if runtime.symbol.sym_id_of(v) is .Some(sid) {
+    if unwrap_sym_id(vm, v) is .Some(sid) {
+        let bare = runtime.symbol.sym_val_of(sid)
         let si = sid.to_u64()
         if si < vm.syms.len() {
             if (vm.syms[si].flags & runtime.symbol.SYM_UNIBYTE) != 0 {
                 if vm.sym_raw_names.get_view(sid) is .Some(rv) {
                     if runtime.obarray.intern_soft_unibyte_bytes(vm, rv.view_of()) is .Some(found) {
-                        if found == v { return .Ok(v) }
+                        if found == bare { return .Ok(bare) }
                     }
                     return .Ok(runtime.value.V_NIL)
                 }
             }
             let name = vm.syms[si].name.clone()
             if runtime.obarray.intern_soft_str(vm, name) is .Some(found) {
-                if found == v { return .Ok(v) }
+                if found == bare { return .Ok(bare) }
             }
         }
         return .Ok(runtime.value.V_NIL)
@@ -826,7 +835,7 @@ priv fn subr_unintern(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> run
         if obarray_ht(vm, ob) is .Some(ht) {
             let key_v = if runtime.value.is_str(v) {
                 v
-            } else if runtime.symbol.sym_id_of(v) is .Some(sid) {
+            } else if unwrap_sym_id(vm, v) is .Some(sid) {
                 let si = sid.to_u64()
                 if si < vm.syms.len() {
                     let bs: [u8] = vm.syms[si].name.clone()
