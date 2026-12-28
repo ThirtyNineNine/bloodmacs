@@ -99,6 +99,7 @@ priv fn signal_err(mut vm: runtime.gc.Vm, cond_name: str, msg: str) -> runtime.c
 
 priv fn ensure_live_cur(mut vm: runtime.gc.Vm) -> u32 {
     core.host.ensure_host(mut vm)
+    core.host_editor.ensure_builtin_per_buffer_vars(mut vm)
     let cur = vm.host[0].buffers.current_buf
     if cur == editor.buffer.BUF_NONE || !vm.host[0].buffers.is_alive(cur) {
         let id = vm.host[0].buffers.get_buffer_create("*scratch*")
@@ -219,6 +220,7 @@ priv fn sync_auto_local_current(mut vm: runtime.gc.Vm, sid: u32) {
 }
 
 priv fn switch_locals(mut vm: runtime.gc.Vm, old_buf: u32, new_buf: u32) {
+    core.host_editor.ensure_builtin_per_buffer_vars(mut vm)
     if old_buf == new_buf { return }
     if old_buf != editor.buffer.BUF_NONE && vm.host[0].buffers.is_alive(old_buf) {
         let oi = old_buf.to_u64()
@@ -295,7 +297,7 @@ priv fn switch_locals(mut vm: runtime.gc.Vm, old_buf: u32, new_buf: u32) {
 }
 
 /// Calls Lisp `run-hooks` on `hook_name` (no-op while `run-hooks` is not defined).
-pub fn run_hook_if_bound(mut vm: runtime.gc.Vm, hook_name: str) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+pub fn run_hook_if_bound(mut vm: runtime.gc.Vm, hook_name: str) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     let .Some(rh_sym) = runtime.obarray.intern_soft_str(vm, "run-hooks") else {
         return .Ok(runtime.value.V_NIL)
     }
@@ -330,42 +332,7 @@ priv fn copy_plist_conses(mut vm: runtime.gc.Vm, raw: u64) -> Result<u64, runtim
 }
 
 priv fn build_overlay_handle_list(mut vm: runtime.gc.Vm, bid: u32, tids: Vec<u32>) -> runtime.control.Control {
-    if tids.is_empty() { return .Ok(runtime.value.V_NIL) }
-    let tid_to_uid: Map<u32, u32> = Map.new()
-    let ukeys = vm.host[0].overlay_bufs.keys_view()
-    for i in 0..ukeys.len() {
-        let uid = ukeys[i]
-        if vm.host[0].overlay_bufs.lookup(uid) == .Some(bid) {
-            if vm.host[0].overlay_ids.lookup(uid) is .Some(tid) {
-                tid_to_uid.insert(tid, uid)
-            }
-        }
-    }
-    let uid_to_val: Map<u32, u64> = Map.new()
-    for i in 0..vm.veclikes.len() {
-        if vm.veclikes[i] is .Overlay(u) {
-            uid_to_val.insert(u, runtime.value.mk_veclike(i.to_u32()))
-        }
-    }
-    let acc = runtime.value.V_NIL
-    let j = tids.len()
-    while j > 0 {
-        j -= 1
-        if tid_to_uid.lookup(tids[j]) is .Some(uid) {
-            let ov_val = match uid_to_val.lookup(uid) {
-                .Some(existing) => existing,
-                .None => match vm.alloc_veclike(move runtime.pool.VecLikeData.Overlay(uid)) {
-                    .Ok(v) => v,
-                    .Err(he) => return runtime.control.sig_of_heap_err(he),
-                },
-            }
-            acc = match vm.alloc_cons(ov_val, acc) {
-                .Ok(c) => c,
-                .Err(he) => return runtime.control.sig_of_heap_err(he),
-            }
-        }
-    }
-    .Ok(acc)
+    core.host_editor.build_overlay_handle_list(mut vm, bid, tids)
 }
 
 priv fn collect_live_buffer_ids(vm: runtime.gc.Vm) -> Vec<u32> {
@@ -551,6 +518,7 @@ priv fn subr_buffer_local_variables(mut vm: runtime.gc.Vm, arg_base: u64, arg_le
     let seen_sids: Set<u32> = Set.new()
     for j in 0..nloc {
         let lb = vm.host[0].buffers.bufs[bi].locals[j]
+        if lb.sym_id.to_u64() >= vm.syms.len() { continue }
         let val = if bid == cur {
             let si = lb.sym_id.to_u64()
             if si < vm.syms.len() && (vm.syms[si].flags & runtime.symbol.SYM_BOUND) != 0 {
@@ -698,7 +666,7 @@ priv fn subr_buffer_swap_text(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64
 }
 
 // 1306: (bury-buffer-internal BUFFER)
-priv fn subr_bury_buffer_internal(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+priv fn subr_bury_buffer_internal(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len != 1 { return core.host.wrong_arity() }
     let bid = match decode_req_buf(mut vm, vm.arg_stack[arg_base]) {
         .Ok(b) => b,
@@ -742,7 +710,7 @@ priv fn subr_find_buffer(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> 
 }
 
 // 1308: (get-file-buffer FILENAME)
-priv fn subr_get_file_buffer(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+priv fn subr_get_file_buffer(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len != 1 { return core.host.wrong_arity() }
     let fname_v = vm.arg_stack[arg_base]
     if !is_live_str(vm, fname_v) { return core.host.wrong_type(fname_v) }
@@ -871,7 +839,7 @@ priv fn is_clone_excluded_var(name: str) -> bool {
 }
 
 // 1311: (make-indirect-buffer BASE-BUFFER NAME &optional CLONE INHIBIT-BUFFER-HOOKS)
-priv fn subr_make_indirect_buffer(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+priv fn subr_make_indirect_buffer(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len < 2 || arg_len > 4 { return core.host.wrong_arity() }
     let cur_before = ensure_live_cur(mut vm)
     let base_arg = vm.arg_stack[arg_base]
@@ -938,6 +906,8 @@ priv fn subr_make_indirect_buffer(mut vm: runtime.gc.Vm, arg_base: u64, arg_len:
                     lb.val
                 }
                 cloned_locals.push(editor.buffer.LocalBinding { sym_id: lb.sym_id, val: lv })
+            } else {
+                cloned_locals.push(lb)
             }
         }
         vm.host[0].buffers.bufs[ind_id.to_u64()].locals = cloned_locals
@@ -968,11 +938,16 @@ priv fn subr_make_indirect_buffer(mut vm: runtime.gc.Vm, arg_base: u64, arg_len:
                     front_advance: sp.front_advance,
                     rear_advance: sp.rear_advance,
                 }
+                let uid = vm.host[0].next_overlay_uid
+                vm.host[0].next_overlay_uid += 1
+                let ov_val = match vm.alloc_veclike(move runtime.pool.VecLikeData.Overlay(uid)) {
+                    .Ok(v) => v,
+                    .Err(he) => return runtime.control.sig_of_heap_err(he),
+                }
                 let tid = editor.overlay.make_overlay(mut new_tree, sp.start, sp.end, flags)
                 new_tree.nodes[tid.to_u64()].props = copied_props
                 new_tree.nodes[tid.to_u64()].evaporate = sp.evaporate
-                let uid = vm.host[0].next_overlay_uid
-                vm.host[0].next_overlay_uid += 1
+                new_tree.nodes[tid.to_u64()].handle_vidx = runtime.value.as_idx(ov_val).to_u32()
                 vm.host[0].overlay_bufs.insert(uid, ind_id)
                 vm.host[0].overlay_ids.insert(uid, tid)
             }
@@ -1011,9 +986,9 @@ priv fn subr_make_indirect_buffer(mut vm: runtime.gc.Vm, arg_base: u64, arg_len:
 // 1332: (generate-new-buffer NAME &optional INHIBIT-BUFFER-HOOKS)
 // 1:1 GNU Emacs `buffer.c:Fgenerate_new_buffer`: a new buffer under a unique name; the buffer
 // list hook runs on creation unless the buffer has its hooks inhibited.
-priv fn subr_generate_new_buffer(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+priv fn subr_generate_new_buffer(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len < 1 || arg_len > 2 { return core.host.wrong_arity() }
-    core.host.ensure_host(mut vm)
+    let _ = ensure_live_cur(mut vm)
     let name_v = vm.arg_stack[arg_base]
     let .Some(name) = core.host.extract_str(vm, name_v) else { return core.host.wrong_type(name_v) }
     let inhibit = arg_len == 2 && vm.arg_stack[arg_base + 1] != runtime.value.V_NIL
@@ -1065,7 +1040,7 @@ priv fn subr_other_buffer(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) ->
 }
 
 // 1313: (restore-buffer-modified-p FLAG)
-priv fn subr_restore_buffer_modified_p(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+priv fn subr_restore_buffer_modified_p(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len != 1 { return core.host.wrong_arity() }
     let cur = ensure_live_cur(mut vm)
     let flag = vm.arg_stack[arg_base]
@@ -1126,7 +1101,7 @@ priv fn subr_set_buffer_disable_display_forms(mut vm: runtime.gc.Vm, arg_len: u6
 }
 
 // 1315: (set-buffer-major-mode BUFFER)
-priv fn subr_set_buffer_major_mode(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+priv fn subr_set_buffer_major_mode(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len != 1 { return core.host.wrong_arity() }
     let cur = ensure_live_cur(mut vm)
     let bid = match decode_req_buf(mut vm, vm.arg_stack[arg_base]) {
@@ -1480,7 +1455,7 @@ pub fn dispatch(
     sid: u16,
     arg_base: u64,
     arg_len: u64,
-) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     match sid {
         1300 => subr_buffer_base_buffer(mut vm, arg_base, arg_len),
         1301 => subr_buffer_last_name(mut vm, arg_base, arg_len),

@@ -66,6 +66,10 @@ pub fn register(mut vm: runtime.gc.Vm) {
     runtime.obarray.register_subr(mut vm, "get-buffer-window", 1047)
     runtime.obarray.register_subr(mut vm, "window-frame", 1048)
     runtime.obarray.register_subr(mut vm, "selected-frame", 1049)
+    runtime.obarray.register_subr(mut vm, "last-nonminibuffer-frame", 1025)
+    runtime.obarray.register_subr(mut vm, "make-frame-visible", 1063)
+    runtime.obarray.register_subr(mut vm, "raise-frame", 1064)
+    runtime.obarray.register_subr(mut vm, "set-window-hscroll", 1065)
     runtime.obarray.register_subr(mut vm, "frame-list", 1050)
     runtime.obarray.register_subr(mut vm, "frame-live-p", 1051)
     runtime.obarray.register_subr(mut vm, "frame-parameters", 1052)
@@ -100,6 +104,7 @@ pub fn register(mut vm: runtime.gc.Vm) {
     runtime.obarray.register_subr(mut vm, "force-mode-line-update", 1082)
     runtime.obarray.register_subr(mut vm, "pos-visible-in-window-p", 1083)
     runtime.obarray.register_subr(mut vm, "minibuffer-prompt-end", 1084)
+    runtime.obarray.register_subr(mut vm, "read-from-minibuffer", 1085)
 
     // 4. Core Emacs C-Primitives for `subr.el`, `loadup.el`, Doom (1091..=1130)
     runtime.obarray.register_subr(mut vm, "defvaralias", 1091)
@@ -173,6 +178,9 @@ pub fn register(mut vm: runtime.gc.Vm) {
     runtime.obarray.register_subr(mut vm, "set-window-prev-buffers", 1440)
     runtime.obarray.register_subr(mut vm, "window-next-buffers", 1441)
     runtime.obarray.register_subr(mut vm, "set-window-next-buffers", 1442)
+    runtime.obarray.register_subr(mut vm, "internal-char-font", 1443)
+    runtime.obarray.register_subr(mut vm, "internal-show-cursor", 1444)
+    runtime.obarray.register_subr(mut vm, "internal-show-cursor-p", 1445)
     runtime.obarray.register_subr(mut vm, "window-parent", 1650)
     runtime.obarray.register_subr(mut vm, "window-left-child", 1651)
     runtime.obarray.register_subr(mut vm, "window-top-child", 1652)
@@ -206,6 +214,11 @@ pub fn register(mut vm: runtime.gc.Vm) {
     runtime.obarray.register_subr(mut vm, "window-new-normal", 1680)
     runtime.obarray.register_subr(mut vm, "window-new-pixel", 1681)
     runtime.obarray.register_subr(mut vm, "window-new-total", 1682)
+    runtime.obarray.register_subr(mut vm, "read-event", 1683)
+    runtime.obarray.register_subr(mut vm, "recursive-edit", 1684)
+    runtime.obarray.register_subr(mut vm, "compute-motion", 1685)
+    runtime.obarray.register_subr(mut vm, "bidi-find-overridden-directionality", 1686)
+    runtime.obarray.register_subr(mut vm, "bidi-resolved-levels", 1687)
     runtime.obarray.register_subr(mut vm, "command-remapping", 1435)
     runtime.obarray.register_subr(mut vm, "internal-merge-in-global-face", 1155)
     runtime.obarray.register_subr(mut vm, "face-font", 1156)
@@ -858,6 +871,7 @@ priv fn copy_char_table_val(mut vm: runtime.gc.Vm, ct_val: u64) -> Result<u64, r
         purpose: vm.char_tables[ci].purpose,
         defalt: vm.char_tables[ci].defalt,
         parent: vm.char_tables[ci].parent,
+        parent_cid: vm.char_tables[ci].parent_cid,
         extras: vm.char_tables[ci].extras.clone(),
         ascii: vm.char_tables[ci].ascii.clone(),
         super_vals: vm.char_tables[ci].super_vals.clone(),
@@ -1184,13 +1198,51 @@ priv fn subr_define_key(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> r
     }
 }
 
-priv fn subr_lookup_key(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
-    if arg_len < 2 || arg_len > 3 { return core.host.wrong_arity() }
-    let km_arg = vm.arg_stack[arg_base]
-    let key_arg = vm.arg_stack[arg_base + 1]
-    let accept_default = arg_len >= 3 && vm.arg_stack[arg_base + 2] != runtime.value.V_NIL
+pub fn fast_lookup_key(
+    vm: runtime.gc.Vm,
+    km_arg: u64,
+    key_arg: u64,
+    accept_default: bool,
+) -> runtime.control.Control {
     let .Some(km) = resolve_keymap(vm, km_arg) else {
         return core.host.wrong_type(km_arg)
+    }
+    // Stack-allocated fast path for 1..8 element Vector or ASCII String key sequences (0 heap allocs!)
+    if runtime.value.is_veclike(key_arg) {
+        let vi = runtime.value.as_idx(key_arg)
+        if vi < vm.veclikes.len() {
+            match vm.veclikes[vi] {
+                .Vector(elems) => {
+                    let n = elems.len()
+                    if n == 0 { return .Ok(km) }
+                    if n <= 8 {
+                        let buf: [u64; 8] = [0; 8]
+                        for i in 0..n { buf[i] = elems[i] }
+                        return .Ok(lisp_lookup_key_at(vm, km, buf[0..n], 0, accept_default, 0))
+                    }
+                },
+                _ => (),
+            }
+        }
+    } else if runtime.value.is_str(key_arg) {
+        let si = runtime.value.as_idx(key_arg)
+        if si < vm.strings.len() && vm.strings[si].alive {
+            let bs = vm.strings[si].bytes.view_of()
+            let n = bs.len()
+            if n == 0 { return .Ok(km) }
+            if n <= 8 {
+                let all_ascii = for i in 0..n {
+                    if bs[i] >= 128u8 { break false }
+                } else {
+                    true
+                }
+                if all_ascii {
+                    let buf: [u64; 8] = [0; 8]
+                    for i in 0..n { buf[i] = runtime.value.mk_fix(bs[i].to_i64()) }
+                    return .Ok(lisp_lookup_key_at(vm, km, buf[0..n], 0, accept_default, 0))
+                }
+            }
+        }
     }
     let events = match extract_key_events(vm, key_arg) {
         .Ok(ev) => ev,
@@ -1200,6 +1252,14 @@ priv fn subr_lookup_key(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runti
         return .Ok(km)
     }
     .Ok(lisp_lookup_key_at(vm, km, events.view_of(), 0, accept_default, 0))
+}
+
+priv fn subr_lookup_key(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len < 2 || arg_len > 3 { return core.host.wrong_arity() }
+    let km_arg = vm.arg_stack[arg_base]
+    let key_arg = vm.arg_stack[arg_base + 1]
+    let accept_default = arg_len >= 3 && vm.arg_stack[arg_base + 2] != runtime.value.V_NIL
+    fast_lookup_key(vm, km_arg, key_arg, accept_default)
 }
 
 priv fn subr_keymap_parent(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
@@ -1288,7 +1348,7 @@ priv fn subr_keymap_prompt(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> ru
     .Ok(runtime.value.V_NIL)
 }
 
-priv fn subr_map_keymap(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+priv fn subr_map_keymap(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len != 2 { return core.host.wrong_arity() }
     let fun = vm.arg_stack[arg_base]
     let km_arg = vm.arg_stack[arg_base + 1]
@@ -1790,6 +1850,18 @@ priv fn subr_window_buffer(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -
     }
 }
 
+priv fn sync_current_buf_to(mut vm: runtime.gc.Vm, new_bid: u32) {
+    let bi = new_bid.to_u64()
+    if bi < vm.host[0].buffers.bufs.len() && vm.host[0].buffers.bufs[bi].alive {
+        let old_buf = vm.host[0].buffers.current_buf
+        if old_buf != new_bid {
+            core.host_editor.switch_buffer_locals(mut vm, old_buf, new_bid)
+            let _ = vm.host[0].buffers.set_buffer(new_bid)
+            core.host_editor.sync_enable_multibyte_var(mut vm)
+        }
+    }
+}
+
 priv fn subr_set_window_buffer(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
     if arg_len < 2 || arg_len > 3 { return core.host.wrong_arity() }
     let w = match resolve_live_win(mut vm, vm.arg_stack[arg_base]) {
@@ -1801,6 +1873,9 @@ priv fn subr_set_window_buffer(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u6
         return core.host.wrong_type(buf_arg)
     }
     vm.host[0].frame.windows.set_window_buffer(w.id, bid)
+    if w.id == vm.host[0].frame.windows.selected_window {
+        sync_current_buf_to(mut vm, bid)
+    }
     .Ok(runtime.value.V_NIL)
 }
 
@@ -1974,7 +2049,7 @@ pub fn subr_current_window_configuration(mut vm: runtime.gc.Vm, arg_base: u64, a
 
 /// 1:1 GNU Emacs `window.c:Fset_window_configuration` (restores buffer, start,
 /// point of every surviving window, then re-selects the saved window).
-pub fn subr_set_window_configuration(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+pub fn subr_set_window_configuration(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len < 1 || arg_len > 3 { return core.host.wrong_arity() }
     let cfg = vm.arg_stack[arg_base]
     if !is_window_configuration(vm, cfg) { return core.host.wrong_type(cfg) }
@@ -2018,14 +2093,11 @@ pub fn subr_set_window_configuration(mut vm: runtime.gc.Vm, arg_base: u64, arg_l
         vm.host[0].frame.windows.set_window_start(wid, if zs > 1 { (zs - 1).to_u64() } else { 0 })
         vm.host[0].frame.windows.set_window_point(wid, if zp > 1 { (zp - 1).to_u64() } else { 0 })
     }
-    // Re-select the saved window and make its buffer current.
+    // Re-select the saved window and make its buffer current (syncing buffer-local symbols!).
     if win_handle_id(vm, sel_h) is .Some(swid) {
         if vm.host[0].frame.windows.get_window(swid) is .Some(sw) {
             if sw.alive && !sw.is_minibuf && vm.host[0].frame.windows.select_window(swid) {
-                let sbi = sw.buf_id.to_u64()
-                if sbi < vm.host[0].buffers.bufs.len() && vm.host[0].buffers.bufs[sbi].alive {
-                    vm.host[0].buffers.current_buf = sw.buf_id
-                }
+                sync_current_buf_to(mut vm, sw.buf_id)
             }
         }
     }
@@ -2097,10 +2169,7 @@ priv fn subr_select_window(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -
     if !vm.host[0].frame.windows.select_window(w.id) {
         return signal_error_msg(mut vm, "Cannot select window")
     }
-    let bi = w.buf_id.to_u64()
-    if bi < vm.host[0].buffers.bufs.len() && vm.host[0].buffers.bufs[bi].alive {
-        vm.host[0].buffers.current_buf = w.buf_id
-    }
+    sync_current_buf_to(mut vm, w.buf_id)
     match get_or_alloc_window_handle(mut vm, w.id) {
         .Ok(h) => .Ok(h),
         .Err(sig) => sig,
@@ -2281,6 +2350,12 @@ priv fn extract_interactive_form(mut vm: runtime.gc.Vm, cmd: u64) -> Result<Opti
         return .Ok(.None)
     }
     if runtime.value.is_veclike(cur) {
+        if core.host.is_module_function(vm, cur) {
+            return match core.host.module_function_interactive(vm, cur) {
+                .Some(iform) => if iform != runtime.value.V_NIL { .Ok(.Some(iform)) } else { .Ok(.None) },
+                .None => .Ok(.None),
+            }
+        }
         let vi = runtime.value.as_idx(cur)
         if vi < vm.veclikes.len() {
             if runtime.bytecode.is_bytecode_closure(vm, cur) {
@@ -2459,7 +2534,13 @@ priv fn subr_window_list(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64, inn
     let max_args: u64 = if inner { 3 } else { 3 }
     if arg_len > max_args { return core.host.wrong_arity() }
     if arg_len >= 1 && vm.arg_stack[arg_base] != runtime.value.V_NIL {
-        if validate_frame_opt(mut vm, vm.arg_stack[arg_base]) is .Err(sig) { return sig }
+        if inner {
+            if !core.host.is_vl_kind(vm, vm.arg_stack[arg_base], .Window) {
+                return core.host.wrong_type(vm.arg_stack[arg_base])
+            }
+        } else if validate_frame_opt(mut vm, vm.arg_stack[arg_base]) is .Err(sig) {
+            return sig
+        }
     }
     core.host.ensure_host(mut vm)
     let ids = vm.host[0].frame.windows.live_leaf_ids()
@@ -2718,7 +2799,7 @@ priv fn subr_set_window_buffers_list(
 /// 1:1 GNU Emacs `keymap.c:Fcommand_remapping` (COMMAND &optional POSITION KEYMAPS):
 /// looks up `[remap COMMAND]` in KEYMAPS (default: `(current-active-maps)`),
 /// following remap chains; returns the final binding or nil.
-priv fn subr_command_remapping(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+priv fn subr_command_remapping(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len < 1 || arg_len > 3 { return core.host.wrong_arity() }
     let cmd = vm.arg_stack[arg_base]
     if runtime.symbol.sym_id_of(cmd) is .None { return core.host.wrong_type(cmd) }
@@ -2839,7 +2920,7 @@ priv fn prefix_numeric_val(vm: runtime.gc.Vm, raw: u64) -> i64 {
 /// 1:1 GNU Emacs `callint.c:Fcall_interactively`: an autoloaded command is
 /// loaded (`autoload-do-load`) BEFORE its `interactive` spec is inspected.
 /// Returns the resolved function cell, or `cmd` unchanged when not an autoload.
-priv fn load_autoload_for_call(mut vm: runtime.gc.Vm, cmd: u64) -> Result<u64, runtime.control.Control> needs { std.sys.Fs, std.sys.Process } {
+priv fn load_autoload_for_call(mut vm: runtime.gc.Vm, cmd: u64) -> Result<u64, runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     let .Some(sid) = runtime.symbol.sym_id_of(cmd) else {
         return .Ok(cmd)
     }
@@ -2867,7 +2948,7 @@ pub fn dispatch_ext(
     sid: u16,
     arg_base: u64,
     arg_len: u64
-) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     match sid {
         1430 => subr_current_window_configuration(mut vm, arg_base, arg_len),
         1431 => subr_set_window_configuration(mut vm, arg_base, arg_len),
@@ -2881,6 +2962,21 @@ pub fn dispatch_ext(
         1440 => subr_set_window_buffers_list(mut vm, arg_base, arg_len, "prev-buffers"),
         1441 => subr_window_buffers_list(mut vm, arg_base, arg_len, "next-buffers"),
         1442 => subr_set_window_buffers_list(mut vm, arg_base, arg_len, "next-buffers"),
+        1443 => {
+            // (internal-char-font POSITION &optional CH) -> nil on batch / text terminal
+            if arg_len < 1 || arg_len > 2 { return core.host.wrong_arity() }
+            .Ok(runtime.value.V_NIL)
+        },
+        1444 => {
+            // (internal-show-cursor WINDOW SHOW) -> nil on batch / text terminal
+            if arg_len != 2 { return core.host.wrong_arity() }
+            .Ok(runtime.value.V_NIL)
+        },
+        1445 => {
+            // (internal-show-cursor-p &optional WINDOW) -> t
+            if arg_len > 1 { return core.host.wrong_arity() }
+            .Ok(runtime.value.V_T)
+        },
         1650 => subr_window_parent(mut vm, arg_base, arg_len),
         1651 => subr_window_combination_child(mut vm, arg_base, arg_len, 0),
         1652 => subr_window_combination_child(mut vm, arg_base, arg_len, 1),
@@ -2914,11 +3010,219 @@ pub fn dispatch_ext(
         1680 => subr_window_new_size(mut vm, arg_base, arg_len, 0),
         1681 => subr_window_new_size(mut vm, arg_base, arg_len, 1),
         1682 => subr_window_new_size(mut vm, arg_base, arg_len, 2),
+        1683 => subr_read_event(mut vm, arg_base, arg_len),
+        1684 => subr_recursive_edit(mut vm, arg_len),
+        1685 => subr_compute_motion(mut vm, arg_base, arg_len),
+        1686 => subr_bidi_find_overridden_directionality(mut vm, arg_base, arg_len),
+        1687 => subr_bidi_resolved_levels(mut vm, arg_base, arg_len),
         _ => .Signal { sym: runtime.symbol.SYM_VOID_FUNCTION, data: runtime.symbol.sym_val_of(sid.to_u32()) },
     }
 }
 
-priv fn subr_call_interactively(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+priv fn pop_unread_command_event(mut vm: runtime.gc.Vm) -> Option<u64> {
+    let .Some(uce_sym) = runtime.obarray.intern_soft_str(vm, "unread-command-events") else { return .None }
+    let cur = match runtime.obarray.symbol_value(vm, uce_sym) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    if !runtime.value.is_cons(cur) { return .None }
+    let raw_ev = vm.car_fast(cur)
+    let rest = vm.cdr_fast(cur)
+    let _ = runtime.obarray.set_sym(mut vm, uce_sym, rest)
+    let ev = if runtime.value.is_cons(raw_ev) && vm.car_fast(raw_ev) == runtime.value.V_T {
+        vm.cdr_fast(raw_ev)
+    } else {
+        raw_ev
+    }
+    if runtime.obarray.intern_soft_str(vm, "last-input-event") is .Some(lie) {
+        let _ = runtime.obarray.set_sym(mut vm, lie, ev)
+    }
+    .Some(ev)
+}
+
+pub fn run_due_lisp_timers(mut vm: runtime.gc.Vm) -> Result<u64, runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let .Some(tl_sym) = runtime.obarray.intern_soft_str(vm, "timer-list") else { return .Ok(0) }
+    let .Some(teh_sym) = runtime.obarray.intern_soft_str(vm, "timer-event-handler") else { return .Ok(0) }
+    let fired: u64 = 0
+    while fired < 64 {
+        let tl = match runtime.obarray.symbol_value(vm, tl_sym) {
+            .Ok(v) => v,
+            .Err(_) => break,
+        }
+        if !runtime.value.is_cons(tl) { break }
+        let tmr = vm.car_fast(tl)
+        if !runtime.value.is_veclike(tmr) { break }
+        let tvi = runtime.value.as_idx(tmr)
+        if tvi >= vm.veclikes.len() { break }
+        let due_opt: Option<f64> = match vm.veclikes[tvi] {
+            .Vector(elems) => {
+                if elems.len() >= 9 && elems[0] == runtime.value.V_NIL
+                    && runtime.value.is_fix(elems[1]) && runtime.value.is_fix(elems[2]) && runtime.value.is_fix(elems[3])
+                {
+                    let hi = runtime.value.as_fix(elems[1]).to_f64()
+                    let lo = runtime.value.as_fix(elems[2]).to_f64()
+                    let us = runtime.value.as_fix(elems[3]).to_f64()
+                    let ps = if runtime.value.is_fix(elems[8]) { runtime.value.as_fix(elems[8]).to_f64() } else { 0.0 }
+                    .Some(hi * 65536.0 + lo + us * 1e-6 + ps * 1e-12)
+                } else {
+                    .None
+                }
+            },
+            _ => .None,
+        }
+        let .Some(t_sec) = due_opt else { break }
+        if core.host_os.now_wall_secs_f64() < t_sec {
+            break
+        }
+        let args1: [u64; 1] = [tmr]
+        match runtime.eval.funcall(mut vm, teh_sym, args1) {
+            .Ok(_) => { fired += 1 },
+            other => return .Err(other),
+        }
+    }
+    .Ok(fired)
+}
+
+priv fn subr_read_event(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if arg_len > 3 { return core.host.wrong_arity() }
+    let dm0 = core.host_libs_ext.drain_main_thread_events(mut vm)
+    if !(dm0 is .Ok(_)) { return dm0 }
+    if get_sym_val_opt(vm, "inhibit-interaction") is .Some(iiv) {
+        if iiv != runtime.value.V_NIL {
+            if runtime.obarray.intern_str(mut vm, "inhibit-interaction") is .Ok(iis) {
+                if runtime.symbol.sym_id_of(iis) is .Some(isid) {
+                    return .Signal { sym: isid, data: runtime.value.V_NIL }
+                }
+            }
+            return signal_error_msg(mut vm, "Interaction inhibited")
+        }
+    }
+    if pop_unread_command_event(mut vm) is .Some(ev) {
+        return .Ok(ev)
+    }
+    let is_batch = match get_sym_val_opt(vm, "noninteractive") {
+        .Some(v) => v != runtime.value.V_NIL,
+        .None => false,
+    }
+    let total_ms: i64 = if arg_len >= 3 && vm.arg_stack[arg_base + 2] != runtime.value.V_NIL {
+        let sv = vm.arg_stack[arg_base + 2]
+        let secs: f64 = if runtime.value.is_fix(sv) {
+            runtime.value.as_fix(sv).to_f64()
+        } else if runtime.value.is_float(sv) {
+            match vm.float_val(sv) { .Ok(x) => x, .Err(_) => 0.0 }
+        } else {
+            return core.host.wrong_type(sv)
+        }
+        if secs <= 0.0 { 0 } else if secs > 60.0 { 60000 } else { (secs * 1000.0).to_i64() }
+    } else if is_batch {
+        50
+    } else {
+        0
+    }
+
+    let deadline_ns = os_layer.timers.now_ns() + (total_ms.to_u64() * 1_000_000)
+    while true {
+        let dm1 = core.host_libs_ext.drain_main_thread_events(mut vm)
+        if !(dm1 is .Ok(_)) { return dm1 }
+        match run_due_lisp_timers(mut vm) {
+            .Ok(_) => (),
+            .Err(ctrl) => return ctrl,
+        }
+        if pop_unread_command_event(mut vm) is .Some(ev) {
+            return .Ok(ev)
+        }
+        let now = os_layer.timers.now_ns()
+        let rem_ms: i32 = if now >= deadline_ns {
+            0i32
+        } else {
+            let diff_ms = ((deadline_ns - now) / 1_000_000).to_i64()
+            if diff_ms > 20 { 20i32 } else { diff_ms.to_i32() }
+        }
+        let dispatched = match core.host_os_ext.poll_and_dispatch_inotify(mut vm, rem_ms) {
+            .Ok(d) => d,
+            .Err(ctrl) => return ctrl,
+        }
+        if pop_unread_command_event(mut vm) is .Some(ev) {
+            return .Ok(ev)
+        }
+        let has_timers = match get_sym_val_opt(vm, "timer-list") {
+            .Some(tl) => tl != runtime.value.V_NIL,
+            .None => false,
+        }
+        if is_batch && dispatched > 0 && !has_timers {
+            return .Ok(runtime.value.V_NIL)
+        }
+        if os_layer.timers.now_ns() >= deadline_ns {
+            break
+        }
+        if rem_ms > 0 && (vm.host.is_empty() || vm.host[0].inotify_ifd < 0) {
+            match core.host_os.poll_processes_for_ms(mut vm, rem_ms) {
+                .Ok(_) => (),
+                .Err(ctrl) => return ctrl,
+            }
+        }
+    }
+    .Ok(runtime.value.V_NIL)
+}
+
+priv fn subr_recursive_edit(
+    mut vm: runtime.gc.Vm,
+    arg_len: u64
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if arg_len != 0 { return core.host.wrong_arity() }
+    let exit_sym = match runtime.obarray.intern_str(mut vm, "exit") {
+        .Ok(v) => v,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let hmark = runtime.control.handler_push(mut vm, .Catch, exit_sym, 0)
+    let deadline_ns = os_layer.timers.now_ns() + 2_000_000_000u64
+    let out_ctrl: Option<runtime.control.Control> = .None
+    while os_layer.timers.now_ns() < deadline_ns {
+        let dm = core.host_libs_ext.drain_main_thread_events(mut vm)
+        if !(dm is .Ok(_)) { out_ctrl = .Some(dm); break }
+        match run_due_lisp_timers(mut vm) {
+            .Ok(_) => (),
+            .Err(ctrl) => { out_ctrl = .Some(ctrl); break },
+        }
+        let has_inotify = !vm.host.is_empty() && vm.host[0].inotify_ifd >= 0
+        let has_timers = match get_sym_val_opt(vm, "timer-list") {
+            .Some(tl) => tl != runtime.value.V_NIL,
+            .None => false,
+        }
+        match core.host_os_ext.poll_and_dispatch_inotify(mut vm, if has_inotify { 20i32 } else { 0i32 }) {
+            .Ok(_) => (),
+            .Err(ctrl) => { out_ctrl = .Some(ctrl); break },
+        }
+        if !has_inotify && !has_timers {
+            break
+        }
+        if !has_inotify {
+            match core.host_os.poll_processes_for_ms(mut vm, 10i32) {
+                .Ok(_) => (),
+                .Err(ctrl) => { out_ctrl = .Some(ctrl); break },
+            }
+        }
+    }
+    runtime.control.handler_pop_to(mut vm, hmark)
+    if out_ctrl is .Some(ctrl) {
+        if ctrl is .Throw { tag, val } {
+            if tag == exit_sym {
+                if val != runtime.value.V_NIL {
+                    return .Signal { sym: runtime.symbol.SYM_QUIT, data: runtime.value.V_NIL }
+                }
+                return .Ok(runtime.value.V_NIL)
+            }
+        }
+        return ctrl
+    }
+    .Ok(runtime.value.V_NIL)
+}
+
+priv fn subr_call_interactively(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len < 1 || arg_len > 3 { return core.host.wrong_arity() }
     let fun = match load_autoload_for_call(mut vm, vm.arg_stack[arg_base]) {
         .Ok(f) => f,
@@ -3016,7 +3320,7 @@ priv fn subr_call_interactively(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u
     runtime.eval.apply(mut vm, fun, apply_slice)
 }
 
-priv fn subr_funcall_interactively(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+priv fn subr_funcall_interactively(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len < 1 { return core.host.wrong_arity() }
     let fun = vm.arg_stack[arg_base]
     let nargs = arg_len - 1
@@ -3048,6 +3352,7 @@ priv fn is_completion_fn(vm: runtime.gc.Vm, v: u64) -> bool {
         return si < vm.syms.len() && (vm.syms[si].flags & runtime.symbol.SYM_FBOUND) != 0
     }
     if runtime.value.is_veclike(v) {
+        if core.host.is_module_function(vm, v) { return true }
         let vi = runtime.value.as_idx(v)
         if vi < vm.veclikes.len() {
             let k = runtime.pool.veclike_kind(vm.veclikes[vi])
@@ -3066,7 +3371,7 @@ priv fn collect_completion_candidates(
     mut vm: runtime.gc.Vm,
     collection: u64,
     predicate: u64
-) -> Result<Vec<str>, runtime.control.Control> needs { std.sys.Fs, std.sys.Process } {
+) -> Result<Vec<str>, runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     let out: Vec<str> = Vec.with_capacity(32)
     if collection == runtime.value.V_NIL {
         return .Ok(out)
@@ -3145,14 +3450,12 @@ priv fn collect_completion_candidates(
     .Err(core.host.wrong_type(collection))
 }
 
-priv fn completion_ignore_case_on(vm: runtime.gc.Vm) -> bool {
-    if get_sym_val_opt(vm, "completion-ignore-case") is .Some(v) {
-        return v != runtime.value.V_NIL
-    }
-    false
+priv fn completion_ignore_case_on(mut vm: runtime.gc.Vm) -> bool {
+    core.host.ensure_sym_cache(mut vm)
+    core.host.fast_sym_val_or_nil(vm, vm.host[0].sym_cache.completion_ignore_case) != runtime.value.V_NIL
 }
 
-priv fn subr_try_completion(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+priv fn subr_try_completion(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len < 2 || arg_len > 3 { return core.host.wrong_arity() }
     let str_v = vm.arg_stack[arg_base]
     let coll = vm.arg_stack[arg_base + 1]
@@ -3166,7 +3469,7 @@ priv fn subr_try_completion(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) 
         .Ok(c) => c,
         .Err(sig) => return sig,
     }
-    let ic = completion_ignore_case_on(vm)
+    let ic = completion_ignore_case_on(mut vm)
     match ui.minibuf.try_completion(prefix, cands, ic) {
         .Exact => .Ok(runtime.value.V_T),
         .Unique(s) => core.host.alloc_str_ctrl(mut vm, s),
@@ -3175,7 +3478,7 @@ priv fn subr_try_completion(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) 
     }
 }
 
-priv fn subr_all_completions(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+priv fn subr_all_completions(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len < 2 || arg_len > 3 { return core.host.wrong_arity() }
     let str_v = vm.arg_stack[arg_base]
     let coll = vm.arg_stack[arg_base + 1]
@@ -3184,12 +3487,78 @@ priv fn subr_all_completions(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64)
         let fargs: [u64; 3] = [str_v, pred, runtime.value.V_T]
         return runtime.eval.funcall(mut vm, coll, fargs)
     }
+    let ic = completion_ignore_case_on(mut vm)
+    // Zero-string-allocation fast path for proper list of strings with `pred == nil && !ic`
+    if pred == runtime.value.V_NIL && !ic && runtime.value.is_str(str_v) {
+        let psi = runtime.value.as_idx(str_v)
+        if psi < vm.strings.len() && vm.strings[psi].alive && (coll == runtime.value.V_NIL || runtime.value.is_cons(coll)) {
+            if coll == runtime.value.V_NIL {
+                return .Ok(runtime.value.V_NIL)
+            }
+            let p_len = vm.strings[psi].bytes.len()
+            let hit_vals: Vec<u64> = Vec.with_capacity(32)
+            let all_strs = true
+            let slow = coll
+            let fast = coll
+            let step: u64 = 0
+            let cyclic = false
+            while runtime.value.is_cons(fast) {
+                let elt = vm.car_fast(fast)
+                if !runtime.value.is_str(elt) {
+                    all_strs = false
+                    break
+                }
+                let esi = runtime.value.as_idx(elt)
+                if esi >= vm.strings.len() || !vm.strings[esi].alive {
+                    all_strs = false
+                    break
+                }
+                if vm.strings[esi].bytes.len() >= p_len {
+                    let matched = true
+                    for k in 0..p_len {
+                        if vm.strings[esi].bytes[k] != vm.strings[psi].bytes[k] {
+                            matched = false
+                            break
+                        }
+                    }
+                    if matched {
+                        hit_vals.push(elt)
+                    }
+                }
+                fast = vm.cdr_fast(fast)
+                step += 1
+                if (step & 1) == 0 && runtime.value.is_cons(slow) {
+                    slow = vm.cdr_fast(slow)
+                    if fast == slow {
+                        cyclic = true
+                        break
+                    }
+                }
+            }
+            if !cyclic && all_strs && fast == runtime.value.V_NIL {
+                let list_acc = runtime.value.V_NIL
+                let j = hit_vals.len()
+                while j > 0 {
+                    j -= 1
+                    let c_fast = vm.alloc_cons_fast(hit_vals[j], list_acc)
+                    if c_fast != runtime.value.V_UNBOUND {
+                        list_acc = c_fast
+                    } else {
+                        list_acc = match vm.alloc_cons(hit_vals[j], list_acc) {
+                            .Ok(c) => c,
+                            .Err(he) => return runtime.control.sig_of_heap_err(he),
+                        }
+                    }
+                }
+                return .Ok(list_acc)
+            }
+        }
+    }
     let .Some(prefix) = completion_key_str(vm, str_v) else { return core.host.wrong_type(str_v) }
     let cands = match collect_completion_candidates(mut vm, coll, pred) {
         .Ok(c) => c,
         .Err(sig) => return sig,
     }
-    let ic = completion_ignore_case_on(vm)
     let matches = ui.minibuf.all_completions(prefix, cands, ic)
     let list = runtime.value.V_NIL
     let i = matches.len()
@@ -3209,7 +3578,7 @@ priv fn subr_all_completions(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64)
     .Ok(list)
 }
 
-priv fn subr_test_completion(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+priv fn subr_test_completion(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len < 2 || arg_len > 3 { return core.host.wrong_arity() }
     let str_v = vm.arg_stack[arg_base]
     let coll = vm.arg_stack[arg_base + 1]
@@ -3223,7 +3592,7 @@ priv fn subr_test_completion(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64)
         .Ok(c) => c,
         .Err(sig) => return sig,
     }
-    let ic = completion_ignore_case_on(vm)
+    let ic = completion_ignore_case_on(mut vm)
     .Ok(core.host.bool_val(ui.minibuf.test_completion(input, cands, ic)))
 }
 
@@ -3244,7 +3613,7 @@ priv fn subr_minibufferp(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> 
 /// 1:1 GNU Emacs `minibuf.c:Fminibuffer_prompt_end` (minibuf.c:505-524):
 /// buffer position of the end of the minibuffer prompt, `(point-min)` when the
 /// current buffer is not in `minibuffer-list`.
-priv fn subr_minibuffer_prompt_end(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+priv fn subr_minibuffer_prompt_end(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len != 0 { return core.host.wrong_arity() }
     core.host.ensure_host(mut vm)
     let cb = vm.host[0].buffers.current_buf
@@ -3353,7 +3722,7 @@ priv fn subr_defvaralias(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> 
         }
     }
     vm.host[0].var_aliases.insert(new_id, base_id)
-    vm.syms[ni].flags = vm.syms[ni].flags | runtime.symbol.SYM_SPECIAL
+    vm.syms[ni].flags = vm.syms[ni].flags | runtime.symbol.SYM_SPECIAL | runtime.symbol.SYM_VAR_ALIAS
     if (vm.syms[bi].flags & runtime.symbol.SYM_CONSTANT) == 0 {
         vm.syms[bi].flags = vm.syms[bi].flags | runtime.symbol.SYM_SPECIAL
     }
@@ -3491,7 +3860,7 @@ priv fn subr_arity_pair(id: u16) -> (i64, i64) {
     if id == 1004 || id == 1070 || id == 1071 || id == 1072 || id == 1091 || id == 1093 || id == 1096 {
         return (2, 3)
     }
-    if id == 1026 || id == 1049 || id == 1050 || id == 1059 || id == 1073 || id == 1075
+    if id == 1025 || id == 1026 || id == 1049 || id == 1050 || id == 1059 || id == 1073 || id == 1075
         || id == 1080 || id == 1101 || id == 1109 || id == 1111 || id == 1117 || id == 1118 || id == 1123
     {
         return (0, 0)
@@ -3581,7 +3950,11 @@ priv fn subr_define_hash_table_test(mut vm: runtime.gc.Vm, arg_base: u64, arg_le
 priv fn subr_define_charset_internal(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
     if arg_len >= 1 {
         let name = vm.arg_stack[arg_base]
-        if runtime.symbol.sym_id_of(name) is .Some(_) {
+        if runtime.symbol.sym_id_of(name) is .Some(csid) {
+            core.host.ensure_host(mut vm)
+            if !vm.host[0].charset_plists.contains(csid) {
+                vm.host[0].charset_plists.insert(csid, runtime.value.V_NIL)
+            }
             if intern_sym(mut vm, "charset") is .Ok(ck) {
                 let _ = sym_plist_put(mut vm, name, ck, runtime.value.V_T)
             }
@@ -3605,146 +3978,23 @@ priv fn subr_define_charset_internal(mut vm: runtime.gc.Vm, arg_base: u64, arg_l
 }
 
 priv fn make_category_table_val(mut vm: runtime.gc.Vm) -> Result<u64, runtime.control.Control> {
-    let sym_cat = intern_sym(mut vm, "category-table")?
-    let ct = match runtime.tables.make_char_table(mut vm, sym_cat, runtime.value.V_NIL, 2) {
-        .Ok(v) => v,
-        .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
-    }
-    let docs: Vec<u64> = Vec.filled(95, runtime.value.V_NIL)
-    let doc_vec = match vm.alloc_vector(move docs) {
-        .Ok(v) => v,
-        .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
-    }
-    match runtime.tables.set_char_table_extra_slot(mut vm, ct, 0, doc_vec) {
-        .Ok(()) => (),
-        .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
-    }
-    match runtime.tables.set_char_table_extra_slot(mut vm, ct, 1, runtime.value.mk_fix(0)) {
-        .Ok(()) => .Ok(ct),
-        .Err(he) => .Err(runtime.control.sig_of_heap_err(he)),
-    }
+    core.host_editor_edit.make_category_table_val(mut vm)
 }
 
 priv fn is_category_table(vm: runtime.gc.Vm, v: u64) -> bool {
-    if !runtime.value.is_veclike(v) { return false }
-    let vi = runtime.value.as_idx(v)
-    if vi >= vm.veclikes.len() { return false }
-    match vm.veclikes[vi] {
-        .CharTable(cid) => {
-            let ci = cid.to_u64()
-            ci < vm.char_tables.len() && is_sym_named(vm, vm.char_tables[ci].purpose, "category-table")
-        },
-        _ => false,
-    }
+    core.host_editor_edit.is_category_table(vm, v)
 }
 
 priv fn ensure_standard_category_table(mut vm: runtime.gc.Vm) -> Result<u64, runtime.control.Control> {
-    if get_sym_val_opt(vm, "internal--standard-category-table") is .Some(ct) {
-        if is_category_table(vm, ct) { return .Ok(ct) }
-    }
-    let ct = make_category_table_val(mut vm)?
-    set_internal_sym(mut vm, "internal--standard-category-table", ct)
-    .Ok(ct)
+    core.host_editor_edit.ensure_standard_category_table(mut vm)
 }
 
 priv fn subr_define_category(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
-    if arg_len < 2 || arg_len > 3 { return core.host.wrong_arity() }
-    let cat_v = vm.arg_stack[arg_base]
-    let doc_v = vm.arg_stack[arg_base + 1]
-    if !runtime.value.is_fix(cat_v) { return core.host.wrong_type(cat_v) }
-    let cat = runtime.value.as_fix(cat_v)
-    if cat < 32 || cat > 126 {
-        return .Signal { sym: runtime.symbol.SYM_ARGS_OUT_OF_RANGE, data: cat_v }
-    }
-    if !runtime.value.is_str(doc_v) { return core.host.wrong_type(doc_v) }
-    let tbl = if arg_len >= 3 && vm.arg_stack[arg_base + 2] != runtime.value.V_NIL {
-        vm.arg_stack[arg_base + 2]
-    } else {
-        match ensure_standard_category_table(mut vm) {
-            .Ok(t) => t,
-            .Err(sig) => return sig,
-        }
-    }
-    if !is_category_table(vm, tbl) { return core.host.wrong_type(tbl) }
-    let doc_vec = match runtime.tables.char_table_extra_slot(vm, tbl, 0) {
-        .Ok(v) => v,
-        .Err(he) => return runtime.control.sig_of_heap_err(he),
-    }
-    let idx = (cat - 32).to_u64()
-    match vm.vec_set(doc_vec, idx, doc_v) {
-        .Ok(()) => .Ok(runtime.value.V_NIL),
-        .Err(he) => runtime.control.sig_of_heap_err(he),
-    }
+    core.host_editor_edit.subr_define_category(mut vm, arg_base, arg_len)
 }
 
 priv fn subr_modify_category_entry(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
-    if arg_len < 2 || arg_len > 4 { return core.host.wrong_arity() }
-    let ch_spec = vm.arg_stack[arg_base]
-    let cat_v = vm.arg_stack[arg_base + 1]
-    if !runtime.value.is_fix(cat_v) { return core.host.wrong_type(cat_v) }
-    let cat = runtime.value.as_fix(cat_v)
-    if cat < 32 || cat > 126 {
-        return .Signal { sym: runtime.symbol.SYM_ARGS_OUT_OF_RANGE, data: cat_v }
-    }
-    let tbl = if arg_len >= 3 && vm.arg_stack[arg_base + 2] != runtime.value.V_NIL {
-        vm.arg_stack[arg_base + 2]
-    } else {
-        match ensure_standard_category_table(mut vm) {
-            .Ok(t) => t,
-            .Err(sig) => return sig,
-        }
-    }
-    if !is_category_table(vm, tbl) { return core.host.wrong_type(tbl) }
-    let reset = arg_len >= 4 && vm.arg_stack[arg_base + 3] != runtime.value.V_NIL
-    let cur_val = match runtime.tables.char_table_range(vm, tbl, ch_spec) {
-        .Ok(v) => v,
-        .Err(he) => return runtime.control.sig_of_heap_err(he),
-    }
-    let new_val = if reset {
-        // Remove `cat_v` from list of categories
-        let kept: Vec<u64> = Vec.with_capacity(8)
-        kept.reserve(16)
-        let cur = cur_val
-        let steps: u32 = 0
-        while runtime.value.is_cons(cur) && steps < 128 {
-            let e = vm.car_fast(cur)
-            if e != cat_v { kept.push(e) }
-            cur = vm.cdr_fast(cur)
-            steps += 1
-        }
-        let acc = runtime.value.V_NIL
-        let i = kept.len()
-        while i > 0 {
-            i -= 1
-            acc = match vm.alloc_cons(kept[i], acc) {
-                .Ok(c) => c,
-                .Err(he) => return runtime.control.sig_of_heap_err(he),
-            }
-        }
-        acc
-    } else {
-        // Add `cat_v` if not already present
-        let found = false
-        let cur = cur_val
-        let steps: u32 = 0
-        while runtime.value.is_cons(cur) && steps < 128 {
-            if vm.car_fast(cur) == cat_v { found = true; break }
-            cur = vm.cdr_fast(cur)
-            steps += 1
-        }
-        if found {
-            cur_val
-        } else {
-            match vm.alloc_cons(cat_v, cur_val) {
-                .Ok(c) => c,
-                .Err(he) => return runtime.control.sig_of_heap_err(he),
-            }
-        }
-    }
-    match runtime.tables.set_char_table_range(mut vm, tbl, ch_spec, new_val) {
-        .Ok(()) => .Ok(runtime.value.V_NIL),
-        .Err(he) => runtime.control.sig_of_heap_err(he),
-    }
+    core.host_editor_edit.subr_modify_category_entry(mut vm, arg_base, arg_len)
 }
 
 priv fn subr_make_abbrev_table(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
@@ -3921,7 +4171,7 @@ pub fn dispatch(
     sid: u16,
     arg_base: u64,
     arg_len: u64
-) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     match sid {
         // 1. Keymaps (1000..=1022)
         1000 => subr_make_keymap(mut vm, arg_base, arg_len),
@@ -4069,6 +4319,44 @@ pub fn dispatch(
             let fid = vm.host[0].frame.id
             match get_or_alloc_frame_handle(mut vm, fid) { .Ok(h) => .Ok(h), .Err(sig) => sig }
         },
+        1063 => {
+            if arg_len > 1 { return core.host.wrong_arity() }
+            core.host.ensure_host(mut vm)
+            if arg_len == 1 && vm.arg_stack[arg_base] != runtime.value.V_NIL {
+                if validate_frame_opt(mut vm, vm.arg_stack[arg_base]) is .Err(sig) { return sig }
+            }
+            let fid = vm.host[0].frame.id
+            match get_or_alloc_frame_handle(mut vm, fid) { .Ok(h) => .Ok(h), .Err(sig) => sig }
+        },
+        1064 => {
+            if arg_len > 1 { return core.host.wrong_arity() }
+            if arg_len == 1 && vm.arg_stack[arg_base] != runtime.value.V_NIL {
+                if validate_frame_opt(mut vm, vm.arg_stack[arg_base]) is .Err(sig) { return sig }
+            }
+            .Ok(runtime.value.V_NIL)
+        },
+        1065 => {
+            if arg_len != 2 { return core.host.wrong_arity() }
+            let w = match resolve_live_win(mut vm, vm.arg_stack[arg_base]) {
+                .Ok(win) => win,
+                .Err(sig) => return sig,
+            }
+            let ncol_v = vm.arg_stack[arg_base + 1]
+            if !runtime.value.is_fix(ncol_v) { return core.host.wrong_type(ncol_v) }
+            let ncol = runtime.value.as_fix(ncol_v)
+            let clipped: i64 = if ncol < 0 { 0 } else if ncol > 2147483647 { 2147483647 } else { ncol }
+            let wi = w.id.to_u64()
+            if wi < vm.host[0].frame.windows.windows.len() {
+                vm.host[0].frame.windows.windows[wi].hscroll = clipped.to_u32()
+            }
+            .Ok(runtime.value.mk_fix(clipped))
+        },
+        1025 => {
+            if arg_len != 0 { return core.host.wrong_arity() }
+            core.host.ensure_host(mut vm)
+            let fid = vm.host[0].frame.id
+            match get_or_alloc_frame_handle(mut vm, fid) { .Ok(h) => .Ok(h), .Err(sig) => sig }
+        },
         1050 => {
             if arg_len != 0 { return core.host.wrong_arity() }
             core.host.ensure_host(mut vm)
@@ -4182,11 +4470,48 @@ pub fn dispatch(
         },
         1077 => {
             if arg_len < 1 || arg_len > 2 { return core.host.wrong_arity() }
-            .Ok(runtime.value.V_T)
+            let sv = vm.arg_stack[arg_base]
+            let secs: f64 = if runtime.value.is_fix(sv) {
+                runtime.value.as_fix(sv).to_f64()
+            } else if runtime.value.is_float(sv) {
+                match vm.float_val(sv) { .Ok(x) => x, .Err(_) => 0.0 }
+            } else {
+                return core.host.wrong_type(sv)
+            }
+            let ms: i32 = if secs <= 0.0 { 0 } else if secs > 60.0 { 60000 } else { (secs * 1000.0).to_i32() }
+            match core.host_os.poll_processes_for_ms(mut vm, ms) {
+                .Ok(_) => .Ok(runtime.value.V_T),
+                .Err(sig) => sig,
+            }
         },
         1078 => {
             if arg_len < 1 || arg_len > 2 { return core.host.wrong_arity() }
-            .Ok(runtime.value.V_NIL)
+            let sv = vm.arg_stack[arg_base]
+            let secs: f64 = if runtime.value.is_fix(sv) {
+                runtime.value.as_fix(sv).to_f64()
+            } else if runtime.value.is_float(sv) {
+                match vm.float_val(sv) { .Ok(x) => x, .Err(_) => 0.0 }
+            } else {
+                return core.host.wrong_type(sv)
+            }
+            let extra_ms: f64 = if arg_len == 2 && vm.arg_stack[arg_base + 1] != runtime.value.V_NIL {
+                let mv = vm.arg_stack[arg_base + 1]
+                if runtime.value.is_fix(mv) {
+                    runtime.value.as_fix(mv).to_f64()
+                } else if runtime.value.is_float(mv) {
+                    match vm.float_val(mv) { .Ok(x) => x, .Err(_) => 0.0 }
+                } else {
+                    return core.host.wrong_type(mv)
+                }
+            } else {
+                0.0
+            }
+            let total_ms = secs * 1000.0 + extra_ms
+            let ms: i32 = if total_ms <= 0.0 { 0 } else if total_ms > 60000.0 { 60000 } else { total_ms.to_i32() }
+            match core.host_os.poll_processes_for_ms(mut vm, ms) {
+                .Ok(_) => .Ok(runtime.value.V_NIL),
+                .Err(sig) => sig,
+            }
         },
         1079 => {
             if arg_len > 1 { return core.host.wrong_arity() }
@@ -4206,11 +4531,60 @@ pub fn dispatch(
         },
         1083 => subr_pos_visible_in_window_p(mut vm, arg_base, arg_len),
         1084 => subr_minibuffer_prompt_end(mut vm, arg_base, arg_len),
+        1085 => subr_read_from_minibuffer(mut vm, arg_base, arg_len),
 
         // 4. Core Emacs C-Primitives (1091..=1130)
         1091 => subr_defvaralias(mut vm, arg_base, arg_len),
         1092 => subr_indirect_variable(mut vm, arg_base, arg_len),
-        1093 => runtime.subr_data.dispatch(mut vm, 140, arg_base, arg_len),
+        1093 => {
+            if arg_len >= 2 && arg_len <= 3 {
+                let sym_arg = vm.arg_stack[arg_base]
+                let def = vm.arg_stack[arg_base + 1]
+                let doc = if arg_len == 3 { vm.arg_stack[arg_base + 2] } else { runtime.value.V_NIL }
+                if runtime.symbol.sym_id_of(sym_arg) is .Some(_) {
+                    let custom_fset = runtime.value.V_NIL
+                    if runtime.obarray.intern_soft_str(vm, "defalias-fset-function") is .Some(dff_key) {
+                        let gbase = vm.arg_stack.len()
+                        vm.arg_stack.push(sym_arg)
+                        vm.arg_stack.push(dff_key)
+                        if runtime.subr_data.dispatch(mut vm, 134, gbase, 2) is .Ok(fv) {
+                            custom_fset = fv
+                        }
+                        vm.arg_stack.truncate(gbase)
+                    }
+                    if custom_fset != runtime.value.V_NIL {
+                        let check_fn = if runtime.value.is_cons(def) && is_sym_named(vm, vm.car_fast(def), "macro") {
+                            vm.cdr_fast(def)
+                        } else {
+                            def
+                        }
+                        if runtime.bytecode.is_bytecode_closure(vm, check_fn) {
+                            if runtime.elc_loader.validate_bytecode_val(vm, check_fn) is .Err(_) {
+                                return .Signal { sym: runtime.symbol.SYM_ERROR, data: check_fn }
+                            }
+                        }
+                        let cargs: [u64; 2] = [sym_arg, def]
+                        match runtime.eval.funcall(mut vm, custom_fset, cargs) {
+                            .Ok(_) => (),
+                            sig => return sig,
+                        }
+                        if doc != runtime.value.V_NIL {
+                            if runtime.obarray.intern_str(mut vm, "function-documentation") is .Ok(doc_key) {
+                                let pbase = vm.arg_stack.len()
+                                vm.arg_stack.push(sym_arg)
+                                vm.arg_stack.push(doc_key)
+                                vm.arg_stack.push(doc)
+                                let _ = runtime.subr_data.dispatch(mut vm, 135, pbase, 3)
+                                vm.arg_stack.truncate(pbase)
+                            }
+                        }
+                        runtime.subr_data.record_defun_in_load_list(mut vm, sym_arg)
+                        return .Ok(def)
+                    }
+                }
+            }
+            runtime.subr_data.dispatch(mut vm, 140, arg_base, arg_len)
+        },
         1094 => runtime.subr_data.dispatch(mut vm, 144, arg_base, arg_len),
         1095 => subr_internal_make_var_non_special(mut vm, arg_base, arg_len),
         1096 => subr_make_obsolete(mut vm, arg_base, arg_len),
@@ -4255,6 +4629,7 @@ pub fn dispatch(
         1117 => {
             if arg_len != 0 { return core.host.wrong_arity() }
             let _ = vm.gc_collect()
+            core.host.after_gc_hook(mut vm)
             .Ok(runtime.value.V_NIL)
         },
         1118 => {
@@ -4805,6 +5180,9 @@ pub fn dispatch(
                     }
                 }
             }
+            if runtime.bytecode.is_bytecode_closure(vm, fun) {
+                return runtime.bytecode.exec_closure_for_each_1(mut vm, fun, syms_to_call.view_of())
+            }
             let cap_thresh = (vm.capacity() >> 2) * 3
             for i in 0..syms_to_call.len() {
                 if (i & 1023) == 1023 && cap_thresh > 0 && vm.live_count() >= cap_thresh {
@@ -4821,7 +5199,7 @@ pub fn dispatch(
             .Ok(runtime.value.V_NIL)
         },
         1179 => .Ok(runtime.value.V_NIL), // Snarf-documentation
-        1180 => .Ok(runtime.value.V_NIL), // interactive-form
+        1180 => subr_interactive_form(mut vm, arg_base, arg_len),
         1181 => {
             // (get-load-suffixes) -> product of load-suffixes x (load-file-rep-suffixes or '(""))
             if arg_len != 0 { return core.host.wrong_arity() }
@@ -4840,11 +5218,19 @@ pub fn dispatch(
                     .Ok(v) => v,
                     .Err(he) => return runtime.control.sig_of_heap_err(he),
                 }
+                let s_so = match vm.alloc_bytes(b".so", true) {
+                    .Ok(v) => v,
+                    .Err(he) => return runtime.control.sig_of_heap_err(he),
+                }
                 let c1 = match vm.alloc_cons(s_el, runtime.value.V_NIL) {
                     .Ok(c) => c,
                     .Err(he) => return runtime.control.sig_of_heap_err(he),
                 }
-                return match vm.alloc_cons(s_elc, c1) {
+                let c2 = match vm.alloc_cons(s_elc, c1) {
+                    .Ok(c) => c,
+                    .Err(he) => return runtime.control.sig_of_heap_err(he),
+                }
+                return match vm.alloc_cons(s_so, c2) {
                     .Ok(c) => .Ok(c),
                     .Err(he) => runtime.control.sig_of_heap_err(he),
                 }
@@ -5095,7 +5481,7 @@ priv fn resolve_lazy_doc_ref(mut vm: runtime.gc.Vm, doc_v: u64) -> runtime.contr
     }
 }
 
-priv fn maybe_subst_cmd_keys(mut vm: runtime.gc.Vm, doc_v: u64, raw: bool) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+priv fn maybe_subst_cmd_keys(mut vm: runtime.gc.Vm, doc_v: u64, raw: bool) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if raw || !runtime.value.is_str(doc_v) {
         return .Ok(doc_v)
     }
@@ -5125,7 +5511,7 @@ priv fn plist_lookup_val(vm: runtime.gc.Vm, plist: u64, key: u64) -> u64 {
     runtime.value.V_NIL
 }
 
-priv fn finalize_doc_val(mut vm: runtime.gc.Vm, doc0: u64, raw: bool) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+priv fn finalize_doc_val(mut vm: runtime.gc.Vm, doc0: u64, raw: bool) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     let doc = if doc0 == runtime.value.mk_fix(0) { runtime.value.V_NIL } else { doc0 }
     if runtime.value.is_cons(doc)
         && runtime.value.is_str(vm.car_fast(doc))
@@ -5142,7 +5528,7 @@ priv fn finalize_doc_val(mut vm: runtime.gc.Vm, doc0: u64, raw: bool) -> runtime
     maybe_subst_cmd_keys(mut vm, doc, raw)
 }
 
-priv fn subr_documentation(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+priv fn subr_documentation(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len < 1 || arg_len > 2 { return core.host.wrong_arity() }
     let f = vm.arg_stack[arg_base]
     let raw = arg_len == 2 && vm.arg_stack[arg_base + 1] != runtime.value.V_NIL
@@ -5233,8 +5619,11 @@ priv fn subr_documentation(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -
         return finalize_doc_val(mut vm, doc, raw)
     }
 
-    // 6. Bytecode or interpreted `Closure` (`#[args body/bc consts/env maxdepth/nil DOC INTERACTIVE]`)
+    // 6. Bytecode, interpreted `Closure`, or dynamic `module-function`
     if runtime.value.is_veclike(fun) {
+        if core.host.module_function_doc(vm, fun) is .Some(mdoc) {
+            return finalize_doc_val(mut vm, mdoc, raw)
+        }
         let vi = runtime.value.as_idx(fun)
         if vi < vm.veclikes.len() {
             let slot4: Option<u64> = match vm.veclikes[vi] {
@@ -5297,7 +5686,7 @@ priv fn subr_documentation(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -
     finalize_doc_val(mut vm, doc, raw)
 }
 
-priv fn subr_documentation_property(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+priv fn subr_documentation_property(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len < 2 || arg_len > 3 { return core.host.wrong_arity() }
     let sym = vm.arg_stack[arg_base]
     let prop = vm.arg_stack[arg_base + 1]
@@ -5335,6 +5724,468 @@ priv fn subr_documentation_property(mut vm: runtime.gc.Vm, arg_base: u64, arg_le
             .Ok(ev) => maybe_subst_cmd_keys(mut vm, ev, raw),
             other => other,
         }
+    }
+    .Ok(runtime.value.V_NIL)
+}
+
+// 1085: (read-from-minibuffer PROMPT &optional INITIAL-CONTENTS KEYMAP READ HIST DEFAULT-VALUE INHERIT-INPUT-METHOD)
+// 1:1 GNU Emacs `minibuf.c:read_minibuf_noninteractive` for `--batch` mode: flushes buffered stdout,
+// writes PROMPT directly to FD 1, reads one line from FD 0, and signals `end-of-file` on EOF.
+priv fn subr_read_from_minibuffer(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64
+) -> runtime.control.Control needs { abi.bridge.AbiBridge } {
+    if arg_len < 1 || arg_len > 7 { return core.host.wrong_arity() }
+    let prompt_v = vm.arg_stack[arg_base]
+    if !runtime.value.is_str(prompt_v) { return core.host.wrong_type(prompt_v) }
+    let psi = runtime.value.as_idx(prompt_v)
+    if psi >= vm.strings.len() || !vm.strings[psi].alive { return core.host.wrong_type(prompt_v) }
+    if !vm.stdout_buf.is_empty() {
+        let buffered = vm.stdout_buf.clone()
+        vm.stdout_buf.clear()
+        let _ = abi.bridge.AbiBridge.write_stdout_raw(buffered.view_of())
+    }
+    let pbs = vm.strings[psi].bytes.clone()
+    if !pbs.is_empty() {
+        let _ = abi.bridge.AbiBridge.write_stdout_raw(pbs.view_of())
+    }
+    let lbuf: [u8; 8192] = [0; 8192]
+    let llen: u64 = 0
+    let rrc = abi.bridge.AbiBridge.read_stdin_line(mut lbuf, mut llen)
+    if rrc == 0 {
+        let emsg = match vm.alloc_bytes(b"Error reading from stdin", false) {
+            .Ok(v) => v,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+        let edata = match vm.alloc_cons(emsg, runtime.value.V_NIL) {
+            .Ok(c) => c,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+        return .Signal { sym: runtime.symbol.SYM_END_OF_FILE, data: edata }
+    }
+    let lim = if llen <= 8192 { llen } else { 8192 }
+    let slice = lbuf[0..lim]
+    let read_flag = arg_len >= 4 && vm.arg_stack[arg_base + 3] != runtime.value.V_NIL
+    if read_flag {
+        return match runtime.reader.read_from_bytes(mut vm, slice, 0) {
+            .Ok(pair) => .Ok(pair.0),
+            .Err(he) => runtime.control.sig_of_heap_err(he),
+        }
+    }
+    if lim == 0 && arg_len >= 6 && vm.arg_stack[arg_base + 5] != runtime.value.V_NIL {
+        let def_v = vm.arg_stack[arg_base + 5]
+        if runtime.value.is_cons(def_v) && runtime.value.is_str(vm.car_fast(def_v)) {
+            return .Ok(vm.car_fast(def_v))
+        }
+        if runtime.value.is_str(def_v) {
+            return .Ok(def_v)
+        }
+    }
+    let all_ascii = for i in 0..lim {
+        if slice[i] >= 128 { break false }
+    } else {
+        true
+    }
+    let is_mb = if all_ascii {
+        false
+    } else {
+        try { std.bytes.validate_utf8(slice)?; true } catch { std.Malformed { .. } => false }
+    }
+    match vm.alloc_bytes(slice, is_mb) {
+        .Ok(sv) => .Ok(sv),
+        .Err(he) => runtime.control.sig_of_heap_err(he),
+    }
+}
+
+// =========================================================================
+// 1685..=1687: `window.c:Fcompute_motion` & `xdisp.c:Fbidi_*`
+// =========================================================================
+
+priv fn extract_pos_or_marker(mut vm: runtime.gc.Vm, v: u64) -> Result<i64, runtime.control.Control> {
+    if runtime.value.is_fix(v) {
+        return .Ok(runtime.value.as_fix(v))
+    }
+    if runtime.value.is_veclike(v) {
+        let vi = runtime.value.as_idx(v)
+        if vi < vm.veclikes.len() {
+            if vm.veclikes[vi] is .Marker(mid) {
+                core.host.ensure_host(mut vm)
+                if !vm.host[0].buffers.markers.is_attached(mid) {
+                    return .Err(signal_error_msg(mut vm, "Marker does not point anywhere"))
+                }
+                return .Ok(vm.host[0].buffers.markers.charpos(mid).to_i64())
+            }
+        }
+    }
+    .Err(core.host.wrong_type(v))
+}
+
+priv fn read_buf_var_val(vm: runtime.gc.Vm, bi: u64, name: str) -> Option<u64> {
+    let .Some(sv) = runtime.obarray.intern_soft_str(vm, name) else { return .None }
+    let .Some(sid) = runtime.symbol.sym_id_of(sv) else { return .None }
+    if bi == vm.host[0].buffers.current_buf.to_u64() {
+        let si = sid.to_u64()
+        if si < vm.syms.len() && (vm.syms[si].flags & runtime.symbol.SYM_BOUND) != 0 {
+            return .Some(vm.syms[si].val)
+        }
+        return .None
+    }
+    let nloc = vm.host[0].buffers.bufs[bi].locals.len()
+    for i in 0..nloc {
+        if vm.host[0].buffers.bufs[bi].locals[i].sym_id == sid {
+            let lv = vm.host[0].buffers.bufs[bi].locals[i].val
+            if lv != runtime.value.V_UNBOUND { return .Some(lv) }
+            break
+        }
+    }
+    let ndef = vm.host[0].buffers.default_locals.len()
+    for i in 0..ndef {
+        if vm.host[0].buffers.default_locals[i].sym_id == sid {
+            let dv = vm.host[0].buffers.default_locals[i].val
+            if dv != runtime.value.V_UNBOUND { return .Some(dv) }
+            break
+        }
+    }
+    let si = sid.to_u64()
+    if si < vm.syms.len() && (vm.syms[si].flags & runtime.symbol.SYM_BOUND) != 0 {
+        return .Some(vm.syms[si].val)
+    }
+    .None
+}
+
+/// 1:1 GNU Emacs `window.c:Fcompute_motion` (FROM FROMPOS TO TOPOS WIDTH OFFSETS WINDOW) ->
+/// `(POS HPOS VPOS PREVHPOS CONTIN)` using zero-copy `GapBuf` scanning & `memchr` long-line truncation.
+priv fn subr_compute_motion(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+) -> runtime.control.Control {
+    if arg_len != 7 { return core.host.wrong_arity() }
+    core.host.ensure_host(mut vm)
+    let from_raw = match extract_pos_or_marker(mut vm, vm.arg_stack[arg_base]) {
+        .Ok(p) => p,
+        .Err(sig) => return sig,
+    }
+    let frompos_v = vm.arg_stack[arg_base + 1]
+    if !runtime.value.is_cons(frompos_v) { return core.host.wrong_type(frompos_v) }
+    let fh_v = vm.car_fast(frompos_v)
+    let fv_v = vm.cdr_fast(frompos_v)
+    if !runtime.value.is_fix(fh_v) { return core.host.wrong_type(fh_v) }
+    if !runtime.value.is_fix(fv_v) { return core.host.wrong_type(fv_v) }
+    let from_hpos = runtime.value.as_fix(fh_v)
+    let from_vpos = runtime.value.as_fix(fv_v)
+
+    let to_raw = match extract_pos_or_marker(mut vm, vm.arg_stack[arg_base + 2]) {
+        .Ok(p) => p,
+        .Err(sig) => return sig,
+    }
+    let topos_v = vm.arg_stack[arg_base + 3]
+    let has_topos = topos_v != runtime.value.V_NIL
+    let to_hpos: i64 = 0
+    let to_vpos: i64 = 0x3FFFFFFFFFFFFFFFi64
+    if has_topos {
+        if !runtime.value.is_cons(topos_v) { return core.host.wrong_type(topos_v) }
+        let th_v = vm.car_fast(topos_v)
+        let tv_v = vm.cdr_fast(topos_v)
+        if th_v != runtime.value.V_NIL {
+            if !runtime.value.is_fix(th_v) { return core.host.wrong_type(th_v) }
+            to_hpos = runtime.value.as_fix(th_v)
+        }
+        if tv_v != runtime.value.V_NIL {
+            if !runtime.value.is_fix(tv_v) { return core.host.wrong_type(tv_v) }
+            to_vpos = runtime.value.as_fix(tv_v)
+        }
+    }
+
+    let win_arg = vm.arg_stack[arg_base + 6]
+    let w = match resolve_live_win(mut vm, win_arg) {
+        .Ok(win) => win,
+        .Err(sig) => return sig,
+    }
+    let bid: u32 = if win_arg != runtime.value.V_NIL && vm.host[0].buffers.is_alive(w.buf_id) {
+        w.buf_id
+    } else {
+        core.host_editor.ensure_live_current_buf(mut vm)
+    }
+    let bi = bid.to_u64()
+
+    let width_arg = vm.arg_stack[arg_base + 4]
+    let raw_w: i64 = if width_arg == runtime.value.V_NIL {
+        w.width.to_i64()
+    } else if runtime.value.is_fix(width_arg) {
+        runtime.value.as_fix(width_arg)
+    } else {
+        return core.host.wrong_type(width_arg)
+    }
+    let eff_w: i64 = if raw_w <= 1 { 1 } else { raw_w }
+
+    let offsets_v = vm.arg_stack[arg_base + 5]
+    if offsets_v != runtime.value.V_NIL && !runtime.value.is_cons(offsets_v) {
+        return core.host.wrong_type(offsets_v)
+    }
+
+    let begv_c = vm.host[0].buffers.bufs[bi].begv_char
+    let zv_c = vm.host[0].buffers.bufs[bi].zv_char
+    if from_raw < begv_c.to_i64() || from_raw > zv_c.to_i64() {
+        return .Signal { sym: runtime.symbol.SYM_ARGS_OUT_OF_RANGE, data: vm.arg_stack[arg_base] }
+    }
+    if to_raw < begv_c.to_i64() || to_raw > zv_c.to_i64() {
+        return .Signal { sym: runtime.symbol.SYM_ARGS_OUT_OF_RANGE, data: vm.arg_stack[arg_base + 2] }
+    }
+    let from_c = from_raw.to_u64()
+    let to_c = if to_raw.to_u64() < from_c { from_c } else { to_raw.to_u64() }
+
+    let truncate = match read_buf_var_val(vm, bi, "truncate-lines") {
+        .Some(tv) => tv != runtime.value.V_NIL,
+        .None => false,
+    }
+    let tab_w: i64 = match read_buf_var_val(vm, bi, "tab-width") {
+        .Some(tw) => if runtime.value.is_fix(tw) && runtime.value.as_fix(tw) > 0 && runtime.value.as_fix(tw) <= 1000 {
+            runtime.value.as_fix(tw)
+        } else {
+            8
+        },
+        .None => 8,
+    }
+
+    let begv_b = vm.host[0].buffers.bufs[bi].begv_byte
+    let from_b = vm.host[0].buffers.bufs[bi].gap.charpos_to_bytepos(from_c)
+    let to_b = vm.host[0].buffers.bufs[bi].gap.charpos_to_bytepos(to_c)
+    let buf_mb = vm.host[0].buffers.bufs[bi].gap.multibyte
+    let is_ascii_buf = !buf_mb || vm.host[0].buffers.bufs[bi].gap.len_bytes() == vm.host[0].buffers.bufs[bi].gap.len_chars()
+
+    let span = core.host_editor.ensure_accessible_contiguous(mut vm, bi)
+    let phys_base = span.0
+    let bpos = phys_base + (from_b - begv_b)
+    let end_phys = phys_base + (to_b - begv_b)
+    let raw_buf = vm.host[0].buffers.bufs[bi].gap.buf.view_of()
+
+    let cpos = from_c
+    let hpos = from_hpos
+    let vpos = from_vpos
+    let prevhpos: i64 = 0
+    let contin = false
+    let nl_b: u8 = '\n'
+    let tab_b: u8 = '\t'
+
+    while bpos < end_phys {
+        if has_topos && (vpos > to_vpos || (vpos == to_vpos && hpos >= to_hpos)) {
+            break
+        }
+        let b0 = raw_buf[bpos]
+        if b0 == nl_b {
+            prevhpos = hpos
+            hpos = 0
+            vpos += 1
+            contin = false
+            bpos += 1
+            cpos += 1
+            continue
+        }
+        let step_b: u64 = 1
+        let ch_w: i64 = 1
+        if b0 < 128u8 {
+            if b0 == tab_b {
+                let rem = hpos % tab_w
+                ch_w = tab_w - (if rem < 0 { rem + tab_w } else { rem })
+            } else if b0 < 32u8 || b0 == 127u8 {
+                ch_w = 2
+            }
+        } else if !buf_mb {
+            ch_w = 4
+        } else {
+            let dec = text.unicode_props.decode_emacs_char(raw_buf, bpos)
+            step_b = if dec.1 > 0 { dec.1 } else { 1 }
+            let cp = dec.0
+            ch_w = if text.unicode_props.is_raw_byte_char(cp) {
+                4
+            } else if (cp >= 0x1100u32 && cp <= 0x115Fu32)
+                || (cp >= 0x2E80u32 && cp <= 0xA4CFu32)
+                || (cp >= 0xAC00u32 && cp <= 0xD7A3u32)
+                || (cp >= 0xF900u32 && cp <= 0xFAFFu32)
+                || (cp >= 0xFE10u32 && cp <= 0xFE6Fu32)
+                || (cp >= 0xFF01u32 && cp <= 0xFF60u32)
+                || (cp >= 0xFFE0u32 && cp <= 0xFFE6u32)
+                || (cp >= 0x1F300u32 && cp <= 0x1FAFFu32)
+                || (cp >= 0x20000u32 && cp <= 0x3FFFDu32)
+            {
+                2
+            } else {
+                1
+            }
+        }
+
+        if hpos + ch_w > eff_w {
+            if truncate {
+                // Fast O(1) SIMD `memchr` skip across truncated rest of line!
+                let nl_phys = std.bytes.find_byte(raw_buf, bpos, end_phys, nl_b)
+                let skipped_b = nl_phys - bpos
+                bpos = nl_phys
+                if is_ascii_buf {
+                    cpos += skipped_b
+                } else {
+                    let log_b = begv_b + (bpos - phys_base)
+                    cpos = vm.host[0].buffers.bufs[bi].gap.bytepos_to_charpos(log_b)
+                }
+                continue
+            }
+            prevhpos = hpos
+            hpos = 0
+            vpos += 1
+            contin = true
+            if has_topos && (vpos > to_vpos || (vpos == to_vpos && hpos >= to_hpos)) {
+                break
+            }
+        }
+
+        hpos += ch_w
+        bpos += step_b
+        cpos += 1
+    }
+
+    let items: [u64; 5] = [
+        runtime.value.mk_fix(cpos.to_i64()),
+        runtime.value.mk_fix(hpos),
+        runtime.value.mk_fix(vpos),
+        runtime.value.mk_fix(prevhpos),
+        core.host.bool_val(contin),
+    ]
+    let acc = runtime.value.V_NIL
+    let k: u64 = 5
+    while k > 0 {
+        k -= 1
+        acc = match vm.alloc_cons(items[k], acc) {
+            .Ok(c) => c,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+    }
+    .Ok(acc)
+}
+
+/// 1:1 GNU Emacs `xdisp.c:Fbidi_find_overridden_directionality` (FROM TO OBJECT &optional BASE-DIR).
+priv fn subr_bidi_find_overridden_directionality(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+) -> runtime.control.Control {
+    if arg_len < 3 || arg_len > 4 { return core.host.wrong_arity() }
+    core.host.ensure_host(mut vm)
+    let from_v = vm.arg_stack[arg_base]
+    let to_v = vm.arg_stack[arg_base + 1]
+    let obj_v = vm.arg_stack[arg_base + 2]
+    let base_v = if arg_len == 4 { vm.arg_stack[arg_base + 3] } else { runtime.value.V_NIL }
+    let default_rtl = is_sym_named(vm, base_v, "right-to-left")
+    let inhibit_bidi = match get_sym_val_opt(vm, "redisplay--inhibit-bidi") {
+        .Some(iv) => iv != runtime.value.V_NIL,
+        .None => false,
+    }
+
+    if runtime.value.is_str(obj_v) {
+        let si = runtime.value.as_idx(obj_v)
+        if si >= vm.strings.len() || !vm.strings[si].alive {
+            return core.host.wrong_type(obj_v)
+        }
+        let mb = vm.strings[si].multibyte
+        let bs = vm.strings[si].bytes.view_of()
+        let schars: i64 = if !mb {
+            bs.len().to_i64()
+        } else {
+            let cnt: i64 = 0
+            let p: u64 = 0
+            while p < bs.len() {
+                let d = text.unicode_props.decode_emacs_char(bs, p)
+                p += if d.1 > 0 { d.1 } else { 1 }
+                cnt += 1
+            }
+            cnt
+        }
+        let f_idx: i64 = if from_v == runtime.value.V_NIL {
+            0
+        } else if runtime.value.is_fix(from_v) {
+            let raw = runtime.value.as_fix(from_v)
+            if raw < 0 { raw + schars } else { raw }
+        } else {
+            return core.host.wrong_type(from_v)
+        }
+        let t_idx: i64 = if to_v == runtime.value.V_NIL {
+            schars
+        } else if runtime.value.is_fix(to_v) {
+            let raw = runtime.value.as_fix(to_v)
+            if raw < 0 { raw + schars } else { raw }
+        } else {
+            return core.host.wrong_type(to_v)
+        }
+        if f_idx < 0 || t_idx < f_idx || t_idx > schars {
+            return .Signal { sym: runtime.symbol.SYM_ARGS_OUT_OF_RANGE, data: obj_v }
+        }
+        if !mb || inhibit_bidi || f_idx >= schars {
+            return .Ok(runtime.value.V_NIL)
+        }
+        return match text.bidi.bidi_find_overridden_in_bytes(bs, f_idx.to_u64(), t_idx.to_u64(), default_rtl) {
+            .Some(found) => .Ok(runtime.value.mk_fix(found.to_i64())),
+            .None => .Ok(runtime.value.V_NIL),
+        }
+    }
+
+    let bid: u32 = if obj_v == runtime.value.V_NIL {
+        core.host_editor.ensure_live_current_buf(mut vm)
+    } else if core.host.is_vl_kind(vm, obj_v, .Buffer) {
+        match vm.veclikes[runtime.value.as_idx(obj_v)] {
+            .Buffer(b) => b,
+            _ => return core.host.wrong_type(obj_v),
+        }
+    } else if core.host.is_vl_kind(vm, obj_v, .Window) {
+        let w = match resolve_live_win(mut vm, obj_v) {
+            .Ok(win) => win,
+            .Err(sig) => return sig,
+        }
+        w.buf_id
+    } else {
+        return core.host.wrong_type(obj_v)
+    }
+    if !vm.host[0].buffers.is_alive(bid) {
+        return .Ok(runtime.value.V_NIL)
+    }
+    let bi = bid.to_u64()
+    let f_raw = match extract_pos_or_marker(mut vm, from_v) {
+        .Ok(p) => p,
+        .Err(sig) => return sig,
+    }
+    let t_raw = match extract_pos_or_marker(mut vm, to_v) {
+        .Ok(p) => p,
+        .Err(sig) => return sig,
+    }
+    let lo_raw = if f_raw <= t_raw { f_raw } else { t_raw }
+    let hi_raw = if f_raw <= t_raw { t_raw } else { f_raw }
+    let begv_c = vm.host[0].buffers.bufs[bi].begv_char
+    let zv_c = vm.host[0].buffers.bufs[bi].zv_char
+    if lo_raw < begv_c.to_i64() || hi_raw > zv_c.to_i64() {
+        return .Signal { sym: runtime.symbol.SYM_ARGS_OUT_OF_RANGE, data: from_v }
+    }
+    if !vm.host[0].buffers.bufs[bi].gap.multibyte || inhibit_bidi || lo_raw >= zv_c.to_i64() {
+        return .Ok(runtime.value.V_NIL)
+    }
+    let span = core.host_editor.ensure_accessible_contiguous(mut vm, bi)
+    let raw_buf = vm.host[0].buffers.bufs[bi].gap.buf.view_of()
+    let rel_from = lo_raw.to_u64() - begv_c
+    let rel_to = hi_raw.to_u64() - begv_c
+    match text.bidi.bidi_find_overridden_in_bytes(raw_buf[span.0..span.1], rel_from, rel_to, default_rtl) {
+        .Some(found) => .Ok(runtime.value.mk_fix((begv_c + found).to_i64())),
+        .None => .Ok(runtime.value.V_NIL),
+    }
+}
+
+/// 1:1 GNU Emacs `xdisp.c:Fbidi_resolved_levels` (&optional VPOS):
+/// returns nil when the selected window has no up-to-date redisplay glyph matrix (always nil in batch).
+priv fn subr_bidi_resolved_levels(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+) -> runtime.control.Control {
+    if arg_len > 1 { return core.host.wrong_arity() }
+    if arg_len == 1 && vm.arg_stack[arg_base] != runtime.value.V_NIL && !runtime.value.is_fix(vm.arg_stack[arg_base]) {
+        return core.host.wrong_type(vm.arg_stack[arg_base])
     }
     .Ok(runtime.value.V_NIL)
 }

@@ -47,7 +47,7 @@ priv fn run_chmod(mode: str, path: str) -> bool needs { std.sys.Process } {
     }
 }
 
-priv fn write_str_file(path: str, text: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+priv fn write_str_file(path: str, text: str) needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } fails { std.sys.IoError } {
     let raw: [u8] = text
     let buf: Vec<u8> = Vec.with_capacity(raw.len())
     for b in raw {
@@ -101,7 +101,7 @@ priv fn compile_and_exec_top(
     mut vm: runtime.gc.Vm,
     src: str,
     optimize_code: bool
-) -> Result<u64, str> needs { std.sys.Fs, std.sys.Process } {
+) -> Result<u64, str> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     let ir_mod = match compiler.frontend.compile_str_to_ir(mut vm, src) {
         .Ok(m) => m,
         .Err(_) => return .Err("frontend-error"),
@@ -127,7 +127,7 @@ priv fn compile_and_exec_top(
     }
 }
 
-priv fn call_installed_fn(mut vm: runtime.gc.Vm, name: str, args: [u64]) -> Result<u64, str> needs { std.sys.Fs, std.sys.Process } {
+priv fn call_installed_fn(mut vm: runtime.gc.Vm, name: str, args: [u64]) -> Result<u64, str> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     let .Some(sym_v) = runtime.obarray.intern_soft_str(vm, name) else {
         return .Err("symbol-not-interned")
     }
@@ -152,7 +152,7 @@ priv fn call_installed_fn(mut vm: runtime.gc.Vm, name: str, args: [u64]) -> Resu
 // =========================================================================
 
 test "bad: malformed special forms (let, let*, if, while, lambda, cond, setq, condition-case, unwind-protect, catch, defun, quote, EOF)" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, abi.bridge.AbiBridge } {
         let vm = runtime.gc.Vm.new(65536)
 
         // Malformed `let` / `let*`
@@ -342,7 +342,7 @@ test "bad: malformed special forms (let, let*, if, while, lambda, cond, setq, co
 }
 
 test "bad: lexical-binding cookie detection (line 1, shebang line 2, nil/t, Local Variables trailer, default false)" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, abi.bridge.AbiBridge } {
         assert !compiler.frontend.detect_lexical_binding(b"")
         assert !compiler.frontend.detect_lexical_binding(b"(defun f (x) x)\n")
         assert compiler.frontend.detect_lexical_binding(b";;; -*- lexical-binding: t -*-\n(defun f (x) x)\n")
@@ -374,7 +374,7 @@ test "bad: lexical-binding cookie detection (line 1, shebang line 2, nil/t, Loca
 }
 
 test "bad: cconv closure capture, mutable cell boxing, transitive capture, defvar/special exclusion & warnings vs GNU Emacs 32" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, abi.bridge.AbiBridge } {
         let vm = runtime.gc.Vm.new(65536)
 
         // 1. Read-only captured lexical var -> captured, NOT boxed!
@@ -535,7 +535,7 @@ test "bad: cconv closure capture, mutable cell boxing, transitive capture, defva
 }
 
 test "bad: macro expansion errors (infinite depth guard, expansion signal, eval-when-compile isolation & error rollback)" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, abi.bridge.AbiBridge } {
         let vm = runtime.gc.Vm.new(65536)
 
         // 1. Infinite macro recursion hits MAX_MACROEXPAND_DEPTH cleanly AND rolls back macro def!
@@ -591,7 +591,7 @@ test "bad: macro expansion errors (infinite depth guard, expansion signal, eval-
 }
 
 test "bad: peephole & constant-folding edge cases (overflow, div-by-0, MOST_NEGATIVE/-1, NaN, side-effect preservation)" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, abi.bridge.AbiBridge } {
         let vm = runtime.gc.Vm.new(65536)
 
         // 1. Safe arithmetic & boolean folds DO fold to single Const
@@ -790,7 +790,7 @@ test "bad: peephole & constant-folding edge cases (overflow, div-by-0, MOST_NEGA
 }
 
 test "bad: stack verifier errors, long jumps (>255 & >65535 overflow), >256 constants, and atomic .elc write failure" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, abi.bridge.AbiBridge } {
         let vm = runtime.gc.Vm.new(65536)
 
         // 1. CFG stack verifier rejects UndefinedLabel, DuplicateLabel, StackUnderflow, DepthMismatch
@@ -939,7 +939,7 @@ test "bad: stack verifier errors, long jumps (>255 & >65535 overflow), >256 cons
 // =========================================================================
 
 test "happy: end-to-end compile -> opt -> codegen -> vm.bytecode (arith, recursion, let/let*, while, cond, and/or, prog1, defmacro, defun)" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, abi.bridge.AbiBridge } {
         let src = r##";;; -*- lexical-binding: t; -*-
 (defmacro bm-when (c &rest body) `(if ,c (progn ,@body)))
 (defun bm-fact (n) (if (<= n 1) 1 (* n (bm-fact (1- n)))))
@@ -990,7 +990,7 @@ test "happy: end-to-end compile -> opt -> codegen -> vm.bytecode (arith, recursi
 }
 
 test "happy: control flow compilation & execution (catch/throw, condition-case, unwind-protect)" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, abi.bridge.AbiBridge } {
         let src = r##";;; -*- lexical-binding: t; -*-
 (defvar bm-cf-trace nil)
 (defun bm-test-catch ()
@@ -1034,7 +1034,7 @@ test "happy: control flow compilation & execution (catch/throw, condition-case, 
 }
 
 test "happy: .elc emitter, lazy docstrings (#@N + #$), and vm.elc_loader round-trip" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, abi.bridge.AbiBridge } {
         let vm = runtime.gc.Vm.new(65536)
         let src = ";;; -*- lexical-binding: t; -*-\n(defun bm-sq (x) (* x x))\n"
         match compiler.frontend.compile_str_to_ir(mut vm, src) {
@@ -1118,7 +1118,7 @@ test "happy: .elc emitter, lazy docstrings (#@N + #$), and vm.elc_loader round-t
 // =========================================================================
 
 test "happy: live GNU Emacs 32.0.50 loads and executes Bloodmacs-emitted .elc 1:1 (Direction A)" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, abi.bridge.AbiBridge } {
         let dir = std.r#test.TempDir.with_prefix("bm-cross-a-")?
         defer std.r#test.TempDir.close(move dir)?
         let elc_path = "${dir.path()}/from_bloodmacs.elc"
@@ -1196,7 +1196,7 @@ test "happy: live GNU Emacs 32.0.50 loads and executes Bloodmacs-emitted .elc 1:
 }
 
 test "happy: live GNU Emacs 32.0.50 batch-byte-compile .elc loads and executes 1:1 in Bloodmacs vm (Direction B)" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, abi.bridge.AbiBridge } {
         let dir = std.r#test.TempDir.with_prefix("bm-cross-b-")?
         defer std.r#test.TempDir.close(move dir)?
         let el_path = "${dir.path()}/from_emacs.el"
@@ -1254,7 +1254,7 @@ test "happy: live GNU Emacs 32.0.50 batch-byte-compile .elc loads and executes 1
 }
 
 test "bad: cross-Emacs .elc parity for multi-clause condition-case and lexical capturing closures" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, abi.bridge.AbiBridge } {
         let dir = std.r#test.TempDir.with_prefix("bm-cross-parity-")?
         defer std.r#test.TempDir.close(move dir)?
         let cc_elc = "${dir.path()}/cc_parity.elc"
@@ -1321,7 +1321,7 @@ test "bad: cross-Emacs .elc parity for multi-clause condition-case and lexical c
 }
 
 test "bad+happy: Task 10 audit regressions (C1..C4, M5..M9, m11..m16)" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, abi.bridge.AbiBridge } {
         let vm = runtime.gc.Vm.new(131072)
 
         // C1: Multi-eval-when-compile snapshot poisoning, SYM_SPECIAL leak, fset_epoch bump,
@@ -1541,7 +1541,7 @@ test "bad+happy: Task 10 audit regressions (C1..C4, M5..M9, m11..m16)" {
 }
 
 test "bad+happy: Task 11 audit regressions (C1..C2, M3..M5, m6..m9)" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, abi.bridge.AbiBridge } {
         let dir = std.r#test.TempDir.with_prefix("bm-t11-audit-")?
         defer std.r#test.TempDir.close(move dir)?
         let dp = dir.path()

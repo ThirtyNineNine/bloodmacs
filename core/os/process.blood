@@ -2326,3 +2326,91 @@ pub fn is_pid_zombie(pid: i32) -> bool needs { std.sys.Fs } {
     }
     false
 }
+
+// ============================================================================
+// Live VM Signal & Foreground Child Helpers (`core/host_os*.blood`)
+// ============================================================================
+
+priv fn ascii_upper_str_eq(input: str, upper_target: str) -> bool {
+    let ib: [u8] = input
+    let tb: [u8] = upper_target
+    if ib.len() != tb.len() {
+        return false
+    }
+    for i in 0..ib.len() {
+        let c = ib[i]
+        let cu = if c >= 'a' && c <= 'z' { c - 32u8 } else { c }
+        if cu != tb[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Resolves a POSIX signal symbol name (`"SIGINT"`, `"INT"`, `"int"`, `"SIGKILL"`, `"HUP"`, ...)
+/// to its Linux signal number (1:1 `emacs/src/process.c:decode_signal`).
+pub fn abbr_to_signal_num(raw_name: str) -> Option<i32> {
+    let rb: [u8] = raw_name
+    let trimmed: str = if rb.len() > 3
+        && (rb[0] == 'S' || rb[0] == 's')
+        && (rb[1] == 'I' || rb[1] == 'i')
+        && (rb[2] == 'G' || rb[2] == 'g')
+    {
+        let sub: view str = raw_name[3..rb.len()]
+        sub.to_owned()
+    } else {
+        raw_name.clone()
+    }
+    if ascii_upper_str_eq(trimmed, "HUP") { return .Some(1) }
+    if ascii_upper_str_eq(trimmed, "INT") { return .Some(2) }
+    if ascii_upper_str_eq(trimmed, "QUIT") { return .Some(3) }
+    if ascii_upper_str_eq(trimmed, "ILL") { return .Some(4) }
+    if ascii_upper_str_eq(trimmed, "TRAP") { return .Some(5) }
+    if ascii_upper_str_eq(trimmed, "ABRT") || ascii_upper_str_eq(trimmed, "IOT") { return .Some(6) }
+    if ascii_upper_str_eq(trimmed, "BUS") { return .Some(7) }
+    if ascii_upper_str_eq(trimmed, "FPE") { return .Some(8) }
+    if ascii_upper_str_eq(trimmed, "KILL") { return .Some(9) }
+    if ascii_upper_str_eq(trimmed, "USR1") { return .Some(10) }
+    if ascii_upper_str_eq(trimmed, "SEGV") { return .Some(11) }
+    if ascii_upper_str_eq(trimmed, "USR2") { return .Some(12) }
+    if ascii_upper_str_eq(trimmed, "PIPE") { return .Some(13) }
+    if ascii_upper_str_eq(trimmed, "ALRM") { return .Some(14) }
+    if ascii_upper_str_eq(trimmed, "TERM") { return .Some(15) }
+    if ascii_upper_str_eq(trimmed, "STKFLT") { return .Some(16) }
+    if ascii_upper_str_eq(trimmed, "CHLD") || ascii_upper_str_eq(trimmed, "CLD") { return .Some(17) }
+    if ascii_upper_str_eq(trimmed, "CONT") { return .Some(18) }
+    if ascii_upper_str_eq(trimmed, "STOP") { return .Some(19) }
+    if ascii_upper_str_eq(trimmed, "TSTP") { return .Some(20) }
+    if ascii_upper_str_eq(trimmed, "TTIN") { return .Some(21) }
+    if ascii_upper_str_eq(trimmed, "TTOU") { return .Some(22) }
+    if ascii_upper_str_eq(trimmed, "URG") { return .Some(23) }
+    if ascii_upper_str_eq(trimmed, "XCPU") { return .Some(24) }
+    if ascii_upper_str_eq(trimmed, "XFSZ") { return .Some(25) }
+    if ascii_upper_str_eq(trimmed, "VTALRM") { return .Some(26) }
+    if ascii_upper_str_eq(trimmed, "PROF") { return .Some(27) }
+    if ascii_upper_str_eq(trimmed, "WINCH") { return .Some(28) }
+    if ascii_upper_str_eq(trimmed, "IO") || ascii_upper_str_eq(trimmed, "POLL") { return .Some(29) }
+    if ascii_upper_str_eq(trimmed, "PWR") { return .Some(30) }
+    if ascii_upper_str_eq(trimmed, "SYS") { return .Some(31) }
+    .None
+}
+
+/// Checks whether real subprocess `os_pid` has handed its controlling terminal to a foreground
+/// child process group (`emacs/src/process.c:Fprocess_running_child_p`):
+/// - `.None`: foreground pgrp equals `os_pid` (no sub-child running -> Lisp `nil`).
+/// - `.Some(gid)` (`gid > 0`): foreground pgrp ID `gid` (Lisp integer `gid`).
+/// - `.Some(0)`: no controlling TTY / pipe (Emacs cannot tell -> Lisp `t`).
+pub fn running_child_pgrp_abi(
+    os_pid: i32,
+    fd: i32,
+    tty_name: str
+) -> Option<i32> needs { abi.bridge.AbiBridge } {
+    let gid = os_layer.pty.get_tty_pgrp_abi(fd, tty_name)
+    if gid == os_pid && os_pid > 0 {
+        return .None
+    }
+    if gid > 0 {
+        return .Some(gid)
+    }
+    .Some(0)
+}

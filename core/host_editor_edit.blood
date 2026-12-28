@@ -71,7 +71,7 @@ pub fn dispatch(
     sid: u16,
     arg_base: u64,
     arg_len: u64,
-) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     match sid {
         // 1. Editfns & Regions (1350..=1374)
         1350 => subr_byte_to_position(mut vm, arg_base, arg_len),
@@ -253,6 +253,7 @@ priv fn extract_pos_i64(mut vm: runtime.gc.Vm, v: u64) -> Result<i64, runtime.co
 
 priv fn ensure_live_current_buf(mut vm: runtime.gc.Vm) -> u32 {
     core.host.ensure_host(mut vm)
+    core.host_editor.ensure_builtin_per_buffer_vars(mut vm)
     let cur = vm.host[0].buffers.current_buf
     if cur == editor.buffer.BUF_NONE || !vm.host[0].buffers.is_alive(cur) {
         let id = vm.host[0].buffers.get_buffer_create("*scratch*")
@@ -314,7 +315,7 @@ priv fn decode_buf_char_at(vm: runtime.gc.Vm, bi: u64, byte_pos: u64) -> (u32, u
     (d.0, if d.1 > 0 { d.1 } else { 1 })
 }
 
-priv fn encode_char_for_buf(cp: u32, buf_multibyte: bool, mut out: Vec<u8>) {
+pub fn encode_char_for_buf(cp: u32, buf_multibyte: bool, mut out: Vec<u8>) {
     if !buf_multibyte {
         out.push((cp & 255u32).to_u8())
         return
@@ -323,7 +324,7 @@ priv fn encode_char_for_buf(cp: u32, buf_multibyte: bool, mut out: Vec<u8>) {
 }
 
 /// Converts raw bytes between unibyte and multibyte representations when copying into target buffer.
-priv fn convert_bytes_for_target(src: [u8], src_mb: bool, dst_mb: bool) -> Vec<u8> {
+pub fn convert_bytes_for_target(src: [u8], src_mb: bool, dst_mb: bool) -> Vec<u8> {
     if src_mb == dst_mb {
         let out: Vec<u8> = Vec.with_capacity(src.len())
         for i in 0..src.len() { out.push(src[i]) }
@@ -478,22 +479,43 @@ priv fn verify_buf_writable(
 /// (`insert-in-front-hooks`, `insert-behind-hooks`, `modification-hooks`) 1:1 with GNU Emacs
 /// `insdel.c` `signal_before_change` / `signal_after_change`: nothing runs under
 /// `inhibit-modification-hooks`, and the hooks themselves run with that variable bound to `t`.
+@inline(always)
+priv fn has_buffer_overlays(vm: runtime.gc.Vm) -> bool {
+    if vm.host.is_empty() { return false }
+    let cur = vm.host[0].buffers.current_buf
+    if cur == editor.buffer.BUF_NONE { return false }
+    match vm.host[0].buf_overlays.get_view(cur) {
+        .Some(ovs) => !ovs.is_empty(),
+        .None => false,
+    }
+}
+
 pub fn run_change_hooks(
     mut vm: runtime.gc.Vm,
     var_name: str,
     args: [u64],
-) -> Option<runtime.control.Control> needs { std.sys.Fs, std.sys.Process } {
-    if read_special_bool(vm, "inhibit-modification-hooks", false) {
+) -> Option<runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    core.host.ensure_sym_cache(mut vm)
+    let inh_sid = vm.host[0].sym_cache.inhibit_mod_hooks
+    if core.host.fast_sym_val_or_nil(vm, inh_sid) != runtime.value.V_NIL {
         return .None
     }
-    let inh_sym = match runtime.obarray.intern_str(mut vm, "inhibit-modification-hooks") {
-        .Ok(s) => s,
-        .Err(he) => return .Some(runtime.control.sig_of_heap_err(he)),
+    let hook_sid: u32 = if var_name == "before-change-functions" {
+        vm.host[0].sym_cache.before_change_fns
+    } else if var_name == "after-change-functions" {
+        vm.host[0].sym_cache.after_change_fns
+    } else {
+        0
     }
-    let inh_sid = match runtime.symbol.sym_id_of(inh_sym) {
-        .Some(sid) => sid,
-        .None => return .None,
+    let hook_val = if hook_sid != 0 {
+        core.host.fast_sym_val_or_nil(vm, hook_sid)
+    } else {
+        read_special_val(vm, var_name)
     }
+    if hook_val == runtime.value.V_NIL && !has_buffer_overlays(vm) {
+        return .None
+    }
+    if inh_sid == 0 { return .None }
     let mark = vm.specpdl.len()
     runtime.eval.spec_bind_dyn(mut vm, inh_sid, runtime.value.V_T)
     let res = run_change_hooks_inner(mut vm, var_name, args)
@@ -505,10 +527,30 @@ priv fn run_change_hooks_inner(
     mut vm: runtime.gc.Vm,
     var_name: str,
     args: [u64],
-) -> Option<runtime.control.Control> needs { std.sys.Fs, std.sys.Process } {
+) -> Option<runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     let is_before = var_name == "before-change-functions"
     let hook_list = read_special_val(vm, var_name)
     let has_list = hook_list != runtime.value.V_NIL
+    // 1:1 GNU Emacs `insdel.c:signal_before_change`: allocate two temporary markers delimiting
+    // `[beg, end]` while `before-change-functions` runs, then unchain (detach, never slab-free
+    // out from under `buffer-undo-list`!) on exit.
+    let m_beg = editor.marker.MARKER_NONE
+    let m_end = editor.marker.MARKER_NONE
+    if is_before && has_list && args.len() >= 2 && !vm.host.is_empty() {
+        let cur = vm.host[0].buffers.current_buf
+        if cur != editor.buffer.BUF_NONE && vm.host[0].buffers.is_alive(cur) {
+            let ci = cur.to_u64()
+            let a_i = if runtime.value.is_fix(args[0]) { runtime.value.as_fix(args[0]) } else { 1 }
+            let b_i = if runtime.value.is_fix(args[1]) { runtime.value.as_fix(args[1]) } else { a_i }
+            let a_u = if a_i >= 1 { a_i.to_u64() } else { 1 }
+            let b_u = if b_i >= 1 { b_i.to_u64() } else { 1 }
+            let a_bp = vm.host[0].buffers.bufs[ci].gap.charpos_to_bytepos(a_u)
+            let b_bp = vm.host[0].buffers.bufs[ci].gap.charpos_to_bytepos(b_u)
+            m_beg = vm.host[0].buffers.markers.alloc(cur, a_u, a_bp, false)
+            m_end = vm.host[0].buffers.markers.alloc(cur, b_u, b_bp, false)
+        }
+    }
+    let hook_err: Option<runtime.control.Control> = .None
     if has_list {
     // Snapshot functions first so hooks modifying the list don't corrupt traversal.
     let fns: Vec<u64> = Vec.with_capacity(4)
@@ -529,9 +571,36 @@ priv fn run_change_hooks_inner(
     for i in 0..fns.len() {
         match runtime.eval.funcall(mut vm, fns[i], args) {
             .Ok(_) => (),
-            other => return .Some(other),
+            other => {
+                // 1:1 GNU Emacs `insdel.c:reset_var_on_error` (`lines 2309, 2360, 2451`):
+                // Any non-local exit (`signal`, `throw`, `quit`) unwinding out of
+                // `before-change-functions` or `after-change-functions` resets the hook var to `nil`!
+                if runtime.obarray.intern_soft_str(vm, var_name) is .Some(vsym) {
+                    if runtime.symbol.sym_id_of(vsym) is .Some(vsid) {
+                        if !vm.host.is_empty() {
+                            if vm.host[0].buffers.local_variable_p_current(vsid) {
+                                let _ = vm.host[0].buffers.set_var(vsid, runtime.value.V_NIL)
+                            } else {
+                                vm.host[0].buffers.setq_default(vsid, runtime.value.V_NIL)
+                            }
+                        }
+                    }
+                    let _ = runtime.obarray.set_sym(mut vm, vsym, runtime.value.V_NIL)
+                }
+                hook_err = .Some(other)
+                break
+            },
         }
     }
+    }
+    if m_beg != editor.marker.MARKER_NONE && !vm.host.is_empty() {
+        vm.host[0].buffers.markers.set_pos(m_beg, editor.marker.MARKER_NO_BUF, 0, 0)
+    }
+    if m_end != editor.marker.MARKER_NONE && !vm.host.is_empty() {
+        vm.host[0].buffers.markers.set_pos(m_end, editor.marker.MARKER_NO_BUF, 0, 0)
+    }
+    if hook_err is .Some(sig) {
+        return .Some(sig)
     }
     if is_before {
         match core.host_editor.report_overlay_modification(mut vm, false, args[0], args[1], runtime.value.V_NIL) {
@@ -631,6 +700,7 @@ priv fn insert_buf_bytes_ext(
         return sig
     }
     let old_chars = vm.host[0].buffers.gap_len_chars_at(ci)
+    let was_modified = vm.host[0].buffers.bufs[ci].modified
     let saved_ro = vm.host[0].buffers.bufs[ci].read_only
     vm.host[0].buffers.bufs[ci].read_only = false
     let res = if before_markers {
@@ -645,7 +715,7 @@ priv fn insert_buf_bytes_ext(
             let delta = if new_chars >= old_chars { new_chars - old_chars } else { 0 }
             if delta > 0 {
                 core.host_editor.adjust_overlays_insert(mut vm, cur, old_pt, delta, before_markers)
-                if core.host_editor.undo_record_insert(mut vm, old_pt, delta) is .Err(he) {
+                if core.host_editor.undo_record_insert_after(mut vm, old_pt, delta, was_modified) is .Err(he) {
                     return runtime.control.sig_of_heap_err(he)
                 }
                 let has_runs = !runs.is_empty()
@@ -870,7 +940,7 @@ priv fn subr_delete_and_extract_region(
     mut vm: runtime.gc.Vm,
     arg_base: u64,
     arg_len: u64,
-) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len != 2 { return core.host.wrong_arity() }
     let cur = ensure_live_current_buf(mut vm)
     let rng = match validate_buf_region(mut vm, cur, vm.arg_stack[arg_base], vm.arg_stack[arg_base + 1]) {
@@ -992,7 +1062,7 @@ priv fn subr_delete_field(
     mut vm: runtime.gc.Vm,
     arg_base: u64,
     arg_len: u64,
-) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len > 1 { return core.host.wrong_arity() }
     let pos_v = if arg_len == 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
     let bounds = match find_field_bounds(mut vm, pos_v, false, runtime.value.V_NIL, runtime.value.V_NIL) {
@@ -1665,7 +1735,7 @@ priv fn subr_replace_region_contents(
     mut vm: runtime.gc.Vm,
     arg_base: u64,
     arg_len: u64,
-) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len < 3 || arg_len > 6 { return core.host.wrong_arity() }
     let cur = ensure_live_current_buf(mut vm)
     let rng = match validate_buf_region(mut vm, cur, vm.arg_stack[arg_base], vm.arg_stack[arg_base + 1]) {
@@ -1946,7 +2016,7 @@ priv fn subr_translate_region_internal(
     mut vm: runtime.gc.Vm,
     arg_base: u64,
     arg_len: u64,
-) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len != 3 { return core.host.wrong_arity() }
     let cur = ensure_live_current_buf(mut vm)
     let ci = cur.to_u64()
@@ -2124,7 +2194,7 @@ priv fn subr_transpose_regions(
     mut vm: runtime.gc.Vm,
     arg_base: u64,
     arg_len: u64,
-) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len < 4 || arg_len > 5 { return core.host.wrong_arity() }
     let cur = ensure_live_current_buf(mut vm)
     let r1 = match validate_buf_region(mut vm, cur, vm.arg_stack[arg_base], vm.arg_stack[arg_base + 1]) {
@@ -2600,9 +2670,9 @@ priv fn subr_message_box(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> 
     for k in 1..arg_len {
         rest_args.push(vm.arg_stack[arg_base + k])
     }
-    let formatted = match runtime.format.format_bytes(vm, fmt_raw.view_of(), rest_args.view_of()) {
+    let formatted = match runtime.format.format_bytes_or_signal(mut vm, fmt_raw.view_of(), rest_args.view_of()) {
         .Ok(bs) => bs,
-        .Err(he) => return runtime.control.sig_of_heap_err(he),
+        .Err(sig) => return sig,
     }
     if vm.capture_stdio {
         let fb = formatted.view_of()
@@ -2611,7 +2681,10 @@ priv fn subr_message_box(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> 
         vm.stderr_buf.push(nl)
     }
     match vm.alloc_vec_bytes(move formatted, fmt_mb) {
-        .Ok(v) => .Ok(v),
+        .Ok(v) => {
+            runtime.format.attach_format_props(mut vm, arg_base, arg_len, v)
+            .Ok(v)
+        },
         .Err(he) => runtime.control.sig_of_heap_err(he),
     }
 }
@@ -2745,22 +2818,7 @@ priv fn ov_beats(best: OvSortKey, cand: OvSortKey) -> bool {
 }
 
 priv fn find_overlay_handle_for_tid(mut vm: runtime.gc.Vm, bid: u32, target_tid: u32) -> u64 {
-    let ukeys = vm.host[0].overlay_bufs.keys_view()
-    let found_uid: Option<u32> = .None
-    for i in 0..ukeys.len() {
-        let uid = ukeys[i]
-        if vm.host[0].overlay_bufs.lookup(uid) == .Some(bid) && vm.host[0].overlay_ids.lookup(uid) == .Some(target_tid) {
-            found_uid = .Some(uid)
-            break
-        }
-    }
-    let .Some(uid) = found_uid else { return runtime.value.V_NIL }
-    for i in 0..vm.veclikes.len() {
-        if vm.veclikes[i] is .Overlay(u) && u == uid {
-            return runtime.value.mk_veclike(i.to_u32())
-        }
-    }
-    match vm.alloc_veclike(move runtime.pool.VecLikeData.Overlay(uid)) {
+    match core.host_editor.overlay_handle_for_tid(mut vm, bid, target_tid) {
         .Ok(v) => v,
         .Err(_) => runtime.value.V_NIL,
     }
@@ -3306,7 +3364,7 @@ priv fn do_casify_region(
     beg_v: u64,
     end_v: u64,
     kind: u8,
-) -> Result<u64, runtime.control.Control> needs { std.sys.Fs, std.sys.Process } {
+) -> Result<u64, runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     let cur = ensure_live_current_buf(mut vm)
     let rng = validate_buf_region(mut vm, cur, beg_v, end_v)?
     let start = rng.0
@@ -3407,7 +3465,7 @@ priv fn subr_casify_pnc_region(
     arg_base: u64,
     arg_len: u64,
     kind: u8,
-) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len < 2 || arg_len > 3 { return core.host.wrong_arity() }
     let beg_v = vm.arg_stack[arg_base]
     let end_v = vm.arg_stack[arg_base + 1]
@@ -3538,7 +3596,7 @@ priv fn subr_casify_word(
     arg_base: u64,
     arg_len: u64,
     kind: u8,
-) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len != 1 { return core.host.wrong_arity() }
     let av = vm.arg_stack[arg_base]
     if !runtime.value.is_fix(av) { return core.host.wrong_type(av) }
@@ -3561,57 +3619,280 @@ priv fn subr_casify_word(
 }
 
 // =========================================================================
-// Section 4: Category & Composite Primitives (1391..=1395)
+// Section 4: Unified `category.c` (`13` DEFUNs) & Composite (`1391..=1395`)
 // =========================================================================
 
-priv fn resolve_category_table(mut vm: runtime.gc.Vm, tbl_v: u64) -> Result<u64, runtime.control.Control> {
-    if tbl_v == runtime.value.V_NIL {
-        // Use standard/current category table if stored on `standard-category-table` var, else lazily create one.
-        let existing = read_special_val(vm, "internal--bloodmacs-category-table")
-        if existing != runtime.value.V_NIL {
-            return .Ok(existing)
+// Reserved sentinel `sym_id` (`>= vm.syms.len()`) stored in `bufs[bi].locals` for per-buffer
+// `category_table`: GC-rooted and cons-remapped automatically by `core.host`, reset by
+// `kill-all-local-variables`, cloned by `(make-indirect-buffer ... t)`, and skipped by
+// `switch_buffer_locals` / `buffer-local-variables`.
+priv const CATEGORY_TABLE_LOCAL_KEY: u32 = 4294967278u32
+
+priv fn wrong_type_cat(mut vm: runtime.gc.Vm, pred_name: str, v: u64) -> runtime.control.Control {
+    let pred = match runtime.obarray.intern_str(mut vm, pred_name) {
+        .Ok(s) => s,
+        .Err(_) => runtime.value.V_NIL,
+    }
+    let tail = match vm.alloc_cons(v, runtime.value.V_NIL) {
+        .Ok(c) => c,
+        .Err(_) => runtime.value.V_NIL,
+    }
+    let data = match vm.alloc_cons(pred, tail) {
+        .Ok(c) => c,
+        .Err(_) => v,
+    }
+    .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: data }
+}
+
+priv fn signal_cat_err_bytes(mut vm: runtime.gc.Vm, msg_bs: [u8]) -> runtime.control.Control {
+    ensure_error_condition(mut vm, runtime.symbol.SYM_ERROR)
+    let data = match vm.alloc_bytes(msg_bs, false) {
+        .Ok(sv) => match vm.alloc_cons(sv, runtime.value.V_NIL) {
+            .Ok(c) => c,
+            .Err(_) => runtime.value.V_NIL,
+        },
+        .Err(_) => runtime.value.V_NIL,
+    }
+    .Signal { sym: runtime.symbol.SYM_ERROR, data: data }
+}
+
+priv fn make_empty_category_set(mut vm: runtime.gc.Vm) -> Result<u64, runtime.control.Control> {
+    let bits: Vec<u8> = Vec.filled(16, 0u8)
+    match vm.alloc_veclike(move runtime.pool.VecLikeData.BoolVector { len: 128, bytes: bits }) {
+        .Ok(v) => .Ok(v),
+        .Err(he) => .Err(runtime.control.sig_of_heap_err(he)),
+    }
+}
+
+priv fn is_category_set(vm: runtime.gc.Vm, v: u64) -> bool {
+    if !runtime.value.is_veclike(v) { return false }
+    let vi = runtime.value.as_idx(v)
+    if vi >= vm.veclikes.len() { return false }
+    match vm.veclikes[vi] {
+        .BoolVector { len, bytes } => len == 128 && bytes.len() >= 16,
+        _ => false,
+    }
+}
+
+priv fn cat_set_get_bit(vm: runtime.gc.Vm, cs_v: u64, cat: u64) -> bool {
+    if !runtime.value.is_veclike(cs_v) || cat >= 128 { return false }
+    let vi = runtime.value.as_idx(cs_v)
+    if vi >= vm.veclikes.len() { return false }
+    let bi = cat >> 3
+    let mask: u8 = 1u8 << (cat & 7u64).to_u8()
+    match vm.veclikes[vi] {
+        .BoolVector { len, bytes } => len == 128 && bi < bytes.len() && (bytes[bi] & mask) != 0u8,
+        _ => false,
+    }
+}
+
+priv fn clone_cat_set_bytes(vm: runtime.gc.Vm, cs_v: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(16, 0u8)
+    if runtime.value.is_veclike(cs_v) {
+        let vi = runtime.value.as_idx(cs_v)
+        if vi < vm.veclikes.len() {
+            match vm.veclikes[vi] {
+                .BoolVector { len, bytes } => {
+                    if len == 128 {
+                        let lim = if bytes.len() < 16 { bytes.len() } else { 16 }
+                        for i in 0..lim { out[i] = bytes[i] }
+                    }
+                },
+                _ => (),
+            }
         }
-        let purp = intern_or_nil(mut vm, "category-table")
-        let ct = match runtime.tables.make_char_table(mut vm, purp, runtime.value.V_NIL, 2) {
-            .Ok(v) => v,
-            .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
-        }
-        let doc_vec = match vm.alloc_vector(move Vec.filled(95, runtime.value.V_NIL)) {
-            .Ok(v) => v,
-            .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
-        }
-        let _ = runtime.tables.set_char_table_extra_slot(mut vm, ct, 0, doc_vec)
-        if runtime.obarray.intern_str(mut vm, "internal--bloodmacs-category-table") is .Ok(sv) {
-            if runtime.symbol.sym_id_of(sv) is .Some(sid) {
-                let si = sid.to_u64()
-                if si < vm.syms.len() {
-                    vm.syms[si].val = ct
-                    vm.syms[si].flags = vm.syms[si].flags | runtime.symbol.SYM_SPECIAL | runtime.symbol.SYM_BOUND
+    }
+    out
+}
+
+priv fn clone_cat_set_with_bit(
+    mut vm: runtime.gc.Vm,
+    cs_v: u64,
+    cat: u64,
+    set_val: bool,
+) -> Result<u64, runtime.control.Control> {
+    let bits = clone_cat_set_bytes(vm, cs_v)
+    let bi = cat >> 3
+    let mask: u8 = 1u8 << (cat & 7u64).to_u8()
+    if set_val {
+        bits[bi] = bits[bi] | mask
+    } else {
+        bits[bi] = bits[bi] & (mask ^ 0xFFu8)
+    }
+    match vm.alloc_veclike(move runtime.pool.VecLikeData.BoolVector { len: 128, bytes: bits }) {
+        .Ok(v) => .Ok(v),
+        .Err(he) => .Err(runtime.control.sig_of_heap_err(he)),
+    }
+}
+
+pub fn is_category_table(vm: runtime.gc.Vm, v: u64) -> bool {
+    if !runtime.value.is_veclike(v) { return false }
+    let vi = runtime.value.as_idx(v)
+    if vi >= vm.veclikes.len() { return false }
+    match vm.veclikes[vi] {
+        .CharTable(cid) => {
+            let ci = cid.to_u64()
+            if ci >= vm.char_tables.len() { return false }
+            match runtime.symbol.sym_id_of(vm.char_tables[ci].purpose) {
+                .Some(ps) => {
+                    let psi = ps.to_u64()
+                    psi < vm.syms.len() && vm.syms[psi].name == "category-table"
+                },
+                .None => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+priv fn ensure_category_purpose_sym(mut vm: runtime.gc.Vm) -> Result<u64, runtime.control.Control> {
+    let sym_cat = match runtime.obarray.intern_str(mut vm, "category-table") {
+        .Ok(s) => s,
+        .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
+    }
+    if runtime.symbol.sym_id_of(sym_cat) is .Some(sid) {
+        let si = sid.to_u64()
+        if si < vm.syms.len() {
+            if runtime.obarray.intern_str(mut vm, "char-table-extra-slots") is .Ok(es_key) {
+                let pl = vm.syms[si].plist
+                let found = false
+                let steps: u32 = 0
+                while runtime.value.is_cons(pl) && steps < 256 {
+                    let k = vm.car_fast(pl)
+                    let rest = vm.cdr_fast(pl)
+                    if !runtime.value.is_cons(rest) { break }
+                    if k == es_key { found = true; break }
+                    pl = vm.cdr_fast(rest)
+                    steps += 1
+                }
+                if !found {
+                    if vm.alloc_cons(runtime.value.mk_fix(2), vm.syms[si].plist) is .Ok(c1) {
+                        if vm.alloc_cons(es_key, c1) is .Ok(c2) {
+                            vm.syms[si].plist = c2
+                        }
+                    }
                 }
             }
         }
-        return .Ok(ct)
     }
-    let ok = if runtime.value.is_veclike(tbl_v) {
-        let vi = runtime.value.as_idx(tbl_v)
-        if vi < vm.veclikes.len() {
-            match vm.veclikes[vi] {
-                .CharTable(cid) => {
-                    let ci = cid.to_u64()
-                    if ci < vm.char_tables.len() {
-                        if runtime.symbol.sym_id_of(vm.char_tables[ci].purpose) is .Some(ps) {
-                            vm.syms[ps.to_u64()].name == "category-table"
-                        } else { false }
-                    } else { false }
-                },
-                _ => false,
+    .Ok(sym_cat)
+}
+
+pub fn make_category_table_val(mut vm: runtime.gc.Vm) -> Result<u64, runtime.control.Control> {
+    let sym_cat = ensure_category_purpose_sym(mut vm)?
+    let empty_set = make_empty_category_set(mut vm)?
+    let ct = match runtime.tables.make_char_table(mut vm, sym_cat, empty_set, 2) {
+        .Ok(v) => v,
+        .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
+    }
+    let docs: Vec<u64> = Vec.filled(95, runtime.value.V_NIL)
+    let doc_vec = match vm.alloc_vector(move docs) {
+        .Ok(v) => v,
+        .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
+    }
+    match runtime.tables.set_char_table_extra_slot(mut vm, ct, 0, doc_vec) {
+        .Ok(()) => (),
+        .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
+    }
+    match runtime.tables.set_char_table_extra_slot(mut vm, ct, 1, runtime.value.mk_fix(0)) {
+        .Ok(()) => .Ok(ct),
+        .Err(he) => .Err(runtime.control.sig_of_heap_err(he)),
+    }
+}
+
+pub fn ensure_standard_category_table(mut vm: runtime.gc.Vm) -> Result<u64, runtime.control.Control> {
+    let existing = read_special_val(vm, "internal--standard-category-table")
+    if is_category_table(vm, existing) {
+        if runtime.tables.char_table_extra_slot(vm, existing, 0) is .Ok(dv) {
+            if core.host.is_vl_kind(vm, dv, .Vector) {
+                return .Ok(existing)
             }
-        } else { false }
-    } else { false }
-    if !ok {
-        return .Err(core.host.wrong_type(tbl_v))
+        }
+    }
+    let ct = make_category_table_val(mut vm)?
+    if runtime.obarray.intern_str(mut vm, "internal--standard-category-table") is .Ok(sv) {
+        if runtime.symbol.sym_id_of(sv) is .Some(sid) {
+            let si = sid.to_u64()
+            if si < vm.syms.len() {
+                vm.syms[si].val = ct
+                vm.syms[si].flags = vm.syms[si].flags | runtime.symbol.SYM_SPECIAL | runtime.symbol.SYM_BOUND
+            }
+        }
+    }
+    .Ok(ct)
+}
+
+priv fn lookup_buf_category_table(vm: runtime.gc.Vm, bid: u32) -> Option<u64> {
+    if vm.host.is_empty() || bid == editor.buffer.BUF_NONE || !vm.host[0].buffers.is_alive(bid) {
+        return .None
+    }
+    let bi = bid.to_u64()
+    let nloc = vm.host[0].buffers.bufs[bi].locals.len()
+    for j in 0..nloc {
+        if vm.host[0].buffers.bufs[bi].locals[j].sym_id == CATEGORY_TABLE_LOCAL_KEY {
+            return .Some(vm.host[0].buffers.bufs[bi].locals[j].val)
+        }
+    }
+    .None
+}
+
+priv fn set_buf_category_table(mut vm: runtime.gc.Vm, bid: u32, ct: u64) {
+    let bi = bid.to_u64()
+    let nloc = vm.host[0].buffers.bufs[bi].locals.len()
+    for j in 0..nloc {
+        if vm.host[0].buffers.bufs[bi].locals[j].sym_id == CATEGORY_TABLE_LOCAL_KEY {
+            vm.host[0].buffers.bufs[bi].locals[j].val = ct
+            return
+        }
+    }
+    vm.host[0].buffers.bufs[bi].locals.push(editor.buffer.LocalBinding {
+        sym_id: CATEGORY_TABLE_LOCAL_KEY,
+        val: ct,
+    })
+}
+
+priv fn current_category_table(mut vm: runtime.gc.Vm) -> Result<u64, runtime.control.Control> {
+    let cur = ensure_live_current_buf(mut vm)
+    if lookup_buf_category_table(vm, cur) is .Some(ct) {
+        if is_category_table(vm, ct) {
+            return .Ok(ct)
+        }
+    }
+    ensure_standard_category_table(mut vm)
+}
+
+/// 1:1 `category.c:check_category_table`: `nil` resolves to current buffer's category table;
+/// non-nil non-category-table signals `(wrong-type-argument category-table-p TABLE)`.
+priv fn check_category_table(mut vm: runtime.gc.Vm, tbl_v: u64) -> Result<u64, runtime.control.Control> {
+    if tbl_v == runtime.value.V_NIL {
+        return current_category_table(mut vm)
+    }
+    if !is_category_table(vm, tbl_v) {
+        return .Err(wrong_type_cat(mut vm, "category-table-p", tbl_v))
     }
     .Ok(tbl_v)
+}
+
+priv fn check_category_code(mut vm: runtime.gc.Vm, cat_v: u64) -> Result<u64, runtime.control.Control> {
+    if !runtime.value.is_fix(cat_v) {
+        return .Err(wrong_type_cat(mut vm, "categoryp", cat_v))
+    }
+    let cat = runtime.value.as_fix(cat_v)
+    if cat < 32 || cat > 126 {
+        return .Err(wrong_type_cat(mut vm, "categoryp", cat_v))
+    }
+    .Ok(cat.to_u64())
+}
+
+priv fn check_char_code(mut vm: runtime.gc.Vm, ch_v: u64) -> Result<u64, runtime.control.Control> {
+    if !runtime.value.is_fix(ch_v) {
+        return .Err(wrong_type_cat(mut vm, "characterp", ch_v))
+    }
+    let ch = runtime.value.as_fix(ch_v)
+    if ch < 0 || ch > runtime.tables.MAX_CHAR {
+        return .Err(wrong_type_cat(mut vm, "characterp", ch_v))
+    }
+    .Ok(ch.to_u64())
 }
 
 priv fn get_cat_doc_at(vm: runtime.gc.Vm, ct_val: u64, cat: u64) -> u64 {
@@ -3629,31 +3910,471 @@ priv fn get_cat_doc_at(vm: runtime.gc.Vm, ct_val: u64, cat: u64) -> u64 {
     runtime.value.V_NIL
 }
 
+priv fn ensure_cat_doc_vec(mut vm: runtime.gc.Vm, ct_val: u64) -> Result<u64, runtime.control.Control> {
+    if runtime.tables.char_table_extra_slot(vm, ct_val, 0) is .Ok(dv) {
+        if core.host.is_vl_kind(vm, dv, .Vector) {
+            let vi = runtime.value.as_idx(dv)
+            let vlen: u64 = match vm.veclikes[vi] {
+                .Vector(es) => es.len(),
+                _ => 0,
+            }
+            if vlen >= 95 { return .Ok(dv) }
+        }
+    }
+    let docs: Vec<u64> = Vec.filled(95, runtime.value.V_NIL)
+    let doc_vec = match vm.alloc_vector(move docs) {
+        .Ok(v) => v,
+        .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
+    }
+    match runtime.tables.set_char_table_extra_slot(mut vm, ct_val, 0, doc_vec) {
+        .Ok(()) => .Ok(doc_vec),
+        .Err(he) => .Err(runtime.control.sig_of_heap_err(he)),
+    }
+}
+
+// 1112: (define-category CATEGORY DOCSTRING &optional TABLE)
+pub fn subr_define_category(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len < 2 || arg_len > 3 { return core.host.wrong_arity() }
+    let cat = match check_category_code(mut vm, vm.arg_stack[arg_base]) {
+        .Ok(c) => c,
+        .Err(sig) => return sig,
+    }
+    let doc_v = vm.arg_stack[arg_base + 1]
+    if !is_live_str(vm, doc_v) {
+        return wrong_type_cat(mut vm, "stringp", doc_v)
+    }
+    let tbl_arg = if arg_len == 3 { vm.arg_stack[arg_base + 2] } else { runtime.value.V_NIL }
+    let tbl = match check_category_table(mut vm, tbl_arg) {
+        .Ok(t) => t,
+        .Err(sig) => return sig,
+    }
+    if get_cat_doc_at(vm, tbl, cat) != runtime.value.V_NIL {
+        let msg = std.bytes.Bytes.with_capacity(40)
+        msg.push_str("Category `")
+        msg.push_byte(cat.to_u8())
+        msg.push_str("' is already defined")
+        return signal_cat_err_bytes(mut vm, msg.view_of())
+    }
+    let doc_vec = match ensure_cat_doc_vec(mut vm, tbl) {
+        .Ok(v) => v,
+        .Err(sig) => return sig,
+    }
+    match vm.vec_set(doc_vec, cat - 32, doc_v) {
+        .Ok(()) => .Ok(runtime.value.V_NIL),
+        .Err(he) => runtime.control.sig_of_heap_err(he),
+    }
+}
+
 // 1391: (category-docstring CATEGORY &optional TABLE)
 priv fn subr_category_docstring(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
     if arg_len < 1 || arg_len > 2 { return core.host.wrong_arity() }
-    let cat_v = vm.arg_stack[arg_base]
-    if !runtime.value.is_fix(cat_v) { return core.host.wrong_type(cat_v) }
-    let cat = runtime.value.as_fix(cat_v)
-    if cat < 32 || cat > 126 {
-        return .Signal { sym: runtime.symbol.SYM_ARGS_OUT_OF_RANGE, data: cat_v }
+    let cat = match check_category_code(mut vm, vm.arg_stack[arg_base]) {
+        .Ok(c) => c,
+        .Err(sig) => return sig,
     }
     let tbl_v = if arg_len == 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
-    let ct = match resolve_category_table(mut vm, tbl_v) { .Ok(t) => t, .Err(c) => return c }
-    .Ok(get_cat_doc_at(vm, ct, cat.to_u64()))
+    let ct = match check_category_table(mut vm, tbl_v) { .Ok(t) => t, .Err(c) => return c }
+    .Ok(get_cat_doc_at(vm, ct, cat))
 }
 
 // 1392: (get-unused-category &optional TABLE)
 priv fn subr_get_unused_category(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
     if arg_len > 1 { return core.host.wrong_arity() }
     let tbl_v = if arg_len == 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
-    let ct = match resolve_category_table(mut vm, tbl_v) { .Ok(t) => t, .Err(c) => return c }
+    let ct = match check_category_table(mut vm, tbl_v) { .Ok(t) => t, .Err(c) => return c }
     for c in 32..=126u64 {
         if get_cat_doc_at(vm, ct, c) == runtime.value.V_NIL {
             return .Ok(runtime.value.mk_fix(c.to_i64()))
         }
     }
     .Ok(runtime.value.V_NIL)
+}
+
+/// Fast uniform-subrange lookup `char_table_ref_and_range` over `vm.char_tables`:
+/// returns `(resolved_val, subrange_end)` with `ch <= subrange_end <= limit_end`.
+@overflow(wrap)
+priv fn char_table_ref_and_end(vm: runtime.gc.Vm, ct_val: u64, ch: u64, limit_end: u64) -> (u64, u64) {
+    let cur = ct_val
+    let end = limit_end
+    let steps: u32 = 0
+    while cur != runtime.value.V_NIL && steps < 64 {
+        steps += 1
+        if !runtime.value.is_veclike(cur) { break }
+        let vi = runtime.value.as_idx(cur)
+        if vi >= vm.veclikes.len() { break }
+        let cid_opt: Option<u32> = match vm.veclikes[vi] {
+            .CharTable(cid) => .Some(cid),
+            _ => .None,
+        }
+        let .Some(cid) = cid_opt else { break }
+        let ci = cid.to_u64()
+        if ci >= vm.char_tables.len() { break }
+
+        let raw_val: u64 = runtime.value.V_NIL
+        let span_end: u64 = end
+        if ch < 128 && vm.char_tables[ci].ascii.len() >= 128 {
+            let ascii_lim = if end < 127 { end } else { 127 }
+            raw_val = vm.char_tables[ci].ascii[ch]
+            let scan = ch
+            while scan < ascii_lim && vm.char_tables[ci].ascii[scan + 1] == raw_val {
+                scan += 1
+            }
+            span_end = scan
+        } else {
+            let s = ch >> 16
+            if s >= vm.char_tables[ci].super_sub.len() { break }
+            let s_hi = (s << 16) + 65535u64
+            let sb = vm.char_tables[ci].super_sub[s]
+            if sb == runtime.tables.SUB_NONE {
+                raw_val = vm.char_tables[ci].super_vals[s]
+                if s_hi < span_end { span_end = s_hi }
+            } else {
+                let bi = sb.to_u64()
+                let b_idx = (ch >> 8) & 255u64
+                let b_hi = ((ch >> 8) << 8) + 255u64
+                let lf = vm.char_tables[ci].blocks[bi].sub[b_idx]
+                if lf == runtime.tables.SUB_NONE {
+                    raw_val = vm.char_tables[ci].blocks[bi].vals[b_idx]
+                    if b_hi < span_end { span_end = b_hi }
+                } else {
+                    let li = lf.to_u64()
+                    let leaf_lim = if b_hi < span_end { b_hi } else { span_end }
+                    raw_val = vm.char_tables[ci].leaves[li].vals[ch & 255u64]
+                    let scan = ch
+                    while scan < leaf_lim && vm.char_tables[ci].leaves[li].vals[(scan + 1u64) & 255u64] == raw_val {
+                        scan += 1u64
+                    }
+                    span_end = scan
+                }
+            }
+        }
+        end = span_end
+        if raw_val != runtime.value.V_NIL {
+            return (raw_val, end)
+        }
+        let d = vm.char_tables[ci].defalt
+        if d != runtime.value.V_NIL {
+            return (d, end)
+        }
+        cur = vm.char_tables[ci].parent
+    }
+    (runtime.value.V_NIL, end)
+}
+
+// 1113: (modify-category-entry CHARACTER CATEGORY &optional TABLE RESET)
+pub fn subr_modify_category_entry(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len < 2 || arg_len > 4 { return core.host.wrong_arity() }
+    let ch_spec = vm.arg_stack[arg_base]
+    let start_u: u64 = 0
+    let end_u: u64 = 0
+    let empty_range = false
+    if runtime.value.is_fix(ch_spec) {
+        let ch = match check_char_code(mut vm, ch_spec) {
+            .Ok(c) => c,
+            .Err(sig) => return sig,
+        }
+        start_u = ch
+        end_u = ch
+    } else if runtime.value.is_cons(ch_spec) {
+        let c0 = match check_char_code(mut vm, vm.car_fast(ch_spec)) {
+            .Ok(c) => c,
+            .Err(sig) => return sig,
+        }
+        let c1 = match check_char_code(mut vm, vm.cdr_fast(ch_spec)) {
+            .Ok(c) => c,
+            .Err(sig) => return sig,
+        }
+        start_u = c0
+        end_u = c1
+        if start_u > end_u { empty_range = true }
+    } else {
+        return wrong_type_cat(mut vm, "consp", ch_spec)
+    }
+
+    let cat = match check_category_code(mut vm, vm.arg_stack[arg_base + 1]) {
+        .Ok(c) => c,
+        .Err(sig) => return sig,
+    }
+    let tbl_arg = if arg_len >= 3 { vm.arg_stack[arg_base + 2] } else { runtime.value.V_NIL }
+    let tbl = match check_category_table(mut vm, tbl_arg) {
+        .Ok(t) => t,
+        .Err(sig) => return sig,
+    }
+    if get_cat_doc_at(vm, tbl, cat) == runtime.value.V_NIL {
+        let msg = std.bytes.Bytes.with_capacity(32)
+        msg.push_str("Undefined category: ")
+        msg.push_byte(cat.to_u8())
+        return signal_cat_err_bytes(mut vm, msg.view_of())
+    }
+    if empty_range {
+        return .Ok(runtime.value.V_NIL)
+    }
+
+    let set_val = !(arg_len == 4 && vm.arg_stack[arg_base + 3] != runtime.value.V_NIL)
+    let cur = start_u
+    let last_old = runtime.value.V_UNBOUND
+    let last_new = runtime.value.V_NIL
+    while cur <= end_u {
+        let span = char_table_ref_and_end(vm, tbl, cur, end_u)
+        let cur_set = span.0
+        let to = span.1
+        if cat_set_get_bit(vm, cur_set, cat) != set_val {
+            let new_set = if cur_set == last_old {
+                last_new
+            } else {
+                let ns = match clone_cat_set_with_bit(mut vm, cur_set, cat, set_val) {
+                    .Ok(v) => v,
+                    .Err(sig) => return sig,
+                }
+                last_old = cur_set
+                last_new = ns
+                ns
+            }
+            let spec = if cur == to {
+                runtime.value.mk_fix(cur.to_i64())
+            } else {
+                match vm.alloc_cons(runtime.value.mk_fix(cur.to_i64()), runtime.value.mk_fix(to.to_i64())) {
+                    .Ok(c) => c,
+                    .Err(he) => return runtime.control.sig_of_heap_err(he),
+                }
+            }
+            if runtime.tables.set_char_table_range(mut vm, tbl, spec, new_set) is .Err(he) {
+                return runtime.control.sig_of_heap_err(he)
+            }
+        }
+        cur = to + 1
+    }
+    .Ok(runtime.value.V_NIL)
+}
+
+// 976: (char-category-set CHAR) -> 128-bit bool-vector
+pub fn subr_char_category_set(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let ch = match check_char_code(mut vm, vm.arg_stack[arg_base]) {
+        .Ok(c) => c,
+        .Err(sig) => return sig,
+    }
+    let ct = match current_category_table(mut vm) {
+        .Ok(t) => t,
+        .Err(sig) => return sig,
+    }
+    let val = runtime.tables.char_table_ref_fast(vm, ct, ch)
+    if is_category_set(vm, val) {
+        return .Ok(val)
+    }
+    match make_empty_category_set(mut vm) {
+        .Ok(empty) => .Ok(empty),
+        .Err(sig) => sig,
+    }
+}
+
+// 977: (category-set-mnemonics CATEGORY-SET) -> unibyte string of set bits 32..=126
+pub fn subr_category_set_mnemonics(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let cs = vm.arg_stack[arg_base]
+    if !is_category_set(vm, cs) {
+        return wrong_type_cat(mut vm, "categorysetp", cs)
+    }
+    let out = std.bytes.Bytes.with_capacity(16)
+    for c in 32..=126u64 {
+        if cat_set_get_bit(vm, cs, c) {
+            out.push_byte(c.to_u8())
+        }
+    }
+    match vm.alloc_bytes(out.view_of(), false) {
+        .Ok(v) => .Ok(v),
+        .Err(he) => runtime.control.sig_of_heap_err(he),
+    }
+}
+
+// 978: (make-category-set CATEGORIES) -> 128-bit bool-vector
+pub fn subr_make_category_set(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let sv = vm.arg_stack[arg_base]
+    if !is_live_str(vm, sv) {
+        return wrong_type_cat(mut vm, "stringp", sv)
+    }
+    let si = runtime.value.as_idx(sv)
+    if vm.strings[si].multibyte {
+        return signal_cat_err_bytes(mut vm, b"Multibyte string in `make-category-set'")
+    }
+    let bits: Vec<u8> = Vec.filled(16, 0u8)
+    let raw = vm.strings[si].bytes.clone()
+    let bs = raw.view_of()
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if b < 32u8 || b > 126u8 {
+            return wrong_type_cat(mut vm, "categoryp", runtime.value.mk_fix(b.to_i64()))
+        }
+        let bi = (b >> 3).to_u64()
+        let mask: u8 = 1u8 << (b & 7u8)
+        bits[bi] = bits[bi] | mask
+    }
+    match vm.alloc_veclike(move runtime.pool.VecLikeData.BoolVector { len: 128, bytes: bits }) {
+        .Ok(v) => .Ok(v),
+        .Err(he) => runtime.control.sig_of_heap_err(he),
+    }
+}
+
+priv fn deep_copy_cat_entry(
+    mut vm: runtime.gc.Vm,
+    v: u64,
+    mut bv_map: Map<u64, u64>,
+) -> Result<u64, runtime.control.Control> {
+    if !is_category_set(vm, v) { return .Ok(v) }
+    if bv_map.lookup(v) is .Some(existing) {
+        return .Ok(existing)
+    }
+    let bits = clone_cat_set_bytes(vm, v)
+    let fresh = match vm.alloc_veclike(move runtime.pool.VecLikeData.BoolVector { len: 128, bytes: bits }) {
+        .Ok(nv) => nv,
+        .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
+    }
+    bv_map.insert(v, fresh)
+    .Ok(fresh)
+}
+
+priv fn copy_category_table_deep(mut vm: runtime.gc.Vm, src_ct: u64) -> Result<u64, runtime.control.Control> {
+    let svi = runtime.value.as_idx(src_ct)
+    let scid: u32 = match vm.veclikes[svi] {
+        .CharTable(id) => id,
+        _ => return .Err(wrong_type_cat(mut vm, "category-table-p", src_ct)),
+    }
+    let sci = scid.to_u64()
+    let purpose = vm.char_tables[sci].purpose
+    let orig_defalt = vm.char_tables[sci].defalt
+    let parent = vm.char_tables[sci].parent
+    let parent_cid = vm.char_tables[sci].parent_cid
+    let orig_extras = vm.char_tables[sci].extras.clone()
+    let ascii = vm.char_tables[sci].ascii.clone()
+    let super_vals = vm.char_tables[sci].super_vals.clone()
+    let super_sub = vm.char_tables[sci].super_sub.clone()
+    let blocks_len = vm.char_tables[sci].blocks.len()
+    let new_blocks: Vec<runtime.tables.CharBlock> = Vec.with_capacity(blocks_len)
+    for i in 0..blocks_len {
+        new_blocks.push(runtime.tables.CharBlock {
+            vals: vm.char_tables[sci].blocks[i].vals.clone(),
+            sub: vm.char_tables[sci].blocks[i].sub.clone(),
+        })
+    }
+    let leaves_len = vm.char_tables[sci].leaves.len()
+    let new_leaves: Vec<runtime.tables.CharLeaf> = Vec.with_capacity(leaves_len)
+    for i in 0..leaves_len {
+        new_leaves.push(runtime.tables.CharLeaf {
+            vals: vm.char_tables[sci].leaves[i].vals.clone(),
+        })
+    }
+
+    let bv_map: Map<u64, u64> = Map.new()
+    let new_defalt = if orig_defalt == runtime.value.V_NIL {
+        runtime.value.V_NIL
+    } else {
+        deep_copy_cat_entry(mut vm, orig_defalt, mut bv_map)?
+    }
+    for i in 0..ascii.len() {
+        ascii[i] = deep_copy_cat_entry(mut vm, ascii[i], mut bv_map)?
+    }
+    for i in 0..super_vals.len() {
+        super_vals[i] = deep_copy_cat_entry(mut vm, super_vals[i], mut bv_map)?
+    }
+    for b in 0..new_blocks.len() {
+        let bvlen = new_blocks[b].vals.len()
+        for j in 0..bvlen {
+            let old_v = new_blocks[b].vals[j]
+            new_blocks[b].vals[j] = deep_copy_cat_entry(mut vm, old_v, mut bv_map)?
+        }
+    }
+    for l in 0..new_leaves.len() {
+        let lvlen = new_leaves[l].vals.len()
+        for j in 0..lvlen {
+            let old_v = new_leaves[l].vals[j]
+            new_leaves[l].vals[j] = deep_copy_cat_entry(mut vm, old_v, mut bv_map)?
+        }
+    }
+
+    // Deep-copy `extras[0]` (95-element docstring vector) so `define-category` on copy never mutates source.
+    let copied_docs: Vec<u64> = Vec.filled(95, runtime.value.V_NIL)
+    if !orig_extras.is_empty() && core.host.is_vl_kind(vm, orig_extras[0], .Vector) {
+        let dvi = runtime.value.as_idx(orig_extras[0])
+        match vm.veclikes[dvi] {
+            .Vector(es) => {
+                let lim = if es.len() < 95 { es.len() } else { 95 }
+                for k in 0..lim { copied_docs[k] = es[k] }
+            },
+            _ => (),
+        }
+    }
+    let new_doc_vec = match vm.alloc_vector(move copied_docs) {
+        .Ok(v) => v,
+        .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
+    }
+    let new_extras: Vec<u64> = Vec.with_capacity(2)
+    new_extras.push(new_doc_vec)
+    new_extras.push(if orig_extras.len() >= 2 && runtime.value.is_fix(orig_extras[1]) {
+        orig_extras[1]
+    } else {
+        runtime.value.mk_fix(0)
+    })
+
+    let copied_ct = runtime.tables.CharTableData {
+        purpose: purpose,
+        defalt: new_defalt,
+        parent: parent,
+        parent_cid: parent_cid,
+        extras: new_extras,
+        ascii: ascii,
+        super_vals: super_vals,
+        super_sub: super_sub,
+        blocks: new_blocks,
+        leaves: new_leaves,
+    }
+    match vm.alloc_char_table_slab(move copied_ct) {
+        .Ok(v) => .Ok(v),
+        .Err(he) => .Err(runtime.control.sig_of_heap_err(he)),
+    }
+}
+
+// 979: (copy-category-table &optional TABLE)
+pub fn subr_copy_category_table(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len > 1 { return core.host.wrong_arity() }
+    let src_ct = if arg_len == 1 && vm.arg_stack[arg_base] != runtime.value.V_NIL {
+        let tv = vm.arg_stack[arg_base]
+        if !is_category_table(vm, tv) {
+            return wrong_type_cat(mut vm, "category-table-p", tv)
+        }
+        tv
+    } else {
+        match ensure_standard_category_table(mut vm) {
+            .Ok(t) => t,
+            .Err(sig) => return sig,
+        }
+    }
+    match copy_category_table_deep(mut vm, src_ct) {
+        .Ok(v) => .Ok(v),
+        .Err(sig) => sig,
+    }
+}
+
+// 980: (category-table)
+pub fn subr_category_table(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    let _ = arg_base
+    if arg_len != 0 { return core.host.wrong_arity() }
+    match current_category_table(mut vm) {
+        .Ok(ct) => .Ok(ct),
+        .Err(sig) => sig,
+    }
+}
+
+// 981: (set-category-table TABLE)
+pub fn subr_set_category_table(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let ct = match check_category_table(mut vm, vm.arg_stack[arg_base]) {
+        .Ok(t) => t,
+        .Err(sig) => return sig,
+    }
+    let cur = ensure_live_current_buf(mut vm)
+    set_buf_category_table(mut vm, cur, ct)
+    .Ok(ct)
 }
 
 // 1393: (composition-get-gstring FROM TO FONT-OBJECT STRING)
@@ -3992,8 +4713,29 @@ priv fn subr_find_composition_internal(mut vm: runtime.gc.Vm, arg_base: u64, arg
         return .Ok(runtime.value.V_NIL)
     }
 
-    // Validate static composition property: `(COMP-LEN . (COMPONENTS . MOD-FUNC))` or `(ID . (COMP-LEN ...))`
-    let valid = runtime.value.is_cons(found_prop) && runtime.value.is_fix(vm.car_fast(found_prop))
+    // Validate static composition property (`composite.h:52-88`):
+    //   unregistered: `((COMP-LEN . COMPONENTS) . MOD-FUNC)`
+    //   registered:   `(ID . (COMP-LEN . (COMPONENTS . MOD-FUNC)))`
+    let valid = false
+    let comp_len: i64 = -1
+    let components = runtime.value.V_NIL
+    let mod_func = runtime.value.V_NIL
+    if runtime.value.is_cons(found_prop) {
+        let head = vm.car_fast(found_prop)
+        let tail = vm.cdr_fast(found_prop)
+        if runtime.value.is_fix(head) && runtime.value.is_cons(tail) && runtime.value.is_fix(vm.car_fast(tail)) {
+            comp_len = runtime.value.as_fix(vm.car_fast(tail))
+            let rest = vm.cdr_fast(tail)
+            components = if runtime.value.is_cons(rest) { vm.car_fast(rest) } else { runtime.value.V_NIL }
+            mod_func = if runtime.value.is_cons(rest) { vm.cdr_fast(rest) } else { runtime.value.V_NIL }
+            valid = comp_len == (found_end - found_start)
+        } else if runtime.value.is_cons(head) && runtime.value.is_fix(vm.car_fast(head)) {
+            comp_len = runtime.value.as_fix(vm.car_fast(head))
+            components = vm.cdr_fast(head)
+            mod_func = tail
+            valid = comp_len == (found_end - found_start)
+        }
+    }
     let sv = runtime.value.mk_fix(found_start)
     let ev = runtime.value.mk_fix(found_end)
 
@@ -4004,10 +4746,7 @@ priv fn subr_find_composition_internal(mut vm: runtime.gc.Vm, arg_base: u64, arg
         return match vm.alloc_cons(sv, c2) { .Ok(c) => .Ok(c), .Err(he) => runtime.control.sig_of_heap_err(he) }
     }
 
-    let cdr1 = vm.cdr_fast(found_prop)
-    let components = if runtime.value.is_cons(cdr1) { vm.car_fast(cdr1) } else { runtime.value.V_NIL }
-    let mod_func = if runtime.value.is_cons(cdr1) { vm.cdr_fast(cdr1) } else { runtime.value.V_NIL }
-    let width = runtime.value.mk_fix(found_end - found_start)
+    let width = runtime.value.mk_fix(if components != runtime.value.V_NIL { 1 } else { found_end - found_start })
     let c6 = match vm.alloc_cons(width, runtime.value.V_NIL) { .Ok(c) => c, .Err(he) => return runtime.control.sig_of_heap_err(he) }
     let c5 = match vm.alloc_cons(mod_func, c6) { .Ok(c) => c, .Err(he) => return runtime.control.sig_of_heap_err(he) }
     let c4 = match vm.alloc_cons(runtime.value.V_T, c5) { .Ok(c) => c, .Err(he) => return runtime.control.sig_of_heap_err(he) }
@@ -4016,5 +4755,104 @@ priv fn subr_find_composition_internal(mut vm: runtime.gc.Vm, arg_base: u64, arg
     match vm.alloc_cons(sv, c2) {
         .Ok(c) => .Ok(c),
         .Err(he) => runtime.control.sig_of_heap_err(he),
+    }
+}
+
+/// Shared `compose_text` (`emacs/src/composite.c:624-634`):
+/// attaches `composition` property `((END - START . COMPONENTS) . MODIFICATION-FUNC)` onto `[start, end)`.
+priv fn apply_compose_text(
+    mut vm: runtime.gc.Vm,
+    start_i: i64,
+    end_i: i64,
+    components: u64,
+    mod_func: u64,
+    str_obj: u64,
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let len_v = runtime.value.mk_fix(end_i - start_i)
+    let inner = match vm.alloc_cons(len_v, components) {
+        .Ok(c) => c,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let prop = match vm.alloc_cons(inner, mod_func) {
+        .Ok(c) => c,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let q_comp = intern_or_nil(mut vm, "composition")
+    let ab = vm.arg_stack.len()
+    vm.arg_stack.push(runtime.value.mk_fix(start_i))
+    vm.arg_stack.push(runtime.value.mk_fix(end_i))
+    vm.arg_stack.push(q_comp)
+    vm.arg_stack.push(prop)
+    vm.arg_stack.push(str_obj)
+    let ctrl = core.host_editor.dispatch(mut vm, 685, ab, 5)
+    vm.arg_stack.truncate(ab)
+    ctrl
+}
+
+// 966: (compose-region-internal START END &optional COMPONENTS MODIFICATION-FUNC)
+pub fn subr_compose_region_internal(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if arg_len < 2 || arg_len > 4 { return core.host.wrong_arity() }
+    let cur = ensure_live_current_buf(mut vm)
+    let rng = match validate_buf_region(mut vm, cur, vm.arg_stack[arg_base], vm.arg_stack[arg_base + 1]) {
+        .Ok(r) => r,
+        .Err(c) => return c,
+    }
+    let components = if arg_len >= 3 { vm.arg_stack[arg_base + 2] } else { runtime.value.V_NIL }
+    let mod_func = if arg_len >= 4 { vm.arg_stack[arg_base + 3] } else { runtime.value.V_NIL }
+    if components != runtime.value.V_NIL
+        && !runtime.value.is_fix(components)
+        && !runtime.value.is_cons(components)
+        && !is_live_str(vm, components)
+        && !core.host.is_vl_kind(vm, components, .Vector)
+    {
+        return core.host.wrong_type(components)
+    }
+    match apply_compose_text(mut vm, rng.0.to_i64(), rng.1.to_i64(), components, mod_func, runtime.value.V_NIL) {
+        .Ok(_) => .Ok(runtime.value.V_NIL),
+        other => other,
+    }
+}
+
+// 967: (compose-string-internal STRING START END &optional COMPONENTS MODIFICATION-FUNC)
+pub fn subr_compose_string_internal(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if arg_len < 3 || arg_len > 5 { return core.host.wrong_arity() }
+    let str_v = vm.arg_stack[arg_base]
+    if !is_live_str(vm, str_v) { return core.host.wrong_type(str_v) }
+    let si = runtime.value.as_idx(str_v)
+    let clen = str_char_len(vm.strings[si].bytes.view_of(), vm.strings[si].multibyte).to_i64()
+    let start_v = vm.arg_stack[arg_base + 1]
+    let end_v = vm.arg_stack[arg_base + 2]
+    let from_i: i64 = if start_v == runtime.value.V_NIL {
+        0
+    } else if runtime.value.is_fix(start_v) {
+        let raw_s = runtime.value.as_fix(start_v)
+        if raw_s < 0 { clen + raw_s } else { raw_s }
+    } else {
+        return core.host.wrong_type(start_v)
+    }
+    let to_i: i64 = if end_v == runtime.value.V_NIL {
+        clen
+    } else if runtime.value.is_fix(end_v) {
+        let raw_e = runtime.value.as_fix(end_v)
+        if raw_e < 0 { clen + raw_e } else { raw_e }
+    } else {
+        return core.host.wrong_type(end_v)
+    }
+    if from_i < 0 || to_i > clen || from_i > to_i {
+        return .Signal { sym: runtime.symbol.SYM_ARGS_OUT_OF_RANGE, data: str_v }
+    }
+    let components = if arg_len >= 4 { vm.arg_stack[arg_base + 3] } else { runtime.value.V_NIL }
+    let mod_func = if arg_len >= 5 { vm.arg_stack[arg_base + 4] } else { runtime.value.V_NIL }
+    match apply_compose_text(mut vm, from_i, to_i, components, mod_func, str_v) {
+        .Ok(_) => .Ok(str_v),
+        other => other,
     }
 }

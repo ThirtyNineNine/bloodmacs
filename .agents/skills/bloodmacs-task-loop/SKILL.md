@@ -100,13 +100,13 @@ NEVER run parallel `blood` builds! Always run strictly single-threaded at lowest
 ulimit -s 8192 && BLOOD_JOBS=1 BLOOD_THREADS=1 BLOOD_CPU=native nice -n 19 \
   blood build cli.main --opt 3 --lto thin -o artifacts/tools/bloodmacs
 ```
-Regenerate `artifacts/tools/bloodmacs.bdmp` using unmodified `emacs/lisp/loadup.el` (`108/108` files) and restore `load-suffixes` to `(".elc" ".el")` so runtime autoloads work:
+Regenerate `artifacts/tools/bloodmacs.bdmp` using unmodified `emacs/lisp/loadup.el` (`108/108` byte-compiled `.elc` files, `~9.8 MiB`), expand `emacs/lisp/subdirs.el` (`25` `load-path` dirs), and restore `load-suffixes` to `(".so" ".elc" ".el")` so dynamic modules and runtime autoloads work 1:1 with GNU Emacs 32:
 ```sh
 BLOODMACS_NO_DUMP=1 ./artifacts/tools/bloodmacs --batch -L emacs/lisp \
-  --eval '(setq dump-mode "pbootstrap" invocation-directory "artifacts/tools/" load-suffixes (list ".el"))' \
+  --eval '(setq dump-mode "pbootstrap" invocation-directory "artifacts/tools/" load-suffixes (list ".elc" ".el"))' \
   -l emacs/lisp/loadup.el && \
 ./artifacts/tools/bloodmacs --batch --dump-file artifacts/tools/bootstrap-emacs.pdmp \
-  --eval '(setq load-suffixes (list ".elc" ".el"))' \
+  --eval '(progn (setq load-suffixes (list ".so" ".elc" ".el") load-path (list (expand-file-name "emacs/lisp"))) (let ((default-directory (expand-file-name "emacs/lisp/"))) (load "./subdirs.el" t t t)))' \
   --dump-out artifacts/tools/bloodmacs.bdmp && \
 rm -f artifacts/tools/bootstrap-emacs.pdmp
 ```

@@ -578,27 +578,41 @@ priv fn build_elc_hash_table(mut vm: runtime.gc.Vm, elems: [u64], patch_target: 
 }
 
 priv fn finalize_bytecode_elems(mut vm: runtime.gc.Vm, move elems: Vec<u64>, patch_target: u64) -> Result<u64, ElcError> {
-    if elems.len() < 4 || elems.len() > 6 {
-        return .Err(.InvalidByteCodeObject { detail: "expected-4-to-6-elements" })
+    if elems.len() < 2 || elems.len() > 6 {
+        return .Err(.InvalidByteCodeObject { detail: "expected-2-to-6-elements" })
     }
-    if !runtime.value.is_str(elems[1]) {
-        return .Err(.InvalidByteCodeObject { detail: "bytecode-slot-not-string" })
+    let a0 = elems[0]
+    if !(runtime.value.is_fix(a0) || runtime.value.is_cons(a0) || a0 == runtime.value.V_NIL) {
+        return .Err(.InvalidByteCodeObject { detail: "invalid-arglist-slot" })
     }
-    let bsi = runtime.value.as_idx(elems[1])
-    if bsi >= vm.strings.len() || !vm.strings[bsi].alive {
-        return .Err(.InvalidByteCodeObject { detail: "bytecode-slot-not-string" })
-    }
-    // GNU Emacs `lread.c:3284`: bytecode strings in `#[...]` are forced unibyte
-    vm.strings[bsi].multibyte = false
-    if !runtime.value.is_veclike(elems[2]) {
-        return .Err(.InvalidByteCodeObject { detail: "constants-slot-not-vector" })
-    }
-    let ci = runtime.value.as_idx(elems[2])
-    if ci >= vm.veclikes.len() || runtime.pool.veclike_kind(vm.veclikes[ci]) != .Vector {
-        return .Err(.InvalidByteCodeObject { detail: "constants-slot-not-vector" })
-    }
-    if !runtime.value.is_fix(elems[3]) || runtime.value.as_fix(elems[3]) < 0 || runtime.value.as_fix(elems[3]) > 1048576 {
-        return .Err(.InvalidByteCodeObject { detail: "invalid-maxdepth-slot" })
+    if runtime.value.is_str(elems[1]) {
+        if elems.len() < 4 {
+            return .Err(.InvalidByteCodeObject { detail: "expected-4-to-6-elements" })
+        }
+        let bsi = runtime.value.as_idx(elems[1])
+        if bsi >= vm.strings.len() || !vm.strings[bsi].alive {
+            return .Err(.InvalidByteCodeObject { detail: "bytecode-slot-not-string" })
+        }
+        // GNU Emacs `lread.c:3284`: bytecode strings in `#[...]` are forced unibyte
+        vm.strings[bsi].multibyte = false
+        if !runtime.value.is_veclike(elems[2]) {
+            return .Err(.InvalidByteCodeObject { detail: "constants-slot-not-vector" })
+        }
+        let ci = runtime.value.as_idx(elems[2])
+        if ci >= vm.veclikes.len() || runtime.pool.veclike_kind(vm.veclikes[ci]) != .Vector {
+            return .Err(.InvalidByteCodeObject { detail: "constants-slot-not-vector" })
+        }
+        if !runtime.value.is_fix(elems[3]) || runtime.value.as_fix(elems[3]) < 0 || runtime.value.as_fix(elems[3]) > 1048576 {
+            return .Err(.InvalidByteCodeObject { detail: "invalid-maxdepth-slot" })
+        }
+    } else {
+        // GNU Emacs 30+ interpreted `PVEC_CLOSURE`: `#[arglist body env docstring interactive]`
+        if !(runtime.value.is_cons(elems[1]) || elems[1] == runtime.value.V_NIL) {
+            return .Err(.InvalidByteCodeObject { detail: "closure-body-not-list" })
+        }
+        if elems.len() >= 3 && !(runtime.value.is_cons(elems[2]) || elems[2] == runtime.value.V_NIL || elems[2] == runtime.value.V_T) {
+            return .Err(.InvalidByteCodeObject { detail: "closure-env-not-list" })
+        }
     }
     if patch_target != runtime.value.V_NIL {
         vm.veclikes[runtime.value.as_idx(patch_target)] = runtime.pool.VecLikeData.Closure(elems)
@@ -728,24 +742,9 @@ pub fn read_elc_form(
                 frames.truncate(top)
                 let elems = copy_tail_u64(vec_buf, f.tail)
                 vec_buf.truncate(f.tail)
-                let def_v = if !elems.is_empty() { elems[0] } else { runtime.value.V_NIL }
-                let subtype = if elems.len() >= 3 { elems[2] } else { runtime.value.V_NIL }
-                let ct = match runtime.tables.make_char_table(mut vm, subtype, def_v, 0) {
+                let ct = match runtime.tables.make_char_table_from_literal(mut vm, elems.view_of()) {
                     .Ok(v) => v,
                     .Err(he) => return .Err(.Heap { err: he }),
-                }
-                if elems.len() >= 2 && elems[1] != runtime.value.V_NIL {
-                    let _ = runtime.tables.set_char_table_parent(mut vm, ct, elems[1])
-                }
-                // Populate char-table entries `elems[3..]` (GNU Emacs 4-level/flat print syntax)
-                if elems.len() > 3 {
-                    let n_ent = elems.len() - 3
-                    for ei in 0..n_ent {
-                        let ev = elems[3 + ei]
-                        if ev != runtime.value.V_NIL {
-                            let _ = runtime.tables.set_char_table_range(mut vm, ct, runtime.value.mk_fix(ei.to_i64()), ev)
-                        }
-                    }
                 }
                 if f.head != runtime.value.V_NIL {
                     let tmp_idx = runtime.value.as_idx(ct)
@@ -1110,7 +1109,7 @@ pub fn parse_elc_file(mut vm: runtime.gc.Vm, data: [u8], filename: str) -> Resul
 
 /// Evaluates a top-level `.elc` form, preserving full `runtime.control.Control`
 /// (`.Ok`, `.Signal`, `.Throw`, `.Quit`, `.Exit`) for `runtime.load` (NEW-M3).
-pub fn eval_elc_form_ctrl(mut rt: runtime.gc.Vm, form: u64) -> Result<runtime.control.Control, ElcError> needs { std.sys.Fs, std.sys.Process } {
+pub fn eval_elc_form_ctrl(mut rt: runtime.gc.Vm, form: u64) -> Result<runtime.control.Control, ElcError> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if !runtime.value.is_cons(form) {
         return .Ok(runtime.eval.eval(mut rt, form))
     }
@@ -1119,7 +1118,8 @@ pub fn eval_elc_form_ctrl(mut rt: runtime.gc.Vm, form: u64) -> Result<runtime.co
     let args = rt.cdr_fast(form)
 
     // `(defalias 'name #[...] [doc])` or `(fset 'name #[...])`
-    if sym_name_eq(rt, head, "defalias") || sym_name_eq(rt, head, "fset") {
+    let is_defalias = sym_name_eq(rt, head, "defalias")
+    if is_defalias || sym_name_eq(rt, head, "fset") {
         if !runtime.value.is_cons(args) {
             return .Err(.InvalidSyntax { detail: "malformed-defalias", offset: 0 })
         }
@@ -1152,9 +1152,29 @@ pub fn eval_elc_form_ctrl(mut rt: runtime.gc.Vm, form: u64) -> Result<runtime.co
             let obj = ByteCodeObj.from_lisp_val(rt, check_val)?
             validate_bytecode_obj(rt, obj)?
         }
-        let installed = match runtime.obarray.fset(mut rt, sym_val, def_val, is_macro) {
-            .Ok(v) => v,
-            .Err(he) => return .Err(.Heap { err: he }),
+        let custom_fset = runtime.value.V_NIL
+        if is_defalias {
+            if runtime.obarray.intern_soft_str(rt, "defalias-fset-function") is .Some(dff_key) {
+                let gbase = rt.arg_stack.len()
+                rt.arg_stack.push(sym_val)
+                rt.arg_stack.push(dff_key)
+                if runtime.subr_data.dispatch(mut rt, 134, gbase, 2) is .Ok(fv) {
+                    custom_fset = fv
+                }
+                rt.arg_stack.truncate(gbase)
+            }
+        }
+        let installed = if custom_fset != runtime.value.V_NIL {
+            let cargs: [u64; 2] = [sym_val, def_val]
+            match runtime.eval.funcall(mut rt, custom_fset, cargs) {
+                .Ok(_) => def_val,
+                other => return .Ok(other),
+            }
+        } else {
+            match runtime.obarray.fset(mut rt, sym_val, def_val, is_macro) {
+                .Ok(v) => v,
+                .Err(he) => return .Err(.Heap { err: he }),
+            }
         }
         let rest2 = rt.cdr_fast(rest)
         if runtime.value.is_cons(rest2) {
@@ -1245,7 +1265,7 @@ pub fn eval_elc_form_ctrl(mut rt: runtime.gc.Vm, form: u64) -> Result<runtime.co
     .Ok(runtime.eval.eval(mut rt, form))
 }
 
-priv fn eval_elc_form(mut rt: runtime.gc.Vm, form: u64) -> Result<u64, ElcError> needs { std.sys.Fs, std.sys.Process } {
+priv fn eval_elc_form(mut rt: runtime.gc.Vm, form: u64) -> Result<u64, ElcError> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     match eval_elc_form_ctrl(mut rt, form)? {
         .Ok(v) => .Ok(v),
         .Signal { sym, data } => .Err(.EvalSignal { sym: sym, data: data }),
@@ -1256,13 +1276,13 @@ priv fn eval_elc_form(mut rt: runtime.gc.Vm, form: u64) -> Result<u64, ElcError>
 }
 
 /// Public top-level `.elc` form evaluator (used by `runtime.load` on `;ELC` files).
-pub fn eval_elc_form_pub(mut rt: runtime.gc.Vm, form: u64) -> Result<u64, ElcError> needs { std.sys.Fs, std.sys.Process } {
+pub fn eval_elc_form_pub(mut rt: runtime.gc.Vm, form: u64) -> Result<u64, ElcError> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     eval_elc_form(mut rt, form)
 }
 
 /// Parses, validates, and loads an `.elc` byte buffer into `rt` (installing `defalias`/`fset`
 /// bytecode definitions and evaluating top-level forms with all parsed forms rooted across GC).
-pub fn load_elc(mut rt: runtime.gc.Vm, data: [u8], filename: str) -> Result<ElcFile, ElcError> needs { std.sys.Fs, std.sys.Process } {
+pub fn load_elc(mut rt: runtime.gc.Vm, data: [u8], filename: str) -> Result<ElcFile, ElcError> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     let parsed = parse_elc_file(mut rt, data, filename)?
     let root_mark = rt.roots_stack.len()
     for i in 0..parsed.forms.len() {

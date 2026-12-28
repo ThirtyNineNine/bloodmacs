@@ -82,6 +82,7 @@ pub struct Buffer {
     pub chars_modiff: i64
     pub save_modiff: i64
     pub autosave_modiff: i64
+    pub visited_mod_ns: i64
     pub read_only: bool
     pub inhibit_buffer_hooks: bool
     pub disable_display_forms: bool
@@ -416,6 +417,7 @@ pub fn BufferTable.get_buffer_create_with_multibyte(mut table: BufferTable, name
         chars_modiff: 1,
         save_modiff: 1,
         autosave_modiff: 0,
+        visited_mod_ns: 0,
         read_only: false,
         inhibit_buffer_hooks: false,
         disable_display_forms: false,
@@ -461,6 +463,7 @@ pub fn BufferTable.make_indirect_buffer(mut table: BufferTable, base_id: u32, na
         chars_modiff: table.bufs[ri].chars_modiff,
         save_modiff: table.bufs[ri].save_modiff,
         autosave_modiff: table.bufs[ri].autosave_modiff,
+        visited_mod_ns: table.bufs[ri].visited_mod_ns,
         read_only: false,
         inhibit_buffer_hooks: inhibit_hooks,
         disable_display_forms: false,
@@ -756,11 +759,22 @@ priv fn insert_impl(mut table: BufferTable, src: [u8], before_markers: bool) -> 
         resync_buffer_markers(mut table, cur)
     }
 
-    table.bufs[ti].modiff += 1
+    table.bufs[ti].modiff = modiff_incr(table.bufs[ti].modiff, new_chars - old_chars)
     table.bufs[ti].chars_modiff = table.bufs[ti].modiff
     table.bufs[ti].modified = true
     table.bufs[ci].modified = true
     .Ok(())
+}
+
+/// `lisp.h:modiff_incr`: logarithmic tick increment by bit width of `len` (`1` for `0`).
+pub fn modiff_incr(cur: i64, len: u64) -> i64 {
+    let x = if len == 0 { 1 } else { len }
+    let width: i64 = 0
+    while x != 0 {
+        x = x >> 1
+        width += 1
+    }
+    cur + width
 }
 
 /// Inserts raw bytes `src` at point in the current buffer, advancing point and adjusting markers.
@@ -872,7 +886,8 @@ pub fn BufferTable.delete_region(mut table: BufferTable, start_char: u64, end_ch
         resync_buffer_markers(mut table, cur)
     }
 
-    table.bufs[ti].modiff += 1
+    let del_chars = if b > a { b - a } else { 0 }
+    table.bufs[ti].modiff = modiff_incr(table.bufs[ti].modiff, del_chars)
     table.bufs[ti].chars_modiff = table.bufs[ti].modiff
     table.bufs[ti].modified = true
     table.bufs[ci].modified = true
@@ -1180,6 +1195,7 @@ pub fn BufferTable.swap_text(mut table: BufferTable, other_id: u32) -> Result<()
     let tmp_cmodiff = table.bufs[ci].chars_modiff
     let tmp_smodiff = table.bufs[ci].save_modiff
     let tmp_amodiff = table.bufs[ci].autosave_modiff
+    let tmp_modns = table.bufs[ci].visited_mod_ns
     let tmp_mark = table.bufs[ci].mark_id
 
     table.bufs[ci].pt_char = table.bufs[oi].pt_char
@@ -1193,6 +1209,7 @@ pub fn BufferTable.swap_text(mut table: BufferTable, other_id: u32) -> Result<()
     table.bufs[ci].chars_modiff = table.bufs[oi].chars_modiff + 1
     table.bufs[ci].save_modiff = table.bufs[oi].save_modiff
     table.bufs[ci].autosave_modiff = table.bufs[oi].autosave_modiff
+    table.bufs[ci].visited_mod_ns = table.bufs[oi].visited_mod_ns
     table.bufs[ci].mark_id = table.bufs[oi].mark_id
 
     table.bufs[oi].pt_char = tmp_pt_c
@@ -1206,6 +1223,7 @@ pub fn BufferTable.swap_text(mut table: BufferTable, other_id: u32) -> Result<()
     table.bufs[oi].chars_modiff = tmp_cmodiff + 1
     table.bufs[oi].save_modiff = tmp_smodiff
     table.bufs[oi].autosave_modiff = tmp_amodiff
+    table.bufs[oi].visited_mod_ns = tmp_modns
     table.bufs[oi].mark_id = tmp_mark
 
     table.markers.swap_buffers(cur, other_id)
@@ -1512,7 +1530,7 @@ pub fn BufferTable.insert_owned_raw(mut table: BufferTable, move raw: Vec<u8>) -
         table.bufs[ci].zv_byte = n
         table.bufs[ci].pt_char = n + 1
         table.bufs[ci].pt_byte = n
-        table.bufs[ci].modiff += 1
+        table.bufs[ci].modiff = modiff_incr(table.bufs[ci].modiff, n)
         table.bufs[ci].chars_modiff = table.bufs[ci].modiff
         table.bufs[ci].modified = true
         table.markers.on_insert(cur, 0, n, n)

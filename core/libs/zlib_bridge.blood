@@ -484,6 +484,20 @@ priv fn inflate_huffman_block(
                 return .Err(.OutputLimitExceeded { limit: max_output })
             }
             out.push_byte(sym.to_u8())
+            // Tight consecutive-literal burst drain while `bitcnt >= 15`!
+            while br.bitcnt >= 15 {
+                let le2 = lfast[br.bitbuf & FAST_MASK]
+                if le2 == 0u32 { break }
+                let s2 = (le2 >> 8).to_u16()
+                if s2 >= 256 { break }
+                if out.len() >= max_output {
+                    return .Err(.OutputLimitExceeded { limit: max_output })
+                }
+                let b2 = le2 & 0xFFu32
+                br.bitbuf = br.bitbuf >> b2.to_u64()
+                br.bitcnt -= b2
+                out.push_byte(s2.to_u8())
+            }
             continue
         }
         if sym == 256 {
@@ -723,7 +737,10 @@ pub fn zlib_decompress_limit(data: [u8], max_output: u64) -> Result<Vec<u8>, Zli
     if (flg & 0x20u8) != 0u8 {
         return .Err(.InvalidHeader { detail: "preset zlib dictionary FDICT unsupported" })
     }
-    let out = std.bytes.Bytes.with_capacity(if data.len() < 65536 { data.len() * 2 } else { 65536 })
+    let cap_lim = if max_output < 33554432 { max_output } else { 33554432 }
+    let est = data.len() * 4
+    let init_cap = if est < 65536 { 65536 } else if est < cap_lim { est } else { cap_lim }
+    let out = std.bytes.Bytes.with_capacity(init_cap)
     let end_pos = inflate_raw_into(data, 2, mut out, max_output)?
     if end_pos + 4 > data.len() {
         return .Err(.UnexpectedEof)
@@ -907,11 +924,29 @@ pub fn zlib_decompress_region(
     }
     let a = if start <= end { start } else { end }
     let b = if start <= end { end } else { start }
-    let raw = match table.buffer_substring_vec(a, b) {
-        .Ok(v) => v,
-        .Err(e) => return .Err(.Buffer(e)),
+    let begv = table.bufs[ci].begv_char
+    let zv = table.bufs[ci].zv_char
+    if a < begv || b > zv {
+        return .Err(.Buffer(.ArgsOutOfRange { pos: if a < begv { a } else { b }, min: begv, max: zv }))
     }
-    match zlib_decompress_bytes(raw.view_of()) {
+    let b_lo = a - 1
+    let b_hi = b - 1
+    let gs = table.bufs[ci].gap.gap_start
+    let ge = table.bufs[ci].gap.gap_end
+    // Zero-copy direct slice decompression when `[b_lo..b_hi)` does not straddle the gap!
+    let decomp_res: Result<Vec<u8>, ZlibError> = if b_hi <= gs {
+        zlib_decompress_bytes(table.bufs[ci].gap.buf.view_of()[b_lo..b_hi])
+    } else if b_lo >= gs {
+        let shift = ge - gs
+        zlib_decompress_bytes(table.bufs[ci].gap.buf.view_of()[(b_lo + shift)..(b_hi + shift)])
+    } else {
+        let raw = match table.buffer_substring_vec(a, b) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(.Buffer(e)),
+        }
+        zlib_decompress_bytes(raw.view_of())
+    }
+    match decomp_res {
         .Ok(decomp) => {
             let old_pt = table.point()
             let _ = match table.delete_region(a, b) {
@@ -930,6 +965,10 @@ pub fn zlib_decompress_region(
         .Err(_) => {
             if !allow_partial {
                 return .Ok(.Failed)
+            }
+            let raw = match table.buffer_substring_vec(a, b) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(.Buffer(e)),
             }
             let part = decompress_partial_auto(raw.view_of(), DEFAULT_MAX_OUTPUT)
             let rem = part.remaining

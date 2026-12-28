@@ -887,6 +887,41 @@ priv fn seq_elem(vm: runtime.gc.Vm, v: u64, pos: u64) -> u64 {
     }
 }
 
+@inline(never)
+priv fn try_emit_unreadable_override(vm: runtime.gc.Vm, v: u64, mut out: std.bytes.Bytes) -> bool {
+    let n = vm.print_unreadable_map.len()
+    for i in 0..n {
+        if vm.print_unreadable_map[i].0 == v {
+            if vm.print_unreadable_map[i].1 is .Some(bs) {
+                out.push_bytes(bs.view_of())
+            }
+            return true
+        }
+    }
+    false
+}
+
+@inline(always)
+priv fn push_u64_hex_lower(mut out: std.bytes.Bytes, n: u64) {
+    let hex_chars: [u8; 16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
+    if n == 0 {
+        out.push_byte('0')
+        return
+    }
+    let buf: [u8; 16] = [0; 16]
+    let len: u64 = 0
+    let cur = n
+    while cur > 0 {
+        buf[len] = hex_chars[cur & 15]
+        len += 1
+        cur = cur >> 4
+    }
+    while len > 0 {
+        len -= 1
+        out.push_byte(buf[len])
+    }
+}
+
 /// Prints any non-recursive leaf object and returns `true`;
 /// returns `false` iff `v` needs stack-based printing (Cons, Vector, Record, Closure,
 /// HashTable, or propertized String).
@@ -909,6 +944,9 @@ priv fn try_print_leaf(vm: runtime.gc.Vm, v: u64, vars: PrintVars, mut out: std.
         return true
     }
     if runtime.value.is_subr(v) {
+        if !vm.print_unreadable_map.is_empty() && try_emit_unreadable_override(vm, v, mut out) {
+            return true
+        }
         out.push_str("#<subr>")
         return true
     }
@@ -966,14 +1004,55 @@ priv fn try_print_leaf(vm: runtime.gc.Vm, v: u64, vars: PrintVars, mut out: std.
             .Free => { out.push_str("#<dead-object>"); return true },
             .Bignum(b) => { out.push_str(runtime.value.big_to_str(b)); return true },
             .Vector(_) => return false,
-            .Record(_) => return false,
+            .Record(_) => {
+                if core.host.is_module_function(vm, v) {
+                    if !vm.print_unreadable_map.is_empty() && try_emit_unreadable_override(vm, v, mut out) { return true }
+                    let info = core.host.module_function_print_info(vm, v)
+                    out.push_str("#<module function at 0x")
+                    push_u64_hex_lower(mut out, info.0)
+                    if info.1 != 0 {
+                        out.push_str(" with data 0x")
+                        push_u64_hex_lower(mut out, info.1)
+                    }
+                    if !info.2.is_empty() {
+                        out.push_str(" from ")
+                        out.push_str(info.2)
+                    }
+                    out.push_byte('>')
+                    return true
+                }
+                if core.host.is_user_ptr(vm, v) {
+                    if !vm.print_unreadable_map.is_empty() && try_emit_unreadable_override(vm, v, mut out) { return true }
+                    let uinfo = core.host.user_ptr_print_info(vm, v)
+                    out.push_str("#<user-ptr ptr=0x")
+                    push_u64_hex_lower(mut out, uinfo.0)
+                    out.push_str(" finalizer=0x")
+                    push_u64_hex_lower(mut out, uinfo.1)
+                    out.push_byte('>')
+                    return true
+                }
+                return false
+            },
             .Closure(_) => return false,
             .HashTable(_) => return false,
-            .Finalizer { .. } => { out.push_str("#<finalizer>"); return true },
-            .WeakTable { .. } => { out.push_str("#<weak-table>"); return true },
-            .CharTable(_) => { out.push_str("#<char-table>"); return true },
-            .Subr(_) => { out.push_str("#<subr>"); return true },
+            .Finalizer { .. } => {
+                if !vm.print_unreadable_map.is_empty() && try_emit_unreadable_override(vm, v, mut out) { return true }
+                out.push_str("#<finalizer>"); return true
+            },
+            .WeakTable { .. } => {
+                if !vm.print_unreadable_map.is_empty() && try_emit_unreadable_override(vm, v, mut out) { return true }
+                out.push_str("#<weak-table>"); return true
+            },
+            .CharTable(_) => {
+                if !vm.print_unreadable_map.is_empty() && try_emit_unreadable_override(vm, v, mut out) { return true }
+                out.push_str("#<char-table>"); return true
+            },
+            .Subr(_) => {
+                if !vm.print_unreadable_map.is_empty() && try_emit_unreadable_override(vm, v, mut out) { return true }
+                out.push_str("#<subr>"); return true
+            },
             .Buffer(bid) => {
+                if !vm.print_unreadable_map.is_empty() && try_emit_unreadable_override(vm, v, mut out) { return true }
                 if !vm.host.is_empty() && vm.host[0].buffers.is_alive(bid) {
                     if vm.host[0].buffers.buffer_name(bid) is .Some(bname) {
                         out.push_str("#<buffer ${bname}>")
@@ -984,6 +1063,7 @@ priv fn try_print_leaf(vm: runtime.gc.Vm, v: u64, vars: PrintVars, mut out: std.
                 return true
             },
             .Marker(mid) => {
+                if !vm.print_unreadable_map.is_empty() && try_emit_unreadable_override(vm, v, mut out) { return true }
                 if !vm.host.is_empty() {
                     let m = vm.host[0].buffers.markers.get(mid)
                     if m.alive && m.buf_id != editor.marker.MARKER_NO_BUF && vm.host[0].buffers.is_alive(m.buf_id) {
@@ -996,12 +1076,30 @@ priv fn try_print_leaf(vm: runtime.gc.Vm, v: u64, vars: PrintVars, mut out: std.
                 out.push_str("#<marker in no buffer>")
                 return true
             },
-            .Overlay(_) => { out.push_str("#<overlay>"); return true },
-            .Window(_) => { out.push_str("#<window>"); return true },
-            .Frame(_) => { out.push_str("#<frame>"); return true },
-            .Process(_) => { out.push_str("#<process>"); return true },
-            .Timer(_) => { out.push_str("#<timer>"); return true },
-            .Sqlite(_) => { out.push_str("#<sqlite>"); return true },
+            .Overlay(_) => {
+                if !vm.print_unreadable_map.is_empty() && try_emit_unreadable_override(vm, v, mut out) { return true }
+                out.push_str("#<overlay>"); return true
+            },
+            .Window(_) => {
+                if !vm.print_unreadable_map.is_empty() && try_emit_unreadable_override(vm, v, mut out) { return true }
+                out.push_str("#<window>"); return true
+            },
+            .Frame(_) => {
+                if !vm.print_unreadable_map.is_empty() && try_emit_unreadable_override(vm, v, mut out) { return true }
+                out.push_str("#<frame>"); return true
+            },
+            .Process(_) => {
+                if !vm.print_unreadable_map.is_empty() && try_emit_unreadable_override(vm, v, mut out) { return true }
+                out.push_str("#<process>"); return true
+            },
+            .Timer(_) => {
+                if !vm.print_unreadable_map.is_empty() && try_emit_unreadable_override(vm, v, mut out) { return true }
+                out.push_str("#<timer>"); return true
+            },
+            .Sqlite(_) => {
+                if !vm.print_unreadable_map.is_empty() && try_emit_unreadable_override(vm, v, mut out) { return true }
+                out.push_str("#<sqlite>"); return true
+            },
             .BoolVector { len, bytes } => {
                 print_bool_vector(len, bytes.view_of(), vars, mut out)
                 return true
@@ -2752,7 +2850,7 @@ priv fn is_unreadable_veclike(vm: runtime.gc.Vm, obj: u64) -> bool {
 /// `nil` (via `standard-output`), `t` (stdout), Buffer (`#<buffer>`),
 /// Marker (`#<marker>`, advancing marker!), or callable function.
 @overflow(wrap)
-pub fn emit_bytes_to_stream(mut vm: runtime.gc.Vm, bs: [u8], stream: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+pub fn emit_bytes_to_stream(mut vm: runtime.gc.Vm, bs: [u8], stream: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     let eff = resolve_output_stream(vm, stream)
 
     // 1. Buffer or Marker stream
@@ -2852,7 +2950,7 @@ priv fn render_object_bytes(
     obj: u64,
     escape: bool,
     overrides: u64,
-) -> Result<Vec<u8>, runtime.control.Control> needs { std.sys.Fs, std.sys.Process } {
+) -> Result<Vec<u8>, runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     let base = read_print_vars(vm, if escape { opts_prin1() } else { opts_princ() })
     let vars = apply_print_overrides(vm, base, overrides)?
 
@@ -2894,7 +2992,7 @@ priv fn render_object_bytes(
 }
 
 /// 1:1 GNU Emacs `prin1-to-string` `(OBJECT &optional NOESCAPE OVERRIDES)`.
-pub fn subr_prin1_to_string(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+pub fn subr_prin1_to_string(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len < 1 || arg_len > 3 {
         return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
     }
@@ -2917,7 +3015,7 @@ pub fn subr_prin1_to_string(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) 
 }
 
 /// 1:1 GNU Emacs `princ` `(OBJECT &optional PRINTCHARFUN)`.
-pub fn subr_princ(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+pub fn subr_princ(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len < 1 || arg_len > 2 {
         return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
     }
@@ -2934,7 +3032,7 @@ pub fn subr_princ(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime
 }
 
 /// 1:1 GNU Emacs `prin1` `(OBJECT &optional PRINTCHARFUN OVERRIDES)`.
-pub fn subr_prin1(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+pub fn subr_prin1(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len < 1 || arg_len > 3 {
         return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
     }
@@ -2952,7 +3050,7 @@ pub fn subr_prin1(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime
 }
 
 /// 1:1 GNU Emacs `print` `(OBJECT &optional PRINTCHARFUN)`.
-pub fn subr_print(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+pub fn subr_print(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len < 1 || arg_len > 2 {
         return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
     }
@@ -2978,7 +3076,7 @@ pub fn subr_print(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime
 }
 
 /// 1:1 GNU Emacs `terpri` `(&optional PRINTCHARFUN ENSURE)` (`print.c:627`).
-pub fn subr_terpri(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+pub fn subr_terpri(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len > 2 {
         return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
     }
@@ -3045,7 +3143,7 @@ pub fn subr_terpri(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtim
 
 /// 1:1 GNU Emacs `write-char` `(CHARACTER &optional PRINTCHARFUN)` (`print.c:553`).
 @overflow(wrap)
-pub fn write_char(mut vm: runtime.gc.Vm, character: u64, printcharfun: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+pub fn write_char(mut vm: runtime.gc.Vm, character: u64, printcharfun: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if !runtime.value.is_fix(character) {
         return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: character }
     }

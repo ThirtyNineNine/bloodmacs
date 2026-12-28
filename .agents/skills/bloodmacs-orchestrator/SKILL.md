@@ -77,14 +77,15 @@ $prompt" >> "$LOG" 2>&1
   local rc=$?
   echo "=== [$(date '+%F %T')] wN step $idx/5 DONE (rc=$rc) ===" >> "$LOG"
   # If rate-limited (429), parse reset timestamp and sleep until reset + 90s, then retry (up to 3x):
-  if tail -n 20 "$LOG" | grep -q 'rate_limit_error'; then
-    local reset_ts=$(tail -n 20 "$LOG" | grep -oE 'reset at [0-9-]+ [0-9:]+' | tail -n1 | sed 's/reset at //')
-    local wait_s=1800
-    if [ -n "$reset_ts" ]; then
-      local target=$(date -d "$reset_ts" +%s 2>/dev/null || echo 0)
-      local now=$(date +%s)
-      if [ "$target" -gt "$now" ]; then wait_s=$(( target - now + 90 )); fi
-    fi
+    if tail -n 20 "$LOG" | grep -q 'rate_limit_error'; then
+      # Z.ai returns reset timestamps in Beijing time (UTC+8); append +0800 explicitly!
+      local reset_ts=$(tail -n 20 "$LOG" | grep -oE 'reset at [0-9-]+ [0-9:]+' | tail -n1 | sed 's/reset at //')
+      local wait_s=1800
+      if [ -n "$reset_ts" ]; then
+        local target=$(date -d "${reset_ts} +0800" +%s 2>/dev/null || echo 0)
+        local now=$(date +%s)
+        if [ "$target" -gt "$now" ]; then wait_s=$(( target - now + 90 )); fi
+      fi
     echo "=== [$(date '+%F %T')] wN RATE-LIMITED (429): sleeping ${wait_s}s until ${reset_ts:-+30m} ===" >> "$LOG"
     sleep "$wait_s"
     return 42
@@ -100,6 +101,7 @@ for name in t16 t17b t21a t21b t21c; do
   systemd-run --user --unit="bloodmacs-glm-${name}" \
     --description="Bloodmacs GLM-5.4 worker ${name}" \
     --property=KillMode=control-group \
+    -p MemoryMax=4G -p MemorySwapMax=0 -p CPUQuota=100% \
     /home/veschin/work/.bloodmacs-glm/run_${name}.sh
 done
 sleep 6
@@ -166,3 +168,4 @@ Every failure class below was observed live during multi-worker GLM-5.4 runs and
 | **O7** | **Infrastructure Shim Removal Regression** | Removing a shortcut shim (e.g. `ERT_BOOTSTRAP` -> real `ert.el`) exposes hidden hangs/bugs in shared Elisp utilities (`pp`, `find-func`, `load`) on **failing** tests, turning previously passing suites into `TIMEOUT 8.0s` regressions! | Always run BOTH the active task judge AND previous closed task judges (`judge.py run --task 14 --strict`), AND test a deliberately failing ERT case to verify error/backtrace formatting never hangs. |
 | **O8** | **Syntax-Only Evaluation Illusion** | `0` Rust-isms and `ok: check` do NOT prove speed, Blood utilization, or oracle parity (a worker can still clone `SyntaxTable`, add overhead to hot loops, or break `loadup.el` with a narrow arg type). | ALWAYS evaluate every harvested wave on all **3 axes**: (1) Blood utilization & `blood lint`, (2) release `--opt 3` + `bench_gate < 1.0x` + `--planted-slow` exit 2, (3) Frozen Judge `--strict` + regression tasks. |
 | **O9** | **Worktree Garbage & Secret/Host Leaks** | Workers leave untracked scratch dirs (`big/`, `emacs`, `bloodmacs-dev*`) or accidentally stage `core/host.blood` during temp checks. | Audit `git status --short` in every worktree before harvest, delete temp binaries/dirs, and verify disjoint file lists before `git merge --no-ff`. |
+| **O10** | **Unbounded RAM/CPU on the Owner's Desktop** | A `timeout`-only test run of a buggy suite (`fileio-tests.el` on the Task 17 harvest) allocated **18 GB RAM in <60 s** while the owner was using the machine; `nice`/`timeout` do not cap memory. | EVERY `bloodmacs`/`judge.py`/`bench_gate`/ERT run (orchestrator AND workers) goes through a cgroup cap: `systemd-run --user --scope --quiet -p MemoryMax=1G -p MemorySwapMax=0 -p CPUQuota=25% nice -n 19 timeout 40 <cmd>` (exit `137` = cap hit = memory bug to fix, never raise the cap blindly). Worker `run_*.sh` services also get `-p MemoryMax=4G -p CPUQuota=100%`. |

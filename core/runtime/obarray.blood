@@ -15,20 +15,27 @@ pub struct ObarrayData {
 @inline(always)
 @overflow(wrap)
 pub fn hash_str(s: str) -> u64 {
-    let h: u64 = 14695981039346656037
-    let n = s.len()
-    for i in 0..n {
-        h = (h ^ s.byte(i).to_u64()) * 1099511628211
-    }
-    h ^ (h >> 33)
+    let bs: [u8] = s
+    hash_bytes(bs)
 }
 
 @inline(always)
 @overflow(wrap)
 pub fn hash_bytes(bs: [u8]) -> u64 {
-    let h: u64 = 14695981039346656037
-    for i in 0..bs.len() {
-        h = (h ^ bs[i].to_u64()) * 1099511628211
+    let n = bs.len()
+    let h: u64 = 14695981039346656037u64 ^ n
+    let i: u64 = 0
+    while i + 4 <= n {
+        let w = bs[i].to_u64()
+            | (bs[i + 1].to_u64() << 8)
+            | (bs[i + 2].to_u64() << 16)
+            | (bs[i + 3].to_u64() << 24)
+        h = (h ^ w) * 11400714819323198485u64
+        i += 4
+    }
+    while i < n {
+        h = (h ^ bs[i].to_u64()) * 1099511628211u64
+        i += 1
     }
     h ^ (h >> 33)
 }
@@ -256,6 +263,33 @@ pub fn intern_soft_str(vm: runtime.gc.Vm, name: str) -> Option<u64> {
             let id = sym_ids[slot]
             if (syms[id.to_u64()].flags & runtime.symbol.SYM_UNIBYTE) == 0 && syms[id.to_u64()].hash == h && syms[id.to_u64()].name == name {
                 return .Some(runtime.symbol.sym_val_of(id))
+            }
+        }
+        slot = (slot + 1) & mask
+    }
+    .None
+}
+
+@overflow(wrap)
+pub fn intern_soft_bytes(vm: runtime.gc.Vm, raw: [u8]) -> Option<u64> {
+    let h = hash_bytes(raw)
+    let tag = h2_tag(h)
+    let mask = vm.obarray.mask
+    let slot = h & mask
+    let ctrl = vm.obarray.ctrl.view_of()
+    let sym_ids = vm.obarray.syms.view_of()
+    let syms = vm.syms.view_of()
+    while true {
+        let c = ctrl[slot]
+        if c == CTRL_EMPTY { return .None }
+        if c == tag {
+            let id = sym_ids[slot]
+            let si = id.to_u64()
+            if (syms[si].flags & runtime.symbol.SYM_UNIBYTE) == 0 && syms[si].hash == h {
+                let sbs: [u8] = syms[si].name
+                if bytes_slice_eq(sbs, raw) {
+                    return .Some(runtime.symbol.sym_val_of(id))
+                }
             }
         }
         slot = (slot + 1) & mask

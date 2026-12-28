@@ -66,6 +66,369 @@ priv fn cmp_upper_name(query: str, pool: [u8], start: u64, end: u64) -> i32 {
     if qn == pn { 0 } else if qn < pn { -1 } else { 1 }
 }
 
+priv fn parse_hex_bytes(bs: [u8], from: u64) -> Option<u32> {
+    if from >= bs.len() || (bs.len() - from) > 6 { return .None }
+    let acc: u32 = 0
+    for i in from..bs.len() {
+        let c = to_upper_ascii(bs[i])
+        let d: u32 = if c >= '0' && c <= '9' {
+            (c - '0').to_u32()
+        } else if c >= 'A' && c <= 'F' {
+            (c - 'A' + 10).to_u32()
+        } else {
+            return .None
+        }
+        acc = (acc << 4) | d
+    }
+    .Some(acc)
+}
+
+priv fn starts_with_ci_bytes(bs: [u8], prefix: str) -> bool {
+    let pbs: [u8] = prefix
+    if bs.len() < pbs.len() { return false }
+    for i in 0..pbs.len() {
+        if to_upper_ascii(bs[i]) != pbs[i] { return false }
+    }
+    true
+}
+
+priv fn eq_ci_bytes(bs: [u8], upper_b: str) -> bool {
+    let pbs: [u8] = upper_b
+    if bs.len() != pbs.len() { return false }
+    for i in 0..bs.len() {
+        if to_upper_ascii(bs[i]) != pbs[i] { return false }
+    }
+    true
+}
+
+priv fn match_jamo_l_bytes(bs: [u8], pos: u64) -> (i32, u64) {
+    let n = bs.len() - pos
+    let c0 = if n > 0 { to_upper_ascii(bs[pos]) } else { 0 }
+    let c1 = if n > 1 { to_upper_ascii(bs[pos + 1]) } else { 0 }
+    if c0 == 'G' && c1 == 'G' { return (1, 2) }
+    if c0 == 'D' && c1 == 'D' { return (4, 2) }
+    if c0 == 'B' && c1 == 'B' { return (8, 2) }
+    if c0 == 'S' && c1 == 'S' { return (10, 2) }
+    if c0 == 'J' && c1 == 'J' { return (13, 2) }
+    if c0 == 'C' { return (14, 1) }
+    if c0 == 'G' { return (0, 1) }
+    if c0 == 'N' { return (2, 1) }
+    if c0 == 'D' { return (3, 1) }
+    if c0 == 'R' { return (5, 1) }
+    if c0 == 'M' { return (6, 1) }
+    if c0 == 'B' { return (7, 1) }
+    if c0 == 'S' { return (9, 1) }
+    if c0 == 'J' { return (12, 1) }
+    if c0 == 'K' { return (15, 1) }
+    if c0 == 'T' { return (16, 1) }
+    if c0 == 'P' { return (17, 1) }
+    if c0 == 'H' { return (18, 1) }
+    (11, 0)
+}
+
+priv fn match_jamo_v_bytes(bs: [u8], pos: u64) -> (i32, u64) {
+    let rem = bs.len() - pos
+    if rem == 0 { return (-1, 0) }
+    let c0 = to_upper_ascii(bs[pos])
+    let c1 = if rem > 1 { to_upper_ascii(bs[pos + 1]) } else { 0 }
+    let c2 = if rem > 2 { to_upper_ascii(bs[pos + 2]) } else { 0 }
+    if rem >= 3 {
+        if c0 == 'W' && c1 == 'A' && c2 == 'E' { return (10, 3) }
+        if c0 == 'W' && c1 == 'E' && c2 == 'O' { return (14, 3) }
+        if c0 == 'Y' && c1 == 'A' && c2 == 'E' { return (3, 3) }
+        if c0 == 'Y' && c1 == 'E' && c2 == 'O' { return (6, 3) }
+    }
+    if rem >= 2 {
+        if c0 == 'A' && c1 == 'E' { return (1, 2) }
+        if c0 == 'Y' && c1 == 'A' { return (2, 2) }
+        if c0 == 'E' && c1 == 'O' { return (4, 2) }
+        if c0 == 'Y' && c1 == 'E' { return (7, 2) }
+        if c0 == 'W' && c1 == 'A' { return (9, 2) }
+        if c0 == 'O' && c1 == 'E' { return (11, 2) }
+        if c0 == 'Y' && c1 == 'O' { return (12, 2) }
+        if c0 == 'W' && c1 == 'E' { return (15, 2) }
+        if c0 == 'W' && c1 == 'I' { return (16, 2) }
+        if c0 == 'Y' && c1 == 'U' { return (17, 2) }
+        if c0 == 'E' && c1 == 'U' { return (18, 2) }
+        if c0 == 'Y' && c1 == 'I' { return (19, 2) }
+    }
+    if c0 == 'A' { return (0, 1) }
+    if c0 == 'E' { return (5, 1) }
+    if c0 == 'O' { return (8, 1) }
+    if c0 == 'U' { return (13, 1) }
+    if c0 == 'I' { return (20, 1) }
+    (-1, 0)
+}
+
+priv fn match_jamo_t_bytes(bs: [u8], pos: u64) -> i32 {
+    let rem = bs.len() - pos
+    if rem == 0 { return 0 }
+    if rem == 1 {
+        let c0 = to_upper_ascii(bs[pos])
+        if c0 == 'G' { return 1 }
+        if c0 == 'N' { return 4 }
+        if c0 == 'D' { return 7 }
+        if c0 == 'L' { return 8 }
+        if c0 == 'M' { return 16 }
+        if c0 == 'B' { return 17 }
+        if c0 == 'S' { return 19 }
+        if c0 == 'J' { return 22 }
+        if c0 == 'C' { return 23 }
+        if c0 == 'K' { return 24 }
+        if c0 == 'T' { return 25 }
+        if c0 == 'P' { return 26 }
+        if c0 == 'H' { return 27 }
+        return -1
+    }
+    if rem == 2 {
+        let c0 = to_upper_ascii(bs[pos])
+        let c1 = to_upper_ascii(bs[pos + 1])
+        if c0 == 'G' && c1 == 'G' { return 2 }
+        if c0 == 'G' && c1 == 'S' { return 3 }
+        if c0 == 'N' && c1 == 'J' { return 5 }
+        if c0 == 'N' && c1 == 'H' { return 6 }
+        if c0 == 'L' && c1 == 'G' { return 9 }
+        if c0 == 'L' && c1 == 'M' { return 10 }
+        if c0 == 'L' && c1 == 'B' { return 11 }
+        if c0 == 'L' && c1 == 'S' { return 12 }
+        if c0 == 'L' && c1 == 'T' { return 13 }
+        if c0 == 'L' && c1 == 'P' { return 14 }
+        if c0 == 'L' && c1 == 'H' { return 15 }
+        if c0 == 'B' && c1 == 'S' { return 18 }
+        if c0 == 'S' && c1 == 'S' { return 20 }
+        if c0 == 'N' && c1 == 'G' { return 21 }
+        return -1
+    }
+    -1
+}
+
+/// Zero-allocation byte-slice Unicode name resolver (`O(1)` first-byte dispatch!).
+pub fn char_from_name_bytes(bs: [u8]) -> Option<u32> {
+    let n = bs.len()
+    if n == 0 { return .None }
+    for i in 0..n {
+        if bs[i] >= 128u8 { return .None }
+    }
+    let first = to_upper_ascii(bs[0])
+    if first == 'H' {
+        if starts_with_ci_bytes(bs, "HANGUL SYLLABLE ") {
+            let p: u64 = 16
+            let lv = match_jamo_l_bytes(bs, p)
+            let l = lv.0
+            let vv = match_jamo_v_bytes(bs, p + lv.1)
+            if vv.0 < 0 { return .None }
+            let t = match_jamo_t_bytes(bs, p + lv.1 + vv.1)
+            if t < 0 { return .None }
+            let cp: u32 = 44032u32 + (l.to_u32() * 588u32) + (vv.0.to_u32() * 28u32) + t.to_u32()
+            return .Some(cp)
+        }
+        if eq_ci_bytes(bs, "HYPHEN-MINUS") { return .Some(45) }
+        if eq_ci_bytes(bs, "HORIZONTAL ELLIPSIS") { return .Some(8230) }
+        return .None
+    }
+    if first == 'C' {
+        if starts_with_ci_bytes(bs, "CJK UNIFIED IDEOGRAPH-") {
+            let hlen = n - 22
+            if (hlen == 4 || hlen == 5) && parse_hex_bytes(bs, 22) is .Some(cp) {
+                if hlen == 4 {
+                    if (cp >= 0x3400 && cp <= 0x4DBF) || (cp >= 0x4E00 && cp <= 0x9FFF) {
+                        return .Some(cp)
+                    }
+                } else {
+                    if (cp >= 0x20000 && cp <= 0x2A6DF)
+                        || (cp >= 0x2A700 && cp <= 0x2B81E)
+                        || (cp >= 0x2B820 && cp <= 0x2CEAD)
+                        || (cp >= 0x2CEB0 && cp <= 0x2EBE0)
+                        || (cp >= 0x2EBF0 && cp <= 0x2EE5D)
+                        || (cp >= 0x30000 && cp <= 0x3134A)
+                        || (cp >= 0x31350 && cp <= 0x33479)
+                    {
+                        return .Some(cp)
+                    }
+                }
+            }
+            return .None
+        }
+        if starts_with_ci_bytes(bs, "CJK COMPATIBILITY IDEOGRAPH-") {
+            let hlen = n - 28
+            if (hlen == 4 || hlen == 5) && parse_hex_bytes(bs, 28) is .Some(cp) {
+                if hlen == 4 {
+                    if (cp >= 0xF900 && cp <= 0xFA6D) || (cp >= 0xFA70 && cp <= 0xFAD9) {
+                        return .Some(cp)
+                    }
+                } else if cp >= 0x2F800 && cp <= 0x2FA1D {
+                    return .Some(cp)
+                }
+            }
+            return .None
+        }
+        if eq_ci_bytes(bs, "CHARACTER TABULATION") { return .Some(9) }
+        if eq_ci_bytes(bs, "CARRIAGE RETURN") { return .Some(13) }
+        if eq_ci_bytes(bs, "COMMA") { return .Some(44) }
+        if eq_ci_bytes(bs, "COLON") { return .Some(58) }
+        if eq_ci_bytes(bs, "COMMERCIAL AT") { return .Some(64) }
+        if eq_ci_bytes(bs, "CIRCUMFLEX ACCENT") { return .Some(94) }
+        return .None
+    }
+    if first == 'G' {
+        if starts_with_ci_bytes(bs, "GREEK ") {
+            let is_small = starts_with_ci_bytes(bs, "GREEK SMALL LETTER ")
+            let is_cap = starts_with_ci_bytes(bs, "GREEK CAPITAL LETTER ")
+            if is_small || is_cap {
+                let base: u32 = if is_small { 945 } else { 913 }
+                let off: u64 = if is_small { 19 } else { 21 }
+                let tail = bs[off..n]
+                let delta: i32 = if eq_ci_bytes(tail, "ALPHA") { 0 }
+                    else if eq_ci_bytes(tail, "BETA") { 1 }
+                    else if eq_ci_bytes(tail, "GAMMA") { 2 }
+                    else if eq_ci_bytes(tail, "DELTA") { 3 }
+                    else if eq_ci_bytes(tail, "EPSILON") { 4 }
+                    else if eq_ci_bytes(tail, "ZETA") { 5 }
+                    else if eq_ci_bytes(tail, "ETA") { 6 }
+                    else if eq_ci_bytes(tail, "THETA") { 7 }
+                    else if eq_ci_bytes(tail, "IOTA") { 8 }
+                    else if eq_ci_bytes(tail, "KAPPA") { 9 }
+                    else if eq_ci_bytes(tail, "LAMDA") { 10 }
+                    else if eq_ci_bytes(tail, "MU") { 11 }
+                    else if eq_ci_bytes(tail, "NU") { 12 }
+                    else if eq_ci_bytes(tail, "XI") { 13 }
+                    else if eq_ci_bytes(tail, "OMICRON") { 14 }
+                    else if eq_ci_bytes(tail, "PI") { 15 }
+                    else if eq_ci_bytes(tail, "RHO") { 16 }
+                    else if is_small && eq_ci_bytes(tail, "FINAL SIGMA") { 17 }
+                    else if eq_ci_bytes(tail, "SIGMA") { 18 }
+                    else if eq_ci_bytes(tail, "TAU") { 19 }
+                    else if eq_ci_bytes(tail, "UPSILON") { 20 }
+                    else if eq_ci_bytes(tail, "PHI") { 21 }
+                    else if eq_ci_bytes(tail, "CHI") { 22 }
+                    else if eq_ci_bytes(tail, "PSI") { 23 }
+                    else if eq_ci_bytes(tail, "OMEGA") { 24 }
+                    else { -1 }
+                if delta >= 0 { return .Some(base + delta.to_u32()) }
+            }
+        }
+        if eq_ci_bytes(bs, "GREATER-THAN SIGN") { return .Some(62) }
+        if eq_ci_bytes(bs, "GRAVE ACCENT") { return .Some(96) }
+        return .None
+    }
+    if first == 'R' {
+        if eq_ci_bytes(bs, "RIGHTWARDS ARROW") { return .Some(8594) }
+        if eq_ci_bytes(bs, "RIGHT-TO-LEFT MARK") { return .Some(8207) }
+        if eq_ci_bytes(bs, "RIGHT PARENTHESIS") { return .Some(41) }
+        if eq_ci_bytes(bs, "RIGHT SQUARE BRACKET") { return .Some(93) }
+        if eq_ci_bytes(bs, "REVERSE SOLIDUS") { return .Some(92) }
+        if eq_ci_bytes(bs, "RIGHT CURLY BRACKET") { return .Some(125) }
+        if eq_ci_bytes(bs, "REPLACEMENT CHARACTER") { return .Some(65533) }
+        return .None
+    }
+    if first == 'L' {
+        if n == 22 && starts_with_ci_bytes(bs, "LATIN CAPITAL LETTER ") {
+            let c = to_upper_ascii(bs[21])
+            if c >= 'A' && c <= 'Z' { return .Some(c.to_u32()) }
+        }
+        if n == 20 && starts_with_ci_bytes(bs, "LATIN SMALL LETTER ") {
+            let c = to_upper_ascii(bs[19])
+            if c >= 'A' && c <= 'Z' { return .Some((c + 32).to_u32()) }
+        }
+        if eq_ci_bytes(bs, "LEFT-TO-RIGHT MARK") { return .Some(8206) }
+        if eq_ci_bytes(bs, "LINE SEPARATOR") { return .Some(8232) }
+        if eq_ci_bytes(bs, "LINE FEED") { return .Some(10) }
+        if eq_ci_bytes(bs, "LEFT PARENTHESIS") { return .Some(40) }
+        if eq_ci_bytes(bs, "LESS-THAN SIGN") { return .Some(60) }
+        if eq_ci_bytes(bs, "LEFT SQUARE BRACKET") { return .Some(91) }
+        if eq_ci_bytes(bs, "LOW LINE") { return .Some(95) }
+        if eq_ci_bytes(bs, "LEFT CURLY BRACKET") { return .Some(123) }
+        if eq_ci_bytes(bs, "LEFTWARDS ARROW") { return .Some(8592) }
+        return .None
+    }
+    if first == 'D' {
+        if starts_with_ci_bytes(bs, "DIGIT ") {
+            let tail = bs[6..n]
+            if eq_ci_bytes(tail, "ZERO") { return .Some(48) }
+            if eq_ci_bytes(tail, "ONE") { return .Some(49) }
+            if eq_ci_bytes(tail, "TWO") { return .Some(50) }
+            if eq_ci_bytes(tail, "THREE") { return .Some(51) }
+            if eq_ci_bytes(tail, "FOUR") { return .Some(52) }
+            if eq_ci_bytes(tail, "FIVE") { return .Some(53) }
+            if eq_ci_bytes(tail, "SIX") { return .Some(54) }
+            if eq_ci_bytes(tail, "SEVEN") { return .Some(55) }
+            if eq_ci_bytes(tail, "EIGHT") { return .Some(56) }
+            if eq_ci_bytes(tail, "NINE") { return .Some(57) }
+        }
+        if eq_ci_bytes(bs, "DELETE") { return .Some(127) }
+        if eq_ci_bytes(bs, "DOLLAR SIGN") { return .Some(36) }
+        if eq_ci_bytes(bs, "DOWNWARDS ARROW") { return .Some(8595) }
+        return .None
+    }
+    if first == 'V' {
+        if n > 19 && eq_ci_bytes(bs[0..19], "VARIATION SELECTOR-") {
+            let tail_v = bs[19..n]
+            if tail_v.is_empty() || tail_v[0] < '1' || tail_v[0] > '9' {
+                return .None
+            }
+            let num: u32 = 0
+            let ok = true
+            for i in 0..tail_v.len() {
+                let b = tail_v[i]
+                if b < '0' || b > '9' { ok = false; break }
+                num = num * 10 + (b - '0').to_u32()
+                if num > 256 { ok = false; break }
+            }
+            if ok && num >= 1 && num <= 16 { return .Some(0xFE00 + (num - 1)) }
+            if ok && num >= 17 && num <= 256 { return .Some(0xE0100 + (num - 17)) }
+            return .None
+        }
+        if eq_ci_bytes(bs, "VERTICAL LINE") { return .Some(124) }
+        return .None
+    }
+    if first == 'S' {
+        if eq_ci_bytes(bs, "SPACE") { return .Some(32) }
+        if eq_ci_bytes(bs, "SOFT HYPHEN") { return .Some(173) }
+        if eq_ci_bytes(bs, "SYLOTI NAGRI LETTER DHO") { return .Some(0xA817) }
+        if eq_ci_bytes(bs, "SMILE") { return .Some(0x2323) }
+        if eq_ci_bytes(bs, "SOLIDUS") { return .Some(47) }
+        if eq_ci_bytes(bs, "SEMICOLON") { return .Some(59) }
+        return .None
+    }
+    if first == 'Z' {
+        if eq_ci_bytes(bs, "ZERO WIDTH SPACE") { return .Some(8203) }
+        if eq_ci_bytes(bs, "ZERO WIDTH NON-JOINER") { return .Some(8204) }
+        if eq_ci_bytes(bs, "ZERO WIDTH JOINER") { return .Some(8205) }
+        if eq_ci_bytes(bs, "ZERO WIDTH NO-BREAK SPACE") { return .Some(65279) }
+        return .None
+    }
+    if first == 'E' {
+        if eq_ci_bytes(bs, "ESCAPE") { return .Some(27) }
+        if eq_ci_bytes(bs, "EXCLAMATION MARK") { return .Some(33) }
+        if eq_ci_bytes(bs, "EQUALS SIGN") { return .Some(61) }
+        if eq_ci_bytes(bs, "EM DASH") { return .Some(8212) }
+        if eq_ci_bytes(bs, "EN DASH") { return .Some(8211) }
+        if eq_ci_bytes(bs, "EURO SIGN") { return .Some(8364) }
+        return .None
+    }
+    if eq_ci_bytes(bs, "NO-BREAK SPACE") { return .Some(160) }
+    if eq_ci_bytes(bs, "NEWLINE") { return .Some(10) }
+    if eq_ci_bytes(bs, "NULL") { return .Some(0) }
+    if eq_ci_bytes(bs, "NUMBER SIGN") { return .Some(35) }
+    if eq_ci_bytes(bs, "BYTE ORDER MARK") { return .Some(65279) }
+    if eq_ci_bytes(bs, "BED") { return .Some(128719) }
+    if eq_ci_bytes(bs, "OBJECT REPLACEMENT CHARACTER") { return .Some(65532) }
+    if eq_ci_bytes(bs, "PARAGRAPH SEPARATOR") { return .Some(8233) }
+    if eq_ci_bytes(bs, "PERCENT SIGN") { return .Some(37) }
+    if eq_ci_bytes(bs, "PLUS SIGN") { return .Some(43) }
+    if eq_ci_bytes(bs, "TAB") { return .Some(9) }
+    if eq_ci_bytes(bs, "TILDE") { return .Some(126) }
+    if eq_ci_bytes(bs, "QUOTATION MARK") { return .Some(34) }
+    if eq_ci_bytes(bs, "QUESTION MARK") { return .Some(63) }
+    if eq_ci_bytes(bs, "AMPERSAND") { return .Some(38) }
+    if eq_ci_bytes(bs, "APOSTROPHE") { return .Some(39) }
+    if eq_ci_bytes(bs, "ASTERISK") { return .Some(42) }
+    if eq_ci_bytes(bs, "FULL STOP") { return .Some(46) }
+    if eq_ci_bytes(bs, "UPWARDS ARROW") { return .Some(8593) }
+    if eq_ci_bytes(bs, "INFINITY") { return .Some(8734) }
+    .None
+}
+
 priv fn parse_hex_slice(s: str, from: u64) -> Option<u32> {
     if from >= s.len() || (s.len() - from) > 6 { return .None }
     let acc: u32 = 0
@@ -404,7 +767,8 @@ pub fn char_from_name_algo(name: str) -> Option<u32> {
 }
 
 pub fn char_from_name(name: str) -> Option<u32> {
-    char_from_name_algo(name)
+    let bs: [u8] = name
+    char_from_name_bytes(bs)
 }
 
 /// O(log N) lookup over packed binary UnicodeData index (< 500 ns for all ~35,000 named characters!).

@@ -21,6 +21,7 @@ pub struct OverlayNode {
     pub left: u32
     pub right: u32
     pub parent: u32
+    pub handle_vidx: u32
     pub height: u8
     pub front_advance: bool
     pub rear_advance: bool
@@ -399,6 +400,7 @@ pub fn make_overlay(mut tree: OverlayTree, start: u64, end: u64, flags: AdvanceF
         left: NONE,
         right: NONE,
         parent: NONE,
+        handle_vidx: NONE,
         height: 1,
         front_advance: flags.front_advance,
         rear_advance: flags.rear_advance,
@@ -446,6 +448,7 @@ pub fn delete_overlay(mut tree: OverlayTree, id: u32) {
     tree.nodes[ii].alive = false
     tree.nodes[ii].evaporate = false
     tree.nodes[ii].props = runtime.value.V_NIL
+    tree.nodes[ii].handle_vidx = NONE
     tree.nodes[ii].start = 0
     tree.nodes[ii].end = 0
     tree.nodes[ii].max_end = 0
@@ -556,74 +559,79 @@ pub fn overlay_alive(tree: OverlayTree, id: u32) -> bool {
 }
 
 @derive(Copy, Eq)
-priv struct QueryFrame {
+pub struct QueryFrame {
     node: u32
     shift: i64
     emit: bool
 }
 
 /// Clears `out` and appends all overlay IDs overlapping `[beg, end)` in ascending `(start, id)` order,
-/// matching GNU Emacs 32.0.50 `overlays-in` (`emacs/src/buffer.c:3123-3170`):
-/// - Returns empty immediately when `beg > end`.
-/// - When `buf_z > 0 && end >= buf_z`, includes empty overlays located at `buf_z` (EOF `Z`).
+/// matching GNU Emacs 32.0.50 `overlays-in` (`emacs/src/buffer.c:3123-3170`).
 pub fn overlays_in_z(tree: OverlayTree, beg: u64, end: u64, buf_z: u64, mut out: Vec<u32>) {
+    let stk: Vec<QueryFrame> = Vec.with_capacity(64)
+    overlays_in_z_scratch(tree, beg, end, buf_z, mut stk, mut out)
+}
+
+/// Direct recursive in-order traversal (RB-tree height <= 2*log2(N) <= 36) — zero `QueryFrame`
+/// stack allocation or double-push overhead.
+priv fn overlays_in_rec(
+    nodes: [OverlayNode],
+    idx: u32,
+    shift: i64,
+    beg: u64,
+    end: u64,
+    beg_lt_end: bool,
+    inc_eof: bool,
+    buf_z: u64,
+    mut out: Vec<u32>,
+) {
+    let nd = nodes[idx.to_u64()]
+    let child_shift = shift + nd.lazy
+    if nd.left != NONE {
+        let l_max = add_pos(nodes[nd.left.to_u64()].max_end, child_shift)
+        if l_max >= beg {
+            overlays_in_rec(nodes, nd.left, child_shift, beg, end, beg_lt_end, inc_eof, buf_z, mut out)
+        }
+    }
+    let u_start = add_pos(nd.start, shift)
+    let u_end = add_pos(nd.end, shift)
+    let hit = if u_start < u_end {
+        beg < u_end && u_start < end
+    } else {
+        beg <= u_start && u_start <= end && (u_start < end || !beg_lt_end || (inc_eof && u_start == buf_z))
+    }
+    if hit {
+        out.push(idx)
+    }
+    let go_right = if beg_lt_end {
+        u_start < end || (inc_eof && u_start <= end)
+    } else {
+        u_start <= beg
+    }
+    if go_right && nd.right != NONE {
+        let r_max = add_pos(nodes[nd.right.to_u64()].max_end, child_shift)
+        if r_max >= beg {
+            overlays_in_rec(nodes, nd.right, child_shift, beg, end, beg_lt_end, inc_eof, buf_z, mut out)
+        }
+    }
+}
+
+/// Zero-allocation variant reusing caller-owned `out` scratch buffer.
+pub fn overlays_in_z_scratch(
+    tree: OverlayTree,
+    beg: u64,
+    end: u64,
+    buf_z: u64,
+    mut stk: Vec<QueryFrame>,
+    mut out: Vec<u32>,
+) {
     out.clear()
+    stk.clear()
     if tree.root == NONE || beg > end { return }
     let nodes = tree.nodes.view_of()
     if nodes[tree.root.to_u64()].max_end < beg { return }
-    let include_empty_at_end = buf_z > 0 && end >= buf_z
-
-    let stk: Vec<QueryFrame> = Vec.with_capacity(128)
-    out.reserve(16)
-    stk.push(QueryFrame { node: tree.root, shift: 0, emit: false })
-
-    while !stk.is_empty() {
-        let f = stk.pop() ?? break
-        if f.emit {
-            out.push(f.node)
-            continue
-        }
-        let nd = nodes[f.node.to_u64()]
-        let u_start = add_pos(nd.start, f.shift)
-        let u_end = add_pos(nd.end, f.shift)
-        let child_shift = f.shift + nd.lazy
-
-        // Right subtree can match if `u_start < end`, or `u_start <= end` when `beg == end` or `include_empty_at_end`.
-        let go_right = if beg < end {
-            u_start < end || (include_empty_at_end && u_start <= end)
-        } else {
-            u_start <= beg
-        }
-        if go_right && nd.right != NONE {
-            let r_max = add_pos(nodes[nd.right.to_u64()].max_end, child_shift)
-            if r_max >= beg {
-                stk.push(QueryFrame { node: nd.right, shift: child_shift, emit: false })
-            }
-        }
-
-        // Exact GNU Emacs `buffer.c:3133-3155`:
-        // - Non-empty overlay: `beg < u_end && u_start < end`
-        // - Empty overlay `[p, p)`: `beg <= p <= end` AND (`p < end` OR `beg == end` OR (`include_empty_at_end && p == buf_z`))
-        let hit = if u_start < u_end {
-            beg < u_end && u_start < end
-        } else {
-            beg <= u_start && u_start <= end && (u_start < end || beg == end || (include_empty_at_end && u_start == buf_z))
-        }
-        if hit {
-            if nd.left == NONE {
-                out.push(f.node)
-            } else {
-                stk.push(QueryFrame { node: f.node, shift: 0, emit: true })
-            }
-        }
-
-        if nd.left != NONE {
-            let l_max = add_pos(nodes[nd.left.to_u64()].max_end, child_shift)
-            if l_max >= beg {
-                stk.push(QueryFrame { node: nd.left, shift: child_shift, emit: false })
-            }
-        }
-    }
+    let inc_eof = buf_z > 0 && end >= buf_z
+    overlays_in_rec(nodes, tree.root, 0, beg, end, beg < end, inc_eof, buf_z, mut out)
 }
 
 /// Convenience wrapper for `overlays_in_z` when `end < Z` (`buf_z = 0`).

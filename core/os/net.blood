@@ -1375,3 +1375,415 @@ pub fn TlsStream.close(mut t: TlsStream) needs { GnuTlsSys, std.sys.Net } {
     t.handshake_done = false
     t.closed = true
 }
+
+// ============================================================================
+// `AbiBridge`-Backed Live VM Socket & Interface Operations
+// ============================================================================
+
+/// Unpacked IPv4 (`family == 4`, `parts.len() == 4`) or IPv6 (`family == 6`, `parts.len() == 8`)
+/// endpoint returned by `AbiBridge` socket helpers.
+pub struct AbiEndpoint {
+    pub family: i32
+    pub port: i32
+    pub parts: Vec<i64>
+}
+
+pub struct AbiListenRes {
+    pub fd: i32
+    pub local: AbiEndpoint
+}
+
+pub struct AbiConnectRes {
+    pub fd: i32
+    pub in_progress: bool
+    pub local: AbiEndpoint
+    pub remote: AbiEndpoint
+}
+
+pub struct AbiAcceptRes {
+    pub fd: i32
+    pub local: AbiEndpoint
+    pub remote: AbiEndpoint
+}
+
+pub struct AbiIfaceEntry {
+    pub name: str
+    pub family: i32
+    pub addr: Vec<i64>
+    pub bcast: Vec<i64>
+    pub mask: Vec<i64>
+}
+
+pub struct AbiIfaceInfo {
+    pub addr: Vec<i64>
+    pub bcast: Vec<i64>
+    pub mask: Vec<i64>
+    pub hw_family: i64
+    pub hw_addr: Vec<i64>
+    pub flags: u32
+}
+
+priv fn unpack_addr_parts(fam: i32, raw: [u8]) -> Vec<i64> {
+    if fam == 4 && raw.len() >= 4 {
+        let out: Vec<i64> = Vec.with_capacity(4)
+        for i in 0..4u64 {
+            out.push(raw[i].to_i64())
+        }
+        return out
+    }
+    if fam == 6 && raw.len() >= 16 {
+        let out: Vec<i64> = Vec.with_capacity(8)
+        for i in 0..8u64 {
+            let hi = raw[i * 2].to_i64()
+            let lo = raw[i * 2 + 1].to_i64()
+            out.push((hi << 8) | lo)
+        }
+        return out
+    }
+    Vec.new()
+}
+
+priv fn unpack_abi_endpoint(raw: [u8]) -> AbiEndpoint {
+    if raw.len() < 20 {
+        return AbiEndpoint { family: 0, port: 0, parts: Vec.new() }
+    }
+    let fam = raw[0].to_i32()
+    let port = (raw[2].to_i32() << 8) | raw[3].to_i32()
+    let parts = unpack_addr_parts(fam, raw[4..20])
+    AbiEndpoint { family: fam, port: port, parts: move parts }
+}
+
+priv fn push_hex16_lower(mut out: std.bytes.Bytes, v_in: i64) {
+    let hex: [u8] = b"0123456789abcdef"
+    let v = (v_in & 65535).to_u64()
+    if v == 0 {
+        out.push_byte('0')
+        return
+    }
+    let started = false
+    let shift: u64 = 16
+    while shift > 0 {
+        shift -= 4
+        let nib = (v >> shift) & 15u64
+        if nib != 0 || started {
+            out.push_byte(hex[nib])
+            started = true
+        }
+    }
+}
+
+/// Formats an `AbiEndpoint` matching GNU Emacs `format-network-address`
+/// (`"127.0.0.1"` / `"127.0.0.1:8080"` or `"0:0:0:0:0:0:0:1"` / `"[0:0:0:0:0:0:0:1]:8080"`).
+pub fn format_abi_endpoint(ep: AbiEndpoint, include_port: bool) -> str {
+    if ep.family == 4 && ep.parts.len() == 4 {
+        if include_port {
+            return "${ep.parts[0]}.${ep.parts[1]}.${ep.parts[2]}.${ep.parts[3]}:${ep.port}"
+        }
+        return "${ep.parts[0]}.${ep.parts[1]}.${ep.parts[2]}.${ep.parts[3]}"
+    }
+    if ep.family == 6 && ep.parts.len() == 8 {
+        let out = std.bytes.Bytes.with_capacity(48)
+        if include_port {
+            out.push_byte('[')
+        }
+        for i in 0..8u64 {
+            if i > 0 {
+                out.push_byte(':')
+            }
+            push_hex16_lower(mut out, ep.parts[i])
+        }
+        if include_port {
+            out.push_str("]:")
+            out.push_i64(ep.port.to_i64())
+        }
+        return std.bytes.Bytes.into_str(move out) ?? "::"
+    }
+    ""
+}
+
+/// Resolves a numeric port string or `/etc/services` name to `0..=65535`.
+pub fn resolve_service_abi(serv: str, is_udp: bool) -> Result<i32, i32> needs { abi.bridge.AbiBridge } {
+    let bs: [u8] = serv
+    let rc = abi.bridge.AbiBridge.net_resolve_service(bs, if is_udp { 1 } else { 0 })
+    if rc >= 0 {
+        .Ok(rc)
+    } else {
+        .Err(-rc)
+    }
+}
+
+/// Resolves `host` via `getaddrinfo` (`family_hint`: `0` = any, `4` = IPv4, `6` = IPv6).
+pub fn lookup_host_abi(
+    host: str,
+    family_hint: i32,
+    numeric_only: bool
+) -> Vec<AbiEndpoint> needs { abi.bridge.AbiBridge } {
+    let hbs: [u8] = host
+    let raw: [u8; 320] = [0; 320]
+    let cnt: i32 = 0
+    let rc = abi.bridge.AbiBridge.net_lookup_host(
+        hbs,
+        family_hint,
+        if numeric_only { 1 } else { 0 },
+        mut raw,
+        mut cnt,
+    )
+    if rc != 0 || cnt <= 0 {
+        return Vec.new()
+    }
+    let n = if cnt > 16 { 16u64 } else { cnt.to_u64() }
+    let out: Vec<AbiEndpoint> = Vec.with_capacity(n)
+    for i in 0..n {
+        let base = i * 20
+        out.push(unpack_abi_endpoint(raw[base..base + 20]))
+    }
+    out
+}
+
+/// Binds and listens on a TCP (or binds a UDP) socket via `AbiBridge`.
+pub fn listen_tcp_abi(
+    host: str,
+    port: i32,
+    family_hint: i32,
+    is_udp: bool,
+    backlog: i32,
+    reuse_addr: bool
+) -> Result<AbiListenRes, i32> needs { abi.bridge.AbiBridge } {
+    let hbs: [u8] = host
+    let fd: i32 = -1
+    let loc: [u8; 20] = [0; 20]
+    let rc = abi.bridge.AbiBridge.net_tcp_listen(
+        hbs,
+        port,
+        family_hint,
+        if is_udp { 1 } else { 0 },
+        backlog,
+        if reuse_addr { 1 } else { 0 },
+        mut fd,
+        mut loc,
+    )
+    if rc < 0 {
+        return .Err(-rc)
+    }
+    .Ok(AbiListenRes {
+        fd: fd,
+        local: unpack_abi_endpoint(loc),
+    })
+}
+
+/// Connects a TCP or UDP socket via `AbiBridge` (supporting `:nowait` non-blocking connect and `:local` bind).
+pub fn connect_tcp_abi(
+    host: str,
+    port: i32,
+    family_hint: i32,
+    is_udp: bool,
+    nowait: bool,
+    local_host: str,
+    local_port: i32
+) -> Result<AbiConnectRes, i32> needs { abi.bridge.AbiBridge } {
+    let hbs: [u8] = host
+    let lbs: [u8] = local_host
+    let fd: i32 = -1
+    let in_prog: i32 = 0
+    let loc: [u8; 20] = [0; 20]
+    let rem: [u8; 20] = [0; 20]
+    let rc = abi.bridge.AbiBridge.net_tcp_connect(
+        hbs,
+        port,
+        family_hint,
+        if is_udp { 1 } else { 0 },
+        if nowait { 1 } else { 0 },
+        lbs,
+        local_port,
+        mut fd,
+        mut in_prog,
+        mut loc,
+        mut rem,
+    )
+    if rc < 0 {
+        return .Err(-rc)
+    }
+    .Ok(AbiConnectRes {
+        fd: fd,
+        in_progress: in_prog != 0,
+        local: unpack_abi_endpoint(loc),
+        remote: unpack_abi_endpoint(rem),
+    })
+}
+
+/// Polls an in-progress non-blocking TCP connection (`:nowait t`).
+/// - `.Ok(.Some((local, remote)))`: connection completed (`"open"`).
+/// - `.Ok(.None)`: still connecting (`"connect"`).
+/// - `.Err(errno)`: connection failed (`"failed"`).
+pub fn finish_connect_abi(
+    fd: i32,
+    timeout_ms: i32
+) -> Result<Option<(AbiEndpoint, AbiEndpoint)>, i32> needs { abi.bridge.AbiBridge } {
+    let loc: [u8; 20] = [0; 20]
+    let rem: [u8; 20] = [0; 20]
+    let rc = abi.bridge.AbiBridge.net_connect_finish(fd, timeout_ms, mut loc, mut rem)
+    if rc < 0 {
+        return .Err(-rc)
+    }
+    if rc == 0 {
+        return .Ok(.None)
+    }
+    .Ok(.Some((unpack_abi_endpoint(loc), unpack_abi_endpoint(rem))))
+}
+
+/// Non-blocking accept on a listening TCP socket.
+pub fn accept_tcp_abi(
+    server_fd: i32,
+    timeout_ms: i32
+) -> Result<Option<AbiAcceptRes>, i32> needs { abi.bridge.AbiBridge } {
+    let cfd: i32 = -1
+    let loc: [u8; 20] = [0; 20]
+    let rem: [u8; 20] = [0; 20]
+    let rc = abi.bridge.AbiBridge.net_tcp_accept(server_fd, timeout_ms, mut cfd, mut loc, mut rem)
+    if rc < 0 {
+        return .Err(-rc)
+    }
+    if rc == 0 || cfd < 0 {
+        return .Ok(.None)
+    }
+    .Ok(.Some(AbiAcceptRes {
+        fd: cfd,
+        local: unpack_abi_endpoint(loc),
+        remote: unpack_abi_endpoint(rem),
+    }))
+}
+
+/// Binds and listens on a Unix domain (`:family 'local`) socket at `path`.
+pub fn listen_unix_abi(path: str, is_dgram: bool, backlog: i32) -> Result<i32, i32> needs { abi.bridge.AbiBridge } {
+    let pbs: [u8] = path
+    let fd: i32 = -1
+    let rc = abi.bridge.AbiBridge.net_unix_listen(pbs, if is_dgram { 1 } else { 0 }, backlog, mut fd)
+    if rc < 0 {
+        return .Err(-rc)
+    }
+    .Ok(fd)
+}
+
+/// Connects to a Unix domain (`:family 'local`) socket at `path`.
+pub fn connect_unix_abi(path: str, is_dgram: bool) -> Result<i32, i32> needs { abi.bridge.AbiBridge } {
+    let pbs: [u8] = path
+    let fd: i32 = -1
+    let rc = abi.bridge.AbiBridge.net_unix_connect(pbs, if is_dgram { 1 } else { 0 }, mut fd)
+    if rc < 0 {
+        return .Err(-rc)
+    }
+    .Ok(fd)
+}
+
+/// Non-blocking accept on a listening Unix domain socket.
+pub fn accept_unix_abi(server_fd: i32, timeout_ms: i32) -> Result<Option<i32>, i32> needs { abi.bridge.AbiBridge } {
+    let cfd: i32 = -1
+    let rc = abi.bridge.AbiBridge.net_unix_accept(server_fd, timeout_ms, mut cfd)
+    if rc < 0 {
+        return .Err(-rc)
+    }
+    if rc == 0 || cfd < 0 {
+        return .Ok(.None)
+    }
+    .Ok(.Some(cfd))
+}
+
+/// Half-closes the write side of a connected stream socket (`shutdown(fd, SHUT_WR)`).
+pub fn shutdown_write_abi(fd: i32) -> Result<(), i32> needs { abi.bridge.AbiBridge } {
+    let rc = abi.bridge.AbiBridge.net_shutdown_wr(fd)
+    if rc == 0 {
+        .Ok(())
+    } else {
+        .Err(-rc)
+    }
+}
+
+/// Sets a boolean socket option (`1`=keepalive, `2`=reuseaddr, `3`=broadcast, `4`=nodelay, `5`=oobinline, `6`=dontroute).
+pub fn set_sockopt_abi(fd: i32, opt_code: i32, enabled: bool) -> Result<(), i32> needs { abi.bridge.AbiBridge } {
+    let rc = abi.bridge.AbiBridge.net_set_opt(fd, opt_code, if enabled { 1 } else { 0 })
+    if rc == 0 {
+        .Ok(())
+    } else {
+        .Err(-rc)
+    }
+}
+
+/// Binds socket `fd` to network device `ifname` (`SO_BINDTODEVICE`).
+pub fn bind_to_device_abi(fd: i32, ifname: str) -> Result<(), i32> needs { abi.bridge.AbiBridge } {
+    let ibs: [u8] = ifname
+    let rc = abi.bridge.AbiBridge.net_bind_to_device(fd, ibs)
+    if rc == 0 {
+        .Ok(())
+    } else {
+        .Err(-rc)
+    }
+}
+
+/// Enumerates live network interfaces via `getifaddrs` (`family_hint`: `0`=all, `4`=IPv4, `6`=IPv6).
+pub fn list_interfaces_abi(family_hint: i32) -> Vec<AbiIfaceEntry> needs { abi.bridge.AbiBridge } {
+    let raw: [u8; 4352] = [0; 4352]
+    let cnt: i32 = 0
+    let rc = abi.bridge.AbiBridge.net_get_ifaces(family_hint, mut raw, mut cnt)
+    if rc != 0 || cnt <= 0 {
+        return Vec.new()
+    }
+    let n = if cnt > 64 { 64u64 } else { cnt.to_u64() }
+    let out: Vec<AbiIfaceEntry> = Vec.with_capacity(n)
+    for i in 0..n {
+        let base = i * 68
+        let nlen = raw[base + 16].to_u64()
+        let lim = if nlen <= 16 { nlen } else { 16u64 }
+        let nm = std.text.from_utf8_lossy(raw[base..base + lim])
+        let fam = raw[base + 17].to_i32()
+        let addr = unpack_addr_parts(fam, raw[base + 20..base + 36])
+        let bcast = unpack_addr_parts(fam, raw[base + 36..base + 52])
+        let mask = unpack_addr_parts(fam, raw[base + 52..base + 68])
+        out.push(AbiIfaceEntry {
+            name: move nm,
+            family: fam,
+            addr: move addr,
+            bcast: move bcast,
+            mask: move mask,
+        })
+    }
+    out
+}
+
+/// Queries `SIOCGIF*` details for a single interface (`1:1` `network-interface-info`).
+/// - `.Ok(.Some(info))`: interface found.
+/// - `.Ok(.None)`: interface does not exist.
+/// - `.Err(errno)`: `ifname.len() >= 16` (`IFNAMSIZ`).
+pub fn interface_info_abi(ifname: str) -> Result<Option<AbiIfaceInfo>, i32> needs { abi.bridge.AbiBridge } {
+    let ibs: [u8] = ifname
+    if ibs.len() >= 16 {
+        return .Err(22)
+    }
+    let raw: [u8; 24] = [0; 24]
+    let rc = abi.bridge.AbiBridge.net_iface_info(ibs, mut raw)
+    if rc < 0 {
+        return .Err(-rc)
+    }
+    if rc == 0 {
+        return .Ok(.None)
+    }
+    let addr = unpack_addr_parts(4, raw[0..4])
+    let bcast = unpack_addr_parts(4, raw[4..8])
+    let mask = unpack_addr_parts(4, raw[8..12])
+    let hwf = ((raw[12].to_i64()) << 8) | raw[13].to_i64()
+    let hwa: Vec<i64> = Vec.with_capacity(6)
+    for i in 0..6u64 {
+        hwa.push(raw[14 + i].to_i64())
+    }
+    let fl: u32 = (raw[20].to_u32() << 24)
+        | (raw[21].to_u32() << 16)
+        | (raw[22].to_u32() << 8)
+        | raw[23].to_u32()
+    .Ok(.Some(AbiIfaceInfo {
+        addr: move addr,
+        bcast: move bcast,
+        mask: move mask,
+        hw_family: hwf,
+        hw_addr: move hwa,
+        flags: fl,
+    }))
+}

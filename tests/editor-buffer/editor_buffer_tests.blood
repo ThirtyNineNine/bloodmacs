@@ -357,18 +357,37 @@ test "bad: unibyte vs multibyte buffer conversion (set-buffer-multibyte) & runti
     assert table.markers.bytepos(m_zh) == 3
     assert table.markers.bytepos(m_raw) == 10
 
-    // Convert multibyte -> unibyte: raw bytes preserved 100%, every byte becomes 1 char!
+    // Convert multibyte -> unibyte (1:1 `buffer.c:Fset_buffer_multibyte`):
+    // 2-byte Emacs raw 0x80 (`0xC0 0x80`) collapses back to 1-byte `0x80`; orphan `0xFF` stays `0xFF`.
+    let want_uni: [u8; 13] = [
+        0x41,                   // 'A' (1B)
+        0xC3, 0xA9,             // 'é' (2B)
+        0xE4, 0xB8, 0xAD,       // '中' (3B)
+        0xF0, 0x9F, 0x98, 0x80, // '😀' (4B)
+        0x80,                   // raw 0x80 (1B)
+        0xFF,                   // raw 0xFF (1B)
+        0x5A,                   // 'Z' (1B)
+    ]
     table.set_buffer_multibyte(false)
-    assert table.buffer_size() == 14
+    assert table.buffer_size() == 13
     assert table.point() == 7 // byte 6 -> char 7 in unibyte
     assert table.point_byte() == 6
-    assert table.point_max() == 15
+    assert table.point_max() == 14
     assert table.markers.charpos(m_zh) == 4 && table.markers.bytepos(m_zh) == 3
     assert table.markers.charpos(m_raw) == 11 && table.markers.bytepos(m_raw) == 10
-    assert_all_bytes(table, raw_mix)
+    assert_all_bytes(table, want_uni)
     assert_gap_invariant(mut table)
 
-    // Convert unibyte -> multibyte: exact charpos restored for point, zv, and all markers!
+    // Convert unibyte -> multibyte: valid UTF-8 stays verbatim; raw 0x80 -> `0xC0 0x80`, raw 0xFF -> `0xC1 0xBF`!
+    let want_mb: [u8; 15] = [
+        0x41,                   // 'A' (1B)
+        0xC3, 0xA9,             // 'é' (2B)
+        0xE4, 0xB8, 0xAD,       // '中' (3B)
+        0xF0, 0x9F, 0x98, 0x80, // '😀' (4B)
+        0xC0, 0x80,             // Emacs raw 0x80 (2B)
+        0xC1, 0xBF,             // Emacs raw 0xFF (2B)
+        0x5A,                   // 'Z' (1B)
+    ]
     table.set_buffer_multibyte(true)
     assert table.buffer_size() == 7
     assert table.point() == 4
@@ -376,7 +395,7 @@ test "bad: unibyte vs multibyte buffer conversion (set-buffer-multibyte) & runti
     assert table.point_max() == 8
     assert table.markers.charpos(m_zh) == 3 && table.markers.bytepos(m_zh) == 3
     assert table.markers.charpos(m_raw) == 5 && table.markers.bytepos(m_raw) == 10
-    assert_all_bytes(table, raw_mix)
+    assert_all_bytes(table, want_mb)
     assert_gap_invariant(mut table)
 
     // Dedicated unibyte buffer creation & raw byte editing (0x00..0xFF)
@@ -396,7 +415,7 @@ test "bad: unibyte vs multibyte buffer conversion (set-buffer-multibyte) & runti
     assert_gap_invariant(mut table)
 
     // 2. Runtime Elisp `string-as-unibyte` / `string-as-multibyte` parity check
-    provide { std.sys.Host } {
+    provide { std.sys.Host, abi.bridge.AbiBridge } {
         let vm = runtime.gc.Vm.new(65536)
         let r = runtime.eval.eval_str(
             mut vm,
@@ -819,7 +838,7 @@ test "happy: full buffer lifecycle, editing, temp-buffer pattern, and forward-li
 // =========================================================================
 
 test "parity: differential verification against frozen GNU Emacs 32.0.50 oracle (multibyte, markers, save-excursion, narrowing, forward-line)" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, abi.bridge.AbiBridge } {
         // 1. Multibyte + combining mark char positions, delete-region, buffer-substring
         let em1 = run_emacs(
             "(with-temp-buffer (insert \"Aé\") (insert (string ?e #x0301)) (insert \"中😀Z\") (let ((pmax (point-max)) (sz (buffer-size)) (p3 (progn (goto-char 3) (point)))) (delete-region 3 5) (princ (format \"%d %d %d %d %d %s\" pmax sz p3 (point-max) (point) (buffer-substring (point-min) (point-max))))))",
@@ -948,7 +967,7 @@ test "parity: differential verification against frozen GNU Emacs 32.0.50 oracle 
 }
 
 test "bad: review regressions (delete/insert raw-byte boundary merges, mid-char set-buffer-multibyte, read-only order vs Emacs 32)" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, abi.bridge.AbiBridge } {
         // 1. Defect 1: [0xC3, 0x20, 0xA9] (3 chars == 3 bytes) delete_region(2, 3) -> [0xC3, 0xA9] ('é', 1 char!)
         let t1 = editor.buffer.BufferTable.new()
         let b1 = t1.current_buffer()

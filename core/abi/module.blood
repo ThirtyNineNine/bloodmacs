@@ -98,10 +98,15 @@ pub fn init_module_error_symbols(mut vm: runtime.gc.Vm) {
     set_error_conditions(mut vm, "module-init-failed", ["module-init-failed", "module-load-failed", "error"], "Module initialization failed")
     set_error_conditions(mut vm, "invalid-arity", ["invalid-arity", "error"], "Invalid function arity")
     set_error_conditions(mut vm, "memory-buffer-too-small", ["memory-buffer-too-small", "error"], "Memory buffer too small")
+    set_error_conditions(mut vm, "arith-error", ["arith-error", "error"], "Arithmetic error")
+    set_error_conditions(mut vm, "range-error", ["range-error", "arith-error", "error"], "Arithmetic range error")
+    set_error_conditions(mut vm, "domain-error", ["domain-error", "arith-error", "error"], "Arithmetic domain error")
+    set_error_conditions(mut vm, "singularity-error", ["singularity-error", "domain-error", "arith-error", "error"], "Arithmetic singularity error")
+    set_error_conditions(mut vm, "overflow-error", ["overflow-error", "range-error", "arith-error", "error"], "Arithmetic overflow error")
+    set_error_conditions(mut vm, "underflow-error", ["underflow-error", "range-error", "arith-error", "error"], "Arithmetic underflow error")
     let _ = intern_v(mut vm, "module-function-p")
     let _ = intern_v(mut vm, "user-ptrp")
     let _ = intern_v(mut vm, "unicode-string-p")
-    let _ = intern_v(mut vm, "overflow-error")
     let _ = intern_v(mut vm, "canvasp")
     let _ = intern_v(mut vm, "processp")
 }
@@ -379,7 +384,9 @@ pub struct ModuleRegistry {
     call_args_raw: Vec<u64>
     rpc_slot: abi.bridge.BmRpcState
     fiber_depth: u32
+    active_fibers_mask: u64
     active_load_module_id: u64
+    pub hosted_on_vm: bool
 }
 
 pub fn ModuleRegistry.new(mut vm: runtime.gc.Vm) -> ModuleRegistry {
@@ -392,7 +399,33 @@ pub fn ModuleRegistry.new(mut vm: runtime.gc.Vm) -> ModuleRegistry {
         call_args_raw: Vec.with_capacity(16),
         rpc_slot: abi.bridge.BmRpcState.zero(),
         fiber_depth: 0,
+        active_fibers_mask: 0,
         active_load_module_id: std.u64.MAX,
+        hosted_on_vm: false,
+    }
+}
+
+@inline(always)
+priv fn alloc_fiber_slot(mut reg: ModuleRegistry) -> u32 {
+    for s in 0..16u32 {
+        let bit = 1u64 << s.to_u64()
+        if (reg.active_fibers_mask & bit) == 0 {
+            reg.active_fibers_mask = reg.active_fibers_mask | bit
+            reg.fiber_depth += 1
+            return s
+        }
+    }
+    16
+}
+
+@inline(always)
+priv fn free_fiber_slot(mut reg: ModuleRegistry, slot: u32) {
+    if slot < 16 {
+        let mask = (1u64 << slot.to_u64()) ^ std.u64.MAX
+        reg.active_fibers_mask = reg.active_fibers_mask & mask
+        if reg.fiber_depth > 0 {
+            reg.fiber_depth -= 1
+        }
     }
 }
 
@@ -418,7 +451,7 @@ pub fn ModuleRegistry.load_file(
     mut reg: ModuleRegistry,
     mut vm: runtime.gc.Vm,
     path: str
-) -> Result<ElfModuleInfo, ModuleError> needs { std.sys.Fs, std.sys.Process } {
+) -> Result<ElfModuleInfo, ModuleError> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     let _ = reg.modules.len()
     let _ = vm.live_count()
     inspect_elf64_file(path)
@@ -551,15 +584,65 @@ priv fn sync_rpc_from_env(reg: ModuleRegistry, vm: runtime.gc.Vm, mut rpc: abi.b
     rpc.quit_pending = if reg.env.should_quit(vm) { 1 } else { 0 }
 }
 
-/// Dispatches a single cold RPC request yielded by C `emacs_env` vtable back into safe Blood `ModuleEnv`.
-/// Supports arbitrary re-entrancy (`ModA -> env->funcall -> Lisp -> ModB`) across fiber nesting depths!
-priv fn dispatch_c_rpc(
-    mut reg: ModuleRegistry,
+priv fn eval_lisp_with_module_barrier(
     mut vm: runtime.gc.Vm,
-    mut rpc: abi.bridge.BmRpcState
-) needs { std.sys.Fs, abi.bridge.AbiBridge, std.sys.Process } {
-    // Sync any fast-path local handles allocated by C before this yield
+    fn_val: u64,
+    lisp_args: [u64]
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let cvec: Vec<u64> = Vec.with_capacity(3)
+    cvec.push(runtime.value.V_UNBOUND)
+    cvec.push(runtime.value.V_T)
+    cvec.push(runtime.value.V_UNBOUND)
+    let cmark = runtime.control.handler_push(mut vm, .Catch, runtime.value.V_UNBOUND, 0)
+    if vm.alloc_vector(move cvec) is .Ok(bv) {
+        let _ = runtime.control.handler_push(mut vm, .ConditionCase, bv, 0)
+    }
+    let ctrl = runtime.eval.funcall(mut vm, fn_val, lisp_args)
+    runtime.control.handler_pop_to(mut vm, cmark)
+    runtime.eval.clear_signal_state(mut vm)
+    ctrl
+}
+
+priv fn take_reg_fields(mut reg: ModuleRegistry) -> ModuleRegistry {
+    ModuleRegistry {
+        env: std.mem.replace(mut reg.env, abi.env.ModuleEnv.new_placeholder()),
+        modules: std.mem.replace(mut reg.modules, Vec.new()),
+        path_index: std.mem.replace(mut reg.path_index, Map.new()),
+        call_args_buf: std.mem.replace(mut reg.call_args_buf, Vec.new()),
+        call_args_raw: std.mem.replace(mut reg.call_args_raw, Vec.new()),
+        rpc_slot: std.mem.replace(mut reg.rpc_slot, abi.bridge.BmRpcState.zero()),
+        fiber_depth: reg.fiber_depth,
+        active_fibers_mask: reg.active_fibers_mask,
+        active_load_module_id: reg.active_load_module_id,
+        hosted_on_vm: reg.hosted_on_vm,
+    }
+}
+
+priv fn restore_reg_fields(mut reg: ModuleRegistry, move out: ModuleRegistry) {
+    reg.env = out.env
+    reg.modules = out.modules
+    reg.path_index = out.path_index
+    reg.call_args_buf = out.call_args_buf
+    reg.call_args_raw = out.call_args_raw
+    reg.rpc_slot = out.rpc_slot
+    reg.fiber_depth = out.fiber_depth
+    reg.active_fibers_mask = out.active_fibers_mask
+    reg.active_load_module_id = out.active_load_module_id
+    reg.hosted_on_vm = out.hosted_on_vm
+}
+
+/// Dispatches a single cold RPC request yielded by C `emacs_env` vtable back into safe Blood `ModuleEnv`.
+/// Supports arbitrary re-entrancy (`ModA -> env->funcall -> Lisp -> ModB`) and cooperative thread switching!
+priv fn dispatch_c_rpc_owned(
+    move reg: ModuleRegistry,
+    mut vm: runtime.gc.Vm,
+    mut rpc: abi.bridge.BmRpcState,
+    caller_fid: u64
+) -> ModuleRegistry needs { std.sys.Fs, abi.bridge.AbiBridge, std.sys.Process } {
+    let prev_len = reg.env.refs.local_active_len
     reg.env.refs.local_active_len = rpc.locals_len
+    reg.env.refs.set_active_frame_id(caller_fid)
+    reg.env.refs.tag_c_fast_locals(prev_len, rpc.locals_len, caller_fid)
     let op = rpc.op
     if op == abi.bridge.BM_RPC_MAKE_GLOBAL_REF {
         let h = abi.env.EmacsValue { raw: rpc.a0 }
@@ -590,7 +673,7 @@ priv fn dispatch_c_rpc(
                     rpc.r0 = 0
                     reg.env.refs.ensure_local_slack(64)
                     sync_rpc_from_env(reg, vm, mut rpc)
-                    return
+                    return reg
                 },
             }
         } else {
@@ -608,7 +691,6 @@ priv fn dispatch_c_rpc(
             rpc.r0 = 0
         } else {
             let fn_v = match fn_v_res { .Ok(v) => v, .Err(_) => runtime.value.V_NIL }
-            // Resolve symbol indirection to check if callee is a C module function (re-entrant!)
             let resolved_fn = if runtime.symbol.sym_id_of(fn_v) is .Some(fsid) {
                 let fi = fsid.to_u64()
                 if fi < vm.syms.len() && (vm.syms[fi].flags & runtime.symbol.SYM_FBOUND) != 0 {
@@ -620,7 +702,6 @@ priv fn dispatch_c_rpc(
                 fn_v
             }
             if reg.env.module_function_id(vm, resolved_fn) is .Some(slot_id) && reg.env.functions[slot_id].is_c_fn {
-                // Direct re-entrant C module -> C module call via next fiber depth!
                 let lisp_args: Vec<u64> = Vec.with_capacity(nargs)
                 let ok_args = for k in 0..nargs {
                     let ah = abi.env.EmacsValue { raw: abi.bridge.AbiBridge.read_u64_at(rpc.a1, k) }
@@ -635,7 +716,10 @@ priv fn dispatch_c_rpc(
                     true
                 }
                 if ok_args {
-                    let ctrl = reg.call_c_module_fn(mut vm, resolved_fn, lisp_args.view_of())
+                    let pair = call_c_module_fn_owned(move reg, mut vm, resolved_fn, lisp_args.view_of())
+                    reg = pair.0
+                    let ctrl = pair.1
+                    reg.env.refs.set_active_frame_id(caller_fid)
                     match ctrl {
                         .Ok(res) => { rpc.r0 = reg.env.alloc_local(mut vm, res).raw },
                         .Signal { sym, data } => {
@@ -658,6 +742,59 @@ priv fn dispatch_c_rpc(
                     }
                 } else {
                     rpc.r0 = 0
+                }
+            } else if reg.hosted_on_vm && !vm.host.is_empty() && vm.host[0].modules.is_empty() {
+                if reg.env.pending_exit != .Return {
+                    rpc.r0 = 0
+                } else {
+                    let lisp_args: Vec<u64> = Vec.with_capacity(nargs)
+                    let bad_arg: Option<abi.env.EmacsValue> = for k in 0..nargs {
+                        let ah = abi.env.EmacsValue { raw: abi.bridge.AbiBridge.read_u64_at(rpc.a1, k) }
+                        match reg.env.resolve_ref(ah) {
+                            .Ok(av) => lisp_args.push(av),
+                            .Err(_) => break .Some(ah),
+                        }
+                    } else {
+                        .None
+                    }
+                    if bad_arg is .Some(bah) {
+                        let _ = reg.env.funcall(mut vm, fn_h, [bah])
+                        rpc.r0 = 0
+                    } else {
+                        // Restore `ModuleRegistry` to `vm.host[0].modules` during Lisp execution so GC,
+                        // finalizers, predicates, nested module calls, and cooperative thread switches see it!
+                        vm.host[0].modules.push(move reg)
+                        let ctrl = eval_lisp_with_module_barrier(mut vm, fn_v, lisp_args.view_of())
+                        reg = match try vm.host[0].modules.pop() {
+                            .Ok(r) => r,
+                            .Err(_) => {
+                                let nr = ModuleRegistry.new(mut vm)
+                                nr.hosted_on_vm = true
+                                nr
+                            },
+                        }
+                        reg.env.refs.set_active_frame_id(caller_fid)
+                        match ctrl {
+                            .Ok(res) => { rpc.r0 = reg.env.alloc_local(mut vm, res).raw },
+                            .Signal { sym, data } => {
+                                reg.env.set_signal_raw_from_control(mut vm, sym, data)
+                                rpc.r0 = 0
+                            },
+                            .Throw { tag, val } => {
+                                reg.env.set_throw_raw_from_control(mut vm, tag, val)
+                                rpc.r0 = 0
+                            },
+                            .Quit => {
+                                reg.env.set_signal_raw_from_control(mut vm, runtime.symbol.SYM_QUIT, runtime.value.V_NIL)
+                                rpc.r0 = 0
+                            },
+                            .Exit(code) => {
+                                let cv = match vm.alloc_int(code.to_i64()) { .Ok(x) => x, .Err(_) => runtime.value.V_NIL }
+                                reg.env.set_signal_raw_from_control(mut vm, runtime.symbol.SYM_ERROR, cv)
+                                rpc.r0 = 0
+                            },
+                        }
+                    }
                 }
             } else {
                 let cargs: Vec<abi.env.EmacsValue> = Vec.with_capacity(nargs)
@@ -788,8 +925,20 @@ priv fn dispatch_c_rpc(
     } else if op == abi.bridge.BM_RPC_CANVAS_DATA {
         rpc.r0 = reg.env.canvas_data(mut vm, abi.env.EmacsValue { raw: rpc.a0 })
     }
+    fire_pending_assertion_if_any(reg)
     reg.env.refs.ensure_local_slack(64)
     sync_rpc_from_env(reg, vm, mut rpc)
+    reg
+}
+
+priv fn fire_pending_assertion_if_any(reg: ModuleRegistry) needs { abi.bridge.AbiBridge } {
+    if reg.env.pending_assertion_kind == 1 {
+        let total = reg.env.refs.local_count() + reg.env.refs.global_count()
+        let n_envs = reg.env.refs.frame_depth() + 1
+        abi.bridge.AbiBridge.assert_non_live_value(total, n_envs)
+    } else if reg.env.pending_assertion_kind == 2 {
+        abi.bridge.AbiBridge.assert_invalid_global_free(reg.env.refs.global_count())
+    }
 }
 
 /// Real native `.so` dynamic module loader (`dlopen` + `dlsym` + `emacs_module_init(&rt)`):
@@ -797,12 +946,15 @@ priv fn dispatch_c_rpc(
 /// 2. Calls real `dlopen(path, RTLD_NOW | RTLD_LOCAL)` and `dlsym` for `plugin_is_GPL_compatible` & `emacs_module_init`.
 /// 3. Populates `env.abi_raw` with live C vtable pointers and invokes real C `emacs_module_init(&rt)` on a re-entrant fiber.
 /// 4. Unconditionally cleans up local refs, checks `quit-flag`, and `dlclose`s on failure.
-pub fn ModuleRegistry.load_so(
-    mut reg: ModuleRegistry,
+priv fn load_so_inner_owned(
+    move reg: ModuleRegistry,
     mut vm: runtime.gc.Vm,
     path: str
-) -> Result<u64, ModuleError> needs { std.sys.Fs, abi.bridge.AbiBridge, std.sys.Process } {
-    let _ = inspect_elf64_file(path)?
+) -> (ModuleRegistry, Result<u64, ModuleError>) needs { std.sys.Fs, abi.bridge.AbiBridge, std.sys.Process } {
+    match inspect_elf64_file(path) {
+        .Ok(_) => (),
+        .Err(e) => return (reg, .Err(e)),
+    }
     let handle: u64 = 0
     let gpl_ptr: u64 = 0
     let init_ptr: u64 = 0
@@ -817,10 +969,10 @@ pub fn ModuleRegistry.load_so(
         mut err_len
     )
     if dl_rc == -2 {
-        return .Err(.NotGplCompatible { path: path.clone() })
+        return (reg, .Err(.NotGplCompatible { path: path.clone() }))
     }
     if dl_rc == -3 {
-        return .Err(.MissingInit { path: path.clone() })
+        return (reg, .Err(.MissingInit { path: path.clone() }))
     }
     if dl_rc != 0 || handle == 0 || init_ptr == 0 {
         let detail = if err_len > 0 && err_len <= err_buf.len() {
@@ -829,7 +981,7 @@ pub fn ModuleRegistry.load_so(
         } else {
             "dlopen failed"
         }
-        return .Err(.OpenFailed { path: path.clone(), detail: detail })
+        return (reg, .Err(.OpenFailed { path: path.clone(), detail: detail }))
     }
     let _ = gpl_ptr
     reg.env.populate_abi_raw()
@@ -848,10 +1000,9 @@ pub fn ModuleRegistry.load_so(
 
     let prev_mod_id = reg.active_load_module_id
     reg.active_load_module_id = mod_id
-    let depth = reg.fiber_depth
-    reg.fiber_depth = depth + 1
+    let depth = alloc_fiber_slot(mut reg)
 
-    let _ = reg.env.push_local_frame()
+    let fid = reg.env.push_local_frame()
     reg.env.push_nle_frame(mut vm)
     reg.env.refs.ensure_local_slack(64)
 
@@ -860,18 +1011,20 @@ pub fn ModuleRegistry.load_so(
     let start_rc = abi.bridge.AbiBridge.fiber_init_start(depth, init_ptr, mut rpc, mut reg.env.refs.locals.view_of_mut())
     if start_rc == 0 {
         while rpc.op != abi.bridge.BM_RPC_DONE {
-            dispatch_c_rpc(mut reg, mut vm, mut rpc)
+            reg = dispatch_c_rpc_owned(move reg, mut vm, mut rpc, fid)
             let res_rc = abi.bridge.AbiBridge.fiber_resume(depth, mut rpc, mut reg.env.refs.locals.view_of_mut())
             if res_rc != 0 { break }
         }
     }
+    let prev_len = reg.env.refs.local_active_len
     reg.env.refs.local_active_len = rpc.locals_len
+    reg.env.refs.tag_c_fast_locals(prev_len, rpc.locals_len, fid)
     let init_rc = rpc.ri0.to_i64()
     let pending = reg.env.non_local_exit_check()
     let quit_now = quit_pending_now(vm)
     reg.env.pop_nle_frame(mut vm)
-    let _ = reg.env.pop_local_frame(mut vm)
-    reg.fiber_depth = depth
+    let _ = reg.env.pop_local_frame_by_id(mut vm, fid)
+    free_fiber_slot(mut reg, depth)
     reg.active_load_module_id = prev_mod_id
 
     if start_rc != 0 || quit_now || init_rc != 0 || pending != .Return {
@@ -879,15 +1032,26 @@ pub fn ModuleRegistry.load_so(
         reg.modules.truncate(mod_id)
         if quit_now {
             vm.syms[runtime.symbol.SYM_QUIT_FLAG.to_u64()].val = runtime.value.V_NIL
-            return .Err(.InitFailed { path: path.clone(), code: -2 })
+            return (reg, .Err(.InitFailed { path: path.clone(), code: -2 }))
         }
         let code = if init_rc != 0 { init_rc } else { -1 }
-        return .Err(.InitFailed { path: path.clone(), code: code })
+        return (reg, .Err(.InitFailed { path: path.clone(), code: code }))
     }
 
     reg.modules[mod_id].loaded = true
     reg.path_index.insert(path.clone(), mod_id)
-    .Ok(mod_id)
+    (reg, .Ok(mod_id))
+}
+
+pub fn ModuleRegistry.load_so(
+    mut reg: ModuleRegistry,
+    mut vm: runtime.gc.Vm,
+    path: str
+) -> Result<u64, ModuleError> needs { std.sys.Fs, abi.bridge.AbiBridge, std.sys.Process } {
+    let tmp = take_reg_fields(mut reg)
+    let pair = load_so_inner_owned(move tmp, mut vm, path)
+    restore_reg_fields(mut reg, move pair.0)
+    pair.1
 }
 
 /// Real native `module-load` returning a Lisp `Control` (1:1 `emacs-module.c:Fmodule_load`).
@@ -896,28 +1060,39 @@ pub fn ModuleRegistry.module_load_so_control(
     mut vm: runtime.gc.Vm,
     path: str
 ) -> runtime.control.Control needs { std.sys.Fs, abi.bridge.AbiBridge, std.sys.Process } {
+    let tmp = take_reg_fields(mut reg)
+    let pair = load_so_owned(move tmp, mut vm, path)
+    restore_reg_fields(mut reg, move pair.0)
+    pair.1
+}
+
+pub fn load_so_owned(
+    move reg: ModuleRegistry,
+    mut vm: runtime.gc.Vm,
+    path: str
+) -> (ModuleRegistry, runtime.control.Control) needs { std.sys.Fs, abi.bridge.AbiBridge, std.sys.Process } {
     if quit_pending_now(vm) {
         vm.syms[runtime.symbol.SYM_QUIT_FLAG.to_u64()].val = runtime.value.V_NIL
-        return .Quit
+        return (reg, .Quit)
     }
-    match reg.load_so(mut vm, path) {
+    let pair = load_so_inner_owned(move reg, mut vm, path)
+    reg = pair.0
+    let ctrl: runtime.control.Control = match pair.1 {
         .Ok(_) => .Ok(runtime.value.V_T),
         .Err(.InitFailed { code: -2, .. }) => .Quit,
         .Err(e) => module_error_to_control(mut vm, e),
     }
+    (reg, ctrl)
 }
 
-/// Invokes a real C `emacs_function` pointer registered by a `dlopen`'d `.so` module!
-/// Fast-path fixnum/handle functions execute with ZERO RPC yields and ZERO heap allocations!
-/// Re-entrant calls (`ModA -> env->funcall -> Lisp/ModB`) seamlessly nest on `fiber_depth + 1`.
-pub fn ModuleRegistry.call_c_module_fn(
-    mut reg: ModuleRegistry,
+pub fn call_c_module_fn_owned(
+    move reg: ModuleRegistry,
     mut vm: runtime.gc.Vm,
     func_val: u64,
     lisp_args: [u64]
-) -> runtime.control.Control needs { std.sys.Fs, abi.bridge.AbiBridge, std.sys.Process } {
+) -> (ModuleRegistry, runtime.control.Control) needs { std.sys.Fs, abi.bridge.AbiBridge, std.sys.Process } {
     let .Some(slot_id) = reg.env.module_function_id(vm, func_val) else {
-        return .Signal { sym: runtime.symbol.SYM_INVALID_FUNCTION, data: func_val }
+        return (reg, .Signal { sym: runtime.symbol.SYM_INVALID_FUNCTION, data: func_val })
     }
     let entry = reg.env.functions[slot_id]
     let nargs = lisp_args.len().to_i64()
@@ -925,18 +1100,17 @@ pub fn ModuleRegistry.call_c_module_fn(
         let n_v = match vm.alloc_int(nargs) { .Ok(x) => x, .Err(_) => runtime.value.V_NIL }
         let tail = match vm.alloc_cons(n_v, runtime.value.V_NIL) { .Ok(c) => c, .Err(_) => runtime.value.V_NIL }
         let d = match vm.alloc_cons(func_val, tail) { .Ok(c) => c, .Err(_) => runtime.value.V_NIL }
-        return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: d }
+        return (reg, .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: d })
     }
     if entry.module_id < reg.modules.len() {
         reg.modules[entry.module_id].call_count += 1
     }
 
-    let depth = reg.fiber_depth
     let n = lisp_args.len()
     let had_nle = reg.env.pending_exit != .Return
 
-    // Fast path: top-level call (`depth == 0`), <= 8 immediate/fixnum args, no active NLE
-    if depth == 0 && n <= 8 && !had_nle {
+    // Fast path: top-level call (`active_fibers_mask == 0`), <= 8 immediate/fixnum args, no active NLE
+    if reg.active_fibers_mask == 0 && n <= 8 && !had_nle {
         let all_imm = for i in 0..n {
             let v = lisp_args[i]
             if (v & 3) != 2 && (v & 7) >= 3 {
@@ -946,7 +1120,7 @@ pub fn ModuleRegistry.call_c_module_fn(
             true
         }
         if all_imm {
-            reg.fiber_depth = 1
+            let depth = alloc_fiber_slot(mut reg)
             let base = reg.env.refs.local_active_len
             reg.env.refs.ensure_local_slack(n + 64)
             let stack_args: [u64; 8] = [0; 8]
@@ -959,7 +1133,7 @@ pub fn ModuleRegistry.call_c_module_fn(
             reg.rpc_slot.pending_exit = 0
             reg.rpc_slot.quit_pending = if quit_pending_now(vm) { 1 } else { 0 }
             let start_rc = abi.bridge.AbiBridge.fiber_call_start(
-                0,
+                depth,
                 entry.fn_id,
                 entry.data,
                 stack_args,
@@ -972,30 +1146,34 @@ pub fn ModuleRegistry.call_c_module_fn(
                 let ret_raw = reg.rpc_slot.r0
                 if !quit_pending_now(vm) && reg.env.pending_exit == .Return && ret_raw != 0 {
                     let rv = reg.env.refs.resolve_fast(abi.env.EmacsValue { raw: ret_raw })
-                    reg.env.refs.pop_locals_fast(base)
-                    reg.fiber_depth = 0
                     if rv != runtime.value.V_UNBOUND {
-                        return .Ok(rv)
+                        reg.env.refs.pop_locals_fast(base)
+                        free_fiber_slot(mut reg, depth)
+                        return (reg, .Ok(rv))
                     }
-                    return .Signal { sym: runtime.symbol.SYM_ERROR, data: runtime.value.V_NIL }
                 }
                 let ctrl = reg.env.take_exit_control(mut vm, abi.env.EmacsValue { raw: ret_raw })
+                fire_pending_assertion_if_any(reg)
                 reg.env.refs.pop_locals_fast(base)
-                reg.fiber_depth = 0
-                return ctrl
+                free_fiber_slot(mut reg, depth)
+                return (reg, ctrl)
             }
-            // Fell into cold RPC mid-call: promote frame cleanly and finish RPC loop
-            let _ = reg.env.push_local_frame()
-            // Adjust newly pushed frame base down to `base`? Just pop both after RPC!
+            // Fell into cold RPC mid-call: promote frame starting at `base` cleanly and finish RPC loop
+            reg.env.refs.local_active_len = base
+            let fid = reg.env.push_local_frame()
+            reg.env.refs.local_active_len = reg.rpc_slot.locals_len
+            reg.env.refs.tag_c_fast_locals(base, reg.rpc_slot.locals_len, fid)
             let rpc = std.mem.replace(mut reg.rpc_slot, abi.bridge.BmRpcState.zero())
             if start_rc == 0 {
                 while rpc.op != abi.bridge.BM_RPC_DONE {
-                    dispatch_c_rpc(mut reg, mut vm, mut rpc)
-                    let res_rc = abi.bridge.AbiBridge.fiber_resume(0, mut rpc, mut reg.env.refs.locals.view_of_mut())
+                    reg = dispatch_c_rpc_owned(move reg, mut vm, mut rpc, fid)
+                    let res_rc = abi.bridge.AbiBridge.fiber_resume(depth, mut rpc, mut reg.env.refs.locals.view_of_mut())
                     if res_rc != 0 { break }
                 }
             }
+            let prev_len = reg.env.refs.local_active_len
             reg.env.refs.local_active_len = rpc.locals_len
+            reg.env.refs.tag_c_fast_locals(prev_len, rpc.locals_len, fid)
             let ret_raw = rpc.r0
             reg.rpc_slot = rpc
             let ctrl: runtime.control.Control = if start_rc != 0 {
@@ -1003,15 +1181,15 @@ pub fn ModuleRegistry.call_c_module_fn(
             } else {
                 reg.env.take_exit_control(mut vm, abi.env.EmacsValue { raw: ret_raw })
             }
-            let _ = reg.env.pop_local_frame(mut vm)
-            reg.env.refs.pop_locals_fast(base)
-            reg.fiber_depth = 0
-            return ctrl
+            fire_pending_assertion_if_any(reg)
+            let _ = reg.env.pop_local_frame_by_id(mut vm, fid)
+            free_fiber_slot(mut reg, depth)
+            return (reg, ctrl)
         }
     }
 
-    reg.fiber_depth = depth + 1
-    let _ = reg.env.push_local_frame()
+    let depth = alloc_fiber_slot(mut reg)
+    let fid = reg.env.push_local_frame()
     if had_nle {
         reg.env.push_nle_frame(mut vm)
     }
@@ -1033,27 +1211,163 @@ pub fn ModuleRegistry.call_c_module_fn(
         mut rpc,
         mut reg.env.refs.locals.view_of_mut()
     )
+    reg.call_args_raw = args_raw
     if start_rc == 0 && rpc.op != abi.bridge.BM_RPC_DONE {
         while rpc.op != abi.bridge.BM_RPC_DONE {
-            dispatch_c_rpc(mut reg, mut vm, mut rpc)
+            reg = dispatch_c_rpc_owned(move reg, mut vm, mut rpc, fid)
             let res_rc = abi.bridge.AbiBridge.fiber_resume(depth, mut rpc, mut reg.env.refs.locals.view_of_mut())
             if res_rc != 0 { break }
         }
     }
-    reg.call_args_raw = args_raw
+    let prev_len = reg.env.refs.local_active_len
     reg.env.refs.local_active_len = rpc.locals_len
+    reg.env.refs.tag_c_fast_locals(prev_len, rpc.locals_len, fid)
     let ret_raw = rpc.r0
     let ctrl: runtime.control.Control = if start_rc != 0 {
         .Signal { sym: runtime.symbol.SYM_ERROR, data: runtime.value.V_NIL }
     } else {
         reg.env.take_exit_control(mut vm, abi.env.EmacsValue { raw: ret_raw })
     }
+    fire_pending_assertion_if_any(reg)
     if had_nle {
         reg.env.pop_nle_frame(mut vm)
     }
-    let _ = reg.env.pop_local_frame(mut vm)
-    reg.fiber_depth = depth
+    let _ = reg.env.pop_local_frame_by_id(mut vm, fid)
+    free_fiber_slot(mut reg, depth)
+    (reg, ctrl)
+}
+
+@inline(never)
+pub fn finish_promoted_c_call(
+    mut reg: ModuleRegistry,
+    mut vm: runtime.gc.Vm,
+    depth: u32,
+    base: u64,
+    start_rc: i32
+) -> runtime.control.Control needs { std.sys.Fs, abi.bridge.AbiBridge, std.sys.Process } {
+    call_c_module_fn_promoted_cold(mut reg, mut vm, depth, base, start_rc)
+}
+
+@inline(never)
+priv fn call_c_module_fn_promoted_cold(
+    mut reg: ModuleRegistry,
+    mut vm: runtime.gc.Vm,
+    depth: u32,
+    base: u64,
+    start_rc: i32
+) -> runtime.control.Control needs { std.sys.Fs, abi.bridge.AbiBridge, std.sys.Process } {
+    reg.env.refs.local_active_len = base
+    let fid = reg.env.push_local_frame()
+    reg.env.refs.local_active_len = reg.rpc_slot.locals_len
+    reg.env.refs.tag_c_fast_locals(base, reg.rpc_slot.locals_len, fid)
+    let rpc = std.mem.replace(mut reg.rpc_slot, abi.bridge.BmRpcState.zero())
+    let tmp = take_reg_fields(mut reg)
+    if start_rc == 0 {
+        while rpc.op != abi.bridge.BM_RPC_DONE {
+            tmp = dispatch_c_rpc_owned(move tmp, mut vm, mut rpc, fid)
+            let res_rc = abi.bridge.AbiBridge.fiber_resume(depth, mut rpc, mut tmp.env.refs.locals.view_of_mut())
+            if res_rc != 0 { break }
+        }
+    }
+    restore_reg_fields(mut reg, move tmp)
+    let prev_len = reg.env.refs.local_active_len
+    reg.env.refs.local_active_len = rpc.locals_len
+    reg.env.refs.tag_c_fast_locals(prev_len, rpc.locals_len, fid)
+    let ret_raw = rpc.r0
+    reg.rpc_slot = rpc
+    let ctrl: runtime.control.Control = if start_rc != 0 {
+        .Signal { sym: runtime.symbol.SYM_ERROR, data: runtime.value.V_NIL }
+    } else {
+        reg.env.take_exit_control(mut vm, abi.env.EmacsValue { raw: ret_raw })
+    }
+    fire_pending_assertion_if_any(reg)
+    let _ = reg.env.pop_local_frame_by_id(mut vm, fid)
+    free_fiber_slot(mut reg, depth)
     ctrl
+}
+
+@inline(never)
+priv fn call_c_module_fn_slow(
+    mut reg: ModuleRegistry,
+    mut vm: runtime.gc.Vm,
+    func_val: u64,
+    lisp_args: [u64]
+) -> runtime.control.Control needs { std.sys.Fs, abi.bridge.AbiBridge, std.sys.Process } {
+    let tmp = take_reg_fields(mut reg)
+    let pair = call_c_module_fn_owned(move tmp, mut vm, func_val, lisp_args)
+    restore_reg_fields(mut reg, move pair.0)
+    pair.1
+}
+
+/// Invokes a real C `emacs_function` pointer registered by a `dlopen`'d `.so` module!
+pub fn ModuleRegistry.call_c_module_fn(
+    mut reg: ModuleRegistry,
+    mut vm: runtime.gc.Vm,
+    func_val: u64,
+    lisp_args: [u64]
+) -> runtime.control.Control needs { std.sys.Fs, abi.bridge.AbiBridge, std.sys.Process } {
+    let n = lisp_args.len()
+    if reg.active_fibers_mask == 0 && n <= 8 && reg.env.pending_exit == .Return {
+        if reg.env.module_function_id(vm, func_val) is .Some(slot_id) {
+            let entry = reg.env.functions[slot_id]
+            let nargs = n.to_i64()
+            if entry.min_arity <= nargs && (entry.max_arity < 0 || nargs <= entry.max_arity) {
+                let all_imm = for i in 0..n {
+                    let v = lisp_args[i]
+                    if (v & 3) != 2 && (v & 7) >= 3 {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if all_imm {
+                    if entry.module_id < reg.modules.len() {
+                        reg.modules[entry.module_id].call_count += 1
+                    }
+                    let depth = alloc_fiber_slot(mut reg)
+                    let base = reg.env.refs.local_active_len
+                    reg.env.refs.ensure_local_slack(n + 64)
+                    let stack_args: [u64; 8] = [0; 8]
+                    for i in 0..n {
+                        stack_args[i] = reg.env.refs.alloc_local_fast(mut vm, lisp_args[i]).raw
+                    }
+                    reg.rpc_slot.op = 0
+                    reg.rpc_slot.locals_len = reg.env.refs.local_active_len
+                    reg.rpc_slot.locals_cap = reg.env.refs.locals.len()
+                    reg.rpc_slot.pending_exit = 0
+                    reg.rpc_slot.quit_pending = if quit_pending_now(vm) { 1 } else { 0 }
+                    let start_rc = abi.bridge.AbiBridge.fiber_call_start(
+                        depth,
+                        entry.fn_id,
+                        entry.data,
+                        stack_args,
+                        nargs,
+                        mut reg.rpc_slot,
+                        mut reg.env.refs.locals.view_of_mut()
+                    )
+                    if start_rc == 0 && reg.rpc_slot.op == abi.bridge.BM_RPC_DONE {
+                        reg.env.refs.local_active_len = reg.rpc_slot.locals_len
+                        let ret_raw = reg.rpc_slot.r0
+                        if !quit_pending_now(vm) && reg.env.pending_exit == .Return && ret_raw != 0 {
+                            let rv = reg.env.refs.resolve_fast(abi.env.EmacsValue { raw: ret_raw })
+                            if rv != runtime.value.V_UNBOUND {
+                                reg.env.refs.pop_locals_fast(base)
+                                free_fiber_slot(mut reg, depth)
+                                return .Ok(rv)
+                            }
+                        }
+                        let ctrl = reg.env.take_exit_control(mut vm, abi.env.EmacsValue { raw: ret_raw })
+                        fire_pending_assertion_if_any(reg)
+                        reg.env.refs.pop_locals_fast(base)
+                        free_fiber_slot(mut reg, depth)
+                        return ctrl
+                    }
+                    return call_c_module_fn_promoted_cold(mut reg, mut vm, depth, base, start_rc)
+                }
+            }
+        }
+    }
+    call_c_module_fn_slow(mut reg, mut vm, func_val, lisp_args)
 }
 
 // =========================================================================

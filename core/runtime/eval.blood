@@ -106,6 +106,10 @@ priv fn resolve_var_alias_slow(vm: runtime.gc.Vm, sid0: u32) -> u32 {
 
 @inline(always)
 pub fn resolve_var_alias(vm: runtime.gc.Vm, sid0: u32) -> u32 {
+    let si = sid0.to_u64()
+    if si >= vm.syms.len() || (vm.syms[si].flags & runtime.symbol.SYM_VAR_ALIAS) == 0 {
+        return sid0
+    }
     if vm.host.is_empty() || vm.host[0].var_aliases.is_empty() { return sid0 }
     resolve_var_alias_slow(vm, sid0)
 }
@@ -218,60 +222,19 @@ priv fn switch_buffer_locals_eval(mut vm: runtime.gc.Vm, old_buf: u32, new_buf: 
     }
 }
 
-/// Oracle-verified GNU Emacs 32 `DEFVAR_BOOL` C variables (coerce any non-nil value to `t`).
-priv fn is_defvar_bool_name(name: str) -> bool {
-    name == "display-hourglass"
-        || name == "noninteractive"
-        || name == "visible-cursor"
-        || name == "indent-tabs-mode"
-        || name == "delete-auto-save-files"
-        || name == "use-short-answers"
-        || name == "frame-resize-pixelwise"
-        || name == "force-load-messages"
-        || name == "backtrace-on-error-noninteractive"
-        || name == "debug-on-quit"
-        || name == "symbols-with-pos-enabled"
-        || name == "load-prefer-newer"
-        || name == "load-dangerous-libraries"
-        || name == "load-force-doc-strings"
-        || name == "inverse-video"
-        || name == "visible-bell"
-}
-
-/// Oracle-verified GNU Emacs 32 `DEFVAR_INT` C variables (require integerp, else `wrong-type-argument`).
-priv fn is_defvar_int_name(name: str) -> bool {
-    name == "gc-cons-threshold"
-        || name == "max-lisp-eval-depth"
-        || name == "scroll-margin"
-        || name == "scroll-step"
-        || name == "scroll-conservatively"
-        || name == "hscroll-margin"
-        || name == "double-click-fuzz"
-        || name == "undo-limit"
-        || name == "undo-strong-limit"
-        || name == "integer-width"
-        || name == "profiler-log-size"
-        || name == "profiler-max-stack-depth"
-        || name == "lisp-eval-depth-reserve"
-        || name == "auto-save-interval"
-        || name == "baud-rate"
-}
-
 @inline(always)
 priv fn coerce_defvar_bool_pure(vm: runtime.gc.Vm, sid: u32, val: u64) -> u64 {
     if val == runtime.value.V_NIL || val == runtime.value.V_T || val == runtime.value.V_UNBOUND {
         return val
     }
     let si = sid.to_u64()
-    if si < vm.syms.len() && (vm.syms[si].flags & runtime.symbol.SYM_SPECIAL) != 0 {
-        if is_defvar_bool_name(vm.syms[si].name) {
-            return runtime.value.V_T
-        }
+    if si < vm.syms.len() && (vm.syms[si].flags & runtime.symbol.SYM_DEFVAR_BOOL) != 0 {
+        return runtime.value.V_T
     }
     val
 }
 
-@inline(never)
+@inline(always)
 priv fn check_and_coerce_c_var(
     mut vm: runtime.gc.Vm,
     sid: u32,
@@ -280,11 +243,25 @@ priv fn check_and_coerce_c_var(
     if val == runtime.value.V_UNBOUND { return .Ok(val) }
     let si = sid.to_u64()
     if si >= vm.syms.len() { return .Ok(val) }
-    if (vm.syms[si].flags & runtime.symbol.SYM_SPECIAL) == 0 { return .Ok(val) }
-    if is_defvar_bool_name(vm.syms[si].name) {
+    let fl = vm.syms[si].flags
+    if (fl & (runtime.symbol.SYM_DEFVAR_BOOL | runtime.symbol.SYM_DEFVAR_INT | runtime.symbol.SYM_C_VALIDATED)) == 0 {
+        return .Ok(val)
+    }
+    check_and_coerce_c_var_slow(mut vm, sid, val)
+}
+
+@inline(never)
+priv fn check_and_coerce_c_var_slow(
+    mut vm: runtime.gc.Vm,
+    sid: u32,
+    val: u64
+) -> Result<u64, runtime.control.Control> {
+    let si = sid.to_u64()
+    let fl = vm.syms[si].flags
+    if (fl & runtime.symbol.SYM_DEFVAR_BOOL) != 0 {
         return .Ok(if val == runtime.value.V_NIL { runtime.value.V_NIL } else { runtime.value.V_T })
     }
-    if is_defvar_int_name(vm.syms[si].name) {
+    if (fl & runtime.symbol.SYM_DEFVAR_INT) != 0 {
         if runtime.value.is_fix(val) || is_bignum(vm, val) {
             return .Ok(val)
         }
@@ -403,7 +380,7 @@ priv fn notify_var_watchers(
     newval: u64,
     op_name: str,
     where0: u64
-) -> Option<runtime.control.Control> needs { std.sys.Fs, std.sys.Process } {
+) -> Option<runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     let sid = resolve_var_alias(vm, sid0)
     let si = sid.to_u64()
     if si >= vm.syms.len() || vm.syms[si].plist == runtime.value.V_NIL {
@@ -488,7 +465,7 @@ pub fn spec_bind_dyn(mut vm: runtime.gc.Vm, sid0: u32, val0: u64) {
     let old_val = vm.syms[i].val
     let old_flags = vm.syms[i].flags
     let saved_flags = old_flags & 0x7FFFFFFFu32
-    if !vm.host.is_empty() {
+    if (old_flags & (runtime.symbol.SYM_LOCALIZED | runtime.symbol.SYM_AUTO_LOCAL)) != 0 && !vm.host.is_empty() {
         let cur = vm.host[0].buffers.current_buf
         if cur != editor.buffer.BUF_NONE && vm.host[0].buffers.is_alive(cur) {
             if vm.host[0].buffers.local_variable_p(sid, cur) {
@@ -585,7 +562,7 @@ priv fn spec_bind_dyn_checked(
     mut vm: runtime.gc.Vm,
     sid0: u32,
     val0: u64
-) -> Option<runtime.control.Control> needs { std.sys.Fs, std.sys.Process } {
+) -> Option<runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     let sid = resolve_var_alias(vm, sid0)
     let si = sid.to_u64()
     if si >= vm.syms.len() { return .None }
@@ -612,7 +589,7 @@ pub fn spec_unwind_to(mut vm: runtime.gc.Vm, mark: u32) {
 }
 
 /// Unwinds `vm.specpdl` back to `mark`, firing `'unlet` variable watchers when present.
-priv fn spec_unwind_to_with_watchers(mut vm: runtime.gc.Vm, mark: u32) needs { std.sys.Fs, std.sys.Process } {
+priv fn spec_unwind_to_with_watchers(mut vm: runtime.gc.Vm, mark: u32) needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     let m = mark.to_u64()
     while vm.specpdl.len() > m {
         let e = vm.specpdl.pop() ?? break
@@ -679,7 +656,7 @@ priv fn lookup_var(vm: runtime.gc.Vm, sid0: u32, lex_base: u64, is_lex: bool) ->
 }
 
 @inline(always)
-priv fn bind_var(mut vm: runtime.gc.Vm, sid: u32, val: u64, is_lex: bool) -> Option<runtime.control.Control> needs { std.sys.Fs, std.sys.Process } {
+priv fn bind_var(mut vm: runtime.gc.Vm, sid: u32, val: u64, is_lex: bool) -> Option<runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     let si = sid.to_u64()
     if si >= vm.syms.len() {
         return .Some(.Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: runtime.symbol.sym_val_of(sid) })
@@ -707,7 +684,7 @@ priv fn set_dynamic_var(
     mut vm: runtime.gc.Vm,
     sid0: u32,
     val: u64
-) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     let si0 = sid0.to_u64()
     if si0 >= vm.syms.len() {
         return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: runtime.symbol.sym_val_of(sid0) }
@@ -741,7 +718,7 @@ priv fn set_dynamic_var(
             return sig
         }
     }
-    if !vm.host.is_empty() {
+    if (vm.syms[si].flags & (runtime.symbol.SYM_LOCALIZED | runtime.symbol.SYM_AUTO_LOCAL)) != 0 && !vm.host.is_empty() {
         let cur = vm.host[0].buffers.current_buf
         if cur != editor.buffer.BUF_NONE && vm.host[0].buffers.is_alive(cur) {
             if vm.host[0].buffers.local_variable_p(sid, cur) {
@@ -789,7 +766,7 @@ priv fn set_dynamic_var(
 }
 
 @inline(always)
-priv fn assign_var(mut vm: runtime.gc.Vm, sid0: u32, val: u64, lex_base: u64, is_lex: bool) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+priv fn assign_var(mut vm: runtime.gc.Vm, sid0: u32, val: u64, lex_base: u64, is_lex: bool) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     let si0 = sid0.to_u64()
     if si0 >= vm.syms.len() {
         return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: runtime.symbol.sym_val_of(sid0) }
@@ -888,7 +865,7 @@ priv fn make_closure_raw(
     lex_base: u64,
     depth: u32,
     is_lex: bool
-) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     let body = raw_body
     let docstring = runtime.value.V_NIL
     let iform = runtime.value.V_NIL
@@ -1040,7 +1017,7 @@ priv fn bind_closure_call(
     cl: ClosureParts,
     arg_base: u64,
     arg_len: u64
-) -> Result<BindResult, runtime.control.Control> needs { std.sys.Fs, std.sys.Process } {
+) -> Result<BindResult, runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     let lex_mark = vm.lex_stack.len()
     let spec_mark = vm.specpdl.len().to_u32()
     if cl.is_lexical {
@@ -1244,7 +1221,24 @@ priv fn big_cmp_f64(b: runtime.value.BigInt, f: f64) -> Option<i32> {
     .Some(if b.neg { -mag_cmp } else { mag_cmp })
 }
 
-priv fn num_cmp(vm: runtime.gc.Vm, a: u64, b: u64) -> Result<Option<i32>, runtime.control.Control> {
+@inline(never)
+priv fn sig_wta_pred_eval(mut vm: runtime.gc.Vm, pred_name: str, arg: u64) -> runtime.control.Control {
+    let psym = match runtime.obarray.intern_str(mut vm, pred_name) {
+        .Ok(s) => s,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let tail = match vm.alloc_cons(arg, runtime.value.V_NIL) {
+        .Ok(c) => c,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let data = match vm.alloc_cons(psym, tail) {
+        .Ok(c) => c,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: data }
+}
+
+priv fn num_cmp(mut vm: runtime.gc.Vm, a: u64, b: u64) -> Result<Option<i32>, runtime.control.Control> {
     if runtime.value.is_fix(a) && runtime.value.is_fix(b) {
         let x = runtime.value.as_fix(a)
         let y = runtime.value.as_fix(b)
@@ -1254,20 +1248,20 @@ priv fn num_cmp(vm: runtime.gc.Vm, a: u64, b: u64) -> Result<Option<i32>, runtim
     let b_fl = runtime.value.is_float(b)
     if a_fl && b_fl {
         let .Some(fa) = val_to_f64(vm, a) else {
-            return .Err(.Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: a })
+            return .Err(sig_wta_pred_eval(mut vm, "number-or-marker-p", a))
         }
         let .Some(fb) = val_to_f64(vm, b) else {
-            return .Err(.Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: b })
+            return .Err(sig_wta_pred_eval(mut vm, "number-or-marker-p", b))
         }
         if std.f64.is_nan(fa) || std.f64.is_nan(fb) { return .Ok(.None) }
         return .Ok(.Some(if fa < fb { -1 } else if fa > fb { 1 } else { 0 }))
     }
     if a_fl {
         let .Some(fa) = val_to_f64(vm, a) else {
-            return .Err(.Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: a })
+            return .Err(sig_wta_pred_eval(mut vm, "number-or-marker-p", a))
         }
         let .Some(bb) = val_to_bigint(vm, b) else {
-            return .Err(.Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: b })
+            return .Err(sig_wta_pred_eval(mut vm, "number-or-marker-p", b))
         }
         return match big_cmp_f64(bb, fa) {
             .Some(c) => .Ok(.Some(-c)),
@@ -1276,18 +1270,18 @@ priv fn num_cmp(vm: runtime.gc.Vm, a: u64, b: u64) -> Result<Option<i32>, runtim
     }
     if b_fl {
         let .Some(ba) = val_to_bigint(vm, a) else {
-            return .Err(.Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: a })
+            return .Err(sig_wta_pred_eval(mut vm, "number-or-marker-p", a))
         }
         let .Some(fb) = val_to_f64(vm, b) else {
-            return .Err(.Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: b })
+            return .Err(sig_wta_pred_eval(mut vm, "number-or-marker-p", b))
         }
         return .Ok(big_cmp_f64(ba, fb))
     }
     let .Some(ba) = val_to_bigint(vm, a) else {
-        return .Err(.Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: a })
+        return .Err(sig_wta_pred_eval(mut vm, "number-or-marker-p", a))
     }
     let .Some(bb) = val_to_bigint(vm, b) else {
-        return .Err(.Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: b })
+        return .Err(sig_wta_pred_eval(mut vm, "number-or-marker-p", b))
     }
     .Ok(.Some(runtime.value.big_cmp(ba, bb)))
 }
@@ -1362,7 +1356,9 @@ priv fn big_div_trunc(a: runtime.value.BigInt, b: runtime.value.BigInt) -> runti
     runtime.value.BigInt { neg: neg, limbs: q_limbs }
 }
 
-priv fn div_two(mut vm: runtime.gc.Vm, a: u64, b: u64) -> runtime.control.Control {
+priv fn div_two(mut vm: runtime.gc.Vm, a0: u64, b0: u64) -> runtime.control.Control {
+    let a = if runtime.value.is_veclike(a0) { coerce_marker_val(vm, a0) } else { a0 }
+    let b = if runtime.value.is_veclike(b0) { coerce_marker_val(vm, b0) } else { b0 }
     if runtime.value.is_fix(a) && runtime.value.is_fix(b) {
         let y = runtime.value.as_fix(b)
         if y == 0 {
@@ -1380,10 +1376,10 @@ priv fn div_two(mut vm: runtime.gc.Vm, a: u64, b: u64) -> runtime.control.Contro
     }
     if runtime.value.is_float(a) || runtime.value.is_float(b) {
         let .Some(fa) = val_to_f64(vm, a) else {
-            return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: a }
+            return sig_wta_pred_eval(mut vm, "number-or-marker-p", a0)
         }
         let .Some(fb) = val_to_f64(vm, b) else {
-            return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: b }
+            return sig_wta_pred_eval(mut vm, "number-or-marker-p", b0)
         }
         return match vm.alloc_float(float_div_ieee(fa, fb)) {
             .Ok(v) => .Ok(v),
@@ -1391,10 +1387,10 @@ priv fn div_two(mut vm: runtime.gc.Vm, a: u64, b: u64) -> runtime.control.Contro
         }
     }
     let .Some(ba) = val_to_bigint(vm, a) else {
-        return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: a }
+        return sig_wta_pred_eval(mut vm, "number-or-marker-p", a0)
     }
     let .Some(bb) = val_to_bigint(vm, b) else {
-        return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: b }
+        return sig_wta_pred_eval(mut vm, "number-or-marker-p", b0)
     }
     if bb.limbs.is_empty() {
         return .Signal { sym: runtime.symbol.SYM_ARITH_ERROR, data: runtime.value.V_NIL }
@@ -1429,7 +1425,7 @@ priv fn subr_makunbound_live(
     mut vm: runtime.gc.Vm,
     arg_base: u64,
     arg_len: u64
-) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len != 1 {
         return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
     }
@@ -1458,7 +1454,7 @@ pub fn eval_builtin(
     sid: u32,
     arg_base: u64,
     arg_len: u64
-) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     let res = eval_builtin_inner(mut vm, sid, arg_base, arg_len)
     if res is .Signal { sym, data } {
         snapshot_bt_enabled(mut vm, sym)
@@ -1474,7 +1470,7 @@ priv fn eval_builtin_inner(
     sid: u32,
     arg_base: u64,
     arg_len: u64
-) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if sid >= 100 {
         if sid < 200 {
             if sid == 128 { return subr_makunbound_live(mut vm, arg_base, arg_len) }
@@ -1531,15 +1527,22 @@ priv fn eval_builtin_inner(
                 if runtime.value.fix_add_checked(a, b) is .Some(v) { return .Ok(v) }
             }
             let ma = if runtime.value.is_veclike(a) { coerce_marker_val(vm, a) } else { a }
+            if !is_number(vm, ma) { return sig_wta_pred_eval(mut vm, "number-or-marker-p", a) }
             let mb = if runtime.value.is_veclike(b) { coerce_marker_val(vm, b) } else { b }
+            if !is_number(vm, mb) { return sig_wta_pred_eval(mut vm, "number-or-marker-p", b) }
             return match vm.add(ma, mb) { .Ok(v) => .Ok(v), .Err(he) => runtime.control.sig_of_heap_err(he) }
         }
-        let acc = coerce_marker_val(vm, vm.arg_stack[arg_base])
+        let a0 = vm.arg_stack[arg_base]
+        let acc = coerce_marker_val(vm, a0)
         if !is_number(vm, acc) {
-            return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: acc }
+            return sig_wta_pred_eval(mut vm, "number-or-marker-p", a0)
         }
         for i in 1..arg_len {
-            let rhs = coerce_marker_val(vm, vm.arg_stack[arg_base + i])
+            let r0 = vm.arg_stack[arg_base + i]
+            let rhs = coerce_marker_val(vm, r0)
+            if !is_number(vm, rhs) {
+                return sig_wta_pred_eval(mut vm, "number-or-marker-p", r0)
+            }
             acc = match vm.add(acc, rhs) {
                 .Ok(v) => v,
                 .Err(he) => return runtime.control.sig_of_heap_err(he),
@@ -1556,6 +1559,7 @@ priv fn eval_builtin_inner(
                 if runtime.value.fix_neg_checked(a) is .Some(v) { return .Ok(v) }
             }
             let ma = if runtime.value.is_veclike(a) { coerce_marker_val(vm, a) } else { a }
+            if !is_number(vm, ma) { return sig_wta_pred_eval(mut vm, "number-or-marker-p", a) }
             return match vm.neg(ma) { .Ok(v) => .Ok(v), .Err(he) => runtime.control.sig_of_heap_err(he) }
         }
         if arg_len == 2 {
@@ -1565,12 +1569,18 @@ priv fn eval_builtin_inner(
                 if runtime.value.fix_sub_checked(a, b) is .Some(v) { return .Ok(v) }
             }
             let ma = if runtime.value.is_veclike(a) { coerce_marker_val(vm, a) } else { a }
+            if !is_number(vm, ma) { return sig_wta_pred_eval(mut vm, "number-or-marker-p", a) }
             let mb = if runtime.value.is_veclike(b) { coerce_marker_val(vm, b) } else { b }
+            if !is_number(vm, mb) { return sig_wta_pred_eval(mut vm, "number-or-marker-p", b) }
             return match vm.sub(ma, mb) { .Ok(v) => .Ok(v), .Err(he) => runtime.control.sig_of_heap_err(he) }
         }
-        let acc = coerce_marker_val(vm, vm.arg_stack[arg_base])
+        let a0 = vm.arg_stack[arg_base]
+        let acc = coerce_marker_val(vm, a0)
+        if !is_number(vm, acc) { return sig_wta_pred_eval(mut vm, "number-or-marker-p", a0) }
         for i in 1..arg_len {
-            let rhs = coerce_marker_val(vm, vm.arg_stack[arg_base + i])
+            let r0 = vm.arg_stack[arg_base + i]
+            let rhs = coerce_marker_val(vm, r0)
+            if !is_number(vm, rhs) { return sig_wta_pred_eval(mut vm, "number-or-marker-p", r0) }
             acc = match vm.sub(acc, rhs) {
                 .Ok(v) => v,
                 .Err(he) => return runtime.control.sig_of_heap_err(he),
@@ -1587,14 +1597,23 @@ priv fn eval_builtin_inner(
             if runtime.value.is_fix(a) && runtime.value.is_fix(b) {
                 if runtime.value.fix_mul_checked(a, b) is .Some(v) { return .Ok(v) }
             }
-            return match vm.mul(a, b) { .Ok(v) => .Ok(v), .Err(he) => runtime.control.sig_of_heap_err(he) }
+            let ma = if runtime.value.is_veclike(a) { coerce_marker_val(vm, a) } else { a }
+            if !is_number(vm, ma) { return sig_wta_pred_eval(mut vm, "number-or-marker-p", a) }
+            let mb = if runtime.value.is_veclike(b) { coerce_marker_val(vm, b) } else { b }
+            if !is_number(vm, mb) { return sig_wta_pred_eval(mut vm, "number-or-marker-p", b) }
+            return match vm.mul(ma, mb) { .Ok(v) => .Ok(v), .Err(he) => runtime.control.sig_of_heap_err(he) }
         }
-        let acc = vm.arg_stack[arg_base]
+        let a0 = vm.arg_stack[arg_base]
+        let acc = coerce_marker_val(vm, a0)
         if !is_number(vm, acc) {
-            return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: acc }
+            return sig_wta_pred_eval(mut vm, "number-or-marker-p", a0)
         }
         for i in 1..arg_len {
-            let rhs = vm.arg_stack[arg_base + i]
+            let r0 = vm.arg_stack[arg_base + i]
+            let rhs = coerce_marker_val(vm, r0)
+            if !is_number(vm, rhs) {
+                return sig_wta_pred_eval(mut vm, "number-or-marker-p", r0)
+            }
             acc = match vm.mul(acc, rhs) {
                 .Ok(v) => v,
                 .Err(he) => return runtime.control.sig_of_heap_err(he),
@@ -1611,7 +1630,11 @@ priv fn eval_builtin_inner(
             let a = vm.arg_stack[arg_base]
             return div_two(mut vm, runtime.value.mk_fix(1), a)
         }
-        let acc = vm.arg_stack[arg_base]
+        let a0 = vm.arg_stack[arg_base]
+        let acc = coerce_marker_val(vm, a0)
+        if !is_number(vm, acc) {
+            return sig_wta_pred_eval(mut vm, "number-or-marker-p", a0)
+        }
         for i in 1..arg_len {
             let rhs = vm.arg_stack[arg_base + i]
             acc = match div_two(mut vm, acc, rhs) {
@@ -1633,12 +1656,17 @@ priv fn eval_builtin_inner(
                 return .Ok(if a == b { runtime.value.V_T } else { runtime.value.V_NIL })
             }
         }
-        let prev = coerce_marker_val(vm, vm.arg_stack[arg_base])
+        let p0 = vm.arg_stack[arg_base]
+        let prev = coerce_marker_val(vm, p0)
         if !is_number(vm, prev) {
-            return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: prev }
+            return sig_wta_pred_eval(mut vm, "number-or-marker-p", p0)
         }
         for i in 1..arg_len {
-            let cur = coerce_marker_val(vm, vm.arg_stack[arg_base + i])
+            let c0 = vm.arg_stack[arg_base + i]
+            let cur = coerce_marker_val(vm, c0)
+            if !is_number(vm, cur) {
+                return sig_wta_pred_eval(mut vm, "number-or-marker-p", c0)
+            }
             let eq_ok = match vm.num_eq(prev, cur) {
                 .Ok(b) => b,
                 .Err(he) => return runtime.control.sig_of_heap_err(he),
@@ -1666,13 +1694,18 @@ priv fn eval_builtin_inner(
                 return .Ok(if ok { runtime.value.V_T } else { runtime.value.V_NIL })
             }
         }
-        let prev = coerce_marker_val(vm, vm.arg_stack[arg_base])
+        let p0 = vm.arg_stack[arg_base]
+        let prev = coerce_marker_val(vm, p0)
         if !is_number(vm, prev) {
-            return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: prev }
+            return sig_wta_pred_eval(mut vm, "number-or-marker-p", p0)
         }
         for i in 1..arg_len {
-            let cur = coerce_marker_val(vm, vm.arg_stack[arg_base + i])
-            let c_opt = match num_cmp(vm, prev, cur) {
+            let c0 = vm.arg_stack[arg_base + i]
+            let cur = coerce_marker_val(vm, c0)
+            if !is_number(vm, cur) {
+                return sig_wta_pred_eval(mut vm, "number-or-marker-p", c0)
+            }
+            let c_opt = match num_cmp(mut vm, prev, cur) {
                 .Ok(o) => o,
                 .Err(sig) => return sig,
             }
@@ -1696,6 +1729,7 @@ priv fn eval_builtin_inner(
             if runtime.value.fix_add_checked(a, runtime.value.mk_fix(1)) is .Some(v) { return .Ok(v) }
         }
         let ma = if runtime.value.is_veclike(a) { coerce_marker_val(vm, a) } else { a }
+        if !is_number(vm, ma) { return sig_wta_pred_eval(mut vm, "number-or-marker-p", a) }
         return match vm.add(ma, runtime.value.mk_fix(1)) {
             .Ok(v) => .Ok(v),
             .Err(he) => runtime.control.sig_of_heap_err(he),
@@ -1711,6 +1745,7 @@ priv fn eval_builtin_inner(
             if runtime.value.fix_sub_checked(a, runtime.value.mk_fix(1)) is .Some(v) { return .Ok(v) }
         }
         let ma = if runtime.value.is_veclike(a) { coerce_marker_val(vm, a) } else { a }
+        if !is_number(vm, ma) { return sig_wta_pred_eval(mut vm, "number-or-marker-p", a) }
         return match vm.sub(ma, runtime.value.mk_fix(1)) {
             .Ok(v) => .Ok(v),
             .Err(he) => runtime.control.sig_of_heap_err(he),
@@ -1875,6 +1910,7 @@ priv fn eval_builtin_inner(
         if arg_len < 1 || arg_len > 2 {
             return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
         }
+        clear_signal_state(mut vm)
         let sym_v = vm.arg_stack[arg_base]
         let data = if arg_len == 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
         if arg_len == 1 && runtime.value.is_cons(sym_v) {
@@ -1883,10 +1919,18 @@ priv fn eval_builtin_inner(
             let .Some(err_sid) = runtime.symbol.sym_id_of(real_sym_v) else {
                 return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: real_sym_v }
             }
+            if real_data != runtime.value.V_NIL && !runtime.value.is_cons(real_data) {
+                set_internal_sym_val(mut vm, "bloodmacs--active-error-cell", sym_v)
+            }
             return .Signal { sym: err_sid, data: real_data }
         }
         let .Some(err_sid) = runtime.symbol.sym_id_of(sym_v) else {
             return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: sym_v }
+        }
+        if data != runtime.value.V_NIL && !runtime.value.is_cons(data) {
+            if vm.alloc_cons(sym_v, data) is .Ok(exact_cell) {
+                set_internal_sym_val(mut vm, "bloodmacs--active-error-cell", exact_cell)
+            }
         }
         return .Signal { sym: err_sid, data: data }
     }
@@ -1897,13 +1941,17 @@ priv fn eval_builtin_inner(
         }
         let tag = vm.arg_stack[arg_base]
         let val = vm.arg_stack[arg_base + 1]
-        let hi = vm.handlers.len()
         let found = false
-        while hi > 0 {
-            hi -= 1
-            if vm.handlers[hi].kind == .Catch && vm.handlers[hi].tag_or_clauses == tag {
-                found = true
-                break
+        if tag != runtime.value.V_NIL {
+            let hi = vm.handlers.len()
+            while hi > 0 {
+                hi -= 1
+                if vm.handlers[hi].kind == .Catch
+                    && (vm.handlers[hi].tag_or_clauses == tag || vm.handlers[hi].tag_or_clauses == runtime.value.V_UNBOUND)
+                {
+                    found = true
+                    break
+                }
             }
         }
         if !found {
@@ -1932,10 +1980,11 @@ priv enum ResolvedFun {
     Builtin(u32)
     Closure(ClosureParts)
     ByteCode(u64)
+    ModuleFn(u64)
     Err(runtime.control.Control)
 }
 
-priv fn resolve_fun(mut vm: runtime.gc.Vm, fun0: u64) -> ResolvedFun needs { std.sys.Fs, std.sys.Process } {
+priv fn resolve_fun(mut vm: runtime.gc.Vm, fun0: u64) -> ResolvedFun needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     let fun = fun0
     let hops: u32 = 0
     while hops < 64 {
@@ -2002,6 +2051,9 @@ priv fn resolve_fun(mut vm: runtime.gc.Vm, fun0: u64) -> ResolvedFun needs { std
     }
     if runtime.bytecode.is_bytecode_closure(vm, fun) {
         return .ByteCode(fun)
+    }
+    if core.host.is_module_function(vm, fun) {
+        return .ModuleFn(fun)
     }
     if extract_closure(vm, fun) is .Some(cl) {
         return .Closure(cl)
@@ -2086,7 +2138,7 @@ priv fn eval_progn_fast(
     lex_base: u64,
     depth: u32,
     is_lex: bool
-) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     let cur = forms
     if !runtime.value.is_cons(cur) {
         if cur != runtime.value.V_NIL {
@@ -2117,7 +2169,7 @@ priv fn apply_fun_fast(
     arg_base0: u64,
     arg_len0: u64,
     depth: u32
-) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     let fun = fun0
     let arg_base = arg_base0
     let arg_len = arg_len0
@@ -2158,6 +2210,19 @@ priv fn apply_fun_fast(
                     record_backtrace_frame(mut vm, fun, sym)
                 }
                 return bcres
+            },
+            .ModuleFn(mfn) => {
+                if check_quit(mut vm) { return .Quit }
+                let margs: Vec<u64> = Vec.with_capacity(arg_len)
+                for i in 0..arg_len {
+                    margs.push(vm.arg_stack[arg_base + i])
+                }
+                vm.arg_stack.truncate(arg_base0)
+                let mres = core.host.call_module_function(mut vm, fun, mfn, margs.view_of())
+                if mres is .Signal { sym, .. } {
+                    record_backtrace_frame(mut vm, fun, sym)
+                }
+                return mres
             },
             .Closure(cl) => {
                 if check_quit(mut vm) { return .Quit }
@@ -2203,7 +2268,7 @@ priv fn eval_let_fast(
     lex_base: u64,
     depth: u32,
     is_lex: bool
-) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if args == runtime.value.V_NIL {
         return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
     }
@@ -2305,7 +2370,7 @@ priv fn eval_let_star_fast(
     lex_base: u64,
     depth: u32,
     is_lex: bool
-) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if args == runtime.value.V_NIL {
         return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
     }
@@ -2408,7 +2473,7 @@ priv fn eval_condition_case_fast(
     lex_base: u64,
     depth: u32,
     is_lex: bool
-) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if !runtime.value.is_cons(args) {
         return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
     }
@@ -2489,7 +2554,7 @@ priv fn eval_catch_fast(
     lex_base: u64,
     depth: u32,
     is_lex: bool
-) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if !runtime.value.is_cons(args) {
         return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
     }
@@ -2519,7 +2584,7 @@ priv fn eval_unwind_protect_fast(
     lex_base: u64,
     depth: u32,
     is_lex: bool
-) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if !runtime.value.is_cons(args) {
         return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
     }
@@ -2618,7 +2683,7 @@ priv fn eval_defvar_const_fast(
     depth: u32,
     is_lex: bool,
     is_const: bool
-) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if args == runtime.value.V_NIL {
         return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
     }
@@ -2755,7 +2820,7 @@ priv fn try_binary_builtin_fast(
     lex_base: u64,
     depth: u32,
     is_lex: bool
-) -> Option<runtime.control.Control> needs { std.sys.Fs, std.sys.Process } {
+) -> Option<runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if !runtime.value.is_cons(args) { return .None }
     let rest1 = vm.cdr_fast(args)
     if !runtime.value.is_cons(rest1) { return .None }
@@ -2809,7 +2874,7 @@ priv fn eval_fast(
     lex_base: u64,
     depth: u32,
     is_lex: bool
-) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     let form = form0
     let cur_depth = depth
     while true {
@@ -3057,6 +3122,17 @@ priv fn eval_fast(
                     let body = vm.cdr_fast(args)
                     while true {
                         if check_quit(mut vm) { return .Quit }
+                        if (vm.floats.len() > 262144 && vm.free_floats.is_empty())
+                            || (vm.capacity > 0 && vm.live_total + 4096 >= vm.capacity)
+                        {
+                            let grm = vm.roots_stack.len()
+                            vm.roots_stack.push(test_form)
+                            vm.roots_stack.push(body)
+                            let _ = vm.gc_collect()
+                            test_form = vm.roots_stack[grm]
+                            body = vm.roots_stack[grm + 1]
+                            vm.roots_stack.truncate(grm)
+                        }
                         let tv = match eval_fast(mut vm, test_form, lex_base, cur_depth + 1, is_lex) {
                             .Ok(v) => v,
                             other => return other,
@@ -3449,7 +3525,7 @@ priv fn eval_spill_progn(
     lex_base: u64,
     depth: u32,
     is_lex: bool
-) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if body == runtime.value.V_NIL {
         return .Ok(runtime.value.V_NIL)
     }
@@ -3469,7 +3545,7 @@ priv fn eval_spill(
     init_lex_base: u64,
     init_depth: u32,
     init_is_lex: bool
-) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     let frames: Vec<EvalFrame> = Vec.with_capacity(64)
     eval_spill_loop(mut vm, mut frames, true, init_form, init_lex_base, init_depth, init_is_lex, .Ok(runtime.value.V_NIL))
 }
@@ -3480,7 +3556,7 @@ priv fn eval_spill_with_initial_progn(
     lex_base: u64,
     depth: u32,
     is_lex: bool
-) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     let frames: Vec<EvalFrame> = Vec.with_capacity(64)
     let first = vm.car_fast(body)
     let rest = vm.cdr_fast(body)
@@ -3529,7 +3605,7 @@ priv fn spill_invoke(
     caller_lex_base: u64,
     caller_depth: u32,
     caller_is_lex: bool
-) -> (bool, u64, u64, u32, bool, runtime.control.Control) needs { std.sys.Fs, std.sys.Process } {
+) -> (bool, u64, u64, u32, bool, runtime.control.Control) needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     let fun = fun0
     let cur_base = arg_mark
     let cur_len = vm.arg_stack.len() - arg_mark
@@ -3578,6 +3654,22 @@ priv fn spill_invoke(
                     return (false, runtime.value.V_NIL, caller_lex_base, caller_depth, caller_is_lex, .Quit)
                 }
                 let res = runtime.bytecode.exec_closure_from_arg_stack(mut vm, bc_fn, cur_base, cur_len, arg_mark, caller_depth)
+                if res is .Signal { sym, .. } {
+                    record_backtrace_frame(mut vm, fun, sym)
+                }
+                return (false, runtime.value.V_NIL, caller_lex_base, caller_depth, caller_is_lex, res)
+            },
+            .ModuleFn(mfn) => {
+                if check_quit(mut vm) {
+                    vm.arg_stack.truncate(arg_mark)
+                    return (false, runtime.value.V_NIL, caller_lex_base, caller_depth, caller_is_lex, .Quit)
+                }
+                let margs: Vec<u64> = Vec.with_capacity(cur_len)
+                for i in 0..cur_len {
+                    margs.push(vm.arg_stack[cur_base + i])
+                }
+                vm.arg_stack.truncate(arg_mark)
+                let res = core.host.call_module_function(mut vm, fun, mfn, margs.view_of())
                 if res is .Signal { sym, .. } {
                     record_backtrace_frame(mut vm, fun, sym)
                 }
@@ -3632,7 +3724,7 @@ priv fn spill_advance_let(
     lex_base: u64,
     depth: u32,
     is_lex: bool
-) -> (bool, u64, bool, runtime.control.Control) needs { std.sys.Fs, std.sys.Process } {
+) -> (bool, u64, bool, runtime.control.Control) needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     let cur = bindings_cur
     while runtime.value.is_cons(cur) {
         let b = vm.car_fast(cur)
@@ -3718,7 +3810,7 @@ priv fn spill_advance_let_star(
     depth: u32,
     is_lex: bool,
     orig_is_lex: bool
-) -> (bool, u64, bool, runtime.control.Control) needs { std.sys.Fs, std.sys.Process } {
+) -> (bool, u64, bool, runtime.control.Control) needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     let cur = bindings_cur
     let cur_is_lex = is_lex
     while runtime.value.is_cons(cur) {
@@ -3858,7 +3950,7 @@ priv fn eval_spill_loop(
     init_depth: u32,
     init_is_lex: bool,
     init_ctrl: runtime.control.Control
-) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     let evaluating = init_eval
     let cur_form = init_form
     let cur_lex_base = init_lex_base
@@ -5048,7 +5140,7 @@ priv fn eval_spill_loop(
 // Public API (`eval`, `eval_with_lexical`, `eval_str`, `funcall`, `apply`)
 // =========================================================================
 
-pub fn eval_with_lexical(mut vm: runtime.gc.Vm, form: u64, is_lex: bool) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+pub fn eval_with_lexical(mut vm: runtime.gc.Vm, form: u64, is_lex: bool) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     let lex_base = vm.lex_stack.len()
     let root_mark = vm.roots_stack.len()
     vm.roots_stack.push(form)
@@ -5069,19 +5161,19 @@ pub fn eval_with_lexical(mut vm: runtime.gc.Vm, form: u64, is_lex: bool) -> runt
     res
 }
 
-pub fn eval(mut vm: runtime.gc.Vm, form: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+pub fn eval(mut vm: runtime.gc.Vm, form: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     let is_lex = lexical_binding_on(vm)
     eval_with_lexical(mut vm, form, is_lex)
 }
 
-pub fn eval_str(mut vm: runtime.gc.Vm, src: str) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+pub fn eval_str(mut vm: runtime.gc.Vm, src: str) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     match runtime.reader.read_from_str(mut vm, src) {
         .Ok(r) => eval(mut vm, r.0),
         .Err(e) => runtime.control.sig_of_heap_err(e),
     }
 }
 
-pub fn funcall(mut vm: runtime.gc.Vm, fun: u64, args: [u64]) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+pub fn funcall(mut vm: runtime.gc.Vm, fun: u64, args: [u64]) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     let arg_mark = vm.arg_stack.len()
     let n = args.len()
     for i in 0..n {
@@ -5126,7 +5218,7 @@ pub fn funcall(mut vm: runtime.gc.Vm, fun: u64, args: [u64]) -> runtime.control.
     res
 }
 
-pub fn apply(mut vm: runtime.gc.Vm, fun: u64, args: [u64]) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+pub fn apply(mut vm: runtime.gc.Vm, fun: u64, args: [u64]) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if args.len() == 0 {
         return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
     }
@@ -5315,6 +5407,19 @@ priv fn is_skip_cond_vec(vm: runtime.gc.Vm, v: u64) -> bool {
     }
 }
 
+priv fn is_catcher_all_vec(vm: runtime.gc.Vm, v: u64) -> bool {
+    if !runtime.value.is_veclike(v) { return false }
+    let vi = runtime.value.as_idx(v)
+    if vi >= vm.veclikes.len() { return false }
+    match vm.veclikes[vi] {
+        .Vector(elems) => elems.len() == 3
+            && elems[0] == runtime.value.V_UNBOUND
+            && elems[1] == runtime.value.V_T
+            && elems[2] == runtime.value.V_UNBOUND,
+        _ => false,
+    }
+}
+
 @inline(always)
 pub fn has_active_handler_bind(vm: runtime.gc.Vm) -> bool {
     let i = vm.handlers.len()
@@ -5322,7 +5427,7 @@ pub fn has_active_handler_bind(vm: runtime.gc.Vm) -> bool {
         i -= 1
         if vm.handlers[i].kind == .ConditionCase {
             let tc = vm.handlers[i].tag_or_clauses
-            if is_handler_bind_vec(vm, tc) || is_skip_cond_vec(vm, tc) {
+            if is_handler_bind_vec(vm, tc) || is_skip_cond_vec(vm, tc) || is_catcher_all_vec(vm, tc) {
                 return true
             }
         }
@@ -5471,7 +5576,7 @@ pub fn maybe_run_handler_binds(
     mut vm: runtime.gc.Vm,
     sig_sym: u32,
     sig_data: u64
-) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if get_internal_sym_val(vm, "bloodmacs--signal-processed") != runtime.value.V_NIL {
         return .Signal { sym: sig_sym, data: sig_data }
     }
@@ -5479,13 +5584,23 @@ pub fn maybe_run_handler_binds(
         return .Signal { sym: sig_sym, data: sig_data }
     }
 
-    let norm_data = match normalize_signal_data(mut vm, sig_sym, sig_data) {
-        .Ok(d) => d,
-        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    let sym_v = runtime.symbol.sym_val_of(sig_sym)
+    let saved_cell = if vm.signal_dirty {
+        get_internal_sym_val(vm, "bloodmacs--active-error-cell")
+    } else {
+        runtime.value.V_NIL
     }
-    let err_cell = match vm.alloc_cons(runtime.symbol.sym_val_of(sig_sym), norm_data) {
-        .Ok(c) => c,
-        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    let err_cell = if runtime.value.is_cons(saved_cell) && vm.car_fast(saved_cell) == sym_v {
+        saved_cell
+    } else {
+        let norm_data = match normalize_signal_data(mut vm, sig_sym, sig_data) {
+            .Ok(d) => d,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+        match vm.alloc_cons(sym_v, norm_data) {
+            .Ok(c) => c,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
     }
     let root_mark = vm.roots_stack.len()
     vm.roots_stack.push(err_cell)
@@ -5576,6 +5691,57 @@ pub fn maybe_run_handler_binds(
             }
             continue
         }
+        // C module `CATCHER_ALL` barrier (`internal_catch_all` in `emacs-module.c:module_funcall`):
+        // Isolates inner uncaught signals from outer Lisp `condition-case` / `should-error` and invokes `debugger` when `debug-on-error` is enabled!
+        if is_catcher_all_vec(vm, tc) {
+            if sig_sym != runtime.symbol.SYM_QUIT {
+                let doe = get_internal_sym_val(vm, "debug-on-error")
+                let inh_dbg = get_internal_sym_val(vm, "inhibit-debugger")
+                let dbg_fn = get_internal_sym_val(vm, "debugger")
+                let doe_active = doe != runtime.value.V_NIL && doe != runtime.value.V_UNBOUND
+                    && (doe == runtime.value.V_T || clause_matches(vm, doe, sig_sym))
+                let inh_clear = inh_dbg == runtime.value.V_NIL || inh_dbg == runtime.value.V_UNBOUND
+                if doe_active && inh_clear && dbg_fn != runtime.value.V_NIL && dbg_fn != runtime.value.V_UNBOUND {
+                    let smark = vm.specpdl.len().to_u32()
+                    if runtime.obarray.intern_soft_str(vm, "inhibit-debugger") is .Some(inh_sym) {
+                        if runtime.symbol.sym_id_of(inh_sym) is .Some(inh_sid) {
+                            runtime.specpdl.specpdl_bind(mut vm, inh_sid, runtime.value.V_T)
+                        }
+                    }
+                    let old_skip_v = get_internal_sym_val(vm, "bloodmacs--signal-skip-above")
+                    set_internal_sym_val(mut vm, "bloodmacs--signal-processed", runtime.value.V_NIL)
+                    set_internal_sym_val(mut vm, "bloodmacs--signal-skip-above", runtime.value.mk_fix(-1))
+                    let cur_err = vm.roots_stack[root_mark]
+                    let dargs: [u64; 2] = [runtime.symbol.sym_val_of(runtime.symbol.SYM_ERROR), cur_err]
+                    let dres = funcall(mut vm, dbg_fn, dargs)
+                    runtime.specpdl.specpdl_unwind_to(mut vm, smark)
+                    match dres {
+                        .Ok(_) => {
+                            let live_err = vm.roots_stack[root_mark]
+                            set_internal_sym_val(mut vm, "bloodmacs--active-error-cell", live_err)
+                            set_internal_sym_val(mut vm, "bloodmacs--signal-processed", runtime.value.V_T)
+                            set_internal_sym_val(mut vm, "bloodmacs--signal-skip-above", old_skip_v)
+                        },
+                        .Throw { tag, val } => {
+                            clear_signal_state(mut vm)
+                            vm.roots_stack.truncate(root_mark)
+                            return .Throw { tag: tag, val: val }
+                        },
+                        .Signal { sym: s2, data: d2 } => {
+                            clear_signal_state(mut vm)
+                            vm.roots_stack.truncate(root_mark)
+                            return .Signal { sym: s2, data: d2 }
+                        },
+                        other => {
+                            clear_signal_state(mut vm)
+                            vm.roots_stack.truncate(root_mark)
+                            return other
+                        },
+                    }
+                }
+            }
+            break
+        }
         // Normal `condition-case`: if it catches `sig_sym`, stop searching outer `handler-bind`s!
         if cond_case_tag_matches(vm, tc, sig_sym) {
             break
@@ -5601,7 +5767,7 @@ pub fn subr_defvaralias_live(
     mut vm: runtime.gc.Vm,
     arg_base: u64,
     arg_len: u64
-) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len < 2 || arg_len > 3 {
         return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
     }
@@ -5717,7 +5883,7 @@ pub fn subr_defvaralias_live(
     }
 
     vm.host[0].var_aliases.insert(new_id, base_id)
-    vm.syms[ni].flags = vm.syms[ni].flags | runtime.symbol.SYM_SPECIAL
+    vm.syms[ni].flags = vm.syms[ni].flags | runtime.symbol.SYM_SPECIAL | runtime.symbol.SYM_VAR_ALIAS
     if (vm.syms[bi].flags & runtime.symbol.SYM_CONSTANT) == 0 {
         vm.syms[bi].flags = vm.syms[bi].flags | runtime.symbol.SYM_SPECIAL
     }
@@ -5756,6 +5922,10 @@ pub fn subr_internal_delete_indirect_variable_live(
             .Err(_) => runtime.value.V_NIL,
         }
         return .Signal { sym: runtime.symbol.SYM_ERROR, data: d1 }
+    }
+    let dsi = sid.to_u64()
+    if dsi < vm.syms.len() {
+        vm.syms[dsi].flags = vm.syms[dsi].flags & (std.u32.MAX ^ runtime.symbol.SYM_VAR_ALIAS)
     }
     if runtime.obarray.intern_str(mut vm, "variable-documentation") is .Ok(dk) {
         let _ = eval_plist_put(mut vm, sym, dk, runtime.value.V_NIL)
@@ -5797,8 +5967,8 @@ priv fn maybe_bootstrap_messages_buffer(mut vm: runtime.gc.Vm, arg_base: u64, ar
 
 priv fn subr_arity_pair_full(id: u16) -> (i64, i64) {
     // Returns `(min, max)` where `-1` = `many` and `-2` = `unevalled`.
-    // 17 Special Forms (560..=576)
-    if id == 560 || id == 561 || id == 563 || id == 566 || id == 568 { return (0, -2) }
+    // 17 Special Forms (560..=576) + buffer special forms (1329..=1331)
+    if id == 560 || id == 561 || id == 563 || id == 566 || id == 568 || (id >= 1329 && id <= 1331) { return (0, -2) }
     if id == 564 || id == 565 || id == 567 || id == 569 || id == 570
         || id == 571 || id == 572 || id == 574 || id == 575
     {
@@ -5945,7 +6115,7 @@ priv fn lambda_arglist_arity(mut vm: runtime.gc.Vm, arglist: u64, orig: u64) -> 
 }
 
 // 577: (func-arity FUNCTION)
-priv fn subr_func_arity(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+priv fn subr_func_arity(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len != 1 {
         return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
     }
@@ -5974,6 +6144,9 @@ priv fn subr_func_arity(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> r
             return mk_arity_cons(mut vm, ar.0, ar.1)
         }
         if runtime.value.is_veclike(fun) {
+            if core.host.module_function_arity(vm, fun) is .Some(mar) {
+                return mk_arity_cons(mut vm, mar.0, if mar.1 < 0 { -1 } else { mar.1 })
+            }
             let vi = runtime.value.as_idx(fun)
             if vi < vm.veclikes.len() {
                 match vm.veclikes[vi] {
@@ -6102,7 +6275,7 @@ priv fn subr_run_hook_wrapped(
     mut vm: runtime.gc.Vm,
     arg_base: u64,
     arg_len: u64
-) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len < 2 {
         return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
     }
@@ -6190,7 +6363,7 @@ priv fn subr_handler_bind_1(
     mut vm: runtime.gc.Vm,
     arg_base: u64,
     arg_len: u64
-) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len < 1 {
         return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
     }
@@ -6246,7 +6419,7 @@ priv fn subr_handler_bind_1(
 }
 
 // 582: (funcall-with-delayed-message TIMEOUT MESSAGE FUNCTION &optional TEMP)
-priv fn float_time_now(mut vm: runtime.gc.Vm) -> f64 needs { std.sys.Fs, std.sys.Process } {
+priv fn float_time_now(mut vm: runtime.gc.Vm) -> f64 needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     let am = vm.arg_stack.len()
     match core.host.dispatch_host_subr(mut vm, 857, am, 0) {
         .Ok(fv) => val_to_f64(vm, fv) ?? 0.0,
@@ -6254,7 +6427,7 @@ priv fn float_time_now(mut vm: runtime.gc.Vm) -> f64 needs { std.sys.Fs, std.sys
     }
 }
 
-priv fn maybe_check_delayed_message(mut vm: runtime.gc.Vm) needs { std.sys.Fs, std.sys.Process } {
+priv fn maybe_check_delayed_message(mut vm: runtime.gc.Vm) needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     let dv = get_internal_sym_val(vm, "bloodmacs--delayed-msg")
     if dv == runtime.value.V_NIL || !runtime.value.is_veclike(dv) { return }
     let vi = runtime.value.as_idx(dv)
@@ -6302,7 +6475,7 @@ priv fn subr_funcall_with_delayed_message(
     mut vm: runtime.gc.Vm,
     arg_base: u64,
     arg_len: u64
-) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len < 3 || arg_len > 4 {
         return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
     }
@@ -6342,7 +6515,7 @@ priv fn eval_bytes_forms(
     mut vm: runtime.gc.Vm,
     bs: [u8],
     printflag: u64
-) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     let pos: u64 = 0
     let n = bs.len()
     while pos < n {
@@ -6373,7 +6546,7 @@ priv fn subr_eval_region(
     mut vm: runtime.gc.Vm,
     arg_base: u64,
     arg_len: u64
-) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len < 2 || arg_len > 4 {
         return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
     }
@@ -6408,7 +6581,7 @@ priv fn subr_eval_buffer(
     mut vm: runtime.gc.Vm,
     arg_base: u64,
     arg_len: u64
-) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len > 5 {
         return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
     }
@@ -6572,7 +6745,7 @@ priv fn dispatch_eval_subr(
     id: u16,
     arg_base: u64,
     arg_len: u64
-) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if id >= 560 && id <= 576 {
         return .Signal { sym: runtime.symbol.SYM_INVALID_FUNCTION, data: runtime.value.mk_subr(id) }
     }
@@ -6624,6 +6797,50 @@ priv fn dispatch_eval_subr(
         587 => {
             if arg_len < 1 || arg_len > 2 {
                 return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
+            }
+            let fn_arg = vm.arg_stack[arg_base]
+            if !vm.host.is_empty() && !vm.host[0].active_module_calls.is_empty() {
+                let snap: Vec<(u64, u32, u32)> = Vec.with_capacity(vm.host[0].active_module_calls.len())
+                let idx = vm.host[0].active_module_calls.len()
+                while idx > 0 {
+                    idx -= 1
+                    snap.push(vm.host[0].active_module_calls[idx])
+                }
+                let rmark = vm.roots_stack.len()
+                vm.roots_stack.push(fn_arg)
+                for k in 0..snap.len() {
+                    let entry = snap[k]
+                    let args_list = runtime.value.V_NIL
+                    let off = entry.1.to_u64()
+                    let cnt = entry.2.to_u64()
+                    let j = cnt
+                    while j > 0 {
+                        j -= 1
+                        let pos = off + j
+                        if pos < vm.host[0].module_call_args.len() {
+                            let av = vm.host[0].module_call_args[pos]
+                            if vm.alloc_cons(av, args_list) is .Ok(c) {
+                                args_list = c
+                            }
+                        }
+                    }
+                    vm.roots_stack.push(entry.0)
+                    vm.roots_stack.push(args_list)
+                }
+                for k in 0..snap.len() {
+                    let live_fn = vm.roots_stack[rmark]
+                    let f_head = vm.roots_stack[rmark + 1 + k * 2]
+                    let f_args = vm.roots_stack[rmark + 2 + k * 2]
+                    let cb_args: [u64; 4] = [runtime.value.V_T, f_head, f_args, runtime.value.V_NIL]
+                    match funcall(mut vm, live_fn, cb_args) {
+                        .Ok(_) => (),
+                        other => {
+                            vm.roots_stack.truncate(rmark)
+                            return other
+                        },
+                    }
+                }
+                vm.roots_stack.truncate(rmark)
             }
             .Ok(runtime.value.V_NIL)
         },

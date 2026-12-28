@@ -90,7 +90,7 @@ pub fn substitute_in_file_name(filename: str) -> str {
 
 /// Fast check: returns `true` when `raw` starts with `'/'` and already contains no `/./`, `/../`,
 /// trailing `/.` or `/..`, or redundant slashes (leaving leading `"//"` intact).
-priv fn is_already_canonical_abs(raw: [u8]) -> bool {
+pub fn is_already_canonical_abs(raw: [u8]) -> bool {
     let n = raw.len()
     if n == 0 || raw[0] != '/' {
         return false
@@ -173,6 +173,151 @@ priv fn strip_dir_slashes(dir: str) -> view str {
         len -= 1
     }
     dir[..len]
+}
+
+/// Looks up `username`'s home directory (6th colon field) in `/etc/passwd`.
+pub fn lookup_user_home(username: str) -> Option<str> needs { std.sys.Fs } {
+    if username.is_empty() { return .None }
+    let txt = try {
+        std.sys.Fs.read_text("/etc/passwd")?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    let lines = txt.lines()
+    for i in 0..lines.len() {
+        let ln = lines[i]
+        let bs: [u8] = ln
+        let c1 = std.bytes.find_byte(bs, 0, bs.len(), ':')
+        if c1 >= bs.len() { continue }
+        let uname_v: view str = ln[0..c1]
+        if uname_v != username { continue }
+        // Advance to field 5 (0:name, 1:pw, 2:uid, 3:gid, 4:gecos, 5:home, 6:shell)
+        let pos = c1 + 1
+        let field_idx: u32 = 1
+        while field_idx < 5 && pos <= bs.len() {
+            let nxt = std.bytes.find_byte(bs, pos, bs.len(), ':')
+            if nxt >= bs.len() {
+                pos = bs.len() + 1
+                break
+            }
+            pos = nxt + 1
+            field_idx += 1
+        }
+        if field_idx == 5 && pos <= bs.len() {
+            let end_h = std.bytes.find_byte(bs, pos, bs.len(), ':')
+            let hv: view str = ln[pos..end_h]
+            return .Some(hv.to_owned())
+        }
+    }
+    .None
+}
+
+/// Returns `true` if `username` has an entry in `/etc/passwd`.
+pub fn user_exists_in_passwd(username: str) -> bool needs { std.sys.Fs } {
+    lookup_user_home(username) is .Some(_)
+}
+
+/// Expands leading `~` or `~user` prefix if valid; returns `(home_str, consumed_len)` or `.None`
+/// when `raw` does not start with `~` or `~nosuchuser` has no `/etc/passwd` entry.
+priv fn resolve_tilde_prefix(s: str, home_dir: str) -> Option<(str, u64)> needs { std.sys.Fs } {
+    let raw: [u8] = s
+    if raw.len() == 0 || raw[0] != '~' {
+        return .None
+    }
+    let slash = std.bytes.find_byte(raw, 1, raw.len(), '/')
+    if slash == 1 {
+        let h = if home_dir.is_empty() { "/" } else { home_dir.clone() }
+        return .Some((h, 1))
+    }
+    let uname_v: view str = s[1..slash]
+    let uname = uname_v.to_owned()
+    if lookup_user_home(uname) is .Some(uhome) {
+        let h = if uhome.is_empty() { "/" } else { uhome }
+        return .Some((h, slash))
+    }
+    .None
+}
+
+/// Expands `name` relative to `default_dir`, `home_dir`, and real OS `cwd_dir` (for relative
+/// `default_dir`), supporting `~`, `~user`, relative `$HOME`, and canonicalizing `.` / `..`.
+pub fn expand_file_name_with_cwd(name: str, default_dir: str, home_dir: str, cwd_dir: str) -> str needs { std.sys.Fs } {
+    let name_raw: [u8] = name
+    if is_already_canonical_abs(name_raw) {
+        return name.clone()
+    }
+    let safe_cwd: str = if !cwd_dir.is_empty() && cwd_dir.byte(0) == '/' {
+        cwd_dir.clone()
+    } else {
+        "/"
+    }
+    let base_dir: str = if default_dir.is_empty() {
+        safe_cwd.clone()
+    } else {
+        let dr: [u8] = default_dir
+        if dr[0] == '/' {
+            default_dir.clone()
+        } else if resolve_tilde_prefix(default_dir, home_dir) is .Some(tp) {
+            let h_abs: str = if tp.0.byte(0) == '/' {
+                tp.0
+            } else {
+                let c_trim = strip_dir_slashes(safe_cwd)
+                "${c_trim}/${tp.0}"
+            }
+            let h_trimmed = strip_dir_slashes(h_abs)
+            let d_tail: view str = default_dir[tp.1..]
+            "${h_trimmed}${d_tail}"
+        } else {
+            let c_trim = strip_dir_slashes(safe_cwd)
+            let cr: [u8] = c_trim
+            if cr.len() > 0 && cr[cr.len() - 1] == '/' {
+                "${c_trim}${default_dir}"
+            } else {
+                "${c_trim}/${default_dir}"
+            }
+        }
+    }
+
+    let has_newdir = false
+    let newdir: str = ""
+    let nm_start: u64 = 0
+
+    if resolve_tilde_prefix(name, home_dir) is .Some(tp) {
+        has_newdir = true
+        nm_start = tp.1
+        if tp.0.byte(0) == '/' {
+            newdir = tp.0
+        } else {
+            let b_trimmed = strip_dir_slashes(base_dir)
+            let br: [u8] = b_trimmed
+            if br.len() > 0 && br[br.len() - 1] == '/' {
+                newdir = "${b_trimmed}${tp.0}"
+            } else {
+                newdir = "${b_trimmed}/${tp.0}"
+            }
+        }
+    } else if name_raw.len() == 0 || name_raw[0] != '/' {
+        has_newdir = true
+        newdir = base_dir
+    }
+
+    let nm_len = name_raw.len() - nm_start
+    let combined = std.bytes.Bytes.with_capacity(newdir.len() + nm_len + 2)
+    if has_newdir {
+        let nd = strip_dir_slashes(newdir)
+        let nd_raw: [u8] = nd
+        combined.push_bytes(nd_raw)
+        if nm_len > 0 && name_raw[nm_start] != '/' {
+            if nd_raw.len() == 0 || nd_raw[nd_raw.len() - 1] != '/' {
+                combined.push_byte('/')
+            }
+        }
+    }
+    if nm_len > 0 {
+        combined.push_bytes(name_raw[nm_start..name_raw.len()])
+    }
+    let combined_view = combined.view_of()
+    canonicalize_abs_bytes(combined_view)
 }
 
 /// Expands `name` relative to `default_dir` and `home_dir`, canonicalizing `.`, `..`, `~`, `~/`,
