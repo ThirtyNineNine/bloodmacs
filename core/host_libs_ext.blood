@@ -49,7 +49,10 @@ priv const CV_MUTEX: u64 = 1
 priv const CV_NAME: u64 = 2
 priv const CV_NOTIFY: u64 = 3
 
-// 1594: `sqlite-select` with `set` return type (rebinds the symbol from `core.host_libs` ID 1222).
+// 1592..=1599: SQLite (`sqlite-transaction` with disk sync, `sqlite-open` with readonly support,
+// and `sqlite-select` with `set` return type — rebinding `core.host_libs` IDs 1219/1222/1223).
+pub const SUBR_SQLITE_TRANSACTION: u16 = 1592
+pub const SUBR_SQLITE_OPEN: u16 = 1593
 pub const SUBR_SQLITE_SELECT: u16 = 1594
 pub const SUBR_SQLITE_COLUMNS: u16 = 1595
 pub const SUBR_SQLITE_FINALIZE: u16 = 1596
@@ -90,6 +93,8 @@ pub fn register(mut vm: runtime.gc.Vm) {
     runtime.obarray.register_subr(mut vm, "condition-notify", 1588)
     runtime.obarray.register_subr(mut vm, "condition-mutex", 1589)
     runtime.obarray.register_subr(mut vm, "condition-name", 1590)
+    runtime.obarray.register_subr(mut vm, "sqlite-transaction", SUBR_SQLITE_TRANSACTION)
+    runtime.obarray.register_subr(mut vm, "sqlite-open", SUBR_SQLITE_OPEN)
     runtime.obarray.register_subr(mut vm, "sqlite-select", SUBR_SQLITE_SELECT)
     runtime.obarray.register_subr(mut vm, "sqlite-columns", SUBR_SQLITE_COLUMNS)
     runtime.obarray.register_subr(mut vm, "sqlite-finalize", SUBR_SQLITE_FINALIZE)
@@ -126,6 +131,8 @@ pub fn dispatch(
         1588 => subr_condition_notify(mut vm, arg_base, arg_len),
         1589 => subr_condition_mutex(vm, arg_base, arg_len),
         1590 => subr_condition_name(vm, arg_base, arg_len),
+        1592 => subr_sqlite_transaction(mut vm, arg_base, arg_len),
+        1593 => subr_sqlite_open(mut vm, arg_base, arg_len),
         1594 => subr_sqlite_select(mut vm, arg_base, arg_len),
         1595 => subr_sqlite_columns(mut vm, arg_base, arg_len),
         1596 => subr_sqlite_finalize(mut vm, arg_base, arg_len),
@@ -514,6 +521,8 @@ priv fn alloc_thread_with_state(
 
 /// Binds `main-thread` (`DEFVAR_LISP`), `(provide 'threads)`, `thread-buffer-killed`, and GnuTLS error plists at session startup and post-dump restore.
 pub fn init_main_thread(mut vm: runtime.gc.Vm) {
+    runtime.obarray.register_subr(mut vm, "sqlite-transaction", SUBR_SQLITE_TRANSACTION)
+    runtime.obarray.register_subr(mut vm, "sqlite-open", SUBR_SQLITE_OPEN)
     let _ = var_set(mut vm, "gnutls--sessions", runtime.value.V_NIL)
     ensure_thread_error_syms(mut vm)
     ensure_gnutls_error_syms(mut vm)
@@ -1822,6 +1831,49 @@ priv fn take_pool(mut vm: runtime.gc.Vm) -> libs.sqlite_bridge.SqlitePool {
 
 priv fn put_pool(mut vm: runtime.gc.Vm, move pool: libs.sqlite_bridge.SqlitePool) {
     vm.host[0].sqlite = move pool
+}
+
+/// 1:1 with `(sqlite-transaction DB)`: reloads file-backed DB from disk before snapshotting.
+priv fn subr_sqlite_transaction(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let db_v = vm.arg_stack[arg_base]
+    let h = match resolve_db(mut vm, db_v) {
+        .Ok(h) => h,
+        .Err(c) => return c,
+    }
+    match vm.host[0].sqlite.transaction_persisted(h) {
+        .Ok(b) => .Ok(core.host.bool_val(b)),
+        .Err(e) => sqlite_err_ctrl(mut vm, e),
+    }
+}
+
+/// 1:1 with `(sqlite-open &optional FILE READONLY DISABLE-URI)`.
+priv fn subr_sqlite_open(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
+    if arg_len > 3 { return core.host.wrong_arity() }
+    core.host.ensure_host(mut vm)
+    let path_opt: Option<str> = if arg_len == 0 || vm.arg_stack[arg_base] == runtime.value.V_NIL {
+        .None
+    } else {
+        match core.host.extract_str(vm, vm.arg_stack[arg_base]) {
+            .Some(s) => .Some(s),
+            .None => return core.host.wrong_type(vm.arg_stack[arg_base]),
+        }
+    }
+    let readonly = arg_len >= 2 && vm.arg_stack[arg_base + 1] != runtime.value.V_NIL
+    let handle_opt = match vm.host[0].sqlite.open_with_mode(path_opt, readonly) {
+        .Ok(opt) => opt,
+        .Err(e) => return sqlite_err_ctrl(mut vm, e),
+    }
+    let .Some(handle) = handle_opt else {
+        return .Ok(runtime.value.V_NIL)
+    }
+    let uid = vm.host[0].next_sqlite_uid
+    vm.host[0].next_sqlite_uid = uid + 1
+    vm.host[0].sqlite_handles.insert(uid, handle)
+    match vm.alloc_veclike(move runtime.pool.VecLikeData.Sqlite(uid)) {
+        .Ok(v) => .Ok(v),
+        .Err(he) => runtime.control.sig_of_heap_err(he),
+    }
 }
 
 /// 1:1 with `(sqlite-select DB QUERY &optional VALUES RETURN-TYPE)` incl. `RETURN-TYPE = set`.

@@ -333,6 +333,7 @@ priv struct SqlColDef {
     is_int_pk: bool
     not_null: bool
     is_unique: bool
+    default_val: SqlCell
 }
 
 priv struct SqlRow {
@@ -342,7 +343,7 @@ priv struct SqlRow {
 
 priv struct SqlIndex {
     name_lower: str
-    col_idx: u64
+    col_idxs: Vec<u64>
     unique: bool
     int_map: Map<i64, Vec<u64>>
     str_map: Map<str, Vec<u64>>
@@ -369,6 +370,7 @@ priv fn clone_table(t: SqlTable) -> SqlTable {
             is_int_pk: t.cols[i].is_int_pk,
             not_null: t.cols[i].not_null,
             is_unique: t.cols[i].is_unique,
+            default_val: cell_clone(t.cols[i].default_val),
         })
     }
     let rows: Vec<SqlRow> = Vec.with_capacity(t.rows.len())
@@ -383,7 +385,7 @@ priv fn clone_table(t: SqlTable) -> SqlTable {
     for k in 0..t.indexes.len() {
         idxs.push(SqlIndex {
             name_lower: t.indexes[k].name_lower.clone(),
-            col_idx: t.indexes[k].col_idx,
+            col_idxs: t.indexes[k].col_idxs.clone(),
             unique: t.indexes[k].unique,
             int_map: t.indexes[k].int_map.clone(),
             str_map: t.indexes[k].str_map.clone(),
@@ -424,7 +426,8 @@ priv fn rebuild_table_indexes(mut t: SqlTable) {
             }
         }
         for k in 0..t.indexes.len() {
-            let ci = t.indexes[k].col_idx
+            if t.indexes[k].col_idxs.is_empty() { continue }
+            let ci = t.indexes[k].col_idxs[0]
             if ci >= t.rows[r].cells.len() { continue }
             if t.rows[r].cells[ci].kind == SQL_INT {
                 let kv = t.rows[r].cells[ci].int_val
@@ -457,6 +460,8 @@ priv struct SqliteDb {
     in_tx: bool
     tx_snapshot: Option<Vec<SqlTable>>
     locked: bool
+    readonly: bool
+    dirty: bool
     last_changes: u64
     user_version: i64
 }
@@ -514,8 +519,22 @@ priv fn ascii_upper_str(s: str) -> str {
 }
 
 // =========================================================================
-// Binary File Persistence ("BMSQL1\0\0" + CRC-32 verified snapshot)
+// Binary File Persistence ("BMSQL2\0\0" + "BMSQL1\0\0" compat, CRC-32 verified)
 // =========================================================================
+
+priv fn write_cell(mut body: std.bytes.Bytes, c: SqlCell) {
+    let k = c.kind
+    body.push_byte(k)
+    if k == SQL_INT {
+        body.push_u64_le(c.int_val.to_u64())
+    } else if k == SQL_FLOAT {
+        body.push_u64_le(std.f64.to_bits(c.float_val))
+    } else if k == SQL_TEXT || k == SQL_BLOB {
+        let bslice = c.bytes.view_of()
+        body.push_u32_le(bslice.len().to_u32())
+        body.push_bytes(bslice)
+    }
+}
 
 priv fn serialize_db_tables(tables: Vec<SqlTable>) -> Vec<u8> {
     let body = std.bytes.Bytes.with_capacity(256)
@@ -535,6 +554,7 @@ priv fn serialize_db_tables(tables: Vec<SqlTable>) -> Vec<u8> {
                 | (if tables[ti].cols[ci].not_null { 4u8 } else { 0u8 })
                 | (if tables[ti].cols[ci].is_unique { 8u8 } else { 0u8 })
             body.push_byte(flags)
+            write_cell(mut body, tables[ti].cols[ci].default_val)
         }
         let alive_rows: u32 = 0
         for ri in 0..tables[ti].rows.len() {
@@ -546,24 +566,27 @@ priv fn serialize_db_tables(tables: Vec<SqlTable>) -> Vec<u8> {
             let ncells = tables[ti].rows[ri].cells.len()
             body.push_u32_le(ncells.to_u32())
             for ci in 0..ncells {
-                let k = tables[ti].rows[ri].cells[ci].kind
-                body.push_byte(k)
-                if k == SQL_INT {
-                    body.push_u64_le(tables[ti].rows[ri].cells[ci].int_val.to_u64())
-                } else if k == SQL_FLOAT {
-                    body.push_u64_le(std.f64.to_bits(tables[ti].rows[ri].cells[ci].float_val))
-                } else if k == SQL_TEXT || k == SQL_BLOB {
-                    let bslice = tables[ti].rows[ri].cells[ci].bytes.view_of()
-                    body.push_u32_le(bslice.len().to_u32())
-                    body.push_bytes(bslice)
-                }
+                write_cell(mut body, tables[ti].rows[ri].cells[ci])
+            }
+        }
+        let nidxs = tables[ti].indexes.len()
+        body.push_u32_le(nidxs.to_u32())
+        for k in 0..nidxs {
+            let iname_bs: [u8] = tables[ti].indexes[k].name_lower
+            body.push_u32_le(iname_bs.len().to_u32())
+            body.push_bytes(iname_bs)
+            body.push_byte(if tables[ti].indexes[k].unique { 1u8 } else { 0u8 })
+            let nicols = tables[ti].indexes[k].col_idxs.len()
+            body.push_u32_le(nicols.to_u32())
+            for ic in 0..nicols {
+                body.push_u32_le(tables[ti].indexes[k].col_idxs[ic].to_u32())
             }
         }
     }
     let body_bs = body.view_of()
     let crc = libs.zlib_bridge.crc32(body_bs)
     let out = std.bytes.Bytes.with_capacity(body_bs.len() + 12)
-    out.push_bytes(b"BMSQL1\x00\x00")
+    out.push_bytes(b"BMSQL2\x00\x00")
     out.push_u32_le(crc)
     out.push_bytes(body_bs)
     std.bytes.Bytes.into_vec(move out)
@@ -591,16 +614,55 @@ priv fn read_u64_le_chk(bs: [u8], pos: u64) -> Result<u64, SqliteError> {
     .Ok(lo | (hi << 32))
 }
 
+priv fn read_cell_chk(bs: [u8], start_pos: u64) -> Result<(SqlCell, u64), SqliteError> {
+    let pos = start_pos
+    if pos >= bs.len() { return .Err(.Error { detail: "database disk image is malformed" }) }
+    let k = bs[pos]
+    pos += 1
+    if k == SQL_NULL {
+        return .Ok((cell_null(), pos))
+    }
+    if k == SQL_INT {
+        let iv = read_u64_le_chk(bs, pos)?.to_i64()
+        pos += 8
+        return .Ok((cell_int(iv), pos))
+    }
+    if k == SQL_FLOAT {
+        let fb = read_u64_le_chk(bs, pos)?
+        pos += 8
+        return .Ok((cell_float(std.f64.from_bits(fb)), pos))
+    }
+    if k == SQL_TEXT || k == SQL_BLOB {
+        let blen = read_u32_le_chk(bs, pos)?.to_u64()
+        pos += 4
+        if pos + blen > bs.len() { return .Err(.Error { detail: "database disk image is malformed" }) }
+        let raw = bs[pos..(pos + blen)].to_vec()
+        pos += blen
+        if k == SQL_TEXT { return .Ok((cell_text(move raw), pos)) }
+        return .Ok((cell_blob(move raw), pos))
+    }
+    .Err(.Error { detail: "database disk image is malformed" })
+}
+
 priv fn deserialize_db_tables(bs: [u8]) -> Result<Vec<SqlTable>, SqliteError> {
     if bs.len() == 0 { return .Ok(Vec.new()) }
     if bs.len() < 16 {
         return .Err(.Error { detail: "file is not a database" })
     }
-    let magic = b"BMSQL1\x00\x00"
-    for i in 0..8u64 {
-        if bs[i] != magic[i] {
-            return .Err(.Error { detail: "file is not a database" })
-        }
+    let magic1 = b"BMSQL1\x00\x00"
+    let magic2 = b"BMSQL2\x00\x00"
+    let is_v1 = for i in 0..8u64 {
+        if bs[i] != magic1[i] { break false }
+    } else {
+        true
+    }
+    let is_v2 = for i in 0..8u64 {
+        if bs[i] != magic2[i] { break false }
+    } else {
+        true
+    }
+    if !is_v1 && !is_v2 {
+        return .Err(.Error { detail: "file is not a database" })
     }
     let expected_crc = read_u32_le_chk(bs, 8)?
     let actual_crc = libs.zlib_bridge.crc32(bs[12..bs.len()])
@@ -635,6 +697,13 @@ priv fn deserialize_db_tables(bs: [u8]) -> Result<Vec<SqlTable>, SqliteError> {
             pos += clen
             let flg = bs[pos]
             pos += 1
+            let dval = if is_v2 {
+                let dr = read_cell_chk(bs, pos)?
+                pos = dr.1
+                dr.0
+            } else {
+                cell_null()
+            }
             let is_int_pk = (flg & 2u8) != 0u8
             if is_int_pk { int_pk_col = ci.to_i64() }
             let clow = ascii_lower_str(cname)
@@ -645,6 +714,7 @@ priv fn deserialize_db_tables(bs: [u8]) -> Result<Vec<SqlTable>, SqliteError> {
                 is_int_pk: is_int_pk,
                 not_null: (flg & 4u8) != 0u8,
                 is_unique: (flg & 8u8) != 0u8,
+                default_val: dval,
             })
         }
         let nrows = read_u32_le_chk(bs, pos)?.to_u64()
@@ -658,31 +728,46 @@ priv fn deserialize_db_tables(bs: [u8]) -> Result<Vec<SqlTable>, SqliteError> {
             }
             let cells: Vec<SqlCell> = Vec.with_capacity(ncells)
             for _ in 0..ncells {
-                if pos >= bs.len() { return .Err(.Error { detail: "database disk image is malformed" }) }
-                let k = bs[pos]
-                pos += 1
-                if k == SQL_NULL {
-                    cells.push(cell_null())
-                } else if k == SQL_INT {
-                    let iv = read_u64_le_chk(bs, pos)?.to_i64()
-                    pos += 8
-                    cells.push(cell_int(iv))
-                } else if k == SQL_FLOAT {
-                    let fb = read_u64_le_chk(bs, pos)?
-                    pos += 8
-                    cells.push(cell_float(std.f64.from_bits(fb)))
-                } else if k == SQL_TEXT || k == SQL_BLOB {
-                    let blen = read_u32_le_chk(bs, pos)?.to_u64()
-                    pos += 4
-                    if pos + blen > bs.len() { return .Err(.Error { detail: "database disk image is malformed" }) }
-                    let raw = bs[pos..(pos + blen)].to_vec()
-                    pos += blen
-                    if k == SQL_TEXT { cells.push(cell_text(move raw)) } else { cells.push(cell_blob(move raw)) }
-                } else {
-                    return .Err(.Error { detail: "database disk image is malformed" })
-                }
+                let cr = read_cell_chk(bs, pos)?
+                pos = cr.1
+                cells.push(move cr.0)
             }
             rows.push(SqlRow { alive: true, cells: cells })
+        }
+        let idxs: Vec<SqlIndex> = Vec.new()
+        if is_v2 {
+            let nidxs = read_u32_le_chk(bs, pos)?.to_u64()
+            pos += 4
+            idxs.reserve(nidxs)
+            for _ in 0..nidxs {
+                let ilen = read_u32_le_chk(bs, pos)?.to_u64()
+                pos += 4
+                if pos + ilen + 1 > bs.len() { return .Err(.Error { detail: "database disk image is malformed" }) }
+                let iname = try { std.text.from_utf8_slice(bs[pos..(pos + ilen)])? } catch {
+                    std.Malformed { .. } => return .Err(.Error { detail: "database disk image is malformed" }),
+                }
+                pos += ilen
+                let uflg = bs[pos] != 0u8
+                pos += 1
+                let nicols = read_u32_le_chk(bs, pos)?.to_u64()
+                pos += 4
+                let col_idxs: Vec<u64> = Vec.with_capacity(nicols)
+                for _ in 0..nicols {
+                    let c_idx = read_u32_le_chk(bs, pos)?.to_u64()
+                    pos += 4
+                    if c_idx >= ncols {
+                        return .Err(.Error { detail: "database disk image is malformed" })
+                    }
+                    col_idxs.push(c_idx)
+                }
+                idxs.push(SqlIndex {
+                    name_lower: iname,
+                    col_idxs: col_idxs,
+                    unique: uflg,
+                    int_map: Map.new(),
+                    str_map: Map.new(),
+                })
+            }
         }
         let tlow = ascii_lower_str(tname)
         let tbl = SqlTable {
@@ -693,7 +778,7 @@ priv fn deserialize_db_tables(bs: [u8]) -> Result<Vec<SqlTable>, SqliteError> {
             next_rowid: next_rid,
             int_pk_col: int_pk_col,
             pk_int_map: Map.new(),
-            indexes: Vec.new(),
+            indexes: idxs,
         }
         rebuild_table_indexes(mut tbl)
         tables.push(move tbl)
@@ -747,15 +832,46 @@ priv fn write_atomic_db_file(target: str, data: [u8]) needs { std.sys.Fs } fails
     std.sys.Fs.rename(tmp, target)?
 }
 
-priv fn flush_db_to_disk(pool: SqlitePool, di: u64) -> Result<(), SqliteError> needs { std.sys.Fs } {
+priv fn reload_db_from_disk(mut pool: SqlitePool, di: u64) -> Result<(), SqliteError> needs { std.sys.Fs } {
     if pool.dbs[di].in_tx { return .Ok(()) }
     let target: str = match pool.dbs[di].path {
         .Some(p) => p.clone(),
         .None => return .Ok(()),
     }
+    let exists = match try std.sys.Fs.exists(target) {
+        .Ok(e) => e,
+        .Err(_) => return .Ok(()),
+    }
+    if !exists { return .Ok(()) }
+    let raw = match try std.sys.Fs.read(target) {
+        .Ok(v) => v,
+        .Err(_) => return .Err(.Locked { detail: "database is locked" }),
+    }
+    if raw.is_empty() { return .Ok(()) }
+    let loaded = deserialize_db_tables(raw.view_of())?
+    pool.dbs[di].tables = loaded
+    pool.dbs[di].dirty = false
+    .Ok(())
+}
+
+priv fn flush_db_to_disk(mut pool: SqlitePool, di: u64) -> Result<(), SqliteError> needs { std.sys.Fs } {
+    if pool.dbs[di].in_tx || !pool.dbs[di].dirty { return .Ok(()) }
+    if pool.dbs[di].readonly {
+        return .Err(.Error { detail: "attempt to write a readonly database" })
+    }
+    let target: str = match pool.dbs[di].path {
+        .Some(p) => p.clone(),
+        .None => {
+            pool.dbs[di].dirty = false
+            return .Ok(())
+        },
+    }
     let data = serialize_db_tables(pool.dbs[di].tables)
     match try write_atomic_db_file(target, data.view_of()) {
-        .Ok(_) => .Ok(()),
+        .Ok(_) => {
+            pool.dbs[di].dirty = false
+            .Ok(())
+        },
         .Err(_) => .Err(.Error { detail: "unable to commit database file" }),
     }
 }
@@ -1062,6 +1178,7 @@ priv struct ExprNode {
     int_val: i64
     float_val: f64
     name: str
+    qual: str
     bytes: Vec<u8>
     args: Vec<u64>
 }
@@ -1083,7 +1200,7 @@ priv fn parse_expr_or(toks: Vec<Token>, pos: u64, mut arena: Vec<ExprNode>, dept
     let cur = r.1
     while tok_is_kw(toks, cur, "OR") {
         let r2 = parse_expr_and(toks, cur + 1, mut arena, depth + 1)?
-        lhs = push_expr(mut arena, move ExprNode { kind: EX_BIN, op: OP_OR, lhs: lhs, rhs: r2.0, extra: 0, int_val: 0, float_val: 0.0, name: "", bytes: Vec.new(), args: Vec.new() })
+        lhs = push_expr(mut arena, move ExprNode { kind: EX_BIN, op: OP_OR, lhs: lhs, rhs: r2.0, extra: 0, int_val: 0, float_val: 0.0, name: "", qual: "", bytes: Vec.new(), args: Vec.new() })
         cur = r2.1
     }
     .Ok((lhs, cur))
@@ -1095,7 +1212,7 @@ priv fn parse_expr_and(toks: Vec<Token>, pos: u64, mut arena: Vec<ExprNode>, dep
     let cur = r.1
     while tok_is_kw(toks, cur, "AND") {
         let r2 = parse_expr_not(toks, cur + 1, mut arena, depth + 1)?
-        lhs = push_expr(mut arena, move ExprNode { kind: EX_BIN, op: OP_AND, lhs: lhs, rhs: r2.0, extra: 0, int_val: 0, float_val: 0.0, name: "", bytes: Vec.new(), args: Vec.new() })
+        lhs = push_expr(mut arena, move ExprNode { kind: EX_BIN, op: OP_AND, lhs: lhs, rhs: r2.0, extra: 0, int_val: 0, float_val: 0.0, name: "", qual: "", bytes: Vec.new(), args: Vec.new() })
         cur = r2.1
     }
     .Ok((lhs, cur))
@@ -1104,7 +1221,7 @@ priv fn parse_expr_and(toks: Vec<Token>, pos: u64, mut arena: Vec<ExprNode>, dep
 priv fn parse_expr_not(toks: Vec<Token>, pos: u64, mut arena: Vec<ExprNode>, depth: u32) -> Result<(u64, u64), SqliteError> {
     if tok_is_kw(toks, pos, "NOT") {
         let r = parse_expr_not(toks, pos + 1, mut arena, depth + 1)?
-        let id = push_expr(mut arena, move ExprNode { kind: EX_NOT, op: 0, lhs: r.0, rhs: 0, extra: 0, int_val: 0, float_val: 0.0, name: "", bytes: Vec.new(), args: Vec.new() })
+        let id = push_expr(mut arena, move ExprNode { kind: EX_NOT, op: 0, lhs: r.0, rhs: 0, extra: 0, int_val: 0, float_val: 0.0, name: "", qual: "", bytes: Vec.new(), args: Vec.new() })
         return .Ok((id, r.1))
     }
     parse_expr_cmp(toks, pos, mut arena, depth + 1)
@@ -1117,11 +1234,11 @@ priv fn parse_expr_cmp(toks: Vec<Token>, pos: u64, mut arena: Vec<ExprNode>, dep
 
     if tok_is_kw(toks, cur, "IS") {
         if tok_is_kw(toks, cur + 1, "NOT") && tok_is_kw(toks, cur + 2, "NULL") {
-            let id = push_expr(mut arena, move ExprNode { kind: EX_IS_NOT_NULL, op: 0, lhs: lhs, rhs: 0, extra: 0, int_val: 0, float_val: 0.0, name: "", bytes: Vec.new(), args: Vec.new() })
+            let id = push_expr(mut arena, move ExprNode { kind: EX_IS_NOT_NULL, op: 0, lhs: lhs, rhs: 0, extra: 0, int_val: 0, float_val: 0.0, name: "", qual: "", bytes: Vec.new(), args: Vec.new() })
             return .Ok((id, cur + 3))
         }
         if tok_is_kw(toks, cur + 1, "NULL") {
-            let id = push_expr(mut arena, move ExprNode { kind: EX_IS_NULL, op: 0, lhs: lhs, rhs: 0, extra: 0, int_val: 0, float_val: 0.0, name: "", bytes: Vec.new(), args: Vec.new() })
+            let id = push_expr(mut arena, move ExprNode { kind: EX_IS_NULL, op: 0, lhs: lhs, rhs: 0, extra: 0, int_val: 0, float_val: 0.0, name: "", qual: "", bytes: Vec.new(), args: Vec.new() })
             return .Ok((id, cur + 2))
         }
         return .Err(.Error { detail: "expected NULL after IS" })
@@ -1157,7 +1274,7 @@ priv fn parse_expr_cmp(toks: Vec<Token>, pos: u64, mut arena: Vec<ExprNode>, dep
             return .Err(.Error { detail: "expected ')' after IN list" })
         }
         cur += 1
-        let node_id = push_expr(mut arena, move ExprNode { kind: EX_IN, op: if negated { 1u8 } else { 0u8 }, lhs: lhs, rhs: 0, extra: 0, int_val: 0, float_val: 0.0, name: "", bytes: Vec.new(), args: items })
+        let node_id = push_expr(mut arena, move ExprNode { kind: EX_IN, op: if negated { 1u8 } else { 0u8 }, lhs: lhs, rhs: 0, extra: 0, int_val: 0, float_val: 0.0, name: "", qual: "", bytes: Vec.new(), args: items })
         return .Ok((node_id, cur))
     }
 
@@ -1167,15 +1284,15 @@ priv fn parse_expr_cmp(toks: Vec<Token>, pos: u64, mut arena: Vec<ExprNode>, dep
             return .Err(.Error { detail: "expected AND in BETWEEN" })
         }
         let hi = parse_expr_add(toks, lo.1 + 1, mut arena, depth + 1)?
-        let node_id = push_expr(mut arena, move ExprNode { kind: EX_BETWEEN, op: if negated { 1u8 } else { 0u8 }, lhs: lhs, rhs: lo.0, extra: hi.0, int_val: 0, float_val: 0.0, name: "", bytes: Vec.new(), args: Vec.new() })
+        let node_id = push_expr(mut arena, move ExprNode { kind: EX_BETWEEN, op: if negated { 1u8 } else { 0u8 }, lhs: lhs, rhs: lo.0, extra: hi.0, int_val: 0, float_val: 0.0, name: "", qual: "", bytes: Vec.new(), args: Vec.new() })
         return .Ok((node_id, hi.1))
     }
 
     if tok_is_kw(toks, cur, "LIKE") {
         let r2 = parse_expr_add(toks, cur + 1, mut arena, depth + 1)?
-        let node_id = push_expr(mut arena, move ExprNode { kind: EX_BIN, op: OP_LIKE, lhs: lhs, rhs: r2.0, extra: 0, int_val: 0, float_val: 0.0, name: "", bytes: Vec.new(), args: Vec.new() })
+        let node_id = push_expr(mut arena, move ExprNode { kind: EX_BIN, op: OP_LIKE, lhs: lhs, rhs: r2.0, extra: 0, int_val: 0, float_val: 0.0, name: "", qual: "", bytes: Vec.new(), args: Vec.new() })
         if negated {
-            let neg_id = push_expr(mut arena, move ExprNode { kind: EX_NOT, op: 0, lhs: node_id, rhs: 0, extra: 0, int_val: 0, float_val: 0.0, name: "", bytes: Vec.new(), args: Vec.new() })
+            let neg_id = push_expr(mut arena, move ExprNode { kind: EX_NOT, op: 0, lhs: node_id, rhs: 0, extra: 0, int_val: 0, float_val: 0.0, name: "", qual: "", bytes: Vec.new(), args: Vec.new() })
             return .Ok((neg_id, r2.1))
         }
         return .Ok((node_id, r2.1))
@@ -1192,7 +1309,7 @@ priv fn parse_expr_cmp(toks: Vec<Token>, pos: u64, mut arena: Vec<ExprNode>, dep
             else { 0u8 }
         if op != 0u8 {
             let r2 = parse_expr_add(toks, cur + 1, mut arena, depth + 1)?
-            let id = push_expr(mut arena, move ExprNode { kind: EX_BIN, op: op, lhs: lhs, rhs: r2.0, extra: 0, int_val: 0, float_val: 0.0, name: "", bytes: Vec.new(), args: Vec.new() })
+            let id = push_expr(mut arena, move ExprNode { kind: EX_BIN, op: op, lhs: lhs, rhs: r2.0, extra: 0, int_val: 0, float_val: 0.0, name: "", qual: "", bytes: Vec.new(), args: Vec.new() })
             return .Ok((id, r2.1))
         }
     }
@@ -1211,7 +1328,7 @@ priv fn parse_expr_add(toks: Vec<Token>, pos: u64, mut arena: Vec<ExprNode>, dep
             else { 0u8 }
         if op == 0u8 { break }
         let r2 = parse_expr_mul(toks, cur + 1, mut arena, depth + 1)?
-        lhs = push_expr(mut arena, move ExprNode { kind: EX_BIN, op: op, lhs: lhs, rhs: r2.0, extra: 0, int_val: 0, float_val: 0.0, name: "", bytes: Vec.new(), args: Vec.new() })
+        lhs = push_expr(mut arena, move ExprNode { kind: EX_BIN, op: op, lhs: lhs, rhs: r2.0, extra: 0, int_val: 0, float_val: 0.0, name: "", qual: "", bytes: Vec.new(), args: Vec.new() })
         cur = r2.1
     }
     .Ok((lhs, cur))
@@ -1229,7 +1346,7 @@ priv fn parse_expr_mul(toks: Vec<Token>, pos: u64, mut arena: Vec<ExprNode>, dep
             else { 0u8 }
         if op == 0u8 { break }
         let r2 = parse_expr_unary(toks, cur + 1, mut arena, depth + 1)?
-        lhs = push_expr(mut arena, move ExprNode { kind: EX_BIN, op: op, lhs: lhs, rhs: r2.0, extra: 0, int_val: 0, float_val: 0.0, name: "", bytes: Vec.new(), args: Vec.new() })
+        lhs = push_expr(mut arena, move ExprNode { kind: EX_BIN, op: op, lhs: lhs, rhs: r2.0, extra: 0, int_val: 0, float_val: 0.0, name: "", qual: "", bytes: Vec.new(), args: Vec.new() })
         cur = r2.1
     }
     .Ok((lhs, cur))
@@ -1238,7 +1355,7 @@ priv fn parse_expr_mul(toks: Vec<Token>, pos: u64, mut arena: Vec<ExprNode>, dep
 priv fn parse_expr_unary(toks: Vec<Token>, pos: u64, mut arena: Vec<ExprNode>, depth: u32) -> Result<(u64, u64), SqliteError> {
     if pos < toks.len() && toks[pos].kind == TK_MINUS {
         let r = parse_expr_unary(toks, pos + 1, mut arena, depth + 1)?
-        let id = push_expr(mut arena, move ExprNode { kind: EX_NEG, op: 0, lhs: r.0, rhs: 0, extra: 0, int_val: 0, float_val: 0.0, name: "", bytes: Vec.new(), args: Vec.new() })
+        let id = push_expr(mut arena, move ExprNode { kind: EX_NEG, op: 0, lhs: r.0, rhs: 0, extra: 0, int_val: 0, float_val: 0.0, name: "", qual: "", bytes: Vec.new(), args: Vec.new() })
         return .Ok((id, r.1))
     }
     if pos < toks.len() && toks[pos].kind == TK_PLUS {
@@ -1260,36 +1377,36 @@ priv fn parse_expr_atom(toks: Vec<Token>, pos: u64, mut arena: Vec<ExprNode>, de
         return .Ok((r.0, r.1 + 1))
     }
     if tk == TK_INT {
-        let id = push_expr(mut arena, move ExprNode { kind: EX_INT, op: 0, lhs: 0, rhs: 0, extra: 0, int_val: toks[pos].int_val, float_val: 0.0, name: "", bytes: Vec.new(), args: Vec.new() })
+        let id = push_expr(mut arena, move ExprNode { kind: EX_INT, op: 0, lhs: 0, rhs: 0, extra: 0, int_val: toks[pos].int_val, float_val: 0.0, name: "", qual: "", bytes: Vec.new(), args: Vec.new() })
         return .Ok((id, pos + 1))
     }
     if tk == TK_FLOAT {
-        let id = push_expr(mut arena, move ExprNode { kind: EX_FLOAT, op: 0, lhs: 0, rhs: 0, extra: 0, int_val: 0, float_val: toks[pos].float_val, name: "", bytes: Vec.new(), args: Vec.new() })
+        let id = push_expr(mut arena, move ExprNode { kind: EX_FLOAT, op: 0, lhs: 0, rhs: 0, extra: 0, int_val: 0, float_val: toks[pos].float_val, name: "", qual: "", bytes: Vec.new(), args: Vec.new() })
         return .Ok((id, pos + 1))
     }
     if tk == TK_STR {
-        let id = push_expr(mut arena, move ExprNode { kind: EX_STR, op: 0, lhs: 0, rhs: 0, extra: 0, int_val: 0, float_val: 0.0, name: "", bytes: toks[pos].bytes.clone(), args: Vec.new() })
+        let id = push_expr(mut arena, move ExprNode { kind: EX_STR, op: 0, lhs: 0, rhs: 0, extra: 0, int_val: 0, float_val: 0.0, name: "", qual: "", bytes: toks[pos].bytes.clone(), args: Vec.new() })
         return .Ok((id, pos + 1))
     }
     if tk == TK_BLOB {
-        let id = push_expr(mut arena, move ExprNode { kind: EX_BLOB, op: 0, lhs: 0, rhs: 0, extra: 0, int_val: 0, float_val: 0.0, name: "", bytes: toks[pos].bytes.clone(), args: Vec.new() })
+        let id = push_expr(mut arena, move ExprNode { kind: EX_BLOB, op: 0, lhs: 0, rhs: 0, extra: 0, int_val: 0, float_val: 0.0, name: "", qual: "", bytes: toks[pos].bytes.clone(), args: Vec.new() })
         return .Ok((id, pos + 1))
     }
     if tk == TK_PARAM {
-        let id = push_expr(mut arena, move ExprNode { kind: EX_PARAM, op: 0, lhs: 0, rhs: 0, extra: 0, int_val: toks[pos].int_val, float_val: 0.0, name: "", bytes: Vec.new(), args: Vec.new() })
+        let id = push_expr(mut arena, move ExprNode { kind: EX_PARAM, op: 0, lhs: 0, rhs: 0, extra: 0, int_val: toks[pos].int_val, float_val: 0.0, name: "", qual: "", bytes: Vec.new(), args: Vec.new() })
         return .Ok((id, pos + 1))
     }
     if tk == TK_IDENT {
         if toks[pos].upper == "NULL" {
-            let id = push_expr(mut arena, move ExprNode { kind: EX_NULL, op: 0, lhs: 0, rhs: 0, extra: 0, int_val: 0, float_val: 0.0, name: "", bytes: Vec.new(), args: Vec.new() })
+            let id = push_expr(mut arena, move ExprNode { kind: EX_NULL, op: 0, lhs: 0, rhs: 0, extra: 0, int_val: 0, float_val: 0.0, name: "", qual: "", bytes: Vec.new(), args: Vec.new() })
             return .Ok((id, pos + 1))
         }
         if toks[pos].upper == "TRUE" {
-            let id = push_expr(mut arena, move ExprNode { kind: EX_INT, op: 0, lhs: 0, rhs: 0, extra: 0, int_val: 1, float_val: 0.0, name: "", bytes: Vec.new(), args: Vec.new() })
+            let id = push_expr(mut arena, move ExprNode { kind: EX_INT, op: 0, lhs: 0, rhs: 0, extra: 0, int_val: 1, float_val: 0.0, name: "", qual: "", bytes: Vec.new(), args: Vec.new() })
             return .Ok((id, pos + 1))
         }
         if toks[pos].upper == "FALSE" {
-            let id = push_expr(mut arena, move ExprNode { kind: EX_INT, op: 0, lhs: 0, rhs: 0, extra: 0, int_val: 0, float_val: 0.0, name: "", bytes: Vec.new(), args: Vec.new() })
+            let id = push_expr(mut arena, move ExprNode { kind: EX_INT, op: 0, lhs: 0, rhs: 0, extra: 0, int_val: 0, float_val: 0.0, name: "", qual: "", bytes: Vec.new(), args: Vec.new() })
             return .Ok((id, pos + 1))
         }
         // Function call `FUNC(...)`
@@ -1317,18 +1434,20 @@ priv fn parse_expr_atom(toks: Vec<Token>, pos: u64, mut arena: Vec<ExprNode>, de
             if cur >= toks.len() || toks[cur].kind != TK_RPAREN {
                 return .Err(.Error { detail: "missing ')' in function call" })
             }
-            let id = push_expr(mut arena, move ExprNode { kind: EX_FUNC, op: is_star, lhs: 0, rhs: 0, extra: 0, int_val: 0, float_val: 0.0, name: fname, bytes: Vec.new(), args: fargs })
+            let id = push_expr(mut arena, move ExprNode { kind: EX_FUNC, op: is_star, lhs: 0, rhs: 0, extra: 0, int_val: 0, float_val: 0.0, name: fname, qual: "", bytes: Vec.new(), args: fargs })
             return .Ok((id, cur + 1))
         }
-        // Column reference `col` or `table.col`
+        // Column reference `col` or `qual.col` (including `excluded.col`)
+        let qual_low = ""
         let col_name = toks[pos].text.clone()
         let next_pos = pos + 1
         if next_pos + 1 < toks.len() && toks[next_pos].kind == TK_DOT && toks[next_pos + 1].kind == TK_IDENT {
+            qual_low = ascii_lower_str(toks[pos].text)
             col_name = toks[next_pos + 1].text.clone()
             next_pos += 2
         }
         let col_low = ascii_lower_str(col_name)
-        let id = push_expr(mut arena, move ExprNode { kind: EX_COL, op: 0, lhs: 0, rhs: 0, extra: 0, int_val: 0, float_val: 0.0, name: col_low, bytes: Vec.new(), args: Vec.new() })
+        let id = push_expr(mut arena, move ExprNode { kind: EX_COL, op: 0, lhs: 0, rhs: 0, extra: 0, int_val: 0, float_val: 0.0, name: col_low, qual: qual_low, bytes: Vec.new(), args: Vec.new() })
         return .Ok((id, next_pos))
     }
     .Err(.Error { detail: "syntax error in SQL expression" })
@@ -1381,6 +1500,20 @@ priv fn eval_expr(
     has_row: bool,
     params: Vec<SqlCell>,
 ) -> Result<SqlCell, SqliteError> {
+    eval_expr_ctx(arena, id, cols, row_cells, has_row, params, "", Vec.new(), false)
+}
+
+priv fn eval_expr_ctx(
+    arena: Vec<ExprNode>,
+    id: u64,
+    cols: Vec<SqlColDef>,
+    row_cells: Vec<SqlCell>,
+    has_row: bool,
+    params: Vec<SqlCell>,
+    tbl_name_lower: str,
+    excl_cells: Vec<SqlCell>,
+    has_excl: bool,
+) -> Result<SqlCell, SqliteError> {
     let k = arena[id].kind
     if k == EX_NULL { return .Ok(cell_null()) }
     if k == EX_INT { return .Ok(cell_int(arena[id].int_val)) }
@@ -1401,17 +1534,38 @@ priv fn eval_expr(
         return .Ok(cell_clone(params[p_one.to_u64() - 1]))
     }
     if k == EX_COL {
-        if !has_row {
-            return .Err(.Error { detail: "no such column: ${arena[id].name}" })
+        let q = arena[id].qual.clone()
+        let nm = arena[id].name.clone()
+        if q == "excluded" {
+            if !has_excl {
+                return .Err(.Error { detail: "no such column: excluded.${nm}" })
+            }
+            let .Some(ci) = find_col_idx(cols, nm) else {
+                return .Err(.Error { detail: "no such column: excluded.${nm}" })
+            }
+            if ci >= excl_cells.len() { return .Ok(cell_null()) }
+            return .Ok(cell_clone(excl_cells[ci]))
         }
-        let .Some(ci) = find_col_idx(cols, arena[id].name) else {
-            return .Err(.Error { detail: "no such column: ${arena[id].name}" })
+        if !has_row {
+            if q != "" {
+                return .Err(.Error { detail: "no such column: ${q}.${nm}" })
+            }
+            return .Err(.Error { detail: "no such column: ${nm}" })
+        }
+        if q != "" && tbl_name_lower != "" && q != tbl_name_lower {
+            return .Err(.Error { detail: "no such column: ${q}.${nm}" })
+        }
+        let .Some(ci) = find_col_idx(cols, nm) else {
+            if q != "" {
+                return .Err(.Error { detail: "no such column: ${q}.${nm}" })
+            }
+            return .Err(.Error { detail: "no such column: ${nm}" })
         }
         if ci >= row_cells.len() { return .Ok(cell_null()) }
         return .Ok(cell_clone(row_cells[ci]))
     }
     if k == EX_NEG {
-        let v = eval_expr(arena, arena[id].lhs, cols, row_cells, has_row, params)?
+        let v = eval_expr_ctx(arena, arena[id].lhs, cols, row_cells, has_row, params, tbl_name_lower, excl_cells, has_excl)?
         if v.kind == SQL_INT {
             if v.int_val == std.i64.MIN {
                 return .Ok(cell_float(9223372036854775808.0))
@@ -1422,25 +1576,25 @@ priv fn eval_expr(
         return .Ok(cell_null())
     }
     if k == EX_NOT {
-        let v = eval_expr(arena, arena[id].lhs, cols, row_cells, has_row, params)?
+        let v = eval_expr_ctx(arena, arena[id].lhs, cols, row_cells, has_row, params, tbl_name_lower, excl_cells, has_excl)?
         if v.kind == SQL_NULL { return .Ok(cell_null()) }
         return .Ok(cell_int(if cell_is_truthy(v) { 0 } else { 1 }))
     }
     if k == EX_IS_NULL {
-        let v = eval_expr(arena, arena[id].lhs, cols, row_cells, has_row, params)?
+        let v = eval_expr_ctx(arena, arena[id].lhs, cols, row_cells, has_row, params, tbl_name_lower, excl_cells, has_excl)?
         return .Ok(cell_int(if v.kind == SQL_NULL { 1 } else { 0 }))
     }
     if k == EX_IS_NOT_NULL {
-        let v = eval_expr(arena, arena[id].lhs, cols, row_cells, has_row, params)?
+        let v = eval_expr_ctx(arena, arena[id].lhs, cols, row_cells, has_row, params, tbl_name_lower, excl_cells, has_excl)?
         return .Ok(cell_int(if v.kind != SQL_NULL { 1 } else { 0 }))
     }
     if k == EX_IN {
-        let lv = eval_expr(arena, arena[id].lhs, cols, row_cells, has_row, params)?
+        let lv = eval_expr_ctx(arena, arena[id].lhs, cols, row_cells, has_row, params, tbl_name_lower, excl_cells, has_excl)?
         if lv.kind == SQL_NULL { return .Ok(cell_null()) }
         let matched = false
         let saw_null = false
         for j in 0..arena[id].args.len() {
-            let rv = eval_expr(arena, arena[id].args[j], cols, row_cells, has_row, params)?
+            let rv = eval_expr_ctx(arena, arena[id].args[j], cols, row_cells, has_row, params, tbl_name_lower, excl_cells, has_excl)?
             if rv.kind == SQL_NULL {
                 saw_null = true
             } else if cell_cmp(lv, rv) == 0 {
@@ -1453,9 +1607,9 @@ priv fn eval_expr(
         return .Ok(cell_int(if res { 1 } else { 0 }))
     }
     if k == EX_BETWEEN {
-        let v = eval_expr(arena, arena[id].lhs, cols, row_cells, has_row, params)?
-        let lo = eval_expr(arena, arena[id].rhs, cols, row_cells, has_row, params)?
-        let hi = eval_expr(arena, arena[id].extra, cols, row_cells, has_row, params)?
+        let v = eval_expr_ctx(arena, arena[id].lhs, cols, row_cells, has_row, params, tbl_name_lower, excl_cells, has_excl)?
+        let lo = eval_expr_ctx(arena, arena[id].rhs, cols, row_cells, has_row, params, tbl_name_lower, excl_cells, has_excl)?
+        let hi = eval_expr_ctx(arena, arena[id].extra, cols, row_cells, has_row, params, tbl_name_lower, excl_cells, has_excl)?
         if v.kind == SQL_NULL || lo.kind == SQL_NULL || hi.kind == SQL_NULL { return .Ok(cell_null()) }
         let in_rng = cell_cmp(v, lo) >= 0 && cell_cmp(v, hi) <= 0
         let res = if arena[id].op != 0u8 { !in_rng } else { in_rng }
@@ -1464,7 +1618,7 @@ priv fn eval_expr(
     if k == EX_FUNC {
         let fn_name = arena[id].name.clone()
         if fn_name == "ABS" && arena[id].args.len() == 1 {
-            let v = eval_expr(arena, arena[id].args[0], cols, row_cells, has_row, params)?
+            let v = eval_expr_ctx(arena, arena[id].args[0], cols, row_cells, has_row, params, tbl_name_lower, excl_cells, has_excl)?
             if v.kind == SQL_INT {
                 if v.int_val == std.i64.MIN {
                     return .Err(.Error { detail: "integer overflow" })
@@ -1475,13 +1629,13 @@ priv fn eval_expr(
             return .Ok(cell_null())
         }
         if fn_name == "LENGTH" && arena[id].args.len() == 1 {
-            let v = eval_expr(arena, arena[id].args[0], cols, row_cells, has_row, params)?
+            let v = eval_expr_ctx(arena, arena[id].args[0], cols, row_cells, has_row, params, tbl_name_lower, excl_cells, has_excl)?
             if v.kind == SQL_NULL { return .Ok(cell_null()) }
             if v.kind == SQL_TEXT || v.kind == SQL_BLOB { return .Ok(cell_int(v.bytes.len().to_i64())) }
             return .Ok(cell_int(0))
         }
         if (fn_name == "LOWER" || fn_name == "UPPER") && arena[id].args.len() == 1 {
-            let v = eval_expr(arena, arena[id].args[0], cols, row_cells, has_row, params)?
+            let v = eval_expr_ctx(arena, arena[id].args[0], cols, row_cells, has_row, params, tbl_name_lower, excl_cells, has_excl)?
             if v.kind == SQL_NULL { return .Ok(cell_null()) }
             let raw = v.bytes.view_of()
             let out: Vec<u8> = Vec.with_capacity(raw.len())
@@ -1495,13 +1649,13 @@ priv fn eval_expr(
         }
         if (fn_name == "COALESCE" || fn_name == "IFNULL") && arena[id].args.len() >= 1 {
             for j in 0..arena[id].args.len() {
-                let v = eval_expr(arena, arena[id].args[j], cols, row_cells, has_row, params)?
+                let v = eval_expr_ctx(arena, arena[id].args[j], cols, row_cells, has_row, params, tbl_name_lower, excl_cells, has_excl)?
                 if v.kind != SQL_NULL { return .Ok(v) }
             }
             return .Ok(cell_null())
         }
         if fn_name == "TYPEOF" && arena[id].args.len() == 1 {
-            let v = eval_expr(arena, arena[id].args[0], cols, row_cells, has_row, params)?
+            let v = eval_expr_ctx(arena, arena[id].args[0], cols, row_cells, has_row, params, tbl_name_lower, excl_cells, has_excl)?
             let tstr = if v.kind == SQL_NULL { "null" }
                 else if v.kind == SQL_INT { "integer" }
                 else if v.kind == SQL_FLOAT { "real" }
@@ -1515,23 +1669,23 @@ priv fn eval_expr(
     if k == EX_BIN {
         let op = arena[id].op
         if op == OP_AND {
-            let lv = eval_expr(arena, arena[id].lhs, cols, row_cells, has_row, params)?
+            let lv = eval_expr_ctx(arena, arena[id].lhs, cols, row_cells, has_row, params, tbl_name_lower, excl_cells, has_excl)?
             if lv.kind != SQL_NULL && !cell_is_truthy(lv) { return .Ok(cell_int(0)) }
-            let rv = eval_expr(arena, arena[id].rhs, cols, row_cells, has_row, params)?
+            let rv = eval_expr_ctx(arena, arena[id].rhs, cols, row_cells, has_row, params, tbl_name_lower, excl_cells, has_excl)?
             if rv.kind != SQL_NULL && !cell_is_truthy(rv) { return .Ok(cell_int(0)) }
             if lv.kind == SQL_NULL || rv.kind == SQL_NULL { return .Ok(cell_null()) }
             return .Ok(cell_int(1))
         }
         if op == OP_OR {
-            let lv = eval_expr(arena, arena[id].lhs, cols, row_cells, has_row, params)?
+            let lv = eval_expr_ctx(arena, arena[id].lhs, cols, row_cells, has_row, params, tbl_name_lower, excl_cells, has_excl)?
             if lv.kind != SQL_NULL && cell_is_truthy(lv) { return .Ok(cell_int(1)) }
-            let rv = eval_expr(arena, arena[id].rhs, cols, row_cells, has_row, params)?
+            let rv = eval_expr_ctx(arena, arena[id].rhs, cols, row_cells, has_row, params, tbl_name_lower, excl_cells, has_excl)?
             if rv.kind != SQL_NULL && cell_is_truthy(rv) { return .Ok(cell_int(1)) }
             if lv.kind == SQL_NULL || rv.kind == SQL_NULL { return .Ok(cell_null()) }
             return .Ok(cell_int(0))
         }
-        let lv = eval_expr(arena, arena[id].lhs, cols, row_cells, has_row, params)?
-        let rv = eval_expr(arena, arena[id].rhs, cols, row_cells, has_row, params)?
+        let lv = eval_expr_ctx(arena, arena[id].lhs, cols, row_cells, has_row, params, tbl_name_lower, excl_cells, has_excl)?
+        let rv = eval_expr_ctx(arena, arena[id].rhs, cols, row_cells, has_row, params, tbl_name_lower, excl_cells, has_excl)?
         if lv.kind == SQL_NULL || rv.kind == SQL_NULL { return .Ok(cell_null()) }
         if op == OP_EQ { return .Ok(cell_int(if cell_cmp(lv, rv) == 0 { 1 } else { 0 })) }
         if op == OP_NEQ { return .Ok(cell_int(if cell_cmp(lv, rv) != 0 { 1 } else { 0 })) }
@@ -1617,6 +1771,13 @@ priv fn check_db_open(pool: SqlitePool, h: SqliteDbHandle) -> Result<u64, Sqlite
     .Ok(di)
 }
 
+priv fn check_db_writable(pool: SqlitePool, di: u64) -> Result<(), SqliteError> {
+    if pool.dbs[di].readonly {
+        return .Err(.Error { detail: "attempt to write a readonly database" })
+    }
+    .Ok(())
+}
+
 priv fn find_table_idx(pool: SqlitePool, di: u64, name_lower: str) -> Option<u64> {
     for i in 0..pool.dbs[di].tables.len() {
         if pool.dbs[di].tables[i].name_lower == name_lower {
@@ -1680,7 +1841,7 @@ priv fn try_indexed_candidates(
             return .Some(out)
         }
         for k in 0..tbl.indexes.len() {
-            if tbl.indexes[k].col_idx == ci {
+            if !tbl.indexes[k].col_idxs.is_empty() && tbl.indexes[k].col_idxs[0] == ci {
                 let out: Vec<u64> = match tbl.indexes[k].int_map.lookup(val.int_val) {
                     .Some(vs) => vs,
                     .None => Vec.new(),
@@ -1693,7 +1854,7 @@ priv fn try_indexed_candidates(
             std.Malformed { .. } => return .None,
         }
         for k in 0..tbl.indexes.len() {
-            if tbl.indexes[k].col_idx == ci {
+            if !tbl.indexes[k].col_idxs.is_empty() && tbl.indexes[k].col_idxs[0] == ci {
                 let out: Vec<u64> = match tbl.indexes[k].str_map.lookup(ks) {
                     .Some(vs) => vs,
                     .None => Vec.new(),
@@ -1717,6 +1878,226 @@ priv struct OrderItem {
     desc: bool
 }
 
+@derive(Copy)
+priv struct UpsertSet {
+    col_idx: u64
+    expr_id: u64
+}
+
+priv struct PendingTableUnique {
+    is_pk: bool
+    col_names: Vec<str>
+}
+
+priv struct UpsertClause {
+    has_target: bool
+    target_cols: Vec<u64>
+    has_target_where: bool
+    target_where_id: u64
+    do_update: bool
+    sets: Vec<UpsertSet>
+    has_where: bool
+    where_id: u64
+}
+
+priv fn col_set_matches(a: Vec<u64>, b: Vec<u64>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let found = for j in 0..b.len() {
+            if a[i] == b[j] { break true }
+        } else {
+            false
+        }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn target_matches_any_unique(tbl: SqlTable, target_cols: Vec<u64>) -> bool {
+    if target_cols.is_empty() { return false }
+    if target_cols.len() == 1 {
+        let ci = target_cols[0]
+        if ci < tbl.cols.len() && tbl.cols[ci].is_unique {
+            return true
+        }
+    }
+    for k in 0..tbl.indexes.len() {
+        if tbl.indexes[k].unique && col_set_matches(target_cols, tbl.indexes[k].col_idxs) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn validate_upsert_expr(
+    arena: Vec<ExprNode>,
+    eid: u64,
+    cols: Vec<SqlColDef>,
+    tbl_name_lower: str,
+    allow_excluded: bool,
+) -> Result<(), SqliteError> {
+    if eid >= arena.len() { return .Ok(()) }
+    if is_aggregate_expr(arena, eid) {
+        return .Err(.Error { detail: "aggregate functions are not allowed in UPSERT" })
+    }
+    let k = arena[eid].kind
+    if k == EX_COL {
+        let q = arena[eid].qual.clone()
+        let nm = arena[eid].name.clone()
+        if q == "excluded" {
+            if !allow_excluded {
+                return .Err(.Error { detail: "no such column: excluded.${nm}" })
+            }
+            let .Some(_) = find_col_idx(cols, nm) else {
+                return .Err(.Error { detail: "no such column: excluded.${nm}" })
+            }
+        } else if q != "" {
+            if q != tbl_name_lower {
+                return .Err(.Error { detail: "no such column: ${q}.${nm}" })
+            }
+            let .Some(_) = find_col_idx(cols, nm) else {
+                return .Err(.Error { detail: "no such column: ${q}.${nm}" })
+            }
+        } else {
+            let .Some(_) = find_col_idx(cols, nm) else {
+                return .Err(.Error { detail: "no such column: ${nm}" })
+            }
+        }
+        return .Ok(())
+    }
+    if k == EX_NEG || k == EX_NOT || k == EX_IS_NULL || k == EX_IS_NOT_NULL {
+        let l = arena[eid].lhs
+        return validate_upsert_expr(arena, l, cols, tbl_name_lower, allow_excluded)
+    }
+    if k == EX_BIN {
+        let l = arena[eid].lhs
+        let r = arena[eid].rhs
+        validate_upsert_expr(arena, l, cols, tbl_name_lower, allow_excluded)?
+        return validate_upsert_expr(arena, r, cols, tbl_name_lower, allow_excluded)
+    }
+    if k == EX_BETWEEN {
+        let l = arena[eid].lhs
+        let r = arena[eid].rhs
+        let ex = arena[eid].extra
+        validate_upsert_expr(arena, l, cols, tbl_name_lower, allow_excluded)?
+        validate_upsert_expr(arena, r, cols, tbl_name_lower, allow_excluded)?
+        return validate_upsert_expr(arena, ex, cols, tbl_name_lower, allow_excluded)
+    }
+    if k == EX_IN {
+        let l = arena[eid].lhs
+        validate_upsert_expr(arena, l, cols, tbl_name_lower, allow_excluded)?
+    }
+    let nargs = arena[eid].args.len()
+    for i in 0..nargs {
+        let child_id = arena[eid].args[i]
+        validate_upsert_expr(arena, child_id, cols, tbl_name_lower, allow_excluded)?
+    }
+    .Ok(())
+}
+
+priv fn find_unique_conflict(
+    tbl: SqlTable,
+    row_cells: Vec<SqlCell>,
+    skip_ri: i64,
+) -> Option<(u64, Vec<u64>)> {
+    let ncols = tbl.cols.len()
+    let nrows = tbl.rows.len()
+    for ci in 0..ncols {
+        if !tbl.cols[ci].is_unique { continue }
+        if ci >= row_cells.len() || row_cells[ci].kind == SQL_NULL { continue }
+        if tbl.int_pk_col >= 0 && tbl.int_pk_col.to_u64() == ci && row_cells[ci].kind == SQL_INT {
+            if tbl.pk_int_map.lookup(row_cells[ci].int_val) is .Some(existing_ri) {
+                if existing_ri.to_i64() != skip_ri && existing_ri < nrows && tbl.rows[existing_ri].alive {
+                    let ccols: Vec<u64> = Vec.with_capacity(1)
+                    ccols.push(ci)
+                    return .Some((existing_ri, ccols))
+                }
+            }
+            continue
+        }
+        for ri in 0..nrows {
+            if ri.to_i64() == skip_ri || !tbl.rows[ri].alive { continue }
+            if ci >= tbl.rows[ri].cells.len() || tbl.rows[ri].cells[ci].kind == SQL_NULL { continue }
+            if cell_cmp(tbl.rows[ri].cells[ci], row_cells[ci]) == 0 {
+                let ccols: Vec<u64> = Vec.with_capacity(1)
+                ccols.push(ci)
+                return .Some((ri, ccols))
+            }
+        }
+    }
+    for k in 0..tbl.indexes.len() {
+        if !tbl.indexes[k].unique || tbl.indexes[k].col_idxs.is_empty() { continue }
+        let nicols = tbl.indexes[k].col_idxs.len()
+        let has_null = for ic in 0..nicols {
+            let c = tbl.indexes[k].col_idxs[ic]
+            if c >= row_cells.len() || row_cells[c].kind == SQL_NULL { break true }
+        } else {
+            false
+        }
+        if has_null { continue }
+        let c0 = tbl.indexes[k].col_idxs[0]
+        let cands_opt: Option<Vec<u64>> = if row_cells[c0].kind == SQL_INT {
+            match tbl.indexes[k].int_map.lookup(row_cells[c0].int_val) {
+                .Some(vs) => .Some(vs),
+                .None => .Some(Vec.new()),
+            }
+        } else if row_cells[c0].kind == SQL_TEXT {
+            let ks_opt: Option<str> = try { .Some(std.text.from_utf8_slice(row_cells[c0].bytes.view_of())?) } catch {
+                std.Malformed { .. } => .None,
+            }
+            if ks_opt is .Some(ks) {
+                match tbl.indexes[k].str_map.lookup(ks) {
+                    .Some(vs) => .Some(vs),
+                    .None => .Some(Vec.new()),
+                }
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+        if cands_opt is .Some(cands) {
+            for ci_k in 0..cands.len() {
+                let ri = cands[ci_k]
+                if ri.to_i64() == skip_ri || ri >= nrows || !tbl.rows[ri].alive { continue }
+                let all_eq = for ic in 0..nicols {
+                    let c = tbl.indexes[k].col_idxs[ic]
+                    if c >= tbl.rows[ri].cells.len()
+                        || tbl.rows[ri].cells[c].kind == SQL_NULL
+                        || cell_cmp(tbl.rows[ri].cells[c], row_cells[c]) != 0
+                    {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if all_eq {
+                    return .Some((ri, tbl.indexes[k].col_idxs.clone()))
+                }
+            }
+        } else {
+            for ri in 0..nrows {
+                if ri.to_i64() == skip_ri || !tbl.rows[ri].alive { continue }
+                let all_eq = for ic in 0..nicols {
+                    let c = tbl.indexes[k].col_idxs[ic]
+                    if c >= tbl.rows[ri].cells.len()
+                        || tbl.rows[ri].cells[c].kind == SQL_NULL
+                        || cell_cmp(tbl.rows[ri].cells[c], row_cells[c]) != 0
+                    {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if all_eq {
+                    return .Some((ri, tbl.indexes[k].col_idxs.clone()))
+                }
+            }
+        }
+    }
+    .None
+}
+
 priv fn validate_returning_expr(
     arena: Vec<ExprNode>,
     eid: u64,
@@ -1726,11 +2107,30 @@ priv fn validate_returning_expr(
     if is_aggregate_expr(arena, eid) {
         return .Err(.Error { detail: "aggregate functions are not allowed in RETURNING" })
     }
-    if arena[eid].kind == EX_COL {
+    let k = arena[eid].kind
+    if k == EX_COL {
         let cname = arena[eid].name.clone()
         let .Some(_) = find_col_idx(cols, cname) else {
             return .Err(.Error { detail: "no such column: ${arena[eid].name}" })
         }
+    } else if k == EX_NEG || k == EX_NOT || k == EX_IS_NULL || k == EX_IS_NOT_NULL {
+        let l = arena[eid].lhs
+        validate_returning_expr(arena, l, cols)?
+    } else if k == EX_BIN {
+        let l = arena[eid].lhs
+        let r = arena[eid].rhs
+        validate_returning_expr(arena, l, cols)?
+        validate_returning_expr(arena, r, cols)?
+    } else if k == EX_BETWEEN {
+        let l = arena[eid].lhs
+        let r = arena[eid].rhs
+        let ex = arena[eid].extra
+        validate_returning_expr(arena, l, cols)?
+        validate_returning_expr(arena, r, cols)?
+        validate_returning_expr(arena, ex, cols)?
+    } else if k == EX_IN {
+        let l = arena[eid].lhs
+        validate_returning_expr(arena, l, cols)?
     }
     let nargs = arena[eid].args.len()
     for i in 0..nargs {
@@ -1883,6 +2283,7 @@ priv fn exec_single_stmt(
         p += 1
         if pname == "USER_VERSION" {
             if p < end_pos && toks[p].kind == TK_EQ && p + 1 < end_pos && toks[p + 1].kind == TK_INT {
+                check_db_writable(pool, di)?
                 pool.dbs[di].user_version = toks[p + 1].int_val
                 return .Ok(empty_changes(0))
             }
@@ -1900,6 +2301,7 @@ priv fn exec_single_stmt(
 
     // CREATE TABLE / CREATE [UNIQUE] INDEX
     if tok_is_kw(toks, start_pos, "CREATE") {
+        check_db_writable(pool, di)?
         let p = start_pos + 1
         let is_unique_idx = false
         if tok_is_kw(toks, p, "UNIQUE") {
@@ -1925,8 +2327,6 @@ priv fn exec_single_stmt(
             p += 1
             if p >= end_pos || toks[p].kind != TK_LPAREN { return .Err(.Error { detail: "expected '(' in CREATE INDEX" }) }
             p += 1
-            if p >= end_pos || toks[p].kind != TK_IDENT { return .Err(.Error { detail: "expected column name in CREATE INDEX" }) }
-            let clow = ascii_lower_str(toks[p].text)
             let .Some(ti) = find_table_idx(pool, di, tlow) else {
                 return .Err(.Error { detail: "no such table" })
             }
@@ -1936,18 +2336,61 @@ priv fn exec_single_stmt(
                     return .Err(.Error { detail: "index already exists" })
                 }
             }
-            let .Some(ci) = find_col_idx(pool.dbs[di].tables[ti].cols, clow) else {
-                return .Err(.Error { detail: "no such column for index" })
+            let idx_cols: Vec<u64> = Vec.with_capacity(4)
+            idx_cols.reserve(4)
+            while p < end_pos && toks[p].kind != TK_RPAREN {
+                if toks[p].kind != TK_IDENT {
+                    return .Err(.Error { detail: "expected column name in CREATE INDEX" })
+                }
+                let clow = ascii_lower_str(toks[p].text)
+                let .Some(ci) = find_col_idx(pool.dbs[di].tables[ti].cols, clow) else {
+                    return .Err(.Error { detail: "no such column: ${toks[p].text}" })
+                }
+                idx_cols.push(ci)
+                p += 1
+                if tok_is_kw(toks, p, "COLLATE") && p + 1 < end_pos && toks[p + 1].kind == TK_IDENT {
+                    p += 2
+                }
+                if tok_is_kw(toks, p, "ASC") || tok_is_kw(toks, p, "DESC") {
+                    p += 1
+                }
+                if p < end_pos && toks[p].kind == TK_COMMA {
+                    p += 1
+                } else {
+                    break
+                }
+            }
+            if p >= end_pos || toks[p].kind != TK_RPAREN {
+                return .Err(.Error { detail: "expected ')' in CREATE INDEX" })
+            }
+            if idx_cols.is_empty() {
+                return .Err(.Error { detail: "expected column name in CREATE INDEX" })
             }
             if is_unique_idx {
                 let nrows = pool.dbs[di].tables[ti].rows.len()
+                let nicols = idx_cols.len()
                 for r1 in 0..nrows {
                     if !pool.dbs[di].tables[ti].rows[r1].alive { continue }
-                    if pool.dbs[di].tables[ti].rows[r1].cells[ci].kind == SQL_NULL { continue }
+                    let r1_null = for ic in 0..nicols {
+                        let c = idx_cols[ic]
+                        if pool.dbs[di].tables[ti].rows[r1].cells[c].kind == SQL_NULL { break true }
+                    } else {
+                        false
+                    }
+                    if r1_null { continue }
                     for r2 in (r1 + 1)..nrows {
                         if !pool.dbs[di].tables[ti].rows[r2].alive { continue }
-                        if pool.dbs[di].tables[ti].rows[r2].cells[ci].kind == SQL_NULL { continue }
-                        if cell_cmp(pool.dbs[di].tables[ti].rows[r1].cells[ci], pool.dbs[di].tables[ti].rows[r2].cells[ci]) == 0 {
+                        let all_eq = for ic in 0..nicols {
+                            let c = idx_cols[ic]
+                            if pool.dbs[di].tables[ti].rows[r2].cells[c].kind == SQL_NULL
+                                || cell_cmp(pool.dbs[di].tables[ti].rows[r1].cells[c], pool.dbs[di].tables[ti].rows[r2].cells[c]) != 0
+                            {
+                                break false
+                            }
+                        } else {
+                            true
+                        }
+                        if all_eq {
                             return .Err(.Error { detail: "UNIQUE constraint failed: index ${idx_name}" })
                         }
                     }
@@ -1955,12 +2398,13 @@ priv fn exec_single_stmt(
             }
             pool.dbs[di].tables[ti].indexes.push(SqlIndex {
                 name_lower: idx_name,
-                col_idx: ci,
+                col_idxs: idx_cols,
                 unique: is_unique_idx,
                 int_map: Map.new(),
                 str_map: Map.new(),
             })
             rebuild_table_indexes(mut pool.dbs[di].tables[ti])
+            pool.dbs[di].dirty = true
             return .Ok(empty_changes(0))
         }
         if !tok_is_kw(toks, p, "TABLE") {
@@ -1987,14 +2431,68 @@ priv fn exec_single_stmt(
         }
         p += 1
         let cols: Vec<SqlColDef> = Vec.with_capacity(8)
+        let col_is_int: Vec<bool> = Vec.with_capacity(8)
+        let pending_uniques: Vec<PendingTableUnique> = Vec.with_capacity(4)
         let int_pk_col: i64 = -1
         cols.reserve(8)
+        col_is_int.reserve(8)
+        pending_uniques.reserve(4)
         while p < end_pos && toks[p].kind != TK_RPAREN {
+            if tok_is_kw(toks, p, "CONSTRAINT") {
+                p += 1
+                if p < end_pos && toks[p].kind == TK_IDENT { p += 1 }
+            }
+            if tok_is_kw(toks, p, "PRIMARY") && tok_is_kw(toks, p + 1, "KEY") {
+                p += 2
+                if p < end_pos && toks[p].kind == TK_LPAREN {
+                    p += 1
+                    let pk_names: Vec<str> = Vec.with_capacity(4)
+                    pk_names.reserve(4)
+                    while p < end_pos && toks[p].kind != TK_RPAREN {
+                        if toks[p].kind == TK_IDENT {
+                            pk_names.push(ascii_lower_str(toks[p].text))
+                            p += 1
+                        }
+                        while p < end_pos && toks[p].kind != TK_COMMA && toks[p].kind != TK_RPAREN {
+                            p += 1
+                        }
+                        if p < end_pos && toks[p].kind == TK_COMMA { p += 1 }
+                    }
+                    if p < end_pos && toks[p].kind == TK_RPAREN { p += 1 }
+                    if !pk_names.is_empty() {
+                        pending_uniques.push(PendingTableUnique { is_pk: true, col_names: pk_names })
+                    }
+                }
+                while p < end_pos && toks[p].kind != TK_COMMA && toks[p].kind != TK_RPAREN { p += 1 }
+                if p < end_pos && toks[p].kind == TK_COMMA { p += 1 }
+                continue
+            }
+            if tok_is_kw(toks, p, "UNIQUE") && p + 1 < end_pos && toks[p + 1].kind == TK_LPAREN {
+                p += 2
+                let u_names: Vec<str> = Vec.with_capacity(4)
+                u_names.reserve(4)
+                while p < end_pos && toks[p].kind != TK_RPAREN {
+                    if toks[p].kind == TK_IDENT {
+                        u_names.push(ascii_lower_str(toks[p].text))
+                        p += 1
+                    }
+                    while p < end_pos && toks[p].kind != TK_COMMA && toks[p].kind != TK_RPAREN {
+                        p += 1
+                    }
+                    if p < end_pos && toks[p].kind == TK_COMMA { p += 1 }
+                }
+                if p < end_pos && toks[p].kind == TK_RPAREN { p += 1 }
+                if !u_names.is_empty() {
+                    pending_uniques.push(PendingTableUnique { is_pk: false, col_names: u_names })
+                }
+                while p < end_pos && toks[p].kind != TK_COMMA && toks[p].kind != TK_RPAREN { p += 1 }
+                if p < end_pos && toks[p].kind == TK_COMMA { p += 1 }
+                continue
+            }
             if tok_is_kw(toks, p, "PRIMARY")
                 || tok_is_kw(toks, p, "UNIQUE")
                 || tok_is_kw(toks, p, "CHECK")
                 || tok_is_kw(toks, p, "FOREIGN")
-                || tok_is_kw(toks, p, "CONSTRAINT")
             {
                 let depth: u32 = 0
                 while p < end_pos {
@@ -2021,6 +2519,7 @@ priv fn exec_single_stmt(
             let is_pk = false
             let not_null = false
             let is_unique = false
+            let default_val = cell_null()
             while p < end_pos && toks[p].kind != TK_COMMA && toks[p].kind != TK_RPAREN {
                 if tok_is_kw(toks, p, "INTEGER") || tok_is_kw(toks, p, "INT") {
                     is_int_type = true
@@ -2032,6 +2531,65 @@ priv fn exec_single_stmt(
                     p += 1
                 } else if tok_is_kw(toks, p, "UNIQUE") {
                     is_unique = true
+                } else if tok_is_kw(toks, p, "DEFAULT") {
+                    p += 1
+                    if p < end_pos {
+                        if toks[p].kind == TK_LPAREN {
+                            let def_arena: Vec<ExprNode> = Vec.with_capacity(8)
+                            if parse_expr_or(toks, p, mut def_arena, 0) is .Ok(dr) {
+                                if eval_expr(def_arena, dr.0, Vec.new(), Vec.new(), false, Vec.new()) is .Ok(dv) {
+                                    default_val = dv
+                                }
+                                p = dr.1
+                                continue
+                            }
+                        } else if toks[p].kind == TK_MINUS && p + 1 < end_pos && toks[p + 1].kind == TK_INT {
+                            default_val = cell_int(-toks[p + 1].int_val)
+                            p += 2
+                            continue
+                        } else if toks[p].kind == TK_MINUS && p + 1 < end_pos && toks[p + 1].kind == TK_FLOAT {
+                            default_val = cell_float(-toks[p + 1].float_val)
+                            p += 2
+                            continue
+                        } else if toks[p].kind == TK_PLUS && p + 1 < end_pos && toks[p + 1].kind == TK_INT {
+                            default_val = cell_int(toks[p + 1].int_val)
+                            p += 2
+                            continue
+                        } else if toks[p].kind == TK_PLUS && p + 1 < end_pos && toks[p + 1].kind == TK_FLOAT {
+                            default_val = cell_float(toks[p + 1].float_val)
+                            p += 2
+                            continue
+                        } else if toks[p].kind == TK_INT {
+                            default_val = cell_int(toks[p].int_val)
+                            p += 1
+                            continue
+                        } else if toks[p].kind == TK_FLOAT {
+                            default_val = cell_float(toks[p].float_val)
+                            p += 1
+                            continue
+                        } else if toks[p].kind == TK_STR {
+                            default_val = cell_text(toks[p].bytes.clone())
+                            p += 1
+                            continue
+                        } else if toks[p].kind == TK_BLOB {
+                            default_val = cell_blob(toks[p].bytes.clone())
+                            p += 1
+                            continue
+                        } else if tok_is_kw(toks, p, "NULL") {
+                            default_val = cell_null()
+                            p += 1
+                            continue
+                        } else if tok_is_kw(toks, p, "TRUE") {
+                            default_val = cell_int(1)
+                            p += 1
+                            continue
+                        } else if tok_is_kw(toks, p, "FALSE") {
+                            default_val = cell_int(0)
+                            p += 1
+                            continue
+                        }
+                    }
+                    continue
                 } else if toks[p].kind == TK_LPAREN {
                     // Skip type size like VARCHAR(255)
                     let depth: u32 = 1
@@ -2047,6 +2605,7 @@ priv fn exec_single_stmt(
             }
             let is_int_pk = is_pk && is_int_type
             if is_int_pk { int_pk_col = cols.len().to_i64() }
+            col_is_int.push(is_int_type)
             cols.push(SqlColDef {
                 name: cname,
                 name_lower: clow,
@@ -2054,6 +2613,7 @@ priv fn exec_single_stmt(
                 is_int_pk: is_int_pk,
                 not_null: not_null,
                 is_unique: is_unique || is_pk,
+                default_val: default_val,
             })
             if p < end_pos && toks[p].kind == TK_COMMA { p += 1 }
         }
@@ -2063,6 +2623,39 @@ priv fn exec_single_stmt(
         if cols.is_empty() {
             return .Err(.Error { detail: "CREATE TABLE requires at least one column" })
         }
+        let tbl_indexes: Vec<SqlIndex> = Vec.new()
+        for pu in 0..pending_uniques.len() {
+            let is_pk_c = pending_uniques[pu].is_pk
+            let ncn = pending_uniques[pu].col_names.len()
+            let cidxs: Vec<u64> = Vec.with_capacity(ncn)
+            for j in 0..ncn {
+                let cnm = pending_uniques[pu].col_names[j].clone()
+                let .Some(ci) = find_col_idx(cols, cnm) else {
+                    return .Err(.Error { detail: "no such column: ${cnm}" })
+                }
+                cidxs.push(ci)
+            }
+            if cidxs.len() == 1 {
+                let ci = cidxs[0]
+                cols[ci].is_unique = true
+                if is_pk_c {
+                    cols[ci].is_pk = true
+                    if col_is_int[ci] {
+                        cols[ci].is_int_pk = true
+                        int_pk_col = ci.to_i64()
+                    }
+                }
+            } else if cidxs.len() > 1 {
+                let iname = if is_pk_c { "__pk__" } else { "__uniq_${pu}__" }
+                tbl_indexes.push(SqlIndex {
+                    name_lower: iname,
+                    col_idxs: cidxs,
+                    unique: true,
+                    int_map: Map.new(),
+                    str_map: Map.new(),
+                })
+            }
+        }
         pool.dbs[di].tables.push(SqlTable {
             name: tname,
             name_lower: tlow,
@@ -2071,14 +2664,16 @@ priv fn exec_single_stmt(
             next_rowid: 1,
             int_pk_col: int_pk_col,
             pk_int_map: Map.new(),
-            indexes: Vec.new(),
+            indexes: tbl_indexes,
         })
         pool.dbs[di].last_changes = 0
+        pool.dbs[di].dirty = true
         return .Ok(empty_changes(0))
     }
 
     // DROP TABLE
     if tok_is_kw(toks, start_pos, "DROP") && tok_is_kw(toks, start_pos + 1, "TABLE") {
+        check_db_writable(pool, di)?
         let p = start_pos + 2
         let if_exists = false
         if tok_is_kw(toks, p, "IF") && tok_is_kw(toks, p + 1, "EXISTS") {
@@ -2110,11 +2705,13 @@ priv fn exec_single_stmt(
                 .Err(_) => (),
             }
         }
+        pool.dbs[di].dirty = true
         return .Ok(empty_changes(0))
     }
 
-    // INSERT [OR REPLACE | OR IGNORE] INTO table [(cols)] VALUES (...), (...)
+    // INSERT [OR REPLACE | OR IGNORE] INTO table [(cols)] VALUES (...), (...) [ON CONFLICT ...] [RETURNING ...]
     if tok_is_kw(toks, start_pos, "INSERT") {
+        check_db_writable(pool, di)?
         let p = start_pos + 1
         let on_conflict: u8 = 0 // 0=abort, 1=replace, 2=ignore
         if tok_is_kw(toks, p, "OR") {
@@ -2136,6 +2733,7 @@ priv fn exec_single_stmt(
             return .Err(.Error { detail: "no such table" })
         }
         let ncols = pool.dbs[di].tables[ti].cols.len()
+        let tbl_low = pool.dbs[di].tables[ti].name_lower.clone()
         let col_map: Vec<u64> = Vec.with_capacity(ncols)
         if p < end_pos && toks[p].kind == TK_LPAREN {
             p += 1
@@ -2189,7 +2787,7 @@ priv fn exec_single_stmt(
                 return .Err(.Error { detail: "${val_exprs.len()} values for ${col_map.len()} columns" })
             }
             let row_cells: Vec<SqlCell> = Vec.with_capacity(ncols)
-            for _ in 0..ncols { row_cells.push(cell_null()) }
+            for ci in 0..ncols { row_cells.push(cell_clone(pool.dbs[di].tables[ti].cols[ci].default_val)) }
             for k in 0..val_exprs.len() {
                 let ev = eval_expr(arena, val_exprs[k], pool.dbs[di].tables[ti].cols, Vec.new(), false, params)?
                 row_cells[col_map[k]] = ev
@@ -2201,6 +2799,149 @@ priv fn exec_single_stmt(
             }
             break
         }
+
+        // Optional UPSERT clause(s): ON CONFLICT [(col, ...)] [WHERE ...] DO NOTHING | DO UPDATE SET ... [WHERE ...]
+        let upserts: Vec<UpsertClause> = Vec.with_capacity(2)
+        upserts.reserve(2)
+        while tok_is_kw(toks, p, "ON") && tok_is_kw(toks, p + 1, "CONFLICT") {
+            p += 2
+            let has_target = false
+            let target_cols: Vec<u64> = Vec.new()
+            let has_target_where = false
+            let target_where_id: u64 = 0
+            if p < end_pos && toks[p].kind == TK_LPAREN {
+                has_target = true
+                p += 1
+                target_cols.reserve(4)
+                while p < end_pos && toks[p].kind != TK_RPAREN {
+                    if toks[p].kind != TK_IDENT {
+                        return .Err(.Error { detail: "expected column name in ON CONFLICT target" })
+                    }
+                    let clow = ascii_lower_str(toks[p].text)
+                    let .Some(ci) = find_col_idx(pool.dbs[di].tables[ti].cols, clow) else {
+                        return .Err(.Error { detail: "no such column: ${toks[p].text}" })
+                    }
+                    let already = for k in 0..target_cols.len() {
+                        if target_cols[k] == ci { break true }
+                    } else {
+                        false
+                    }
+                    if !already { target_cols.push(ci) }
+                    p += 1
+                    if tok_is_kw(toks, p, "COLLATE") && p + 1 < end_pos && toks[p + 1].kind == TK_IDENT {
+                        p += 2
+                    }
+                    if tok_is_kw(toks, p, "ASC") || tok_is_kw(toks, p, "DESC") {
+                        p += 1
+                    }
+                    if p < end_pos && toks[p].kind == TK_COMMA {
+                        p += 1
+                        if p >= end_pos || toks[p].kind == TK_RPAREN {
+                            return .Err(.Error { detail: "syntax error after ',' in ON CONFLICT target" })
+                        }
+                    } else {
+                        break
+                    }
+                }
+                if p >= end_pos || toks[p].kind != TK_RPAREN {
+                    return .Err(.Error { detail: "expected ')' in ON CONFLICT target" })
+                }
+                p += 1
+                if target_cols.is_empty() {
+                    return .Err(.Error { detail: "empty ON CONFLICT target column list" })
+                }
+                if tok_is_kw(toks, p, "WHERE") {
+                    let rtw = parse_expr_or(toks, p + 1, mut arena, 0)?
+                    has_target_where = true
+                    target_where_id = rtw.0
+                    p = rtw.1
+                    validate_upsert_expr(arena, target_where_id, pool.dbs[di].tables[ti].cols, tbl_low, false)?
+                }
+                if !target_matches_any_unique(pool.dbs[di].tables[ti], target_cols) {
+                    return .Err(.Error { detail: "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint" })
+                }
+            }
+            if !tok_is_kw(toks, p, "DO") {
+                return .Err(.Error { detail: "expected DO in ON CONFLICT clause" })
+            }
+            p += 1
+            if tok_is_kw(toks, p, "NOTHING") {
+                p += 1
+                upserts.push(UpsertClause {
+                    has_target: has_target,
+                    target_cols: target_cols,
+                    has_target_where: has_target_where,
+                    target_where_id: target_where_id,
+                    do_update: false,
+                    sets: Vec.new(),
+                    has_where: false,
+                    where_id: 0,
+                })
+            } else if tok_is_kw(toks, p, "UPDATE") {
+                p += 1
+                if !tok_is_kw(toks, p, "SET") {
+                    return .Err(.Error { detail: "expected SET after DO UPDATE" })
+                }
+                p += 1
+                let sets: Vec<UpsertSet> = Vec.with_capacity(4)
+                sets.reserve(4)
+                while p < end_pos
+                    && !tok_is_kw(toks, p, "WHERE")
+                    && !tok_is_kw(toks, p, "ON")
+                    && !tok_is_kw(toks, p, "RETURNING")
+                {
+                    if toks[p].kind != TK_IDENT {
+                        return .Err(.Error { detail: "expected column name in DO UPDATE SET" })
+                    }
+                    let clow = ascii_lower_str(toks[p].text)
+                    let .Some(ci) = find_col_idx(pool.dbs[di].tables[ti].cols, clow) else {
+                        return .Err(.Error { detail: "no such column: ${toks[p].text}" })
+                    }
+                    p += 1
+                    if p >= end_pos || toks[p].kind != TK_EQ {
+                        return .Err(.Error { detail: "expected '=' in DO UPDATE SET" })
+                    }
+                    p += 1
+                    let re = parse_expr_or(toks, p, mut arena, 0)?
+                    validate_upsert_expr(arena, re.0, pool.dbs[di].tables[ti].cols, tbl_low, true)?
+                    sets.push(UpsertSet { col_idx: ci, expr_id: re.0 })
+                    p = re.1
+                    if p < end_pos && toks[p].kind == TK_COMMA {
+                        p += 1
+                        if p >= end_pos {
+                            return .Err(.Error { detail: "syntax error after ',' in DO UPDATE SET" })
+                        }
+                    } else {
+                        break
+                    }
+                }
+                if sets.is_empty() {
+                    return .Err(.Error { detail: "empty SET clause in DO UPDATE" })
+                }
+                let has_uwhere = false
+                let uwhere_id: u64 = 0
+                if tok_is_kw(toks, p, "WHERE") {
+                    let rw = parse_expr_or(toks, p + 1, mut arena, 0)?
+                    has_uwhere = true
+                    uwhere_id = rw.0
+                    p = rw.1
+                    validate_upsert_expr(arena, uwhere_id, pool.dbs[di].tables[ti].cols, tbl_low, true)?
+                }
+                upserts.push(UpsertClause {
+                    has_target: has_target,
+                    target_cols: target_cols,
+                    has_target_where: has_target_where,
+                    target_where_id: target_where_id,
+                    do_update: true,
+                    sets: sets,
+                    has_where: has_uwhere,
+                    where_id: uwhere_id,
+                })
+            } else {
+                return .Err(.Error { detail: "expected NOTHING or UPDATE after DO in ON CONFLICT" })
+            }
+        }
+
         let has_returning = false
         let ret_projs: Vec<ProjItem> = Vec.new()
         if tok_is_kw(toks, p, "RETURNING") {
@@ -2215,7 +2956,7 @@ priv fn exec_single_stmt(
         if has_returning {
             ret_cells.reserve(pending_rows.len())
         }
-        let multi_snap: Option<SqlTable> = if pending_rows.len() > 1 {
+        let multi_snap: Option<SqlTable> = if pending_rows.len() > 1 || !upserts.is_empty() {
             .Some(clone_table(pool.dbs[di].tables[ti]))
         } else {
             .None
@@ -2226,7 +2967,176 @@ priv fn exec_single_stmt(
             for c_i in 0..ncols {
                 row_cells.push(cell_clone(pending_rows[pr_i][c_i]))
             }
-            // Auto-assign INTEGER PRIMARY KEY if NULL
+
+            // Enforce NOT NULL constraints (INTEGER PRIMARY KEY auto-assigns if NULL)
+            let skip_row = false
+            let c_err: Option<str> = .None
+            for ci in 0..ncols {
+                let is_auto_pk = pool.dbs[di].tables[ti].int_pk_col >= 0 && pool.dbs[di].tables[ti].int_pk_col.to_u64() == ci
+                if !is_auto_pk && pool.dbs[di].tables[ti].cols[ci].not_null && row_cells[ci].kind == SQL_NULL {
+                    if on_conflict == 2 { skip_row = true; break }
+                    c_err = .Some("NOT NULL constraint failed: ${pool.dbs[di].tables[ti].cols[ci].name}")
+                    break
+                }
+            }
+            if c_err is .Some(emsg) {
+                if std.mem.replace(mut multi_snap, .None) is .Some(prev_tbl) {
+                    pool.dbs[di].tables[ti] = prev_tbl
+                }
+                return .Err(.Error { detail: emsg })
+            }
+            if skip_row { continue }
+
+            // Check PRIMARY KEY / UNIQUE column & composite UNIQUE index conflicts
+            let replace_row_idx: i64 = -1
+            let handled_upsert = false
+            if find_unique_conflict(pool.dbs[di].tables[ti], row_cells, -1) is .Some(conf) {
+                let cri = conf.0
+                let conf_cols = conf.1
+                if !upserts.is_empty() {
+                    let matched_u: i64 = -1
+                    for u in 0..upserts.len() {
+                        let target_ok = !upserts[u].has_target || col_set_matches(upserts[u].target_cols, conf_cols)
+                        if !target_ok { continue }
+                        if upserts[u].has_target_where {
+                            let tw_id = upserts[u].target_where_id
+                            let twv = match eval_expr_ctx(arena, tw_id, pool.dbs[di].tables[ti].cols, pool.dbs[di].tables[ti].rows[cri].cells, true, params, tbl_low, row_cells, false) {
+                                .Ok(v) => v,
+                                .Err(e) => {
+                                    if std.mem.replace(mut multi_snap, .None) is .Some(prev_tbl) { pool.dbs[di].tables[ti] = prev_tbl }
+                                    return .Err(e)
+                                },
+                            }
+                            if !cell_is_truthy(twv) { continue }
+                        }
+                        matched_u = u.to_i64()
+                        break
+                    }
+                    if matched_u < 0 {
+                        if std.mem.replace(mut multi_snap, .None) is .Some(prev_tbl) {
+                            pool.dbs[di].tables[ti] = prev_tbl
+                        }
+                        let err_col = if !conf_cols.is_empty() && conf_cols[0] < ncols {
+                            let c0 = conf_cols[0]
+                            pool.dbs[di].tables[ti].cols[c0].name.clone()
+                        } else {
+                            tbl_low.clone()
+                        }
+                        return .Err(.Error { detail: "UNIQUE constraint failed: ${err_col}" })
+                    }
+                    let ui = matched_u.to_u64()
+                    handled_upsert = true
+                    if !upserts[ui].do_update {
+                        // DO NOTHING: skip row, zero change count, omitted from RETURNING
+                        continue
+                    }
+                    // DO UPDATE SET ... [WHERE ...]
+                    let existing_cells: Vec<SqlCell> = Vec.with_capacity(ncols)
+                    let cand: Vec<SqlCell> = Vec.with_capacity(ncols)
+                    for c_i in 0..ncols {
+                        existing_cells.push(cell_clone(pool.dbs[di].tables[ti].rows[cri].cells[c_i]))
+                        cand.push(cell_clone(pool.dbs[di].tables[ti].rows[cri].cells[c_i]))
+                    }
+                    if upserts[ui].has_where {
+                        let wid = upserts[ui].where_id
+                        let wv = match eval_expr_ctx(arena, wid, pool.dbs[di].tables[ti].cols, existing_cells, true, params, tbl_low, row_cells, true) {
+                            .Ok(v) => v,
+                            .Err(e) => {
+                                if std.mem.replace(mut multi_snap, .None) is .Some(prev_tbl) { pool.dbs[di].tables[ti] = prev_tbl }
+                                return .Err(e)
+                            },
+                        }
+                        if !cell_is_truthy(wv) {
+                            continue
+                        }
+                    }
+                    let need_rebuild = false
+                    let nsets = upserts[ui].sets.len()
+                    for s in 0..nsets {
+                        let set_item = upserts[ui].sets[s]
+                        let set_ci = set_item.col_idx
+                        let nv = match eval_expr_ctx(arena, set_item.expr_id, pool.dbs[di].tables[ti].cols, existing_cells, true, params, tbl_low, row_cells, true) {
+                            .Ok(v) => v,
+                            .Err(e) => {
+                                if std.mem.replace(mut multi_snap, .None) is .Some(prev_tbl) { pool.dbs[di].tables[ti] = prev_tbl }
+                                return .Err(e)
+                            },
+                        }
+                        cand[set_ci] = nv
+                        if pool.dbs[di].tables[ti].int_pk_col >= 0 && pool.dbs[di].tables[ti].int_pk_col.to_u64() == set_ci {
+                            need_rebuild = true
+                        } else if !need_rebuild {
+                            need_rebuild = for k in 0..pool.dbs[di].tables[ti].indexes.len() {
+                                let hit = for ic in 0..pool.dbs[di].tables[ti].indexes[k].col_idxs.len() {
+                                    if pool.dbs[di].tables[ti].indexes[k].col_idxs[ic] == set_ci { break true }
+                                } else {
+                                    false
+                                }
+                                if hit { break true }
+                            } else {
+                                false
+                            }
+                        }
+                    }
+                    // Validate NOT NULL constraints on updated candidate row
+                    for ci in 0..ncols {
+                        if pool.dbs[di].tables[ti].cols[ci].not_null && cand[ci].kind == SQL_NULL {
+                            if std.mem.replace(mut multi_snap, .None) is .Some(prev_tbl) { pool.dbs[di].tables[ti] = prev_tbl }
+                            return .Err(.Error { detail: "NOT NULL constraint failed: ${pool.dbs[di].tables[ti].cols[ci].name}" })
+                        }
+                    }
+                    // Validate UNIQUE / PRIMARY KEY constraints against all other live rows
+                    if find_unique_conflict(pool.dbs[di].tables[ti], cand, cri.to_i64()) is .Some(uconf) {
+                        if std.mem.replace(mut multi_snap, .None) is .Some(prev_tbl) { pool.dbs[di].tables[ti] = prev_tbl }
+                        let err_col = if !uconf.1.is_empty() && uconf.1[0] < ncols {
+                            let u0 = uconf.1[0]
+                            pool.dbs[di].tables[ti].cols[u0].name.clone()
+                        } else {
+                            tbl_low.clone()
+                        }
+                        return .Err(.Error { detail: "UNIQUE constraint failed: ${err_col}" })
+                    }
+                    if has_returning {
+                        let rcopy: Vec<SqlCell> = Vec.with_capacity(ncols)
+                        for c_i in 0..ncols {
+                            rcopy.push(cell_clone(cand[c_i]))
+                        }
+                        ret_cells.push(move rcopy)
+                    }
+                    if pool.dbs[di].tables[ti].int_pk_col >= 0 {
+                        let pk_ci = pool.dbs[di].tables[ti].int_pk_col.to_u64()
+                        if cand[pk_ci].kind == SQL_INT && cand[pk_ci].int_val >= pool.dbs[di].tables[ti].next_rowid {
+                            pool.dbs[di].tables[ti].next_rowid = cand[pk_ci].int_val + 1
+                        }
+                    }
+                    pool.dbs[di].tables[ti].rows[cri].cells = cand
+                    if need_rebuild {
+                        rebuild_table_indexes(mut pool.dbs[di].tables[ti])
+                    }
+                    inserted += 1
+                } else {
+                    if on_conflict == 2 {
+                        skip_row = true
+                    } else if on_conflict == 1 {
+                        replace_row_idx = cri.to_i64()
+                    } else {
+                        if std.mem.replace(mut multi_snap, .None) is .Some(prev_tbl) {
+                            pool.dbs[di].tables[ti] = prev_tbl
+                        }
+                        let err_col = if !conf_cols.is_empty() && conf_cols[0] < ncols {
+                            let c0 = conf_cols[0]
+                            pool.dbs[di].tables[ti].cols[c0].name.clone()
+                        } else {
+                            tbl_low.clone()
+                        }
+                        return .Err(.Error { detail: "UNIQUE constraint failed: ${err_col}" })
+                    }
+                }
+            }
+
+            if handled_upsert || skip_row { continue }
+
+            // Auto-assign INTEGER PRIMARY KEY if NULL (only when inserting/replacing a row)
             if pool.dbs[di].tables[ti].int_pk_col >= 0 {
                 let pk_ci = pool.dbs[di].tables[ti].int_pk_col.to_u64()
                 if row_cells[pk_ci].kind == SQL_NULL {
@@ -2238,104 +3148,56 @@ priv fn exec_single_stmt(
                 }
             }
 
-            // Enforce NOT NULL, UNIQUE/PRIMARY KEY columns, and CREATE UNIQUE INDEX constraints
-            let skip_row = false
-            let replace_row_idx: i64 = -1
-            let c_err: Option<str> = .None
-            for ci in 0..ncols {
-                if pool.dbs[di].tables[ti].cols[ci].not_null && row_cells[ci].kind == SQL_NULL {
-                    if on_conflict == 2 { skip_row = true; break }
-                    c_err = .Some("NOT NULL constraint failed: ${pool.dbs[di].tables[ti].cols[ci].name}")
-                    break
+            if has_returning {
+                let rcopy: Vec<SqlCell> = Vec.with_capacity(ncols)
+                for c_i in 0..ncols {
+                    rcopy.push(cell_clone(row_cells[c_i]))
                 }
-                let need_unique = pool.dbs[di].tables[ti].cols[ci].is_unique
-                if !need_unique {
-                    need_unique = for idx_k in 0..pool.dbs[di].tables[ti].indexes.len() {
-                        if pool.dbs[di].tables[ti].indexes[idx_k].unique && pool.dbs[di].tables[ti].indexes[idx_k].col_idx == ci {
-                            break true
-                        }
-                    } else {
-                        false
-                    }
-                }
-                if need_unique && row_cells[ci].kind != SQL_NULL {
-                    if pool.dbs[di].tables[ti].int_pk_col >= 0 && pool.dbs[di].tables[ti].int_pk_col.to_u64() == ci && row_cells[ci].kind == SQL_INT {
-                        if pool.dbs[di].tables[ti].pk_int_map.lookup(row_cells[ci].int_val) is .Some(existing_ri) {
-                            if on_conflict == 2 { skip_row = true; break }
-                            if on_conflict == 1 { replace_row_idx = existing_ri.to_i64() }
-                            else {
-                                c_err = .Some("UNIQUE constraint failed: ${pool.dbs[di].tables[ti].cols[ci].name}")
-                                break
-                            }
-                        }
-                    } else {
-                        for ri in 0..pool.dbs[di].tables[ti].rows.len() {
-                            if !pool.dbs[di].tables[ti].rows[ri].alive { continue }
-                            if cell_cmp(pool.dbs[di].tables[ti].rows[ri].cells[ci], row_cells[ci]) == 0 {
-                                if on_conflict == 2 { skip_row = true; break }
-                                if on_conflict == 1 { replace_row_idx = ri.to_i64(); break }
-                                c_err = .Some("UNIQUE constraint failed: ${pool.dbs[di].tables[ti].cols[ci].name}")
-                                break
-                            }
-                        }
-                        if skip_row || c_err is .Some(_) { break }
-                    }
-                }
+                ret_cells.push(move rcopy)
             }
-            if c_err is .Some(emsg) {
-                if multi_snap is .Some(prev_tbl) {
-                    pool.dbs[di].tables[ti] = prev_tbl
-                }
-                return .Err(.Error { detail: emsg })
-            }
-
-            if !skip_row {
-                if has_returning {
-                    let rcopy: Vec<SqlCell> = Vec.with_capacity(ncols)
-                    for c_i in 0..ncols {
-                        rcopy.push(cell_clone(row_cells[c_i]))
+            if replace_row_idx >= 0 {
+                let rri = replace_row_idx.to_u64()
+                pool.dbs[di].tables[ti].rows[rri].cells = row_cells
+                rebuild_table_indexes(mut pool.dbs[di].tables[ti])
+            } else {
+                let new_ri = pool.dbs[di].tables[ti].rows.len()
+                if pool.dbs[di].tables[ti].int_pk_col >= 0 {
+                    let pk_ci = pool.dbs[di].tables[ti].int_pk_col.to_u64()
+                    if row_cells[pk_ci].kind == SQL_INT {
+                        pool.dbs[di].tables[ti].pk_int_map.insert(row_cells[pk_ci].int_val, new_ri)
                     }
-                    ret_cells.push(move rcopy)
                 }
-                if replace_row_idx >= 0 {
-                    pool.dbs[di].tables[ti].rows[replace_row_idx.to_u64()].cells = row_cells
-                    rebuild_table_indexes(mut pool.dbs[di].tables[ti])
-                } else {
-                    let new_ri = pool.dbs[di].tables[ti].rows.len()
-                    if pool.dbs[di].tables[ti].int_pk_col >= 0 {
-                        let pk_ci = pool.dbs[di].tables[ti].int_pk_col.to_u64()
-                        if row_cells[pk_ci].kind == SQL_INT {
-                            pool.dbs[di].tables[ti].pk_int_map.insert(row_cells[pk_ci].int_val, new_ri)
+                for k in 0..pool.dbs[di].tables[ti].indexes.len() {
+                    if pool.dbs[di].tables[ti].indexes[k].col_idxs.is_empty() { continue }
+                    let ci = pool.dbs[di].tables[ti].indexes[k].col_idxs[0]
+                    if row_cells[ci].kind == SQL_INT {
+                        let kv = row_cells[ci].int_val
+                        let cur: Vec<u64> = match pool.dbs[di].tables[ti].indexes[k].int_map.remove(kv) {
+                            .Some(v) => v,
+                            .None => Vec.with_capacity(1),
                         }
-                    }
-                    for k in 0..pool.dbs[di].tables[ti].indexes.len() {
-                        let ci = pool.dbs[di].tables[ti].indexes[k].col_idx
-                        if row_cells[ci].kind == SQL_INT {
-                            let kv = row_cells[ci].int_val
-                            let cur: Vec<u64> = match pool.dbs[di].tables[ti].indexes[k].int_map.remove(kv) {
-                                .Some(v) => v,
-                                .None => Vec.with_capacity(1),
-                            }
-                            cur.push(new_ri)
-                            pool.dbs[di].tables[ti].indexes[k].int_map.insert(kv, move cur)
-                        } else if row_cells[ci].kind == SQL_TEXT {
-                            let ks = try { std.text.from_utf8_slice(row_cells[ci].bytes.view_of())? } catch {
-                                std.Malformed { .. } => continue,
-                            }
-                            let cur: Vec<u64> = match pool.dbs[di].tables[ti].indexes[k].str_map.remove(ks) {
-                                .Some(v) => v,
-                                .None => Vec.with_capacity(1),
-                            }
-                            cur.push(new_ri)
-                            pool.dbs[di].tables[ti].indexes[k].str_map.insert(move ks, move cur)
+                        cur.push(new_ri)
+                        pool.dbs[di].tables[ti].indexes[k].int_map.insert(kv, move cur)
+                    } else if row_cells[ci].kind == SQL_TEXT {
+                        let ks = try { std.text.from_utf8_slice(row_cells[ci].bytes.view_of())? } catch {
+                            std.Malformed { .. } => continue,
                         }
+                        let cur: Vec<u64> = match pool.dbs[di].tables[ti].indexes[k].str_map.remove(ks) {
+                            .Some(v) => v,
+                            .None => Vec.with_capacity(1),
+                        }
+                        cur.push(new_ri)
+                        pool.dbs[di].tables[ti].indexes[k].str_map.insert(move ks, move cur)
                     }
-                    pool.dbs[di].tables[ti].rows.push(SqlRow { alive: true, cells: row_cells })
                 }
-                inserted += 1
+                pool.dbs[di].tables[ti].rows.push(SqlRow { alive: true, cells: row_cells })
             }
+            inserted += 1
         }
         pool.dbs[di].last_changes = inserted
+        if inserted > 0 {
+            pool.dbs[di].dirty = true
+        }
         if has_returning {
             return eval_returning_rows(arena, ret_projs, pool.dbs[di].tables[ti].cols, ret_cells, inserted, params)
         }
@@ -2344,6 +3206,7 @@ priv fn exec_single_stmt(
 
     // UPDATE table SET col = expr, ... [WHERE expr] [RETURNING ...]
     if tok_is_kw(toks, start_pos, "UPDATE") {
+        check_db_writable(pool, di)?
         let p = start_pos + 1
         if p >= end_pos || toks[p].kind != TK_IDENT {
             return .Err(.Error { detail: "expected table name in UPDATE" })
@@ -2421,19 +3284,10 @@ priv fn exec_single_stmt(
             upd_ridxs.push(ri)
             upd_rows.push(move cand)
         }
-        // Check UNIQUE / PRIMARY KEY columns and UNIQUE indexes across final post-UPDATE state
+        // Check UNIQUE / PRIMARY KEY columns and UNIQUE indexes (single & composite) across final post-UPDATE state
         if !upd_ridxs.is_empty() {
             for ci in 0..ncols {
                 let need_u = pool.dbs[di].tables[ti].cols[ci].is_unique
-                if !need_u {
-                    need_u = for idx_k in 0..pool.dbs[di].tables[ti].indexes.len() {
-                        if pool.dbs[di].tables[ti].indexes[idx_k].unique && pool.dbs[di].tables[ti].indexes[idx_k].col_idx == ci {
-                            break true
-                        }
-                    } else {
-                        false
-                    }
-                }
                 if !need_u { continue }
                 for u1 in 0..upd_ridxs.len() {
                     if upd_rows[u1][ci].kind == SQL_NULL { continue }
@@ -2460,6 +3314,55 @@ priv fn exec_single_stmt(
                     }
                 }
             }
+            for idx_k in 0..pool.dbs[di].tables[ti].indexes.len() {
+                if !pool.dbs[di].tables[ti].indexes[idx_k].unique { continue }
+                let nicols = pool.dbs[di].tables[ti].indexes[idx_k].col_idxs.len()
+                if nicols == 0 { continue }
+                for u1 in 0..upd_ridxs.len() {
+                    let u1_null = for ic in 0..nicols {
+                        let c = pool.dbs[di].tables[ti].indexes[idx_k].col_idxs[ic]
+                        if upd_rows[u1][c].kind == SQL_NULL { break true }
+                    } else {
+                        false
+                    }
+                    if u1_null { continue }
+                    for u2 in (u1 + 1)..upd_ridxs.len() {
+                        let all_eq = for ic in 0..nicols {
+                            let c = pool.dbs[di].tables[ti].indexes[idx_k].col_idxs[ic]
+                            if upd_rows[u2][c].kind == SQL_NULL || cell_cmp(upd_rows[u1][c], upd_rows[u2][c]) != 0 {
+                                break false
+                            }
+                        } else {
+                            true
+                        }
+                        if all_eq {
+                            return .Err(.Error { detail: "UNIQUE constraint failed: index ${pool.dbs[di].tables[ti].indexes[idx_k].name_lower}" })
+                        }
+                    }
+                    for ri in 0..nrows {
+                        if !pool.dbs[di].tables[ti].rows[ri].alive { continue }
+                        let is_upd = for ui in 0..upd_ridxs.len() {
+                            if upd_ridxs[ui] == ri { break true }
+                        } else {
+                            false
+                        }
+                        if is_upd { continue }
+                        let all_eq = for ic in 0..nicols {
+                            let c = pool.dbs[di].tables[ti].indexes[idx_k].col_idxs[ic]
+                            if pool.dbs[di].tables[ti].rows[ri].cells[c].kind == SQL_NULL
+                                || cell_cmp(upd_rows[u1][c], pool.dbs[di].tables[ti].rows[ri].cells[c]) != 0
+                            {
+                                break false
+                            }
+                        } else {
+                            true
+                        }
+                        if all_eq {
+                            return .Err(.Error { detail: "UNIQUE constraint failed: index ${pool.dbs[di].tables[ti].indexes[idx_k].name_lower}" })
+                        }
+                    }
+                }
+            }
             for u in 0..upd_ridxs.len() {
                 let ri = upd_ridxs[u]
                 for ci in 0..ncols {
@@ -2470,6 +3373,9 @@ priv fn exec_single_stmt(
         }
         let updated = upd_ridxs.len()
         pool.dbs[di].last_changes = updated
+        if updated > 0 {
+            pool.dbs[di].dirty = true
+        }
         if has_returning {
             return eval_returning_rows(arena, ret_projs, pool.dbs[di].tables[ti].cols, upd_rows, updated, params)
         }
@@ -2478,6 +3384,7 @@ priv fn exec_single_stmt(
 
     // DELETE FROM table [WHERE expr] [RETURNING ...]
     if tok_is_kw(toks, start_pos, "DELETE") {
+        check_db_writable(pool, di)?
         let p = start_pos + 1
         if !tok_is_kw(toks, p, "FROM") { return .Err(.Error { detail: "expected FROM after DELETE" }) }
         p += 1
@@ -2530,6 +3437,7 @@ priv fn exec_single_stmt(
         }
         if deleted > 0 {
             rebuild_table_indexes(mut pool.dbs[di].tables[ti])
+            pool.dbs[di].dirty = true
         }
         pool.dbs[di].last_changes = deleted
         if has_returning {
@@ -2599,11 +3507,11 @@ priv fn exec_single_stmt(
         let temp_master_added = false
         let ti: u64 = if is_master {
             let mcols: Vec<SqlColDef> = Vec.with_capacity(5)
-            mcols.push(SqlColDef { name: "type", name_lower: "type", is_pk: false, is_int_pk: false, not_null: false, is_unique: false })
-            mcols.push(SqlColDef { name: "name", name_lower: "name", is_pk: false, is_int_pk: false, not_null: false, is_unique: false })
-            mcols.push(SqlColDef { name: "tbl_name", name_lower: "tbl_name", is_pk: false, is_int_pk: false, not_null: false, is_unique: false })
-            mcols.push(SqlColDef { name: "rootpage", name_lower: "rootpage", is_pk: false, is_int_pk: false, not_null: false, is_unique: false })
-            mcols.push(SqlColDef { name: "sql", name_lower: "sql", is_pk: false, is_int_pk: false, not_null: false, is_unique: false })
+            mcols.push(SqlColDef { name: "type", name_lower: "type", is_pk: false, is_int_pk: false, not_null: false, is_unique: false, default_val: cell_null() })
+            mcols.push(SqlColDef { name: "name", name_lower: "name", is_pk: false, is_int_pk: false, not_null: false, is_unique: false, default_val: cell_null() })
+            mcols.push(SqlColDef { name: "tbl_name", name_lower: "tbl_name", is_pk: false, is_int_pk: false, not_null: false, is_unique: false, default_val: cell_null() })
+            mcols.push(SqlColDef { name: "rootpage", name_lower: "rootpage", is_pk: false, is_int_pk: false, not_null: false, is_unique: false, default_val: cell_null() })
+            mcols.push(SqlColDef { name: "sql", name_lower: "sql", is_pk: false, is_int_pk: false, not_null: false, is_unique: false, default_val: cell_null() })
             let mrows: Vec<SqlRow> = Vec.with_capacity(pool.dbs[di].tables.len())
             for t_idx in 0..pool.dbs[di].tables.len() {
                 let tn = pool.dbs[di].tables[t_idx].name.clone()
@@ -3026,6 +3934,8 @@ pub fn SqlitePool.open_memory(mut pool: SqlitePool) -> SqliteDbHandle {
                 in_tx: false,
                 tx_snapshot: .None,
                 locked: false,
+                readonly: false,
+                dirty: false,
                 last_changes: 0,
                 user_version: 0,
             }
@@ -3041,19 +3951,27 @@ pub fn SqlitePool.open_memory(mut pool: SqlitePool) -> SqliteDbHandle {
         in_tx: false,
         tx_snapshot: .None,
         locked: false,
+        readonly: false,
+        dirty: false,
         last_changes: 0,
         user_version: 0,
     })
     SqliteDbHandle { id: id, gen: 1 }
 }
 
-/// 1:1 with `(sqlite-open &optional FILE)`: opens `:memory:` (when `None` / `":memory:"` / `""`)
-/// or a file-backed database loaded from / persisted to `FILE`.
-pub fn SqlitePool.open(mut pool: SqlitePool, path: Option<str>) -> Result<SqliteDbHandle, SqliteError> needs { std.sys.Fs } {
+/// 1:1 with `(sqlite-open &optional FILE READONLY DISABLE-URI)`: opens `:memory:` (when `None` / `":memory:"` / `""`)
+/// or a file-backed database loaded from / persisted to `FILE`. Returns `.Ok(.None)` when `readonly` is true and
+/// `FILE` does not exist (matching GNU Emacs `Fsqlite_open`).
+pub fn SqlitePool.open_with_mode(
+    mut pool: SqlitePool,
+    path: Option<str>,
+    readonly: bool,
+) -> Result<Option<SqliteDbHandle>, SqliteError> needs { std.sys.Fs } {
     let file_path: Option<str> = match path {
         .None => .None,
         .Some(p) => if p == "" || p == ":memory:" { .None } else { .Some(p.clone()) },
     }
+    let effective_ro = readonly
     let loaded_tables: Vec<SqlTable> = match file_path {
         .None => Vec.new(),
         .Some(p) => {
@@ -3066,8 +3984,27 @@ pub fn SqlitePool.open(mut pool: SqlitePool, path: Option<str>) -> Result<Sqlite
                     .Ok(v) => v,
                     .Err(_) => return .Err(.Error { detail: "unable to open database file" }),
                 }
-                deserialize_db_tables(raw.view_of())?
+                let tbls = deserialize_db_tables(raw.view_of())?
+                if !effective_ro {
+                    let can_write: bool = match try std.sys.Fs.open(p, std.sys.OpenHow.ReadWriteCreate) {
+                        .Ok(fd) => {
+                            match try std.sys.Fs.close(move fd) {
+                                .Ok(_) => (),
+                                .Err(_) => (),
+                            }
+                            true
+                        },
+                        .Err(_) => false,
+                    }
+                    if !can_write {
+                        effective_ro = true
+                    }
+                }
+                tbls
             } else {
+                if readonly {
+                    return .Ok(.None)
+                }
                 Vec.new()
             }
         },
@@ -3076,7 +4013,18 @@ pub fn SqlitePool.open(mut pool: SqlitePool, path: Option<str>) -> Result<Sqlite
     let di = h.id.to_u64()
     pool.dbs[di].path = file_path
     pool.dbs[di].tables = loaded_tables
-    .Ok(h)
+    pool.dbs[di].readonly = effective_ro
+    pool.dbs[di].dirty = false
+    .Ok(.Some(h))
+}
+
+/// 1:1 with `(sqlite-open &optional FILE)`: opens `:memory:` (when `None` / `":memory:"` / `""`)
+/// or a file-backed database loaded from / persisted to `FILE`.
+pub fn SqlitePool.open(mut pool: SqlitePool, path: Option<str>) -> Result<SqliteDbHandle, SqliteError> needs { std.sys.Fs } {
+    match pool.open_with_mode(path, false)? {
+        .Some(h) => .Ok(h),
+        .None => .Err(.Error { detail: "unable to open database file" }),
+    }
 }
 
 /// 1:1 with `(sqlite-close DB)`: closes DB, frees tables & snapshot, invalidates child sets.
@@ -3091,6 +4039,8 @@ pub fn SqlitePool.close(mut pool: SqlitePool, h: SqliteDbHandle) -> bool {
     pool.dbs[di].tx_snapshot = .None
     pool.dbs[di].in_tx = false
     pool.dbs[di].locked = false
+    pool.dbs[di].readonly = false
+    pool.dbs[di].dirty = false
     // Invalidate all open result sets tied to this DB handle
     for si in 0..pool.sets.len() {
         if pool.sets[si].alive && pool.sets[si].db_id == h.id && pool.sets[si].db_gen == h.gen {
@@ -3148,7 +4098,8 @@ pub fn SqlitePool.execute_mem(
     }
 }
 
-/// 1:1 with `(sqlite-execute DB QUERY &optional VALUES)` (persists file-backed DBs on autocommit/COMMIT).
+/// 1:1 with `(sqlite-execute DB QUERY &optional VALUES)` (reloads fresh disk state if autocommit,
+/// and persists file-backed DBs on autocommit/COMMIT when mutated).
 pub fn SqlitePool.execute(
     mut pool: SqlitePool,
     mut vm: runtime.gc.Vm,
@@ -3157,8 +4108,9 @@ pub fn SqlitePool.execute(
     params: Option<u64>,
 ) -> Result<u64, SqliteError> needs { std.sys.Fs } {
     let di = check_db_open(pool, h)?
+    reload_db_from_disk(mut pool, di)?
     let val = pool.execute_mem(mut vm, h, sql, params)?
-    flush_db_to_disk(pool, di)?
+    flush_db_to_disk(mut pool, di)?
     .Ok(val)
 }
 
@@ -3184,8 +4136,9 @@ pub fn SqlitePool.execute_batch_mem(mut pool: SqlitePool, h: SqliteDbHandle, sql
 /// 1:1 with `(sqlite-execute-batch DB STATEMENTS)`.
 pub fn SqlitePool.execute_batch(mut pool: SqlitePool, h: SqliteDbHandle, sql: str) -> Result<bool, SqliteError> needs { std.sys.Fs } {
     let di = check_db_open(pool, h)?
+    reload_db_from_disk(mut pool, di)?
     let ok = pool.execute_batch_mem(h, sql)?
-    if ok { flush_db_to_disk(pool, di)? }
+    if ok { flush_db_to_disk(mut pool, di)? }
     .Ok(ok)
 }
 
@@ -3252,7 +4205,8 @@ pub fn SqlitePool.select(
     .Ok(.Value(rows_val))
 }
 
-/// 1:1 with `(sqlite-select DB QUERY &optional VALUES RETURN-TYPE)` with disk flush when a DML `RETURNING` statement mutates a file-backed DB.
+/// 1:1 with `(sqlite-select DB QUERY &optional VALUES RETURN-TYPE)` with disk reload (when autocommit)
+/// and disk flush only when a DML `RETURNING` statement mutates a file-backed DB.
 pub fn SqlitePool.select_persisted(
     mut pool: SqlitePool,
     mut vm: runtime.gc.Vm,
@@ -3262,15 +4216,26 @@ pub fn SqlitePool.select_persisted(
     ret_type: SqliteReturnType,
 ) -> Result<SqliteSelectOut, SqliteError> needs { std.sys.Fs } {
     let di = check_db_open(pool, h)?
+    reload_db_from_disk(mut pool, di)?
     let out = pool.select(mut vm, h, sql, params, ret_type)?
-    flush_db_to_disk(pool, di)?
+    flush_db_to_disk(mut pool, di)?
     .Ok(out)
 }
 
-/// 1:1 with `(sqlite-transaction DB)`.
+/// 1:1 with `(sqlite-transaction DB)` (in-memory).
 pub fn SqlitePool.transaction(mut pool: SqlitePool, h: SqliteDbHandle) -> Result<bool, SqliteError> {
     let di = check_db_open(pool, h)?
     if pool.dbs[di].in_tx { return .Ok(false) }
+    pool.dbs[di].tx_snapshot = .Some(clone_tables(pool.dbs[di].tables))
+    pool.dbs[di].in_tx = true
+    .Ok(true)
+}
+
+/// 1:1 with `(sqlite-transaction DB)`: reloads file-backed DB from disk before snapshotting.
+pub fn SqlitePool.transaction_persisted(mut pool: SqlitePool, h: SqliteDbHandle) -> Result<bool, SqliteError> needs { std.sys.Fs } {
+    let di = check_db_open(pool, h)?
+    if pool.dbs[di].in_tx { return .Ok(false) }
+    reload_db_from_disk(mut pool, di)?
     pool.dbs[di].tx_snapshot = .Some(clone_tables(pool.dbs[di].tables))
     pool.dbs[di].in_tx = true
     .Ok(true)
@@ -3291,7 +4256,7 @@ pub fn SqlitePool.commit(mut pool: SqlitePool, h: SqliteDbHandle) -> Result<bool
     if !pool.dbs[di].in_tx { return .Ok(false) }
     pool.dbs[di].tx_snapshot = .None
     pool.dbs[di].in_tx = false
-    flush_db_to_disk(pool, di)?
+    flush_db_to_disk(mut pool, di)?
     .Ok(true)
 }
 
@@ -3304,6 +4269,7 @@ pub fn SqlitePool.rollback(mut pool: SqlitePool, h: SqliteDbHandle) -> Result<bo
         pool.dbs[di].tables = prev
     }
     pool.dbs[di].in_tx = false
+    pool.dbs[di].dirty = false
     .Ok(true)
 }
 

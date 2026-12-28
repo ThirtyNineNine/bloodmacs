@@ -37,10 +37,10 @@
 
 ## Wave 1.5 — Sterile Core 100% (Atomic Core Parity: `21`–`36`, `bytecomp` 111/111, `gv`, `eieio`, `cl-*`, `multisession`, `syntax`, `track-changes`)
 
-- [ ] 21 Core eval_spill & eval_builtin_inner parity (aliases, :success, SymWithPos, bt_frames) -- `tasks/21-core-eval-spill-parity.md` -- G20 -> G21 -- `scenarios/21-core-eval-spill-parity.feature`
-- [ ] 22 Core read-positioning-symbols uninterned (#:foo/#_foo) & char-literal reader parity -- `tasks/22-core-reader-sympos-uninterned.md` -- G20 -> G22 -- `scenarios/22-core-reader-sympos-uninterned.feature`
-- [ ] 23 Core SQLite UPSERT (ON CONFLICT DO UPDATE) & multisession-tests.el 5/5 parity -- `tasks/23-core-sqlite-upsert-multisession.md` -- G20 -> G23 -- `scenarios/23-core-sqlite-upsert-multisession.feature`
-- [ ] 24 RETRO-3 (Sterile Core Batch A): release build, bench_gate, Zero-Trust & regression audit -- `tasks/24-retro-3-sterile-core-batch-a.md` -- G21, G22, G23 -> G24 -- `scenarios/24-retro-3-sterile-core-batch-a.feature`
+- [x] 21 Core eval_spill & eval_builtin_inner parity (aliases, :success, SymWithPos, bt_frames) -- `tasks/21-core-eval-spill-parity.md` -- G20 -> G21 -- `scenarios/21-core-eval-spill-parity.feature`
+- [x] 22 Core read-positioning-symbols uninterned (#:foo/#_foo) & char-literal reader parity -- `tasks/22-core-reader-sympos-uninterned.md` -- G20 -> G22 -- `scenarios/22-core-reader-sympos-uninterned.feature`
+- [x] 23 Core SQLite UPSERT (ON CONFLICT DO UPDATE) & multisession-tests.el 5/5 parity -- `tasks/23-core-sqlite-upsert-multisession.md` -- G20 -> G23 -- `scenarios/23-core-sqlite-upsert-multisession.feature`
+- [x] 24 RETRO-3 (Sterile Core Batch A): release build, bench_gate, Zero-Trust & regression audit -- `tasks/24-retro-3-sterile-core-batch-a.md` -- G21, G22, G23 -> G24 -- `scenarios/24-retro-3-sterile-core-batch-a.feature`
 - [ ] 25 Core bytecode stack-set & lexbind parity (bytecomp-tests-lexbind) -- `tasks/25-core-bytecomp-stack-set-lexbind.md` -- G24 -> G25 -- `scenarios/25-core-bytecomp-stack-set-lexbind.feature`
 - [ ] 26 Core bytecomp resolve_fun SymWithPos, byte-op-error-backtrace & fun-value-as-head -- `tasks/26-core-bytecomp-sympos-backtrace-head.md` -- G25 -> G26 -- `scenarios/26-core-bytecomp-sympos-backtrace-head.feature`
 - [ ] 27 Core function-put, function-attributes, mountpoint & gv-tests.el 10/10 (bytecomp 111/111) -- `tasks/27-core-bytecomp-gv-function-put-100.md` -- G26 -> G27 -- `scenarios/27-core-bytecomp-gv-function-put-100.feature`

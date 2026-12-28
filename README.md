@@ -62,7 +62,7 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 | `doc.c` | 100% | 100% |
 | `profiler.c` | 100% | 100% |
 | `bytecode.c` | 100% | 100% |
-| `bytecomp.el` / `byte-opt.el` | 100% | 93% |
+| `bytecomp.el` / `byte-opt.el` | 100% | 95% |
 | `editfns.c` | 100% | 100% |
 | `buffer.c` | 100% | 100% |
 | `marker.c` | 100% | 100% |

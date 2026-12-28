@@ -2,7 +2,7 @@
 id: "24"
 title: "RETRO-3 (Sterile Core Batch A): release build, bench_gate, Zero-Trust & regression audit"
 priority: "P0"
-status: pending
+status: done
 depends_on: ["G21", "G22", "G23"]
 gate_out: "G24"
 tz: ["FR-01", "FR-05", "NFR-01", "NFR-03", "NFR-09", "NFR-10"]
@@ -34,4 +34,5 @@ Consolidate Batch A (`G21..G23`) on a release `--opt 3 --lto thin` build, verify
 
 ## Verification evidence
 
-pending
+
+- judge verify-freeze && judge run --wave core --strict && bench_gate && parity_report.sh | RETRO-3 Batch A PASS: 927/927 Core DEFUNs, 35/35 Core suites, eval/lread/sqlite/multisession 100/100, bytecomp 105/111 (95%), bench_gate geomean=64% <= 80%, RSS<=C, Auditor ACCEPT (b51d2106) | Batch B bytecomp 6 remaining tests next (25-28)

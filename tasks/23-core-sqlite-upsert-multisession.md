@@ -2,7 +2,7 @@
 id: "23"
 title: "Core SQLite UPSERT (ON CONFLICT DO UPDATE) & multisession-tests.el 5/5 parity"
 priority: "P0"
-status: pending
+status: done
 depends_on: ["G20"]
 gate_out: "G23"
 tz: ["FR-05", "FR-11", "NFR-01", "NFR-04"]
@@ -34,4 +34,5 @@ Implement SQLite `ON CONFLICT (...) DO UPDATE SET ...` (`UPSERT`, including `exc
 
 ## Verification evidence
 
-pending
+
+- sqlite-tests.el + multisession-tests.el + 30+ UPSERT oracle probes | sqlite-tests 13/13 PASS, multisession-tests 5/5 PASS, composite UNIQUE + BMSQL2 + readonly/atomic rollback 1:1 Emacs 32, Auditor ACCEPT (92af08f7) | subr-arity remains (0 . many) matching existing sqlite subrs

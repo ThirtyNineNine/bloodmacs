@@ -2,7 +2,7 @@
 id: "22"
 title: "Core read-positioning-symbols uninterned (#:foo/#_foo) & char-literal reader parity"
 priority: "P0"
-status: pending
+status: done
 depends_on: ["G20"]
 gate_out: "G22"
 tz: ["FR-01", "FR-11", "NFR-01"]
@@ -34,4 +34,5 @@ Make `read-positioning-symbols` wrap uninterned symbols (`#:foo`, `#_foo`) with 
 
 ## Verification evidence
 
-pending
+
+- lread-tests.el + bytecomp-tests--unescaped-char-literals + read-positioning-symbols oracle | lread-tests 55/55 PASS, bytecomp unescaped-char-literals PASS, #:foo/#_foo positions 1:1 Emacs 32, Auditor ACCEPT (92af08f7) | pre-existing signal_read_err detail field unchanged

@@ -2,7 +2,7 @@
 id: "21"
 title: "Core eval_spill & eval_builtin_inner parity (aliases, :success, SymWithPos, bt_frames)"
 priority: "P0"
-status: pending
+status: done
 depends_on: ["G20"]
 gate_out: "G21"
 tz: ["FR-01", "FR-11", "NFR-01", "NFR-05"]
@@ -34,4 +34,5 @@ Eliminate divergence between fast eval and deep-recursion eval_spill (depth >= 2
 
 ## Verification evidence
 
-pending
+
+- eval-tests.el + depth-280 oracle + release Core judge + bench_gate | eval-tests 27/27 PASS, depth-280 eval_spill 1:1 Emacs 32, test-eager-load-macro-expand-defalias PASS, bench_gate geomean=66% <= 80%, Auditor ACCEPT (92af08f7) | SymWithPos binding vars in eval_fast tracked in Task 26

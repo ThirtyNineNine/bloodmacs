@@ -56,6 +56,11 @@ priv struct PosBox {
     pos: u64
 }
 
+priv struct CharCursor {
+    byte_pos: u64
+    char_pos: u64
+}
+
 /// Lazy open-addressed u64 -> u64 map for `#n=` / `#n#` read labels.
 /// Zero heap allocation until first `insert`.
 priv struct LabelMap {
@@ -188,8 +193,7 @@ priv fn is_char_delim_at(src: [u8], pos: u64) -> bool {
     let n = src.len()
     if pos >= n { return true }
     let b = src[pos]
-    if is_token_delim(b) || b == '?' || b == '.' { return true }
-    b == 194 && pos + 1 < n && src[pos + 1] == 160
+    is_token_delim(b) || b == '?' || b == '.'
 }
 
 @inline(always)
@@ -764,21 +768,77 @@ priv fn read_string(mut vm: runtime.gc.Vm, src: [u8], start: u64) -> Result<(u64
     .Err(.EndOfFile)
 }
 
-priv fn read_char_lit(src: [u8], start: u64) -> Result<(u64, u64), runtime.pool.HeapError> {
+@inline(always)
+priv fn is_unescaped_warn_char(b: u8) -> bool {
+    b == '(' || b == ')' || b == '[' || b == ']' || b == '"' || b == ';'
+}
+
+/// 1:1 GNU Emacs `lread.c:3007-3015` (`read_char_literal`):
+/// Records deprecated unescaped character literals `(`, `)`, `[`, `]`, `"`, `;`
+/// into `lread--unescaped-character-literals` after verifying its value is a list.
+priv fn record_unescaped_char_literal(mut vm: runtime.gc.Vm, ch: u8) -> Result<(), runtime.pool.HeapError> {
+    let .Some(sym_v) = runtime.obarray.intern_soft_str(vm, "lread--unescaped-character-literals") else {
+        return .Ok(())
+    }
+    let .Some(sid) = runtime.symbol.sym_id_of(sym_v) else {
+        return .Ok(())
+    }
+    let si = sid.to_u64()
+    if si >= vm.syms.len() || (vm.syms[si].flags & runtime.symbol.SYM_BOUND) == 0 {
+        return .Ok(())
+    }
+    let cur = vm.syms[si].val
+    if cur != runtime.value.V_NIL && !runtime.value.is_cons(cur) {
+        return .Err(.TypeMismatch { expected: "listp", got: "non-list" })
+    }
+    let char_v = runtime.value.mk_fix(ch.to_i64())
+    let p = cur
+    let tort = cur
+    let step_odd = false
+    let found = false
+    while runtime.value.is_cons(p) {
+        if vm.car_fast(p) == char_v {
+            found = true
+            break
+        }
+        p = vm.cdr_fast(p)
+        if step_odd {
+            if runtime.value.is_cons(tort) {
+                tort = vm.cdr_fast(tort)
+            }
+            if runtime.value.is_cons(p) && p == tort {
+                return .Err(.InvalidArgument { what: "circular-list" })
+            }
+        }
+        step_odd = !step_odd
+    }
+    if !found {
+        if p != runtime.value.V_NIL {
+            return .Err(.TypeMismatch { expected: "listp", got: "improper-list" })
+        }
+        let new_list = vm.alloc_cons(char_v, cur)?
+        let _ = runtime.obarray.set_sym(mut vm, sym_v, new_list)?
+    }
+    .Ok(())
+}
+
+priv fn read_char_lit(mut vm: runtime.gc.Vm, src: [u8], start: u64, mut err_pos: PosBox) -> Result<(u64, u64), runtime.pool.HeapError> {
     let n = src.len()
     let pos = start + 1
     if pos >= n { return .Err(.EndOfFile) }
-    // 1:1 GNU Emacs `lread.c:3009`: `? ` and `?\t` accept single space/tab without trailing delimiter
-    if src[pos] == ' ' || src[pos] == '\t' {
-        return .Ok((runtime.value.mk_fix(src[pos].to_i64()), pos + 1))
+    let b0 = src[pos]
+    // 1:1 GNU Emacs `lread.c:3004`: `? ` and `?\t` accept single space/tab without trailing delimiter
+    if b0 == ' ' || b0 == '\t' {
+        return .Ok((runtime.value.mk_fix(b0.to_i64()), pos + 1))
     }
-    if src[pos] == '\n' || src[pos] == '\r' || src[pos] == 12 {
-        return .Err(.InvalidReadSyntax { detail: "invalid-char-literal" })
+    if is_unescaped_warn_char(b0) {
+        record_unescaped_char_literal(mut vm, b0)?
     }
-    if src[pos] == '\\' {
+    if b0 == '\\' {
         let esc = read_escape(src, pos + 1, false)?
         if !is_char_delim_at(src, esc.next_pos) {
-            return .Err(.InvalidReadSyntax { detail: "invalid-char-literal" })
+            err_pos.pos = esc.next_pos
+            return .Err(.InvalidReadSyntax { detail: "?" })
         }
         return .Ok((runtime.value.mk_fix(esc.cp.to_i64()), esc.next_pos))
     }
@@ -810,11 +870,12 @@ priv fn read_char_lit(src: [u8], start: u64) -> Result<(u64, u64), runtime.pool.
             | ((src[pos + 4] & 0x3F).to_u32())
         pos += 5
     } else {
-        cp = src[pos].to_u32()
+        cp = b0.to_u32()
         pos += 1
     }
     if !is_char_delim_at(src, pos) {
-        return .Err(.InvalidReadSyntax { detail: "invalid-char-literal" })
+        err_pos.pos = pos
+        return .Err(.InvalidReadSyntax { detail: "?" })
     }
     .Ok((runtime.value.mk_fix(cp.to_i64()), pos))
 }
@@ -1188,6 +1249,8 @@ priv fn read_from_bytes_pos_opts(
     let vec_buf: Vec<u64> = []
     let labels = label_map_new()
     let pending_labels: Vec<u64> = []
+    let locate_syms = pos_syms
+    let sym_cursor = CharCursor { byte_pos: 0, char_pos: 0 }
 
     while true {
         err_pos.pos = pos
@@ -1219,6 +1282,7 @@ priv fn read_from_bytes_pos_opts(
             } else if f.kind == .PropString {
                 pos += 1
                 frames.truncate(top)
+                locate_syms = f.state != 0
                 let elems = copy_u64_tail(vec_buf, f.tail)
                 vec_buf.truncate(f.tail)
                 if elems.is_empty() || !runtime.value.is_str(elems[0]) {
@@ -1253,6 +1317,7 @@ priv fn read_from_bytes_pos_opts(
             } else if f.kind == .Record {
                 pos += 1
                 frames.truncate(top)
+                locate_syms = f.state != 0
                 let elems = copy_u64_tail(vec_buf, f.tail)
                 vec_buf.truncate(f.tail)
                 if elems.is_empty() {
@@ -1339,6 +1404,7 @@ priv fn read_from_bytes_pos_opts(
             if f.kind == .Vector {
                 pos += 1
                 frames.truncate(top)
+                locate_syms = f.state != 0
                 let elems = copy_u64_tail(vec_buf, f.tail)
                 vec_buf.truncate(f.tail)
                 if f.head != runtime.value.V_NIL {
@@ -1350,6 +1416,7 @@ priv fn read_from_bytes_pos_opts(
             } else if f.kind == .Closure {
                 pos += 1
                 frames.truncate(top)
+                locate_syms = f.state != 0
                 let elems = copy_u64_tail(vec_buf, f.tail)
                 vec_buf.truncate(f.tail)
                 // 1:1 GNU Emacs `lread.c:3262-3274` (`bytecode_from_rev_list`) validation
@@ -1387,6 +1454,7 @@ priv fn read_from_bytes_pos_opts(
             } else if f.kind == .CharTable {
                 pos += 1
                 frames.truncate(top)
+                locate_syms = f.state != 0
                 let elems = copy_u64_tail(vec_buf, f.tail)
                 vec_buf.truncate(f.tail)
                 let ct_val = runtime.tables.make_char_table_from_literal(mut vm, elems.view_of())?
@@ -1463,7 +1531,8 @@ priv fn read_from_bytes_pos_opts(
                     prealloc = vm.alloc_vector(move empty_v)?
                     bind_pending(mut labels, mut pending_labels, prealloc)
                 }
-                frames.push(ReadFrame { kind: .Vector, head: prealloc, tail: vec_buf.len(), state: 0 })
+                let saved_ls: u8 = if locate_syms { 1u8 } else { 0u8 }
+                frames.push(ReadFrame { kind: .Vector, head: prealloc, tail: vec_buf.len(), state: saved_ls })
                 continue
             } else if b == '\'' || b == '`' || b == ',' {
                 let sym_val: u64 = if b == '\'' {
@@ -1491,7 +1560,7 @@ priv fn read_from_bytes_pos_opts(
                 val = sr.0
                 pos = sr.1
             } else if b == '?' {
-                let cr = read_char_lit(src, pos)?
+                let cr = read_char_lit(mut vm, src, pos, mut err_pos)?
                 val = cr.0
                 pos = cr.1
             } else if b == '#' {
@@ -1512,7 +1581,9 @@ priv fn read_from_bytes_pos_opts(
                     continue
                 } else if c == '(' {
                     pos += 2
-                    frames.push(ReadFrame { kind: .PropString, head: runtime.value.V_NIL, tail: vec_buf.len(), state: 0 })
+                    let saved_ls: u8 = if locate_syms { 1u8 } else { 0u8 }
+                    frames.push(ReadFrame { kind: .PropString, head: runtime.value.V_NIL, tail: vec_buf.len(), state: saved_ls })
+                    locate_syms = false
                     continue
                 } else if c == '[' {
                     pos += 2
@@ -1522,7 +1593,9 @@ priv fn read_from_bytes_pos_opts(
                         prealloc = vm.alloc_veclike(move runtime.pool.VecLikeData.Closure(empty_c))?
                         bind_pending(mut labels, mut pending_labels, prealloc)
                     }
-                    frames.push(ReadFrame { kind: .Closure, head: prealloc, tail: vec_buf.len(), state: 0 })
+                    let saved_ls: u8 = if locate_syms { 1u8 } else { 0u8 }
+                    frames.push(ReadFrame { kind: .Closure, head: prealloc, tail: vec_buf.len(), state: saved_ls })
+                    locate_syms = false
                     continue
                 } else if c == '^' {
                     pos += 2
@@ -1538,7 +1611,9 @@ priv fn read_from_bytes_pos_opts(
                             prealloc = vm.alloc_vector(move empty_v)?
                             bind_pending(mut labels, mut pending_labels, prealloc)
                         }
-                        frames.push(ReadFrame { kind: .Vector, head: prealloc, tail: vec_buf.len(), state: 0 })
+                        let saved_ls: u8 = if locate_syms { 1u8 } else { 0u8 }
+                        frames.push(ReadFrame { kind: .Vector, head: prealloc, tail: vec_buf.len(), state: saved_ls })
+                        locate_syms = false
                         continue
                     }
                     if pos >= n || src[pos] != '[' {
@@ -1551,7 +1626,9 @@ priv fn read_from_bytes_pos_opts(
                         prealloc = vm.alloc_veclike(move runtime.pool.VecLikeData.Record(empty_r))?
                         bind_pending(mut labels, mut pending_labels, prealloc)
                     }
-                    frames.push(ReadFrame { kind: .CharTable, head: prealloc, tail: vec_buf.len(), state: 0 })
+                    let saved_ls: u8 = if locate_syms { 1u8 } else { 0u8 }
+                    frames.push(ReadFrame { kind: .CharTable, head: prealloc, tail: vec_buf.len(), state: saved_ls })
+                    locate_syms = false
                     continue
                 } else if c == '&' {
                     pos += 2
@@ -1571,19 +1648,32 @@ priv fn read_from_bytes_pos_opts(
                     let bv_bytes: Vec<u8> = if sidx < vm.strings.len() { vm.strings[sidx].bytes.clone() } else { Vec.new() }
                     val = vm.alloc_veclike(move runtime.pool.VecLikeData.BoolVector { len: bv_len, bytes: bv_bytes })?
                 } else if c == ':' {
+                    // `#:X` -- uninterned symbol (`#:` alone is uninterned empty symbol, not wrapped in SymWithPos)
                     pos += 2
-                    let ur = read_uninterned_sym(mut vm, src, pos)?
-                    val = ur.0
-                    pos = ur.1
+                    if pos >= n || is_delim_at(src, pos) {
+                        val = runtime.obarray.make_symbol(mut vm, "")?
+                    } else {
+                        let sym_start = pos
+                        let ur = read_uninterned_sym(mut vm, src, pos)?
+                        val = ur.0
+                        pos = ur.1
+                        if locate_syms {
+                            val = wrap_sym_with_pos(mut vm, val, src, sym_start, base_char_pos, mut sym_cursor)?
+                        }
+                    }
                 } else if c == '_' {
-                    // `#_X` -- symbol without shorthand (`#_` alone is interned empty symbol `##`)
+                    // `#_X` -- symbol without shorthand (`#_` alone is interned empty symbol `##`, not wrapped)
                     pos += 2
                     if pos >= n || is_delim_at(src, pos) {
                         val = runtime.obarray.intern_str(mut vm, "")?
                     } else {
+                        let sym_start = pos
                         let ir = read_interned_sym_only(mut vm, src, pos)?
                         val = ir.0
                         pos = ir.1
+                        if locate_syms {
+                            val = wrap_sym_with_pos(mut vm, val, src, sym_start, base_char_pos, mut sym_cursor)?
+                        }
                     }
                 } else if c == '$' {
                     pos += 2
@@ -1611,7 +1701,9 @@ priv fn read_from_bytes_pos_opts(
                         prealloc = vm.alloc_veclike(move runtime.pool.VecLikeData.Record(empty_r))?
                         bind_pending(mut labels, mut pending_labels, prealloc)
                     }
-                    frames.push(ReadFrame { kind: .Record, head: prealloc, tail: vec_buf.len(), state: 0 })
+                    let saved_ls: u8 = if locate_syms { 1u8 } else { 0u8 }
+                    frames.push(ReadFrame { kind: .Record, head: prealloc, tail: vec_buf.len(), state: saved_ls })
+                    locate_syms = false
                     continue
                 } else if c == '#' {
                     pos += 2
@@ -1672,13 +1764,8 @@ priv fn read_from_bytes_pos_opts(
                 let ar = read_atom(mut vm, src, pos)?
                 val = ar.0
                 pos = ar.1
-                if pos_syms && val != runtime.value.V_NIL && runtime.symbol.sym_id_of(val) is .Some(_) {
-                    let cpos = base_char_pos + count_utf8_chars_up_to(src, atom_start).to_i64()
-                    val = vm.alloc_veclike(move runtime.pool.VecLikeData.SymWithPos {
-                        sym: val,
-                        pos: runtime.value.mk_fix(cpos),
-                    })?
-                    vm.has_sympos = true
+                if locate_syms {
+                    val = wrap_sym_with_pos(mut vm, val, src, atom_start, base_char_pos, mut sym_cursor)?
                 }
             }
         }
@@ -1764,12 +1851,18 @@ pub fn read_from_str(mut vm: runtime.gc.Vm, s: str) -> Result<(u64, u64), runtim
 // `substitute_object_in_subtree`, `get_byte`)
 // =========================================================================
 
-priv fn count_utf8_chars_up_to(bs: [u8], limit_in: u64) -> u64 {
+priv fn count_utf8_chars_range(bs: [u8], from: u64, limit_in: u64) -> u64 {
     let limit = if limit_in <= bs.len() { limit_in } else { bs.len() }
-    let bp: u64 = 0
+    let bp = from
     let cc: u64 = 0
     while bp < limit {
-        let step = if (bs[bp] == 0xC0 || bs[bp] == 0xC1) && bp + 1 < limit && (bs[bp + 1] & 0xC0) == 0x80 {
+        let b0 = bs[bp]
+        if b0 < 128 {
+            bp += 1
+            cc += 1
+            continue
+        }
+        let step = if (b0 == 0xC0 || b0 == 0xC1) && bp + 1 < limit && (bs[bp + 1] & 0xC0) == 0x80 {
             2
         } else if decode_utf8_at(bs, bp) is .Some(dec) {
             dec.1
@@ -1780,6 +1873,38 @@ priv fn count_utf8_chars_up_to(bs: [u8], limit_in: u64) -> u64 {
         cc += 1
     }
     cc
+}
+
+priv fn count_utf8_chars_up_to(bs: [u8], limit_in: u64) -> u64 {
+    count_utf8_chars_range(bs, 0, limit_in)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn wrap_sym_with_pos(
+    mut vm: runtime.gc.Vm,
+    val: u64,
+    src: [u8],
+    sym_start: u64,
+    base_char_pos: i64,
+    mut cursor: CharCursor
+) -> Result<u64, runtime.pool.HeapError> {
+    if val == runtime.value.V_NIL { return .Ok(val) }
+    if runtime.symbol.sym_id_of(val) is .None { return .Ok(val) }
+    if sym_start >= cursor.byte_pos {
+        cursor.char_pos += count_utf8_chars_range(src, cursor.byte_pos, sym_start)
+        cursor.byte_pos = sym_start
+    } else {
+        cursor.char_pos = count_utf8_chars_range(src, 0, sym_start)
+        cursor.byte_pos = sym_start
+    }
+    let cpos = base_char_pos + cursor.char_pos.to_i64()
+    let wrapped = vm.alloc_veclike(move runtime.pool.VecLikeData.SymWithPos {
+        sym: val,
+        pos: runtime.value.mk_fix(cpos),
+    })?
+    vm.has_sympos = true
+    .Ok(wrapped)
 }
 
 @overflow(wrap)
@@ -1991,7 +2116,7 @@ priv fn read_from_stream_opts(mut vm: runtime.gc.Vm, stream: u64, pos_syms: bool
                         .Err(_) => Vec.new(),
                     }
                     let ep = PosBox { pos: 0 }
-                    let res: runtime.control.Control = match read_from_bytes_pos_opts(mut vm, raw.view_of(), 0, mut ep, pos_syms, start_pos.to_i64()) {
+                    let res: runtime.control.Control = match read_from_bytes_pos_opts(mut vm, raw.view_of(), 0, mut ep, pos_syms, 0) {
                         .Ok(pair) => {
                             let cc = count_utf8_chars_up_to(raw.view_of(), pair.1)
                             let new_c = start_pos + cc
@@ -2031,6 +2156,7 @@ priv fn read_from_stream_opts(mut vm: runtime.gc.Vm, stream: u64, pos_syms: bool
         let in_comment = false
         let has_tok = false
         let char_lit_rem: i32 = 0
+        let skipped_chars: i64 = 0
         let steps: u64 = 0
         while steps < 1048576 {
             steps += 1
@@ -2047,15 +2173,18 @@ priv fn read_from_stream_opts(mut vm: runtime.gc.Vm, stream: u64, pos_syms: bool
 
             if !has_tok && !in_comment && depth == 0 && !in_str {
                 if cu <= 32 || cu == 0xA0 {
+                    skipped_chars += 1
                     continue
                 }
                 if cu == 59 {
                     in_comment = true
+                    skipped_chars += 1
                     continue
                 }
             }
             if in_comment {
                 if cu == 10 { in_comment = false }
+                skipped_chars += 1
                 continue
             }
             if in_str {
@@ -2131,7 +2260,7 @@ priv fn read_from_stream_opts(mut vm: runtime.gc.Vm, stream: u64, pos_syms: bool
             }
         }
         let ep = PosBox { pos: 0 }
-        return match read_from_bytes_pos(mut vm, buf.view_of(), 0, mut ep) {
+        return match read_from_bytes_pos_opts(mut vm, buf.view_of(), 0, mut ep, pos_syms, skipped_chars) {
             .Ok(pair) => .Ok(pair.0),
             .Err(he) => signal_read_err(mut vm, he, false, 0, 0, buf.view_of(), ep.pos),
         }
