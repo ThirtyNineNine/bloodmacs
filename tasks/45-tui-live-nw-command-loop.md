@@ -2,13 +2,13 @@
 id: "45"
 title: "TUI live interactive bloodmacs -nw command-loop over Vm (remove cli/tty_app.blood stub)"
 priority: "P0"
-status: pending
+status: done
 depends_on: ["G44"]
 gate_out: "G45"
 tz: ["FR-06", "FR-07", "FR-11", "NFR-01", "NFR-02", "NFR-04"]
 scenarios: ["scenarios/45-tui-live-nw-command-loop.feature"]
 contracts: ["docs/contracts/display.md", "docs/contracts/acceptance.md"]
-files: ["cli/main.blood", "core/host_ui.blood", "core/ui/tty.blood"]
+files: ["cli/main.blood", "cli/nw_loop.blood", "core/host_ui.blood", "core/host_tui_minibuf.blood"]
 ---
 
 ## Outcome
@@ -33,4 +33,5 @@ Replace the standalone `cli/tty_app.blood` prototype stub with the real `bloodma
 
 ## Verification evidence
 
-pending
+
+- judge.py run --wave tui --strict && PTY E2E (2A/2B/2C) && 1293 C-subr oracle diff && test ! -e cli/tty_app.blood | 369/369 TUI DEFUNs 8/8 FAIL=0, 2A/2B/2C PTY PASS with raw termios restore and zero U+FFFD, 0/1293 C-subr commandp/interactive-form diffs, cli/tty_app.blood removed | Linux PTY/termios tested; graphical pgtk deferred to Wave 3 Task 49

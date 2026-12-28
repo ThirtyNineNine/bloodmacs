@@ -2313,6 +2313,803 @@ priv fn string_to_object(
     .Ok(obj)
 }
 
+priv fn is_nw_tty_interactive(vm: runtime.gc.Vm) -> bool {
+    let nonint = (get_sym_val_opt(vm, "noninteractive") ?? runtime.value.V_NIL) != runtime.value.V_NIL
+    if nonint { return false }
+    let nw_act = (get_sym_val_opt(vm, "bloodmacs--nw-tty-active") ?? runtime.value.V_NIL) != runtime.value.V_NIL
+    if !nw_act { return false }
+    let in_mac = (get_sym_val_opt(vm, "executing-kbd-macro") ?? runtime.value.V_NIL) != runtime.value.V_NIL
+    !in_mac
+}
+
+priv fn tty_pop_unread_event(mut vm: runtime.gc.Vm) -> Option<u64> {
+    let .Some(uce_sym) = runtime.obarray.intern_soft_str(vm, "unread-command-events") else { return .None }
+    let cur = match runtime.obarray.symbol_value(vm, uce_sym) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    if !runtime.value.is_cons(cur) { return .None }
+    let raw_ev = vm.car_fast(cur)
+    let rest = vm.cdr_fast(cur)
+    let _ = runtime.obarray.set_sym(mut vm, uce_sym, rest)
+    let ev = if runtime.value.is_cons(raw_ev) && vm.car_fast(raw_ev) == runtime.value.V_T {
+        vm.cdr_fast(raw_ev)
+    } else {
+        raw_ev
+    }
+    .Some(ev)
+}
+
+priv fn tty_next_key_event(mut vm: runtime.gc.Vm) -> Option<u64> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if tty_pop_unread_event(mut vm) is .Some(ev) {
+        return .Some(ev)
+    }
+    let rbuf: [u8; 256] = [0; 256]
+    let tty_evs: Vec<u32> = Vec.with_capacity(64)
+    while true {
+        let eof_flag: i32 = 0
+        let nread = abi.bridge.AbiBridge.poll_read_fd(0i32, 50i32, mut rbuf, mut eof_flag)
+        if nread > 0 {
+            let nr_u = nread.to_u64()
+            tty_evs.clear()
+            let _ = ui.tty.decode_tty_bytes_raw(rbuf[0..nr_u], mut tty_evs)
+            if !tty_evs.is_empty() {
+                let lisp_evs: Vec<u64> = Vec.with_capacity(tty_evs.len())
+                for k in 0..tty_evs.len() {
+                    lisp_evs.push(core.host_ui.tty_code_to_lisp_event(mut vm, tty_evs[k]))
+                }
+                if lisp_evs.len() > 1 {
+                    core.host_ui.push_unread_events_front(mut vm, lisp_evs.view_of(), 1)
+                }
+                return .Some(lisp_evs[0])
+            }
+        }
+        if eof_flag != 0 {
+            set_internal_sym(mut vm, "bloodmacs--nw-tty-eof", runtime.value.V_T)
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn tty_sanitized_cols(bs: [u8]) -> u64 {
+    let cols: u64 = 0
+    let pos: u64 = 0
+    let n = bs.len()
+    while pos < n {
+        let dec = editor.casefiddle.decode_utf8(bs, pos)
+        let step = if dec.1 > 0 { dec.1 } else { 1 }
+        let cp = dec.0
+        if cp >= 32u32 && cp != 127u32 {
+            cols += ui.redisplay.char_display_width(cp).to_u64()
+        } else {
+            cols += 1
+        }
+        pos += step
+    }
+    cols
+}
+
+priv fn tty_push_sanitized(mut out: std.bytes.Bytes, bs: [u8]) {
+    for k in 0..bs.len() {
+        let b = bs[k]
+        if b < 32u8 || b == 127u8 {
+            out.push_byte(32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+priv fn tty_render_minibuf_line(
+    vm: runtime.gc.Vm,
+    prompt_bs: [u8],
+    input_bs: [u8],
+    cursor_byte: u64,
+    notice_bs: [u8],
+) needs { abi.bridge.AbiBridge } {
+    let rows: u16 = if !vm.host.is_empty() && vm.host[0].frame.rows >= 1 { vm.host[0].frame.rows } else { 24 }
+    let cols: u16 = if !vm.host.is_empty() && vm.host[0].frame.cols >= 1 { vm.host[0].frame.cols } else { 80 }
+    let out = std.bytes.Bytes.with_capacity(prompt_bs.len() + input_bs.len() + notice_bs.len() + 64)
+    out.push_byte(27u8)
+    out.push_str("[${rows};1H")
+    out.push_bytes(b"\x1b[0m\x1b[2K")
+    tty_push_sanitized(mut out, prompt_bs)
+    tty_push_sanitized(mut out, input_bs)
+    if !notice_bs.is_empty() {
+        tty_push_sanitized(mut out, notice_bs)
+    }
+    let c_lim = if cursor_byte <= input_bs.len() { cursor_byte } else { input_bs.len() }
+    let raw_col = 1u64 + tty_sanitized_cols(prompt_bs) + tty_sanitized_cols(input_bs[0..c_lim])
+    let max_col = cols.to_u64()
+    let fin_col: u64 = if raw_col > max_col { max_col } else if raw_col < 1 { 1 } else { raw_col }
+    out.push_byte(27u8)
+    out.push_str("[${rows};${fin_col}H")
+    out.push_bytes(b"\x1b[?25h")
+    let _ = abi.bridge.AbiBridge.write_stdout_raw(out.view_of())
+}
+
+priv fn is_y_or_n_p_keymap(mut vm: runtime.gc.Vm, keymap_v: u64) -> bool needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if keymap_v == runtime.value.V_NIL { return false }
+    let .Some(lk_sym) = is_sym_fbound(vm, "lookup-key") else { return false }
+    let remap_sym = match runtime.obarray.intern_str(mut vm, "remap") {
+        .Ok(s) => s,
+        .Err(_) => return false,
+    }
+    let act_sym = match runtime.obarray.intern_str(mut vm, "act") {
+        .Ok(s) => s,
+        .Err(_) => return false,
+    }
+    let kv: Vec<u64> = Vec.with_capacity(2)
+    kv.push(remap_sym)
+    kv.push(act_sym)
+    let kvec = match vm.alloc_vector(move kv) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let args2: [u64; 2] = [keymap_v, kvec]
+    match runtime.eval.funcall(mut vm, lk_sym, args2) {
+        .Ok(res) => is_sym_named(vm, res, "y-or-n-p-insert-y"),
+        _ => false,
+    }
+}
+
+priv fn tty_splice_bytes(mut buf: Vec<u8>, pos: u64, ins: [u8]) -> u64 {
+    let ins_len = ins.len()
+    if ins_len == 0 { return pos }
+    let old_len = buf.len()
+    let p = if pos > old_len { old_len } else { pos }
+    buf.reserve(ins_len)
+    for _ in 0..ins_len {
+        buf.push(0u8)
+    }
+    let i = old_len
+    while i > p {
+        i -= 1
+        buf[i + ins_len] = buf[i]
+    }
+    for j in 0..ins_len {
+        buf[p + j] = ins[j]
+    }
+    p + ins_len
+}
+
+priv fn tty_delete_range(mut buf: Vec<u8>, from: u64, to: u64) {
+    let n = buf.len()
+    let f = if from > n { n } else { from }
+    let t = if to > n { n } else { to }
+    if t <= f { return }
+    let delta = t - f
+    let i = t
+    while i < n {
+        buf[i - delta] = buf[i]
+        i += 1
+    }
+    buf.truncate(n - delta)
+}
+
+priv fn tty_char_pos_to_byte(bs: [u8], target_char: u64) -> u64 {
+    let n = bs.len()
+    let pos: u64 = 0
+    let ch: u64 = 0
+    while pos < n && ch < target_char {
+        let step = editor.casefiddle.decode_utf8(bs, pos).1
+        pos += if step > 0 { step } else { 1 }
+        ch += 1
+    }
+    pos
+}
+
+priv fn alloc_bytes_auto_mb(mut vm: runtime.gc.Vm, slice: [u8]) -> Result<u64, runtime.pool.HeapError> {
+    let lim = slice.len()
+    let all_ascii = for i in 0..lim {
+        if slice[i] >= 128u8 { break false }
+    } else {
+        true
+    }
+    let is_mb = if all_ascii {
+        false
+    } else {
+        try { std.bytes.validate_utf8(slice)?; true } catch { std.Malformed { .. } => false }
+    }
+    vm.alloc_bytes(slice, is_mb)
+}
+
+priv fn finish_minibuf_result(
+    mut vm: runtime.gc.Vm,
+    str_res: u64,
+    lim: u64,
+    read_v: u64,
+    hist_v: u64,
+    def_v: u64,
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let add_hist = match get_sym_val_opt(vm, "history-add-new-input") {
+        .Some(v) => v != runtime.value.V_NIL,
+        .None => true,
+    }
+    if add_hist && hist_v != runtime.value.V_T {
+        let histvar = if runtime.value.is_cons(hist_v) {
+            vm.car_fast(hist_v)
+        } else if hist_v != runtime.value.V_NIL {
+            hist_v
+        } else {
+            match intern_sym(mut vm, "minibuffer-history") {
+                .Ok(s) => s,
+                .Err(_) => runtime.value.V_NIL,
+            }
+        }
+        let hist_str = if lim > 0 {
+            str_res
+        } else if is_live_str(vm, def_v) {
+            def_v
+        } else if runtime.value.is_cons(def_v) && is_live_str(vm, vm.car_fast(def_v)) {
+            vm.car_fast(def_v)
+        } else {
+            runtime.value.V_NIL
+        }
+        if histvar != runtime.value.V_NIL && histvar != runtime.value.V_T && hist_str != runtime.value.V_NIL {
+            if is_sym_fbound(vm, "add-to-history") is .Some(ath) {
+                let rmark = vm.roots_stack.len()
+                vm.roots_stack.push(str_res)
+                vm.roots_stack.push(def_v)
+                let hargs: [u64; 2] = [histvar, hist_str]
+                let _ = runtime.eval.funcall(mut vm, ath, hargs)
+                let live_res = vm.roots_stack[rmark]
+                let live_def = vm.roots_stack[rmark + 1]
+                vm.roots_stack.truncate(rmark)
+                if read_v != runtime.value.V_NIL {
+                    return string_to_object(mut vm, live_res, live_def)
+                }
+                return .Ok(live_res)
+            }
+        }
+    }
+    if read_v != runtime.value.V_NIL {
+        return string_to_object(mut vm, str_res, def_v)
+    }
+    .Ok(str_res)
+}
+
+/// Detects single-key `read-char-from-minibuffer` keymaps (`emacs/lisp/subr.el:4027`,
+/// used by `map-y-or-n-p` / `save-some-buffers` during `C-x C-c` on unsaved buffers).
+priv fn is_read_char_minibuf_keymap(vm: runtime.gc.Vm, km_v: u64) -> bool {
+    if !runtime.value.is_cons(km_v) { return false }
+    let rcm_map = get_sym_val_opt(vm, "read-char-from-minibuffer-map") ?? runtime.value.V_NIL
+    let cur = km_v
+    let steps: u32 = 0
+    while runtime.value.is_cons(cur) && steps < 256 {
+        if rcm_map != runtime.value.V_NIL && cur == rcm_map {
+            return true
+        }
+        let elt = vm.car_fast(cur)
+        if runtime.value.is_cons(elt) {
+            let k = vm.car_fast(elt)
+            let def = vm.cdr_fast(elt)
+            if runtime.symbol.sym_id_of(def) is .Some(dsid) {
+                let dsi = dsid.to_u64()
+                if dsi < vm.syms.len() {
+                    let dn = vm.syms[dsi].name.clone()
+                    if dn == "read-char-from-minibuffer-insert-char"
+                        || dn == "read-char-from-minibuffer-insert-other"
+                    {
+                        return true
+                    }
+                }
+            }
+            if runtime.symbol.sym_id_of(k) is .Some(ksid) {
+                let ksi = ksid.to_u64()
+                if ksi < vm.syms.len() && vm.syms[ksi].name == "remap" && runtime.value.is_cons(def) {
+                    if is_read_char_minibuf_keymap(vm, def) {
+                        return true
+                    }
+                }
+            }
+        }
+        cur = vm.cdr_fast(cur)
+        steps += 1
+    }
+    false
+}
+
+priv fn tty_is_keymap_val(vm: runtime.gc.Vm, v: u64) -> bool {
+    runtime.value.is_cons(v) && is_sym_named(vm, vm.car_fast(v), "keymap")
+}
+
+priv fn tty_is_custom_mb_cmd(vm: runtime.gc.Vm, v: u64) -> bool {
+    if v == runtime.value.V_NIL || v == runtime.value.V_T || runtime.value.is_fix(v) {
+        return false
+    }
+    if runtime.value.is_veclike(v) {
+        let vi = runtime.value.as_idx(v)
+        if vi < vm.veclikes.len() {
+            return match vm.veclikes[vi] {
+                .Closure { .. } => true,
+                _ => false,
+            }
+        }
+        return false
+    }
+    if runtime.value.is_cons(v) {
+        return is_sym_named(vm, vm.car_fast(v), "lambda")
+    }
+    if runtime.symbol.sym_id_of(v) is .Some(sid) {
+        let si = sid.to_u64()
+        if si >= vm.syms.len() || (vm.syms[si].flags & runtime.symbol.SYM_FBOUND) == 0 {
+            return false
+        }
+        let nm = vm.syms[si].name.clone()
+        if nm == "self-insert-command"
+            || nm == "exit-minibuffer"
+            || nm == "minibuffer-complete"
+            || nm == "minibuffer-complete-and-exit"
+            || nm == "minibuffer-complete-word"
+            || nm == "minibuffer-completion-help"
+            || nm == "minibuffer-keyboard-quit"
+            || nm == "abort-recursive-edit"
+            || nm == "keyboard-quit"
+            || nm == "next-history-element"
+            || nm == "previous-history-element"
+            || nm == "delete-backward-char"
+            || nm == "backward-delete-char-untabify"
+            || nm == "delete-char"
+            || nm == "backward-char"
+            || nm == "forward-char"
+            || nm == "move-beginning-of-line"
+            || nm == "move-end-of-line"
+            || nm == "kill-line"
+            || nm == "undefined"
+            || nm == "ignore"
+        {
+            return false
+        }
+        return true
+    }
+    false
+}
+
+priv fn tty_lookup_remap_self_insert(mut vm: runtime.gc.Vm, km_v: u64) -> u64 needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let .Some(lk_sym) = is_sym_fbound(vm, "lookup-key") else { return runtime.value.V_NIL }
+    let rmark = vm.roots_stack.len()
+    vm.roots_stack.push(km_v)
+    let remap_sym = match runtime.obarray.intern_str(mut vm, "remap") {
+        .Ok(s) => s,
+        .Err(_) => {
+            vm.roots_stack.truncate(rmark)
+            return runtime.value.V_NIL
+        },
+    }
+    let si_sym = match runtime.obarray.intern_str(mut vm, "self-insert-command") {
+        .Ok(s) => s,
+        .Err(_) => {
+            vm.roots_stack.truncate(rmark)
+            return runtime.value.V_NIL
+        },
+    }
+    let kv: Vec<u64> = Vec.with_capacity(2)
+    kv.push(remap_sym)
+    kv.push(si_sym)
+    let kvec = match vm.alloc_vector(move kv) {
+        .Ok(v) => v,
+        .Err(_) => {
+            vm.roots_stack.truncate(rmark)
+            return runtime.value.V_NIL
+        },
+    }
+    let live_km = vm.roots_stack[rmark]
+    vm.roots_stack.truncate(rmark)
+    let args2: [u64; 2] = [live_km, kvec]
+    match runtime.eval.funcall(mut vm, lk_sym, args2) {
+        .Ok(res) => res,
+        _ => runtime.value.V_NIL,
+    }
+}
+
+priv fn read_from_minibuffer_tty(
+    mut vm: runtime.gc.Vm,
+    prompt_v: u64,
+    initial_v: u64,
+    keymap_v: u64,
+    read_v: u64,
+    hist_v: u64,
+    def_v: u64,
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    set_internal_sym(mut vm, "bloodmacs--nw-tty-dirty", runtime.value.V_T)
+    let psi = runtime.value.as_idx(prompt_v)
+    let prompt_bs = vm.strings[psi].bytes.clone()
+    let empty_bs: [u8; 0] = []
+
+    // Single-key `read-char-from-minibuffer` path (`save-some-buffers` / `map-y-or-n-p`)
+    if is_read_char_minibuf_keymap(vm, keymap_v) {
+        tty_render_minibuf_line(vm, prompt_bs.view_of(), empty_bs, 0, empty_bs)
+        while true {
+            let .Some(ev) = tty_next_key_event(mut vm) else {
+                let emsg = match vm.alloc_bytes(b"Error reading from stdin", false) {
+                    .Ok(v) => v,
+                    .Err(he) => return runtime.control.sig_of_heap_err(he),
+                }
+                let edata = match vm.alloc_cons(emsg, runtime.value.V_NIL) {
+                    .Ok(c) => c,
+                    .Err(he) => return runtime.control.sig_of_heap_err(he),
+                }
+                return .Signal { sym: runtime.symbol.SYM_END_OF_FILE, data: edata }
+            }
+            if runtime.value.is_fix(ev) {
+                let ch = runtime.value.as_fix(ev)
+                if ch == 7 {
+                    return .Signal { sym: runtime.symbol.SYM_QUIT, data: runtime.value.V_NIL }
+                }
+                if ch == 13 || ch == 10 {
+                    return match vm.alloc_bytes(b"", false) {
+                        .Ok(v) => .Ok(v),
+                        .Err(he) => runtime.control.sig_of_heap_err(he),
+                    }
+                }
+                if ch >= 0 && ch <= 4194303 {
+                    let out: Vec<u8> = Vec.with_capacity(4)
+                    if ch < 128 {
+                        out.push(ch.to_u8())
+                        return match vm.alloc_bytes(out.view_of(), false) {
+                            .Ok(v) => .Ok(v),
+                            .Err(he) => runtime.control.sig_of_heap_err(he),
+                        }
+                    } else {
+                        text.unicode_props.push_emacs_char_vec(mut out, ch.to_u32())
+                        return match vm.alloc_bytes(out.view_of(), true) {
+                            .Ok(v) => .Ok(v),
+                            .Err(he) => runtime.control.sig_of_heap_err(he),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Single-key `y-or-n-p` fast path when invoked with `y-or-n-p-map`
+    if is_y_or_n_p_keymap(mut vm, keymap_v) {
+        let cur_prompt = prompt_bs.clone()
+        while true {
+            tty_render_minibuf_line(vm, cur_prompt.view_of(), empty_bs, 0, empty_bs)
+            let .Some(ev) = tty_next_key_event(mut vm) else {
+                let emsg = match vm.alloc_bytes(b"Error reading from stdin", false) {
+                    .Ok(v) => v,
+                    .Err(he) => return runtime.control.sig_of_heap_err(he),
+                }
+                let edata = match vm.alloc_cons(emsg, runtime.value.V_NIL) {
+                    .Ok(c) => c,
+                    .Err(he) => return runtime.control.sig_of_heap_err(he),
+                }
+                return .Signal { sym: runtime.symbol.SYM_END_OF_FILE, data: edata }
+            }
+            if runtime.value.is_fix(ev) {
+                let ch = runtime.value.as_fix(ev)
+                if ch == 7 || ch == 27 {
+                    return .Signal { sym: runtime.symbol.SYM_QUIT, data: runtime.value.V_NIL }
+                }
+                if ch == 121 || ch == 89 || ch == 32 {
+                    return match vm.alloc_bytes(b"y", false) {
+                        .Ok(v) => .Ok(v),
+                        .Err(he) => runtime.control.sig_of_heap_err(he),
+                    }
+                }
+                if ch == 110 || ch == 78 || ch == 127 || ch == 8 {
+                    return match vm.alloc_bytes(b"n", false) {
+                        .Ok(v) => .Ok(v),
+                        .Err(he) => runtime.control.sig_of_heap_err(he),
+                    }
+                }
+            }
+            let retry_pfx: [u8] = b"Please answer y or n.  "
+            cur_prompt.clear()
+            cur_prompt.reserve(retry_pfx.len() + prompt_bs.len())
+            for k in 0..retry_pfx.len() { cur_prompt.push(retry_pfx[k]) }
+            for k in 0..prompt_bs.len() { cur_prompt.push(prompt_bs[k]) }
+        }
+    }
+
+    // Seed line buffer from INITIAL-CONTENTS (string or `(string . pos)` cons)
+    let input: Vec<u8> = Vec.with_capacity(128)
+    let cursor: u64 = 0
+    if is_live_str(vm, initial_v) {
+        let isi = runtime.value.as_idx(initial_v)
+        let ilen = vm.strings[isi].bytes.len()
+        input.reserve(ilen)
+        for k in 0..ilen { input.push(vm.strings[isi].bytes[k]) }
+        cursor = input.len()
+    } else if runtime.value.is_cons(initial_v) {
+        let init_car = vm.car_fast(initial_v)
+        let init_cdr = vm.cdr_fast(initial_v)
+        if is_live_str(vm, init_car) {
+            let isi = runtime.value.as_idx(init_car)
+            let ilen = vm.strings[isi].bytes.len()
+            input.reserve(ilen)
+            for k in 0..ilen { input.push(vm.strings[isi].bytes[k]) }
+            cursor = if runtime.value.is_fix(init_cdr) {
+                let p1 = runtime.value.as_fix(init_cdr)
+                if p1 <= 1 { 0 } else { tty_char_pos_to_byte(input.view_of(), (p1 - 1).to_u64()) }
+            } else {
+                input.len()
+            }
+        }
+    }
+
+    let table_v = match get_sym_val_opt(vm, "bloodmacs--tty-mb-table") {
+        .Some(v) => if v != runtime.value.V_NIL { v } else { get_sym_val_opt(vm, "minibuffer-completion-table") ?? runtime.value.V_NIL },
+        .None => get_sym_val_opt(vm, "minibuffer-completion-table") ?? runtime.value.V_NIL,
+    }
+    let pred_v = match get_sym_val_opt(vm, "bloodmacs--tty-mb-pred") {
+        .Some(v) => if v != runtime.value.V_NIL { v } else { get_sym_val_opt(vm, "minibuffer-completion-predicate") ?? runtime.value.V_NIL },
+        .None => get_sym_val_opt(vm, "minibuffer-completion-predicate") ?? runtime.value.V_NIL,
+    }
+
+    let rmark = vm.roots_stack.len()
+    vm.roots_stack.push(table_v)  // +0
+    vm.roots_stack.push(pred_v)   // +1
+    vm.roots_stack.push(read_v)   // +2
+    vm.roots_stack.push(hist_v)   // +3
+    vm.roots_stack.push(def_v)    // +4
+    vm.roots_stack.push(keymap_v) // +5
+
+    let pending_seq: Vec<u64> = Vec.with_capacity(4)
+    let notice: Vec<u8> = Vec.with_capacity(32)
+    let enc_buf: Vec<u8> = Vec.with_capacity(4)
+    while true {
+        tty_render_minibuf_line(vm, prompt_bs.view_of(), input.view_of(), cursor, notice.view_of())
+        let .Some(ev) = tty_next_key_event(mut vm) else {
+            vm.roots_stack.truncate(rmark)
+            let emsg = match vm.alloc_bytes(b"Error reading from stdin", false) {
+                .Ok(v) => v,
+                .Err(he) => return runtime.control.sig_of_heap_err(he),
+            }
+            let edata = match vm.alloc_cons(emsg, runtime.value.V_NIL) {
+                .Ok(c) => c,
+                .Err(he) => return runtime.control.sig_of_heap_err(he),
+            }
+            return .Signal { sym: runtime.symbol.SYM_END_OF_FILE, data: edata }
+        }
+        notice.clear()
+
+        // Always allow C-g to quit cleanly immediately
+        if runtime.value.is_fix(ev) && runtime.value.as_fix(ev) == 7 {
+            vm.roots_stack.truncate(rmark)
+            return .Signal { sym: runtime.symbol.SYM_QUIT, data: runtime.value.V_NIL }
+        }
+
+        // Dispatch custom minibuffer keymap bindings (e.g., `map-y-or-n-p` closures, `rmc.el`)
+        let live_km = vm.roots_stack[rmark + 5]
+        if live_km != runtime.value.V_NIL {
+            if is_sym_fbound(vm, "lookup-key") is .Some(lk_sym) {
+                pending_seq.push(ev)
+                let seq_copy: Vec<u64> = Vec.with_capacity(pending_seq.len())
+                for k in 0..pending_seq.len() { seq_copy.push(pending_seq[k]) }
+                if vm.alloc_vector(move seq_copy) is .Ok(kvec) {
+                    let live_km2 = vm.roots_stack[rmark + 5]
+                    let lk_args: [u64; 2] = [live_km2, kvec]
+                    let bound_v = match runtime.eval.funcall(mut vm, lk_sym, lk_args) {
+                        .Ok(res) => res,
+                        _ => runtime.value.V_NIL,
+                    }
+                    if tty_is_keymap_val(vm, bound_v) {
+                        continue
+                    }
+                    let target_cmd: u64 = if tty_is_custom_mb_cmd(vm, bound_v) {
+                        bound_v
+                    } else if pending_seq.len() == 1
+                        && (bound_v == runtime.value.V_NIL
+                            || runtime.value.is_fix(bound_v)
+                            || is_sym_named(vm, bound_v, "self-insert-command"))
+                        && runtime.value.is_fix(ev)
+                        && runtime.value.as_fix(ev) >= 32
+                        && runtime.value.as_fix(ev) != 127
+                    {
+                        let live_km3 = vm.roots_stack[rmark + 5]
+                        let remapped = tty_lookup_remap_self_insert(mut vm, live_km3)
+                        if tty_is_custom_mb_cmd(vm, remapped) { remapped } else { runtime.value.V_NIL }
+                    } else {
+                        runtime.value.V_NIL
+                    }
+                    if target_cmd != runtime.value.V_NIL {
+                        let cmd_rmark = vm.roots_stack.len()
+                        vm.roots_stack.push(target_cmd)
+                        set_internal_sym(mut vm, "last-command-event", ev)
+                        let ck_vec: Vec<u64> = Vec.with_capacity(pending_seq.len())
+                        for k in 0..pending_seq.len() { ck_vec.push(pending_seq[k]) }
+                        if vm.alloc_vector(move ck_vec) is .Ok(ckv) {
+                            set_internal_sym(mut vm, "bloodmacs--this-command-keys", ckv)
+                            set_internal_sym(mut vm, "bloodmacs--this-single-command-key-start", runtime.value.mk_fix(0))
+                            set_internal_sym(mut vm, "bloodmacs--this-single-command-raw-keys", ckv)
+                        }
+                        pending_seq.clear()
+                        let exit_tag_sym = match runtime.obarray.intern_str(mut vm, "exit") {
+                            .Ok(s) => s,
+                            .Err(_) => runtime.value.V_NIL,
+                        }
+                        let live_cmd = vm.roots_stack[cmd_rmark]
+                        vm.roots_stack.truncate(cmd_rmark)
+                        let exit_hmark = runtime.control.handler_push(mut vm, .Catch, exit_tag_sym, 0)
+                        let exec_ctrl: runtime.control.Control = if is_sym_fbound(vm, "command-execute") is .Some(ce_sym) {
+                            let cargs: [u64; 1] = [live_cmd]
+                            runtime.eval.funcall(mut vm, ce_sym, cargs)
+                        } else {
+                            let no_args: [u64; 0] = []
+                            runtime.eval.funcall(mut vm, live_cmd, no_args)
+                        }
+                        runtime.control.handler_pop_to(mut vm, exit_hmark)
+                        match exec_ctrl {
+                            .Ok(_) => continue,
+                            .Throw { tag, val } => {
+                                if is_sym_named(vm, tag, "exit") {
+                                    if val != runtime.value.V_NIL {
+                                        vm.roots_stack.truncate(rmark)
+                                        return .Signal { sym: runtime.symbol.SYM_QUIT, data: runtime.value.V_NIL }
+                                    }
+                                    break
+                                }
+                                vm.roots_stack.truncate(rmark)
+                                return .Throw { tag: tag, val: val }
+                            },
+                            .Signal { sym, data } => {
+                                vm.roots_stack.truncate(rmark)
+                                return .Signal { sym: sym, data: data }
+                            },
+                            .Quit => {
+                                vm.roots_stack.truncate(rmark)
+                                return .Signal { sym: runtime.symbol.SYM_QUIT, data: runtime.value.V_NIL }
+                            },
+                            .Exit(code) => {
+                                vm.roots_stack.truncate(rmark)
+                                return .Exit(code)
+                            },
+                        }
+                    }
+                    pending_seq.clear()
+                } else {
+                    pending_seq.clear()
+                }
+            }
+        }
+
+        // Symbol navigation/editing events
+        if runtime.symbol.sym_id_of(ev) is .Some(_) {
+            if is_sym_named(vm, ev, "return") {
+                break
+            } else if is_sym_named(vm, ev, "backspace") {
+                if cursor > 0 {
+                    let prev = editor.casefiddle.prev_utf8_pos(input.view_of(), cursor)
+                    tty_delete_range(mut input, prev, cursor)
+                    cursor = prev
+                }
+            } else if is_sym_named(vm, ev, "deletechar") || is_sym_named(vm, ev, "delete") {
+                if cursor < input.len() {
+                    let step = editor.casefiddle.decode_utf8(input.view_of(), cursor).1
+                    let nxt = cursor + (if step > 0 { step } else { 1 })
+                    tty_delete_range(mut input, cursor, nxt)
+                }
+            } else if is_sym_named(vm, ev, "left") {
+                if cursor > 0 {
+                    cursor = editor.casefiddle.prev_utf8_pos(input.view_of(), cursor)
+                }
+            } else if is_sym_named(vm, ev, "right") {
+                if cursor < input.len() {
+                    let step = editor.casefiddle.decode_utf8(input.view_of(), cursor).1
+                    cursor += if step > 0 { step } else { 1 }
+                }
+            } else if is_sym_named(vm, ev, "home") {
+                cursor = 0
+            } else if is_sym_named(vm, ev, "end") {
+                cursor = input.len()
+            }
+            continue
+        }
+
+        if !runtime.value.is_fix(ev) {
+            continue
+        }
+        let ch = runtime.value.as_fix(ev)
+        if ch == 7 {
+            // C-g: quit minibuffer cleanly
+            vm.roots_stack.truncate(rmark)
+            return .Signal { sym: runtime.symbol.SYM_QUIT, data: runtime.value.V_NIL }
+        } else if ch == 13 || ch == 10 {
+            // RET / C-j: submit
+            break
+        } else if ch == 9 {
+            // TAB: live completion via `try-completion`
+            let live_tbl = vm.roots_stack[rmark]
+            let live_pred = vm.roots_stack[rmark + 1]
+            if live_tbl != runtime.value.V_NIL {
+                if is_sym_fbound(vm, "try-completion") is .Some(tc_sym) {
+                    if alloc_bytes_auto_mb(mut vm, input.view_of()) is .Ok(cur_sv) {
+                        let targs: [u64; 3] = [cur_sv, live_tbl, live_pred]
+                        match runtime.eval.funcall(mut vm, tc_sym, targs) {
+                            .Ok(res) => {
+                                if res == runtime.value.V_T {
+                                    let msg: [u8] = b" [Sole completion]"
+                                    notice.reserve(msg.len())
+                                    for k in 0..msg.len() { notice.push(msg[k]) }
+                                } else if is_live_str(vm, res) {
+                                    let rsi = runtime.value.as_idx(res)
+                                    let rlen = vm.strings[rsi].bytes.len()
+                                    let same = rlen == input.len() && (for k in 0..rlen {
+                                        if vm.strings[rsi].bytes[k] != input[k] { break false }
+                                    } else { true })
+                                    if same {
+                                        let msg: [u8] = b" [Complete, but not unique]"
+                                        notice.reserve(msg.len())
+                                        for k in 0..msg.len() { notice.push(msg[k]) }
+                                    } else {
+                                        input.clear()
+                                        input.reserve(rlen)
+                                        for k in 0..rlen { input.push(vm.strings[rsi].bytes[k]) }
+                                        cursor = input.len()
+                                    }
+                                } else {
+                                    let msg: [u8] = b" [No match]"
+                                    notice.reserve(msg.len())
+                                    for k in 0..msg.len() { notice.push(msg[k]) }
+                                }
+                            },
+                            _ => (),
+                        }
+                    }
+                }
+            }
+        } else if ch == 127 || ch == 8 {
+            // DEL / BS
+            if cursor > 0 {
+                let prev = editor.casefiddle.prev_utf8_pos(input.view_of(), cursor)
+                tty_delete_range(mut input, prev, cursor)
+                cursor = prev
+            }
+        } else if ch == 4 {
+            // C-d
+            if cursor < input.len() {
+                let step = editor.casefiddle.decode_utf8(input.view_of(), cursor).1
+                let nxt = cursor + (if step > 0 { step } else { 1 })
+                tty_delete_range(mut input, cursor, nxt)
+            }
+        } else if ch == 1 {
+            // C-a
+            cursor = 0
+        } else if ch == 5 {
+            // C-e
+            cursor = input.len()
+        } else if ch == 2 {
+            // C-b
+            if cursor > 0 {
+                cursor = editor.casefiddle.prev_utf8_pos(input.view_of(), cursor)
+            }
+        } else if ch == 6 {
+            // C-f
+            if cursor < input.len() {
+                let step = editor.casefiddle.decode_utf8(input.view_of(), cursor).1
+                cursor += if step > 0 { step } else { 1 }
+            }
+        } else if ch == 11 {
+            // C-k: kill to end of line
+            input.truncate(cursor)
+        } else if ch == 21 {
+            // C-u: kill back to start of line
+            tty_delete_range(mut input, 0, cursor)
+            cursor = 0
+        } else if ch >= 32 && ch <= 1114111 && ch != 127 {
+            enc_buf.clear()
+            editor.casefiddle.encode_utf8(ch.to_u32(), mut enc_buf)
+            cursor = tty_splice_bytes(mut input, cursor, enc_buf.view_of())
+        }
+    }
+
+    let live_read = vm.roots_stack[rmark + 2]
+    let live_hist = vm.roots_stack[rmark + 3]
+    let live_def = vm.roots_stack[rmark + 4]
+    vm.roots_stack.truncate(rmark)
+
+    let str_res = match alloc_bytes_auto_mb(mut vm, input.view_of()) {
+        .Ok(sv) => sv,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    finish_minibuf_result(mut vm, str_res, input.len(), live_read, live_hist, live_def)
+}
+
 priv fn read_from_minibuffer_impl(
     mut vm: runtime.gc.Vm,
     prompt_v: u64,
@@ -2323,8 +3120,6 @@ priv fn read_from_minibuffer_impl(
     def_v: u64,
     inherit_v: u64,
 ) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
-    let _ = initial_v
-    let _ = keymap_v
     let _ = inherit_v
 
     // 1. Check `inhibit-interaction` FIRST — NEVER hang on stdin!
@@ -2336,6 +3131,14 @@ priv fn read_from_minibuffer_impl(
     if !is_live_str(vm, prompt_v) {
         return core.host.wrong_type(prompt_v)
     }
+
+    // 2b. Interactive `-nw` TTY minibuffer (100% bypassed in `--batch` & kbd macros!)
+    if is_nw_tty_interactive(vm) {
+        return read_from_minibuffer_tty(mut vm, prompt_v, initial_v, keymap_v, read_v, hist_v, def_v)
+    }
+
+    let _ = initial_v
+    let _ = keymap_v
 
     // 3. Flush buffered stdout and write prompt directly to FD 1 (1:1 `read_minibuf_noninteractive`)
     let psi = runtime.value.as_idx(prompt_v)
@@ -2464,10 +3267,19 @@ priv fn completing_read_impl(
     def_v: u64,
     inh_v: u64,
 ) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let bound_tty = is_nw_tty_interactive(vm)
+    let spec_mark = vm.specpdl.len().to_u32()
+    if bound_tty {
+        spec_bind_named(mut vm, "bloodmacs--tty-mb-table", coll_v)
+        spec_bind_named(mut vm, "bloodmacs--tty-mb-pred", pred_v)
+        spec_bind_named(mut vm, "bloodmacs--tty-mb-req", req_v)
+    }
     if get_sym_val_opt(vm, "completing-read-function") is .Some(crf) {
         if crf != runtime.value.V_NIL {
             let args8: [u64; 8] = [prompt_v, coll_v, pred_v, req_v, init_v, hist_v, def_v, inh_v]
-            return runtime.eval.funcall(mut vm, crf, args8)
+            let ctrl = runtime.eval.funcall(mut vm, crf, args8)
+            if bound_tty { runtime.eval.spec_unwind_to(mut vm, spec_mark) }
+            return ctrl
         }
     }
     // Fallback when `minibuffer.el` is not loaded (e.g. `BLOODMACS_NO_DUMP=1`)
@@ -2477,11 +3289,13 @@ priv fn completing_read_impl(
         .Ok(v) => v,
         other => {
             vm.roots_stack.truncate(rmark)
+            if bound_tty { runtime.eval.spec_unwind_to(mut vm, spec_mark) }
             return other
         },
     }
     let live_def = vm.roots_stack[rmark]
     vm.roots_stack.truncate(rmark)
+    if bound_tty { runtime.eval.spec_unwind_to(mut vm, spec_mark) }
     if is_live_str(vm, res) && str_char_len_val(vm, res) == 0 && live_def != runtime.value.V_NIL {
         if runtime.value.is_cons(live_def) {
             return .Ok(vm.car_fast(live_def))

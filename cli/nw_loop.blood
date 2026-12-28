@@ -1,0 +1,880 @@
+namespace cli.nw_loop
+
+// Real live interactive `bloodmacs -nw` command-loop driven directly by `runtime.gc.Vm`:
+// - POSIX raw termios (`stty -g` + `stty raw -echo -ixon -isig`) & alternate screen with guaranteed `defer` restore
+// - Live multi-window redisplay directly from `vm.host[0].frame.windows` + `vm.host[0].buffers` + `format-mode-line`
+// - Live `SIGWINCH` terminal resize detection & zero-flicker 1-write diff flush (`ui.tty.flush_frame`)
+// - Real GNU Emacs keymap & command dispatch (`read-key-sequence-vector` -> `key-binding` -> `command-execute`)
+// - Clean recovery from `C-g` (`Quit`), Elisp errors (`End of buffer`, `ENOSPC`, read-only), and invalid UTF-8 keys.
+
+priv struct RawTermGuard {
+    pub active: bool
+}
+
+priv fn enter_raw_termios() -> RawTermGuard needs { abi.bridge.AbiBridge } {
+    if abi.bridge.AbiBridge.tty_enter_raw(0i32) == 0 {
+        return RawTermGuard { active: true }
+    }
+    RawTermGuard { active: false }
+}
+
+priv fn restore_raw_termios(mut g: RawTermGuard) needs { abi.bridge.AbiBridge } {
+    if !g.active { return }
+    g.active = false
+    abi.bridge.AbiBridge.tty_restore()
+}
+
+priv fn query_tty_size() -> (u16, u16) needs { std.sys.Env, abi.bridge.AbiBridge } {
+    let cols_q: u16 = 0
+    let rows_q: u16 = 0
+    if abi.bridge.AbiBridge.tty_get_size(0i32, mut cols_q, mut rows_q) == 0
+        && cols_q >= 1 && rows_q >= 1 && cols_q <= 500 && rows_q <= 500
+    {
+        return (cols_q, rows_q)
+    }
+    if abi.bridge.AbiBridge.tty_get_size(1i32, mut cols_q, mut rows_q) == 0
+        && cols_q >= 1 && rows_q >= 1 && cols_q <= 500 && rows_q <= 500
+    {
+        return (cols_q, rows_q)
+    }
+    let cols_u = match std.sys.Env.var("COLUMNS") {
+        .Some(v) => std.num.parse_u64(v) ?? 80,
+        .None => 80,
+    }
+    let rows_u = match std.sys.Env.var("LINES") {
+        .Some(v) => std.num.parse_u64(v) ?? 24,
+        .None => 24,
+    }
+    let cols: u16 = if cols_u >= 1 && cols_u <= 500 { cols_u.to_u16() } else { 80 }
+    let rows: u16 = if rows_u >= 1 && rows_u <= 500 { rows_u.to_u16() } else { 24 }
+    (cols, rows)
+}
+
+// =========================================================================
+// VM Symbol, Error & Buffer Helpers
+// =========================================================================
+
+priv fn bytes_to_str_lossy(bs: [u8]) -> str {
+    try { std.text.from_utf8_slice(bs)? } catch { std.Malformed { .. } => std.text.from_utf8_lossy(bs) }
+}
+
+priv fn set_sym_special(mut vm: runtime.gc.Vm, name: str, val: u64) {
+    if runtime.obarray.intern_str(mut vm, name) is .Ok(sv) {
+        if runtime.symbol.sym_id_of(sv) is .Some(sid) {
+            let si = sid.to_u64()
+            if si < vm.syms.len() {
+                vm.syms[si].val = val
+                vm.syms[si].flags = vm.syms[si].flags | runtime.symbol.SYM_SPECIAL | runtime.symbol.SYM_BOUND
+            }
+        }
+    }
+}
+
+priv fn get_sym_val_or_nil(vm: runtime.gc.Vm, name: str) -> u64 {
+    if runtime.obarray.intern_soft_str(vm, name) is .Some(sv) {
+        if runtime.symbol.sym_id_of(sv) is .Some(sid) {
+            let si = sid.to_u64()
+            if si < vm.syms.len() && (vm.syms[si].flags & runtime.symbol.SYM_BOUND) != 0 {
+                return vm.syms[si].val
+            }
+        }
+    }
+    runtime.value.V_NIL
+}
+
+priv fn is_sym_fbound(vm: runtime.gc.Vm, name: str) -> Option<u64> {
+    if runtime.obarray.intern_soft_str(vm, name) is .Some(sv) {
+        if runtime.symbol.sym_id_of(sv) is .Some(sid) {
+            let si = sid.to_u64()
+            if si < vm.syms.len() && (vm.syms[si].flags & runtime.symbol.SYM_FBOUND) != 0 {
+                return .Some(sv)
+            }
+        }
+    }
+    .None
+}
+
+priv fn is_live_str(vm: runtime.gc.Vm, v: u64) -> bool {
+    if !runtime.value.is_str(v) { return false }
+    let si = runtime.value.as_idx(v)
+    si < vm.strings.len() && vm.strings[si].alive
+}
+
+priv fn unread_events_nonempty(vm: runtime.gc.Vm) -> bool {
+    let uce = get_sym_val_or_nil(vm, "unread-command-events")
+    runtime.value.is_cons(uce)
+}
+
+priv fn format_control_err(mut vm: runtime.gc.Vm, ctrl: runtime.control.Control) -> str {
+    match ctrl {
+        .Quit => "Quit",
+        .Signal { sym, data } => {
+            runtime.eval.clear_signal_state(mut vm)
+            if sym == runtime.symbol.SYM_QUIT {
+                "Quit"
+            } else {
+                let msg_bs = runtime.subr_data.format_signal_message(vm, runtime.symbol.sym_val_of(sym), data)
+                bytes_to_str_lossy(msg_bs.view_of())
+            }
+        },
+        .Throw { tag, val } => {
+            let ts = runtime.printer.prin1_to_str(vm, tag)
+            let vs = runtime.printer.prin1_to_str(vm, val)
+            "No catch for tag: ${ts}, ${vs}"
+        },
+        _ => "",
+    }
+}
+
+priv fn clear_prefix_state(mut vm: runtime.gc.Vm) {
+    set_sym_special(mut vm, "prefix-arg", runtime.value.V_NIL)
+    set_sym_special(mut vm, "current-prefix-arg", runtime.value.V_NIL)
+    set_sym_special(mut vm, "this-command", runtime.value.V_NIL)
+}
+
+priv fn make_lisp_str_list(mut vm: runtime.gc.Vm, items: [str]) -> Result<u64, runtime.pool.HeapError> {
+    let list = runtime.value.V_NIL
+    let i = items.len()
+    while i > 0 {
+        i -= 1
+        let bs: [u8] = items[i]
+        let sv = vm.alloc_bytes(bs, true)?
+        list = vm.alloc_cons(sv, list)?
+    }
+    .Ok(list)
+}
+
+priv fn add_load_path_simple(mut vm: runtime.gc.Vm, dir: str) {
+    let raw_bs: [u8] = dir
+    let is_append = raw_bs.len() > 0 && raw_bs[0] == 58u8
+    let dir_bs: [u8] = if is_append { raw_bs[1..raw_bs.len()] } else { raw_bs }
+    let .Ok(lp_sym) = runtime.obarray.intern_str(mut vm, "load-path") else { return }
+    let cur_lp = match runtime.obarray.symbol_value(vm, lp_sym) {
+        .Ok(v) => v,
+        .Err(_) => runtime.value.V_NIL,
+    }
+    let .Ok(dir_v) = vm.alloc_bytes(dir_bs, true) else { return }
+    if is_append {
+        let .Ok(tail_cell) = vm.alloc_cons(dir_v, runtime.value.V_NIL) else { return }
+        if !runtime.value.is_cons(cur_lp) {
+            let _ = runtime.obarray.set_sym(mut vm, lp_sym, tail_cell)
+        } else {
+            let last = cur_lp
+            let steps: u64 = 0
+            while runtime.value.is_cons(vm.cdr_fast(last)) && steps < 65536 {
+                last = vm.cdr_fast(last)
+                steps += 1
+            }
+            let _ = vm.setcdr(last, tail_cell)
+        }
+    } else {
+        if vm.alloc_cons(dir_v, cur_lp) is .Ok(new_head) {
+            let _ = runtime.obarray.set_sym(mut vm, lp_sym, new_head)
+        }
+    }
+}
+
+priv fn run_cli_actions_nw(
+    mut vm: runtime.gc.Vm,
+    opts: cli.args.CliOptions,
+    raw_args: [str],
+    mut echo_out: str,
+) -> Option<u8> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    for i in 0..opts.actions.len() {
+        match opts.actions[i] {
+            .AddLoadPath { dir, rest_start } => {
+                let slice: [str] = if rest_start <= raw_args.len() { raw_args[rest_start..raw_args.len()] } else { raw_args[raw_args.len()..raw_args.len()] }
+                if make_lisp_str_list(mut vm, slice) is .Ok(al) {
+                    set_sym_special(mut vm, "command-line-args-left", al)
+                }
+                add_load_path_simple(mut vm, dir)
+            },
+            .EvalExpr { expr, rest_start } => {
+                let slice: [str] = if rest_start <= raw_args.len() { raw_args[rest_start..raw_args.len()] } else { raw_args[raw_args.len()..raw_args.len()] }
+                if make_lisp_str_list(mut vm, slice) is .Ok(al) {
+                    set_sym_special(mut vm, "command-line-args-left", al)
+                }
+                let bs: [u8] = expr
+                match runtime.reader.read_from_bytes(mut vm, bs, 0) {
+                    .Ok(pair) => {
+                        let ctrl = runtime.eval.eval_with_lexical(mut vm, pair.0, true)
+                        match ctrl {
+                            .Ok(_) => (),
+                            .Exit(code) => return .Some(code),
+                            other => { echo_out = format_control_err(mut vm, other) },
+                        }
+                    },
+                    .Err(_) => { echo_out = "Error reading --eval expression" },
+                }
+            },
+            .LoadFile { file, rest_start } => {
+                let slice: [str] = if rest_start <= raw_args.len() { raw_args[rest_start..raw_args.len()] } else { raw_args[raw_args.len()..raw_args.len()] }
+                if make_lisp_str_list(mut vm, slice) is .Ok(al) {
+                    set_sym_special(mut vm, "command-line-args-left", al)
+                }
+                let fbs: [u8] = file
+                if vm.alloc_bytes(fbs, true) is .Ok(fv) {
+                    let ab = vm.arg_stack.len()
+                    vm.arg_stack.push(fv)
+                    vm.arg_stack.push(runtime.value.V_NIL)
+                    vm.arg_stack.push(runtime.value.V_T)
+                    let lctrl = runtime.load.dispatch(mut vm, 526, ab, 3)
+                    vm.arg_stack.truncate(ab)
+                    match lctrl {
+                        .Ok(_) => (),
+                        .Exit(code) => return .Some(code),
+                        other => { echo_out = format_control_err(mut vm, other) },
+                    }
+                }
+            },
+            .Funcall { name, rest_start } => {
+                let slice: [str] = if rest_start <= raw_args.len() { raw_args[rest_start..raw_args.len()] } else { raw_args[raw_args.len()..raw_args.len()] }
+                if make_lisp_str_list(mut vm, slice) is .Ok(al) {
+                    set_sym_special(mut vm, "command-line-args-left", al)
+                }
+                if runtime.obarray.intern_str(mut vm, name) is .Ok(fsym) {
+                    let no_args: [u64; 0] = []
+                    let fctrl = runtime.eval.funcall(mut vm, fsym, no_args)
+                    match fctrl {
+                        .Ok(_) => (),
+                        .Exit(code) => return .Some(code),
+                        other => { echo_out = format_control_err(mut vm, other) },
+                    }
+                }
+            },
+        }
+    }
+    .None
+}
+
+priv fn open_cli_files_nw(
+    mut vm: runtime.gc.Vm,
+    files: [str],
+    mut echo_out: str,
+) -> Option<u8> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if files.is_empty() {
+        // Seed `*scratch*` with `initial-scratch-message` when empty (1:1 GNU Emacs)
+        let cur_b = core.host_editor.ensure_live_current_buf(mut vm)
+        let cbi = cur_b.to_u64()
+        let is_empty_scratch = vm.host[0].buffers.bufs[cbi].name == "*scratch*"
+            && vm.host[0].buffers.bufs[cbi].zv_byte == 0
+        if is_empty_scratch {
+            let ism = get_sym_val_or_nil(vm, "initial-scratch-message")
+            if is_live_str(vm, ism) {
+                let isi = runtime.value.as_idx(ism)
+                let msg_bs = vm.strings[isi].bytes.clone()
+                let _ = vm.host[0].buffers.insert(msg_bs.view_of())
+                vm.host[0].buffers.set_modified(false)
+            }
+        }
+        return .None
+    }
+
+    let ff_opt = is_sym_fbound(vm, "find-file")
+    for i in 0..files.len() {
+        let path = files[i]
+        if ff_opt is .Some(ff_sym) {
+            let pbs: [u8] = path
+            if vm.alloc_bytes(pbs, true) is .Ok(pv) {
+                let fargs: [u64; 1] = [pv]
+                match runtime.eval.funcall(mut vm, ff_sym, fargs) {
+                    .Ok(_) => (),
+                    .Exit(code) => return .Some(code),
+                    other => { echo_out = format_control_err(mut vm, other) },
+                }
+            }
+        } else {
+            // Minimal fallback when `BLOODMACS_NO_DUMP=1` (no `files.el` loaded)
+            let bid = vm.host[0].buffers.get_buffer_create(path)
+            let _ = vm.host[0].buffers.set_buffer(bid)
+            if os_layer.fileio.file_exists(path) {
+                if os_layer.fileio.read_file_raw(path) is .Ok(raw_bytes) {
+                    let _ = vm.host[0].buffers.insert_owned_raw(move raw_bytes)
+                    let _ = vm.host[0].buffers.goto_char(1)
+                    vm.host[0].buffers.set_modified(false)
+                }
+            }
+            let sel = vm.host[0].frame.windows.selected_window
+            vm.host[0].frame.windows.set_window_buffer(sel, bid)
+        }
+    }
+    .None
+}
+
+// =========================================================================
+// Viewport Scrolling & Live Multi-Window Vm Redisplay
+// =========================================================================
+
+priv fn line_start_offset(bytes: [u8], pos: u64) -> u64 {
+    let p = if pos > bytes.len() { bytes.len() } else { pos }
+    while p > 0 && bytes[p - 1] != 10u8 {
+        p -= 1
+    }
+    p
+}
+
+priv fn count_lines_before(bytes: [u8], pos: u64) -> u64 {
+    let lim = if pos > bytes.len() { bytes.len() } else { pos }
+    let lines: u64 = 1
+    for i in 0..lim {
+        if bytes[i] == 10u8 { lines += 1 }
+    }
+    lines
+}
+
+priv fn byte_to_char_pos(bytes: [u8], byte_off: u64) -> u64 {
+    let lim = if byte_off > bytes.len() { bytes.len() } else { byte_off }
+    let chars: u64 = 1
+    let i: u64 = 0
+    while i < lim {
+        let step = editor.casefiddle.decode_utf8(bytes, i).1
+        i += if step > 0 { step } else { 1 }
+        chars += 1
+    }
+    chars
+}
+
+priv fn step_lines_from(bytes: [u8], start: u64, delta: i64) -> u64 {
+    let n = bytes.len()
+    let p = if start > n { n } else { start }
+    if delta > 0 {
+        let rem = delta.to_u64()
+        while rem > 0 && p < n {
+            if bytes[p] == 10u8 { rem -= 1 }
+            p += 1
+        }
+        return p
+    }
+    if delta < 0 {
+        let rem = (-delta).to_u64()
+        p = line_start_offset(bytes, p)
+        while rem > 0 && p > 0 {
+            p -= 1
+            p = line_start_offset(bytes, p)
+            rem -= 1
+        }
+        return p
+    }
+    p
+}
+
+priv fn ensure_point_visible(bytes: [u8], win_start: u64, pt: u64, text_rows: u16) -> u64 {
+    let ws = line_start_offset(bytes, win_start)
+    if pt < ws {
+        return line_start_offset(bytes, pt)
+    }
+    let visible: u64 = if text_rows > 1 { text_rows.to_u64() } else { 1 }
+    let lines_between: u64 = 0
+    let i = ws
+    let lim = if pt > bytes.len() { bytes.len() } else { pt }
+    while i < lim {
+        if bytes[i] == 10u8 { lines_between += 1 }
+        i += 1
+    }
+    if lines_between >= visible {
+        let half = visible / 2
+        return step_lines_from(bytes, line_start_offset(bytes, pt), -(half.to_i64()))
+    }
+    ws
+}
+
+priv fn format_window_mode_line(
+    mut vm: runtime.gc.Vm,
+    wid: u32,
+    bid: u32,
+    content: [u8],
+    pt_rel: u64,
+    buf_name: str,
+    modified: bool,
+    read_only: bool,
+) -> Vec<u8> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    // Try real Emacs `format-mode-line` (`sid = 1988`) when `mode-line-format` is active.
+    let mlf = get_sym_val_or_nil(vm, "mode-line-format")
+    if mlf != runtime.value.V_NIL {
+        if core.host_ui.get_or_alloc_window_handle(mut vm, wid) is .Ok(win_h) {
+            if core.host.get_or_alloc_buf_handle(mut vm, bid) is .Ok(buf_h) {
+                let ab = vm.arg_stack.len()
+                vm.arg_stack.push(mlf)
+                vm.arg_stack.push(runtime.value.V_NIL)
+                vm.arg_stack.push(win_h)
+                vm.arg_stack.push(buf_h)
+                let ctrl = core.host_tui_xdisp.dispatch(mut vm, 1988, ab, 4)
+                vm.arg_stack.truncate(ab)
+                match ctrl {
+                    .Ok(ml_v) => {
+                        if is_live_str(vm, ml_v) {
+                            let msi = runtime.value.as_idx(ml_v)
+                            if !vm.strings[msi].bytes.is_empty() {
+                                return vm.strings[msi].bytes.clone()
+                            }
+                        }
+                    },
+                    _ => {
+                        runtime.eval.clear_signal_state(mut vm)
+                    },
+                }
+            }
+        }
+    }
+    // Clean GNU Emacs-style fallback mode-line
+    let mod_tag: str = if read_only {
+        if modified { "%*" } else { "%%" }
+    } else if modified {
+        "**"
+    } else {
+        "--"
+    }
+    let line_no = count_lines_before(content, pt_rel)
+    let ls = line_start_offset(content, pt_rel)
+    let col_no = byte_to_char_pos(content[ls..pt_rel], pt_rel - ls) - 1
+    let ml_str = "-UUU:${mod_tag}--F1  ${buf_name}   L${line_no} C${col_no}  (Emacs)"
+    let ml_bs: [u8] = ml_str
+    let out: Vec<u8> = Vec.with_capacity(ml_bs.len())
+    for k in 0..ml_bs.len() { out.push(ml_bs[k]) }
+    out
+}
+
+priv fn render_vm_frame(
+    mut vm: runtime.gc.Vm,
+    mut sess: ui.tty.TtySession,
+    echo_fallback: str,
+    mut content_buf: std.bytes.Bytes,
+) -> bool needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    core.host.ensure_host(mut vm)
+
+    // Invalidate screen diff if minibuffer/read-event wrote directly to bottom TTY row
+    if get_sym_val_or_nil(vm, "bloodmacs--nw-tty-dirty") != runtime.value.V_NIL {
+        sess.eng.invalidate()
+        set_sym_special(mut vm, "bloodmacs--nw-tty-dirty", runtime.value.V_NIL)
+    }
+
+    let cur_b = core.host_editor.ensure_live_current_buf(mut vm)
+    let sel_id = vm.host[0].frame.windows.selected_window
+    if vm.host[0].frame.windows.get_window(sel_id) is .Some(sw) {
+        if sw.buf_id == editor.buffer.BUF_NONE || !vm.host[0].buffers.is_alive(sw.buf_id) {
+            vm.host[0].frame.windows.set_window_buffer(sel_id, cur_b)
+        }
+        let cbi = cur_b.to_u64()
+        let cur_pt_c = vm.host[0].buffers.bufs[cbi].pt_char
+        if sw.buf_id == cur_b || !vm.host[0].buffers.is_alive(sw.buf_id) {
+            vm.host[0].frame.windows.set_window_point(sel_id, if cur_pt_c > 0 { cur_pt_c - 1 } else { 0 })
+        }
+    }
+
+    let tab_v = get_sym_val_or_nil(vm, "tab-width")
+    let tab_w: u16 = if runtime.value.is_fix(tab_v) {
+        let tv = runtime.value.as_fix(tab_v)
+        if tv >= 1 && tv <= 32 { tv.to_u16() } else { 8 }
+    } else {
+        8
+    }
+    let trunc_lines = get_sym_val_or_nil(vm, "truncate-lines") != runtime.value.V_NIL
+
+    let leaves = vm.host[0].frame.windows.live_leaf_ids()
+    let cur_x: u16 = 0
+    let cur_y: u16 = 0
+
+    for i in 0..leaves.len() {
+        let wid = leaves[i]
+        let .Some(w) = vm.host[0].frame.windows.get_window(wid) else { continue }
+        let bid = if w.buf_id != editor.buffer.BUF_NONE && vm.host[0].buffers.is_alive(w.buf_id) {
+            w.buf_id
+        } else {
+            cur_b
+        }
+        let text_bid = vm.host[0].buffers.text_buf_id(bid)
+        let bi = bid.to_u64()
+        let tbi = text_bid.to_u64()
+        let begv_b = vm.host[0].buffers.bufs[bi].begv_byte
+        let zv_b = vm.host[0].buffers.bufs[bi].zv_byte
+        let begv_c = vm.host[0].buffers.bufs[bi].begv_char
+        let zv_c = vm.host[0].buffers.bufs[bi].zv_char
+        let raw_pt_c = if wid == sel_id && bid == cur_b {
+            vm.host[0].buffers.bufs[bi].pt_char
+        } else {
+            w.window_point + 1
+        }
+        let pt_c = if raw_pt_c < begv_c { begv_c } else if raw_pt_c > zv_c { zv_c } else { raw_pt_c }
+        let raw_ws_c = w.window_start + 1
+        let ws_c = if raw_ws_c < begv_c { begv_c } else if raw_ws_c > zv_c { zv_c } else { raw_ws_c }
+        let buf_name = vm.host[0].buffers.bufs[bi].name.clone()
+        let is_mod = vm.host[0].buffers.bufs[bi].modified
+        let is_ro = vm.host[0].buffers.bufs[bi].read_only
+
+        content_buf.clear()
+        if zv_b > begv_b {
+            vm.host[0].buffers.bufs[tbi].gap.copy_range(begv_b, zv_b, mut content_buf)
+        }
+        let pt_byte_abs = vm.host[0].buffers.bufs[tbi].gap.charpos_to_bytepos(pt_c)
+        let ws_byte_abs = vm.host[0].buffers.bufs[tbi].gap.charpos_to_bytepos(ws_c)
+        let clen = content_buf.len()
+        let pt_rel0 = if pt_byte_abs >= begv_b { pt_byte_abs - begv_b } else { 0 }
+        let pt_rel = if pt_rel0 > clen { clen } else { pt_rel0 }
+        let ws_rel0 = if ws_byte_abs >= begv_b { ws_byte_abs - begv_b } else { 0 }
+        let ws_rel = if ws_rel0 > clen { clen } else { ws_rel0 }
+
+        let text_h: u16 = if w.height >= 2 { w.height - 1 } else { 1 }
+        let new_ws_rel = ensure_point_visible(content_buf.view_of(), ws_rel, pt_rel, text_h)
+        if new_ws_rel != ws_rel {
+            let new_ws_char = vm.host[0].buffers.bufs[tbi].gap.bytepos_to_charpos(begv_b + new_ws_rel)
+            vm.host[0].frame.windows.set_window_start(wid, if new_ws_char > 0 { new_ws_char - 1 } else { 0 })
+        }
+
+        let content_view = content_buf.view_of()
+        let vis_slice: [u8] = if new_ws_rel <= clen { content_view[new_ws_rel..clen] } else { content_view[clen..clen] }
+        let rel_pt = if pt_rel >= new_ws_rel { pt_rel - new_ws_rel } else { 0 }
+        let ml_vec = format_window_mode_line(mut vm, wid, bid, content_view, pt_rel, buf_name, is_mod, is_ro)
+
+        let (wx, wy) = ui.redisplay.layout_text_into_desired(
+            mut sess.eng,
+            w.left,
+            w.top,
+            w.width,
+            w.height,
+            vis_slice,
+            rel_pt,
+            tab_w,
+            trunc_lines,
+            ml_vec.view_of(),
+        )
+        if wid == sel_id {
+            cur_x = wx
+            cur_y = wy
+        }
+    }
+
+    let frows = vm.host[0].frame.rows
+    let fcols = vm.host[0].frame.cols
+    if frows >= 2 {
+        let live_echo = if !vm.host[0].frame.echo_area.is_empty() {
+            vm.host[0].frame.echo_area.clone()
+        } else {
+            echo_fallback.clone()
+        }
+        let echo_bs: [u8] = live_echo
+        ui.redisplay.layout_echo_area(mut sess.eng, frows - 1, fcols, echo_bs)
+    }
+
+    match ui.tty.flush_frame(mut sess, cur_x, cur_y) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+// =========================================================================
+// Live Interactive Vm Command Loop
+// =========================================================================
+
+priv fn key_seq_elements(vm: runtime.gc.Vm, seq_v: u64) -> Vec<u64> {
+    if !runtime.value.is_veclike(seq_v) { return Vec.new() }
+    let vi = runtime.value.as_idx(seq_v)
+    if vi >= vm.veclikes.len() { return Vec.new() }
+    match vm.veclikes[vi] {
+        .Vector(elems) => {
+            let out: Vec<u64> = Vec.with_capacity(elems.len())
+            for i in 0..elems.len() { out.push(elems[i]) }
+            out
+        },
+        _ => Vec.new(),
+    }
+}
+
+priv fn format_key_desc(mut vm: runtime.gc.Vm, seq_v: u64) -> str needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let ab = vm.arg_stack.len()
+    vm.arg_stack.push(seq_v)
+    let ctrl = core.host_tui_keymap.dispatch(mut vm, 1713, ab, 1)
+    vm.arg_stack.truncate(ab)
+    if ctrl is .Ok(sv) {
+        if is_live_str(vm, sv) {
+            let si = runtime.value.as_idx(sv)
+            return bytes_to_str_lossy(vm.strings[si].bytes.view_of())
+        }
+    }
+    runtime.eval.clear_signal_state(mut vm)
+    "key"
+}
+
+priv fn is_keymap_val(mut vm: runtime.gc.Vm, v: u64) -> bool needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if v == runtime.value.V_NIL { return false }
+    let ab = vm.arg_stack.len()
+    vm.arg_stack.push(v)
+    let ctrl = core.host_tui_keymap.dispatch(mut vm, 1720, ab, 1)
+    vm.arg_stack.truncate(ab)
+    match ctrl {
+        .Ok(r) => r != runtime.value.V_NIL,
+        _ => false,
+    }
+}
+
+priv fn run_nw_loop(
+    mut vm: runtime.gc.Vm,
+    mut sess: ui.tty.TtySession,
+    initial_echo: str,
+) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, abi.bridge.AbiBridge } {
+    let echo_msg = initial_echo.clone()
+    let content_buf = std.bytes.Bytes.with_capacity(4096)
+    let rbuf: [u8; 256] = [0; 256]
+    let tty_evs: Vec<u32> = Vec.with_capacity(64)
+
+    while true {
+        // Keep buffered batch stdio empty so `(message ...)` never accumulates RAM
+        vm.stdout_buf.clear()
+        vm.stderr_buf.clear()
+
+        if vm.live_count() * 4 >= vm.capacity() * 3 {
+            let _ = vm.gc_collect()
+        }
+
+        // Check for SIGWINCH / terminal size changes before every redisplay
+        let (nc, nr) = query_tty_size()
+        if nc != sess.eng.current.cols || nr != sess.eng.current.rows {
+            sess.resize(nc, nr)
+            vm.host[0].frame.resize(nc, nr)
+        }
+
+        if !render_vm_frame(mut vm, mut sess, echo_msg, mut content_buf) {
+            return 0
+        }
+
+        // Wait for next TTY input event (unless unread-command-events already has queued keys)
+        let got_eof = false
+        while !unread_events_nonempty(vm) {
+            // Check timers & async subprocesses while idle
+            let _ = core.host_ui.run_due_lisp_timers(mut vm)
+            let _ = core.host_os.poll_processes_for_ms(mut vm, 0i32)
+
+            let eof_flag: i32 = 0
+            let nread = abi.bridge.AbiBridge.poll_read_fd(0i32, 50i32, mut rbuf, mut eof_flag)
+            if nread > 0 {
+                let nr_u = nread.to_u64()
+                tty_evs.clear()
+                let _ = ui.tty.decode_tty_bytes_raw(rbuf[0..nr_u], mut tty_evs)
+                if !tty_evs.is_empty() {
+                    let lisp_evs: Vec<u64> = Vec.with_capacity(tty_evs.len())
+                    for k in 0..tty_evs.len() {
+                        lisp_evs.push(core.host_ui.tty_code_to_lisp_event(mut vm, tty_evs[k]))
+                    }
+                    core.host_ui.push_unread_events_front(mut vm, lisp_evs.view_of(), 0)
+                    break
+                }
+            }
+            if eof_flag != 0 {
+                got_eof = true
+                break
+            }
+            // Handle SIGWINCH resize immediately even while idle!
+            let (ic, ir) = query_tty_size()
+            if ic != sess.eng.current.cols || ir != sess.eng.current.rows {
+                sess.resize(ic, ir)
+                vm.host[0].frame.resize(ic, ir)
+                if !render_vm_frame(mut vm, mut sess, echo_msg, mut content_buf) {
+                    return 0
+                }
+            }
+        }
+        if got_eof {
+            return 0
+        }
+
+        // Clear stale echo message when starting the next command (1:1 GNU Emacs)
+        echo_msg = ""
+        vm.host[0].frame.clear_echo()
+
+        // 1. Read a complete key sequence via real Emacs `read-key-sequence-vector` (`sid = 1758`)
+        let ab_rks = vm.arg_stack.len()
+        vm.arg_stack.push(runtime.value.V_NIL)
+        let rks_ctrl = core.host_tui_keyboard.dispatch(mut vm, 1758, ab_rks, 1)
+        vm.arg_stack.truncate(ab_rks)
+
+        let seq_vec = match rks_ctrl {
+            .Ok(v) => v,
+            .Exit(code) => return code,
+            .Quit => {
+                clear_prefix_state(mut vm)
+                vm.host[0].frame.clear_echo()
+                echo_msg = "Quit"
+                continue
+            },
+            other => {
+                clear_prefix_state(mut vm)
+                vm.host[0].frame.clear_echo()
+                echo_msg = format_control_err(mut vm, other)
+                continue
+            },
+        }
+
+        if get_sym_val_or_nil(vm, "bloodmacs--nw-tty-eof") != runtime.value.V_NIL {
+            return 0
+        }
+
+        let seq_elems = key_seq_elements(vm, seq_vec)
+        if seq_elems.is_empty() {
+            continue
+        }
+        let last_ev = seq_elems[seq_elems.len() - 1]
+        set_sym_special(mut vm, "last-command-event", last_ev)
+        set_sym_special(mut vm, "last-input-event", last_ev)
+
+        // 2. Look up live binding via real Emacs `key-binding` (`sid = 1715`)
+        let rmark = vm.roots_stack.len()
+        vm.roots_stack.push(seq_vec)
+        let ab_kb = vm.arg_stack.len()
+        vm.arg_stack.push(seq_vec)
+        vm.arg_stack.push(runtime.value.V_T)
+        let kb_ctrl = core.host_tui_keymap.dispatch(mut vm, 1715, ab_kb, 2)
+        vm.arg_stack.truncate(ab_kb)
+        let orig_cmd = match kb_ctrl {
+            .Ok(v) => v,
+            .Exit(code) => { vm.roots_stack.truncate(rmark); return code },
+            other => {
+                vm.roots_stack.truncate(rmark)
+                clear_prefix_state(mut vm)
+                echo_msg = format_control_err(mut vm, other)
+                continue
+            },
+        }
+
+        // Unbound `C-g` at end of partial prefix sequence -> clean `Quit`
+        if orig_cmd == runtime.value.V_NIL && last_ev == runtime.value.mk_fix(7) {
+            vm.roots_stack.truncate(rmark)
+            clear_prefix_state(mut vm)
+            echo_msg = "Quit"
+            continue
+        }
+
+        if orig_cmd == runtime.value.V_NIL {
+            let live_seq = vm.roots_stack[rmark]
+            vm.roots_stack.truncate(rmark)
+            let desc = format_key_desc(mut vm, live_seq)
+            clear_prefix_state(mut vm)
+            echo_msg = "${desc} is undefined"
+            continue
+        }
+
+        // Ignore incomplete prefix keymap (e.g. partial sequence interrupted by EOF)
+        if is_keymap_val(mut vm, orig_cmd) {
+            vm.roots_stack.truncate(rmark)
+            continue
+        }
+
+        // Apply `[remap cmd]` command remapping (`sid = 1714`)
+        vm.roots_stack.push(orig_cmd)
+        let cmd = orig_cmd
+        if runtime.symbol.sym_id_of(orig_cmd) is .Some(_) {
+            let ab_rm = vm.arg_stack.len()
+            vm.arg_stack.push(orig_cmd)
+            let rm_ctrl = core.host_tui_keymap.dispatch(mut vm, 1714, ab_rm, 1)
+            vm.arg_stack.truncate(ab_rm)
+            if rm_ctrl is .Ok(rv) {
+                if rv != runtime.value.V_NIL {
+                    cmd = rv
+                }
+            }
+        }
+        let live_seq = vm.roots_stack[rmark]
+        let live_orig = vm.roots_stack[rmark + 1]
+        vm.roots_stack.truncate(rmark)
+
+        // 3. Execute command inside `Vm` via `command-execute` (or `call-interactively` fallback)
+        set_sym_special(mut vm, "this-command", cmd)
+        set_sym_special(mut vm, "real-this-command", cmd)
+        set_sym_special(mut vm, "this-original-command", live_orig)
+
+        let exec_ctrl: runtime.control.Control = if is_sym_fbound(vm, "command-execute") is .Some(ce_sym) {
+            let cargs: [u64; 3] = [cmd, runtime.value.V_NIL, live_seq]
+            runtime.eval.funcall(mut vm, ce_sym, cargs)
+        } else {
+            let pa = get_sym_val_or_nil(vm, "prefix-arg")
+            set_sym_special(mut vm, "current-prefix-arg", pa)
+            set_sym_special(mut vm, "prefix-arg", runtime.value.V_NIL)
+            let ab_ci = vm.arg_stack.len()
+            vm.arg_stack.push(cmd)
+            vm.arg_stack.push(runtime.value.V_NIL)
+            vm.arg_stack.push(live_seq)
+            let ci_res = core.host_tui_keyboard.dispatch(mut vm, 1779, ab_ci, 3)
+            vm.arg_stack.truncate(ab_ci)
+            ci_res
+        }
+
+        match exec_ctrl {
+            .Ok(_) => {
+                set_sym_special(mut vm, "last-command", get_sym_val_or_nil(vm, "this-command"))
+                set_sym_special(mut vm, "current-prefix-arg", runtime.value.V_NIL)
+                if is_sym_fbound(vm, "undo-boundary") is .Some(ub_sym) {
+                    let no_a: [u64; 0] = []
+                    let _ = runtime.eval.funcall(mut vm, ub_sym, no_a)
+                }
+            },
+            .Exit(code) => return code,
+            .Quit => {
+                clear_prefix_state(mut vm)
+                vm.host[0].frame.clear_echo()
+                echo_msg = "Quit"
+            },
+            other => {
+                clear_prefix_state(mut vm)
+                vm.host[0].frame.clear_echo()
+                echo_msg = format_control_err(mut vm, other)
+            },
+        }
+    }
+    0
+}
+
+/// Entrypoint for live interactive `bloodmacs -nw` over `Vm`.
+/// Guarantees terminal raw-mode & alternate-screen cleanup via `defer` on EVERY exit path.
+pub fn run_nw(
+    mut vm: runtime.gc.Vm,
+    opts: cli.args.CliOptions,
+    raw_args: [str],
+    init_warn: Option<str>,
+) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, abi.bridge.AbiBridge } {
+    core.host.ensure_host(mut vm)
+    set_sym_special(mut vm, "noninteractive", runtime.value.V_NIL)
+    set_sym_special(mut vm, "inhibit-interaction", runtime.value.V_NIL)
+    set_sym_special(mut vm, "window-system", runtime.value.V_NIL)
+    set_sym_special(mut vm, "bloodmacs--nw-tty-eof", runtime.value.V_NIL)
+    set_sym_special(mut vm, "bloodmacs--nw-tty-dirty", runtime.value.V_NIL)
+
+    let (cols, rows) = query_tty_size()
+    vm.host[0].frame.resize(cols, rows)
+
+    let cur_b = core.host_editor.ensure_live_current_buf(mut vm)
+    let sel_w = vm.host[0].frame.windows.selected_window
+    vm.host[0].frame.windows.set_window_buffer(sel_w, cur_b)
+
+    if make_lisp_str_list(mut vm, opts.args_left.view_of()) is .Ok(alv) {
+        set_sym_special(mut vm, "command-line-args-left", alv)
+        set_sym_special(mut vm, "argv", alv)
+    }
+
+    let initial_echo = match init_warn {
+        .Some(w) => w.clone(),
+        .None => "",
+    }
+
+    // Run any CLI `-L`/`-l`/`-e`/`-f` actions on `vm` before opening files & entering TTY loop
+    if run_cli_actions_nw(mut vm, opts, raw_args, mut initial_echo) is .Some(code) {
+        return code
+    }
+
+    // Open CLI file arguments via real Elisp `(find-file FILE)` on `vm`
+    if open_cli_files_nw(mut vm, opts.args_left.view_of(), mut initial_echo) is .Some(code) {
+        return code
+    }
+
+    // Enter raw termios & alternate screen with guaranteed `defer` cleanup on every exit path
+    let raw_guard = enter_raw_termios()
+    defer restore_raw_termios(mut raw_guard)
+
+    let (cur_cols, cur_rows) = query_tty_size()
+    vm.host[0].frame.resize(cur_cols, cur_rows)
+    let sess = ui.tty.TtySession.new(cur_cols, cur_rows)
+    let _ = sess.enter_alt_screen()
+    defer sess.leave_alt_screen_quiet()
+
+    set_sym_special(mut vm, "bloodmacs--nw-tty-active", runtime.value.V_T)
+    let exit_code = run_nw_loop(mut vm, mut sess, initial_echo)
+    set_sym_special(mut vm, "bloodmacs--nw-tty-active", runtime.value.V_NIL)
+    exit_code
+}

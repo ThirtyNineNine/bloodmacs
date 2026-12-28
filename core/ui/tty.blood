@@ -41,6 +41,9 @@ pub const KEY_F10: u32 = 1114133
 pub const KEY_F11: u32 = 1114134
 pub const KEY_F12: u32 = 1114135
 pub const KEY_MOUSE: u32 = 1114136
+/// Base for raw non-UTF-8 TTY bytes (`KEY_RAW_BYTE_BASE + byte`, `0x110100..=0x1101FF`).
+/// Preserves raw Emacs bytes without substituting U+FFFD (`AGENTS.md` §3).
+pub const KEY_RAW_BYTE_BASE: u32 = 1114368
 
 /// Converts a `ui.tty` decoded keycode into a canonical GNU Emacs 32 `ui.keyboard.KeyEvent`
 /// so live TTY input dispatches 1:1 through `ui.keymap` & `ui.keyboard`.
@@ -167,7 +170,7 @@ priv struct Utf8Dec {
     next: u64
 }
 
-priv fn decode_utf8_key(src: [u8], pos: u64) -> Utf8Dec {
+priv fn decode_utf8_key(src: [u8], pos: u64, preserve_raw: bool) -> Utf8Dec {
     let n = src.len()
     let b0 = src[pos]
     if b0 < 128 {
@@ -204,7 +207,8 @@ priv fn decode_utf8_key(src: [u8], pos: u64) -> Utf8Dec {
             }
         }
     }
-    Utf8Dec { cp: 65533, next: pos + 1 }
+    let fallback: u32 = if preserve_raw { KEY_RAW_BYTE_BASE + b0.to_u32() } else { 65533 }
+    Utf8Dec { cp: fallback, next: pos + 1 }
 }
 
 priv fn csi_modifier_bits(p2: u32) -> u32 {
@@ -240,6 +244,16 @@ priv fn decode_ctrl_byte(b: u8) -> u32 {
 /// (`Up`/`Down`/`Left`/`Right`/`Home`/`End`/`PgUp`/`PgDn`/`Delete`/`Insert`), and UTF-8 keys.
 /// Returns the number of key events appended.
 pub fn decode_tty_bytes(input: [u8], mut out_events: Vec<u32>) -> u64 {
+    decode_tty_bytes_impl(input, mut out_events, false)
+}
+
+/// Decodes raw ANSI/UTF-8 TTY input bytes preserving invalid UTF-8 bytes as
+/// `KEY_RAW_BYTE_BASE + byte` (zero `U+FFFD` substitution).
+pub fn decode_tty_bytes_raw(input: [u8], mut out_events: Vec<u32>) -> u64 {
+    decode_tty_bytes_impl(input, mut out_events, true)
+}
+
+priv fn decode_tty_bytes_impl(input: [u8], mut out_events: Vec<u32>, preserve_raw: bool) -> u64 {
     let n = input.len()
     if n == 0 { return 0 }
     out_events.reserve(n)
@@ -417,7 +431,7 @@ pub fn decode_tty_bytes(input: [u8], mut out_events: Vec<u32>) -> u64 {
                 count += 1
                 i += 2
             } else {
-                let dec = decode_utf8_key(input, i + 1)
+                let dec = decode_utf8_key(input, i + 1, preserve_raw)
                 out_events.push(MOD_META | dec.cp)
                 count += 1
                 i = dec.next
@@ -430,7 +444,7 @@ pub fn decode_tty_bytes(input: [u8], mut out_events: Vec<u32>) -> u64 {
             count += 1
             i += 1
         } else {
-            let dec = decode_utf8_key(input, i)
+            let dec = decode_utf8_key(input, i, preserve_raw)
             out_events.push(dec.cp)
             count += 1
             i = dec.next

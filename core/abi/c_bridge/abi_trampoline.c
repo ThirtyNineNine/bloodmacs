@@ -2813,3 +2813,44 @@ int32_t bm_abi_apply_resource_limits(int64_t max_mem_mib, int64_t max_cpu_sec) {
     }
     return rc;
 }
+
+/* Direct POSIX termios raw mode & TIOCGWINSZ window size on FD 0 (or /dev/tty fallback).
+ * Works cleanly on both controlling terminals and pty.openpty() without spawning `stty`. */
+static struct termios bm_saved_termios;
+static int bm_saved_termios_fd = -1;
+
+int32_t bm_abi_tty_enter_raw(int32_t fd) {
+    struct termios orig;
+    if (tcgetattr(fd, &orig) != 0) {
+        return -1;
+    }
+    bm_saved_termios = orig;
+    bm_saved_termios_fd = fd;
+    struct termios raw = orig;
+    cfmakeraw(&raw);
+    raw.c_cc[VMIN] = 1;
+    raw.c_cc[VTIME] = 0;
+    if (tcsetattr(fd, TCSANOW, &raw) != 0) {
+        bm_saved_termios_fd = -1;
+        return -1;
+    }
+    return 0;
+}
+
+void bm_abi_tty_restore(void) {
+    if (bm_saved_termios_fd >= 0) {
+        tcsetattr(bm_saved_termios_fd, TCSANOW, &bm_saved_termios);
+        bm_saved_termios_fd = -1;
+    }
+}
+
+int32_t bm_abi_tty_get_size(int32_t fd, uint16_t *out_cols, uint16_t *out_rows) {
+    struct winsize ws;
+    memset(&ws, 0, sizeof(ws));
+    if (ioctl(fd, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0 && ws.ws_row > 0) {
+        if (out_cols) *out_cols = (uint16_t)ws.ws_col;
+        if (out_rows) *out_rows = (uint16_t)ws.ws_row;
+        return 0;
+    }
+    return -1;
+}

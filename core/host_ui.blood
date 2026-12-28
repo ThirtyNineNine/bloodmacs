@@ -1785,7 +1785,7 @@ priv fn subr_append_to_vector(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64
 // Section 2: Windows & Frames (1026..=1065)
 // =========================================================================
 
-priv fn get_or_alloc_window_handle(mut vm: runtime.gc.Vm, win_id: u32) -> Result<u64, runtime.control.Control> {
+pub fn get_or_alloc_window_handle(mut vm: runtime.gc.Vm, win_id: u32) -> Result<u64, runtime.control.Control> {
     let key = runtime.value.mk_fix(win_id.to_i64())
     let alist = get_sym_val_opt(vm, "internal--window-handles") ?? runtime.value.V_NIL
     if alist_get_eq(vm, alist, key) is .Some(h) {
@@ -2071,8 +2071,176 @@ priv fn win_handle_id(vm: runtime.gc.Vm, v: u64) -> Option<u32> {
     .None
 }
 
+priv fn split_kind_to_i64(k: ui.window.SplitKind) -> i64 {
+    match k {
+        .Leaf => 0,
+        .Vertical => 1,
+        .Horizontal => 2,
+    }
+}
+
+priv fn i64_to_split_kind(v: i64) -> ui.window.SplitKind {
+    if v == 1 {
+        .Vertical
+    } else if v == 2 {
+        .Horizontal
+    } else {
+        .Leaf
+    }
+}
+
+/// Serializes the full `ui.window.WindowTree` topology into a compact flat Lisp fixnum vector
+/// `[root_id, minibuf_id, selected_window, cols, rows, (15 fields per window)...]` (GC-safe).
+priv fn encode_window_tree_vec(mut vm: runtime.gc.Vm) -> Result<u64, runtime.control.Control> {
+    let n = vm.host[0].frame.windows.windows.len()
+    let data: Vec<u64> = Vec.with_capacity(5 + n * 15)
+    data.push(runtime.value.mk_fix(vm.host[0].frame.windows.root_id.to_i64()))
+    data.push(runtime.value.mk_fix(vm.host[0].frame.windows.minibuf_id.to_i64()))
+    data.push(runtime.value.mk_fix(vm.host[0].frame.windows.selected_window.to_i64()))
+    data.push(runtime.value.mk_fix(vm.host[0].frame.windows.cols.to_i64()))
+    data.push(runtime.value.mk_fix(vm.host[0].frame.windows.rows.to_i64()))
+    for i in 0..n {
+        let w = vm.host[0].frame.windows.windows[i]
+        data.push(runtime.value.mk_fix(w.id.to_i64()))
+        data.push(runtime.value.mk_fix(w.buf_id.to_i64()))
+        data.push(runtime.value.mk_fix(w.left.to_i64()))
+        data.push(runtime.value.mk_fix(w.top.to_i64()))
+        data.push(runtime.value.mk_fix(w.width.to_i64()))
+        data.push(runtime.value.mk_fix(w.height.to_i64()))
+        data.push(runtime.value.mk_fix(w.window_start.to_i64()))
+        data.push(runtime.value.mk_fix(w.window_point.to_i64()))
+        data.push(runtime.value.mk_fix(w.hscroll.to_i64()))
+        data.push(runtime.value.mk_fix(if w.alive { 1 } else { 0 }))
+        data.push(runtime.value.mk_fix(if w.is_minibuf { 1 } else { 0 }))
+        data.push(runtime.value.mk_fix(split_kind_to_i64(w.kind)))
+        data.push(runtime.value.mk_fix(w.parent.to_i64()))
+        data.push(runtime.value.mk_fix(w.first_child.to_i64()))
+        data.push(runtime.value.mk_fix(w.second_child.to_i64()))
+    }
+    match vm.alloc_vector(move data) {
+        .Ok(v) => .Ok(v),
+        .Err(he) => .Err(runtime.control.sig_of_heap_err(he)),
+    }
+}
+
+priv fn restore_window_tree_vec(mut vm: runtime.gc.Vm, tree_vec: u64, dont_mini: bool) {
+    if !runtime.value.is_veclike(tree_vec) { return }
+    let tvi = runtime.value.as_idx(tree_vec)
+    if tvi >= vm.veclikes.len() { return }
+    let raw: Vec<i64> = match vm.veclikes[tvi] {
+        .Vector(elems) => {
+            let out: Vec<i64> = Vec.with_capacity(elems.len())
+            for i in 0..elems.len() {
+                if runtime.value.is_fix(elems[i]) {
+                    out.push(runtime.value.as_fix(elems[i]))
+                } else {
+                    return
+                }
+            }
+            out
+        },
+        _ => return,
+    }
+    if raw.len() < 5 { return }
+    let rem = raw.len() - 5
+    if rem % 15 != 0 { return }
+    let saved_n = rem / 15
+    if saved_n == 0 { return }
+
+    let saved_root = raw[0].to_u32()
+    let saved_mini = raw[1].to_u32()
+    let saved_sel = raw[2].to_u32()
+    let saved_cols = raw[3].to_u16()
+    let saved_rows = raw[4].to_u16()
+
+    // Preserve current minibuffer window state if `dont_mini` is non-nil.
+    let old_mini_id = vm.host[0].frame.windows.minibuf_id
+    let old_mini_opt: Option<ui.window.Window> = vm.host[0].frame.windows.get_window(old_mini_id)
+    let cur_len = vm.host[0].frame.windows.windows.len()
+    let total_len = if cur_len > saved_n { cur_len } else { saved_n }
+    let fallback_buf = core.host_editor.ensure_live_current_buf(mut vm)
+
+    let new_wins: Vec<ui.window.Window> = Vec.with_capacity(total_len)
+    for i in 0..saved_n {
+        let base = 5 + i * 15
+        let wid = raw[base].to_u32()
+        let raw_bid = raw[base + 1].to_u32()
+        let is_alive = raw[base + 9] != 0
+        let is_mb = raw[base + 10] != 0
+        let kind: ui.window.SplitKind = i64_to_split_kind(raw[base + 11])
+        let bid = if is_alive && !is_mb && kind == .Leaf && !vm.host[0].buffers.is_alive(raw_bid) {
+            fallback_buf
+        } else {
+            raw_bid
+        }
+        new_wins.push(ui.window.Window {
+            id: wid,
+            buf_id: bid,
+            left: raw[base + 2].to_u16(),
+            top: raw[base + 3].to_u16(),
+            width: raw[base + 4].to_u16(),
+            height: raw[base + 5].to_u16(),
+            window_start: if raw[base + 6] >= 0 { raw[base + 6].to_u64() } else { 0 },
+            window_point: if raw[base + 7] >= 0 { raw[base + 7].to_u64() } else { 0 },
+            hscroll: if raw[base + 8] >= 0 { raw[base + 8].to_u32() } else { 0 },
+            alive: is_alive,
+            is_minibuf: is_mb,
+            kind: kind,
+            parent: raw[base + 12].to_u32(),
+            first_child: raw[base + 13].to_u32(),
+            second_child: raw[base + 14].to_u32(),
+        })
+    }
+    // Keep tombstones for any windows created after snapshot so old handles report `!window-live-p`.
+    let extra_i = saved_n
+    while extra_i < total_len {
+        new_wins.push(ui.window.Window {
+            id: extra_i.to_u32(),
+            buf_id: 0,
+            left: 0,
+            top: 0,
+            width: 0,
+            height: 0,
+            window_start: 0,
+            window_point: 0,
+            hscroll: 0,
+            alive: false,
+            is_minibuf: false,
+            kind: .Leaf,
+            parent: ui.window.NO_NODE,
+            first_child: ui.window.NO_NODE,
+            second_child: ui.window.NO_NODE,
+        })
+        extra_i += 1
+    }
+
+    vm.host[0].frame.windows.windows = move new_wins
+    vm.host[0].frame.windows.root_id = saved_root
+    vm.host[0].frame.windows.minibuf_id = saved_mini
+    vm.host[0].frame.windows.selected_window = saved_sel
+    vm.host[0].frame.windows.cols = saved_cols
+    vm.host[0].frame.windows.rows = saved_rows
+
+    if dont_mini {
+        if old_mini_opt is .Some(om) {
+            let smi = saved_mini.to_u64()
+            if smi < vm.host[0].frame.windows.windows.len() {
+                vm.host[0].frame.windows.windows[smi].buf_id = om.buf_id
+                vm.host[0].frame.windows.windows[smi].window_start = om.window_start
+                vm.host[0].frame.windows.windows[smi].window_point = om.window_point
+            }
+        }
+    }
+
+    let cur_cols = vm.host[0].frame.cols
+    let cur_rows = vm.host[0].frame.rows
+    if cur_cols != saved_cols || cur_rows != saved_rows {
+        vm.host[0].frame.windows.resize_root(cur_cols, cur_rows)
+    }
+}
+
 /// 1:1 GNU Emacs `window.c:Fcurrent_window_configuration`: opaque record
-/// `#<window-configuration FRAME SELECTED (WINDOW BUFFER START POINT)...)`.
+/// `#<window-configuration FRAME SELECTED (WINDOW BUFFER START POINT)... TREE-VEC>`.
 pub fn subr_current_window_configuration(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
     if arg_len > 1 { return core.host.wrong_arity() }
     if arg_len == 1 && vm.arg_stack[arg_base] != runtime.value.V_NIL {
@@ -2089,45 +2257,57 @@ pub fn subr_current_window_configuration(mut vm: runtime.gc.Vm, arg_base: u64, a
         .Ok(h) => h,
         .Err(sig) => return sig,
     }
+    let rmark = vm.roots_stack.len()
+    vm.roots_stack.push(frame_h)
+    vm.roots_stack.push(sel_h)
+
     // Live leaves first, then the minibuffer window.
     let ids: Vec<u32> = vm.host[0].frame.windows.live_leaf_ids()
     ids.push(vm.host[0].frame.windows.minibuf_id)
     let wins = runtime.value.V_NIL
+    vm.roots_stack.push(wins)
     for i in 0..ids.len() {
         let wid = ids[i]
         let .Some(w) = vm.host[0].frame.windows.get_window(wid) else { continue }
         if !w.alive { continue }
         let h = match get_or_alloc_window_handle(mut vm, wid) {
             .Ok(h) => h,
-            .Err(sig) => return sig,
+            .Err(sig) => { vm.roots_stack.truncate(rmark); return sig },
         }
         let bv = if vm.host[0].buf_handles.lookup(w.buf_id) is .Some(b) { b } else { runtime.value.V_NIL }
         let start = runtime.value.mk_fix((w.window_start + 1).to_i64())
         let pt = runtime.value.mk_fix((w.window_point + 1).to_i64())
-        let c4 = match vm.alloc_cons(pt, runtime.value.V_NIL) { .Ok(c) => c, .Err(he) => return runtime.control.sig_of_heap_err(he) }
-        let c3 = match vm.alloc_cons(start, c4) { .Ok(c) => c, .Err(he) => return runtime.control.sig_of_heap_err(he) }
-        let c2 = match vm.alloc_cons(bv, c3) { .Ok(c) => c, .Err(he) => return runtime.control.sig_of_heap_err(he) }
-        let c1 = match vm.alloc_cons(h, c2) { .Ok(c) => c, .Err(he) => return runtime.control.sig_of_heap_err(he) }
-        let head = match vm.alloc_cons(c1, wins) { .Ok(c) => c, .Err(he) => return runtime.control.sig_of_heap_err(he) }
-        wins = head
+        let c4 = match vm.alloc_cons(pt, runtime.value.V_NIL) { .Ok(c) => c, .Err(he) => { vm.roots_stack.truncate(rmark); return runtime.control.sig_of_heap_err(he) } }
+        let c3 = match vm.alloc_cons(start, c4) { .Ok(c) => c, .Err(he) => { vm.roots_stack.truncate(rmark); return runtime.control.sig_of_heap_err(he) } }
+        let c2 = match vm.alloc_cons(bv, c3) { .Ok(c) => c, .Err(he) => { vm.roots_stack.truncate(rmark); return runtime.control.sig_of_heap_err(he) } }
+        let c1 = match vm.alloc_cons(h, c2) { .Ok(c) => c, .Err(he) => { vm.roots_stack.truncate(rmark); return runtime.control.sig_of_heap_err(he) } }
+        let head = match vm.alloc_cons(c1, vm.roots_stack[rmark + 2]) { .Ok(c) => c, .Err(he) => { vm.roots_stack.truncate(rmark); return runtime.control.sig_of_heap_err(he) } }
+        vm.roots_stack[rmark + 2] = head
     }
+    let tree_vec = match encode_window_tree_vec(mut vm) {
+        .Ok(v) => v,
+        .Err(sig) => { vm.roots_stack.truncate(rmark); return sig },
+    }
+    vm.roots_stack.push(tree_vec)
     let tag = match intern_sym(mut vm, "window-configuration") {
         .Ok(t) => t,
-        .Err(sig) => return sig,
+        .Err(sig) => { vm.roots_stack.truncate(rmark); return sig },
     }
-    let elems: Vec<u64> = Vec.with_capacity(4)
+    let elems: Vec<u64> = Vec.with_capacity(5)
     elems.push(tag)
-    elems.push(frame_h)
-    elems.push(sel_h)
-    elems.push(wins)
+    elems.push(vm.roots_stack[rmark])
+    elems.push(vm.roots_stack[rmark + 1])
+    elems.push(vm.roots_stack[rmark + 2])
+    elems.push(vm.roots_stack[rmark + 3])
+    vm.roots_stack.truncate(rmark)
     match vm.alloc_veclike(move runtime.pool.VecLikeData.Record(elems)) {
         .Ok(rec) => .Ok(rec),
         .Err(he) => runtime.control.sig_of_heap_err(he),
     }
 }
 
-/// 1:1 GNU Emacs `window.c:Fset_window_configuration` (restores buffer, start,
-/// point of every surviving window, then re-selects the saved window).
+/// 1:1 GNU Emacs `window.c:Fset_window_configuration` (restores full `WindowTree`
+/// topology, buffer, start, and point of every window, then re-selects the saved window).
 pub fn subr_set_window_configuration(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len < 1 || arg_len > 3 { return core.host.wrong_arity() }
     let cfg = vm.arg_stack[arg_base]
@@ -2137,12 +2317,20 @@ pub fn subr_set_window_configuration(mut vm: runtime.gc.Vm, arg_base: u64, arg_l
     let cvi = runtime.value.as_idx(cfg)
     let sel_h = runtime.value.V_NIL
     let wins = runtime.value.V_NIL
+    let tree_vec = runtime.value.V_NIL
     match vm.veclikes[cvi] {
         .Record(elems) => {
             sel_h = elems[2]
             wins = elems[3]
+            if elems.len() >= 5 {
+                tree_vec = elems[4]
+            }
         },
         _ => return core.host.wrong_type(cfg),
+    }
+    // Restore exact window tree topology (window count, split axes, rects, parent/child links).
+    if tree_vec != runtime.value.V_NIL {
+        restore_window_tree_vec(mut vm, tree_vec, dont_mini)
     }
     let cur = wins
     let steps: u32 = 0
@@ -2406,8 +2594,141 @@ priv fn is_valid_docstring_val(vm: runtime.gc.Vm, v: u64) -> bool {
     false
 }
 
+/// 1:1 GNU Emacs 32.0.50 `DEFUN` interactive specifications for active Linux C primitives
+/// (`emacs/src/*.c`). Returns `.Some(spec)` where `spec` starting with `'('` is a Lisp form
+/// and any other string is an interactive code string (including `""`).
+priv fn c_subr_interactive_spec(name: str) -> Option<str> {
+    if name == "self-insert-command" { return .Some("(list (prefix-numeric-value current-prefix-arg) last-command-event)") }
+    if name == "forward-char" || name == "backward-char" || name == "forward-line"
+        || name == "beginning-of-line" || name == "end-of-line" || name == "forward-word"
+    {
+        return .Some("^p")
+    }
+    if name == "delete-char" { return .Some("p\nP") }
+    if name == "capitalize-word" || name == "downcase-word" || name == "upcase-word"
+        || name == "call-last-kbd-macro" || name == "end-kbd-macro" || name == "dump-glyph-matrix"
+    {
+        return .Some("p")
+    }
+    if name == "scroll-up" || name == "scroll-down" { return .Some("^P") }
+    if name == "scroll-left" || name == "scroll-right" { return .Some("^P\np") }
+    if name == "recenter" { return .Some("P\np") }
+    if name == "kill-emacs" || name == "move-to-window-line" || name == "start-kbd-macro"
+        || name == "trace-redisplay" || name == "dump-glyph-row" || name == "dump-tab-bar-row"
+        || name == "dump-tool-bar-row"
+    {
+        return .Some("P")
+    }
+    if name == "abort-minibuffers" || name == "abort-recursive-edit" || name == "exit-recursive-edit"
+        || name == "recursive-edit" || name == "top-level" || name == "suspend-emacs"
+        || name == "widen" || name == "buffer-enable-undo" || name == "delete-frame"
+        || name == "delete-other-windows-internal" || name == "do-auto-save" || name == "eval-buffer"
+        || name == "garbage-collect" || name == "iconify-frame" || name == "lower-frame"
+        || name == "make-frame-invisible" || name == "make-frame-visible" || name == "raise-frame"
+        || name == "redraw-display" || name == "unix-sync" || name == "malloc-info"
+        || name == "malloc-trim" || name == "dump-frame-glyph-matrix" || name == "dump-redisplay-history"
+        || name == "trace-to-stderr" || name == "insert-startup-screen" || name == "debugger-trap"
+    {
+        return .Some("")
+    }
+    if name == "erase-buffer" { return .Some("*") }
+    if name == "delete-region" || name == "narrow-to-region" || name == "eval-region"
+        || name == "base64-decode-region" || name == "base64-encode-region" || name == "base64url-encode-region"
+    {
+        return .Some("r")
+    }
+    if name == "capitalize-region" || name == "downcase-region" || name == "upcase-region"
+        || name == "upcase-initials-region"
+    {
+        return .Some("(list (region-beginning) (region-end) (region-noncontiguous-p))")
+    }
+    if name == "goto-char" { return .Some("(goto-char--read-natnum-interactive \"Go to char: \")") }
+    if name == "move-to-column" { return .Some("NMove to column: ") }
+    if name == "indent-to" { return .Some("NIndent to column: ") }
+    if name == "kill-buffer" { return .Some("bKill buffer: ") }
+    if name == "rename-buffer" { return .Some("(list (read-string \"Rename buffer (to new name): \" nil 'buffer-name-history (buffer-name (current-buffer))) current-prefix-arg)") }
+    if name == "make-indirect-buffer" { return .Some("bMake indirect buffer (to buffer): \nBName of indirect buffer: ") }
+    if name == "make-local-variable" { return .Some("vMake Local Variable: ") }
+    if name == "make-variable-buffer-local" { return .Some("vMake Variable Buffer Local: ") }
+    if name == "kill-local-variable" { return .Some("vKill Local Variable: ") }
+    if name == "search-forward" { return .Some("MSearch: ") }
+    if name == "search-backward" { return .Some("MSearch backward: ") }
+    if name == "re-search-forward" { return .Some("sRE search: ") }
+    if name == "re-search-backward" { return .Some("sRE search backward: ") }
+    if name == "posix-search-forward" { return .Some("sPosix search: ") }
+    if name == "posix-search-backward" { return .Some("sPosix search backward: ") }
+    if name == "write-region" { return .Some("r\nFWrite region to file: \ni\ni\ni\np") }
+    if name == "decode-coding-region" || name == "encode-coding-region" { return .Some("r\nzCoding system: ") }
+    if name == "modify-syntax-entry" { return .Some("cSet syntax for character: \nsSet syntax for %s to: ") }
+    if name == "open-dribble-file" { return .Some("FOpen dribble file: ") }
+    if name == "open-termscript" { return .Some("FOpen termscript file: ") }
+    if name == "redirect-debugging-output" { return .Some("FDebug output file: \nP") }
+    if name == "select-frame" || name == "handle-save-session" { return .Some("e") }
+    if name == "handle-switch-frame" { return .Some("^e") }
+    if name == "copy-file" { return .Some("fCopy file: \nGCopy %s to file: \np\nP") }
+    if name == "rename-file" { return .Some("fRename file: \nGRename %s to file: \np") }
+    if name == "add-name-to-file" { return .Some("fAdd name to file: \nGName to add to %s: \np") }
+    if name == "make-symbolic-link" { return .Some("FMake symbolic link to file: \nGMake symbolic link to file %s: \np") }
+    if name == "delete-process" { return .Some("(list 'message)") }
+    if name == "kill-process" { return .Some("(list (read-process-name \"Kill process\"))") }
+    if name == "signal-process" { return .Some("(list (read-string \"Process (name or number): \") (read-signal-name))") }
+    if name == "set-file-modes" { return .Some("(let ((file (read-file-name \"File: \"))) (list file (read-file-modes nil file)))") }
+    if name == "insert-char" { return .Some("(list (read-char-by-name \"Insert character (Unicode name or hex): \") (prefix-numeric-value current-prefix-arg) t)") }
+    if name == "lossage-size" { return .Some("(list (read-number \"Set maximum keystrokes to: \" (lossage-size)))") }
+    if name == "set-frame-height" { return .Some("(set-frame-property--interactive \"Frame height: \" (frame-height))") }
+    if name == "set-frame-width" { return .Some("(set-frame-property--interactive \"Frame width: \" (frame-width))") }
+    if name == "transpose-regions" { return .Some("(if (< (length mark-ring) 2) (error \"Other region must be marked before transposing two regions\") (let* ((num (if current-prefix-arg (prefix-numeric-value current-prefix-arg) 0)) (ring-length (length mark-ring)) (eltnum (mod num ring-length)) (eltnum2 (mod (1+ num) ring-length))) (list (point) (mark) (elt mark-ring eltnum) (elt mark-ring eltnum2))))") }
+    if name == "replace-region-contents" { return .Some("(list (if (use-region-p) (region-beginning) (point-min)) (if (use-region-p) (region-end) (point-max)) (get-buffer (read-buffer-to-switch \"Source buffer: \")))") }
+    .None
+}
+
+priv fn subr_interactive_form_from_spec(
+    mut vm: runtime.gc.Vm,
+    spec: str,
+) -> Result<u64, runtime.control.Control> {
+    let sym_int = match runtime.obarray.intern_str(mut vm, "interactive") {
+        .Ok(s) => s,
+        .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
+    }
+    let bs: [u8] = spec
+    let spec_v = if bs.len() > 0 && bs[0] == 40u8 {
+        match runtime.reader.read_from_bytes(mut vm, bs, 0) {
+            .Ok((form, _)) => form,
+            .Err(_) => match vm.alloc_bytes(bs, false) {
+                .Ok(s) => s,
+                .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
+            },
+        }
+    } else {
+        match vm.alloc_bytes(bs, false) {
+            .Ok(s) => s,
+            .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
+        }
+    }
+    let c2 = match vm.alloc_cons(spec_v, runtime.value.V_NIL) {
+        .Ok(c) => c,
+        .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
+    }
+    match vm.alloc_cons(sym_int, c2) {
+        .Ok(c) => .Ok(c),
+        .Err(he) => .Err(runtime.control.sig_of_heap_err(he)),
+    }
+}
+
+priv fn find_subr_interactive_spec_by_val(vm: runtime.gc.Vm, subr_val: u64) -> Option<str> {
+    for i in 0..vm.syms.len() {
+        if (vm.syms[i].flags & runtime.symbol.SYM_FBOUND) != 0 && vm.syms[i].func == subr_val {
+            if c_subr_interactive_spec(vm.syms[i].name.clone()) is .Some(spec) {
+                return .Some(spec)
+            }
+        }
+    }
+    .None
+}
+
 priv fn extract_interactive_form(mut vm: runtime.gc.Vm, cmd: u64) -> Result<Option<u64>, runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     let cur = cmd
+    let last_sym_name: Option<str> = .None
     let hops: u32 = 0
     while hops < 64 {
         if runtime.symbol.sym_id_of(cur) is .Some(sid) {
@@ -2418,11 +2739,29 @@ priv fn extract_interactive_form(mut vm: runtime.gc.Vm, cmd: u64) -> Result<Opti
             if si >= vm.syms.len() || (vm.syms[si].flags & runtime.symbol.SYM_FBOUND) == 0 {
                 return .Ok(.None)
             }
+            last_sym_name = .Some(vm.syms[si].name.clone())
             cur = vm.syms[si].func
             hops += 1
             continue
         }
         break
+    }
+    // Check C `DEFUN` interactive specs for immediate or veclike Subr values
+    // (falling back to canonical subr scan for aliases like `search-forward-regexp`!)
+    let is_c_subr = runtime.value.is_subr(cur) || core.host.is_vl_kind(vm, cur, .Subr)
+    if is_c_subr {
+        let spec_opt: Option<str> = match last_sym_name {
+            .Some(sname) => match c_subr_interactive_spec(sname) {
+                .Some(sp) => .Some(sp),
+                .None => find_subr_interactive_spec_by_val(vm, cur),
+            },
+            .None => find_subr_interactive_spec_by_val(vm, cur),
+        }
+        if spec_opt is .Some(spec) {
+            let form = subr_interactive_form_from_spec(mut vm, spec)?
+            return .Ok(.Some(form))
+        }
+        return .Ok(.None)
     }
     // 1:1 GNU Emacs `data.c:Finteractive_form`: resolve autoload before inspecting interactive spec!
     if runtime.value.is_cons(cur) && is_sym_named(vm, vm.car_fast(cur), "autoload") {
@@ -3221,6 +3560,107 @@ pub fn run_due_lisp_timers(mut vm: runtime.gc.Vm) -> Result<u64, runtime.control
     .Ok(fired)
 }
 
+/// Converts a decoded `ui.tty` keycode into a canonical GNU Emacs Lisp event
+/// (fixnum char with Emacs modifier bits, or interned special-key symbol `'up`, `'f1`, etc.).
+pub fn tty_code_to_lisp_event(mut vm: runtime.gc.Vm, tty_code: u32) -> u64 {
+    let raw_base = tty_code & ui.tty.KEY_MASK
+    if raw_base >= ui.tty.KEY_RAW_BYTE_BASE && raw_base < ui.tty.KEY_RAW_BYTE_BASE + 256 {
+        let b = raw_base - ui.tty.KEY_RAW_BYTE_BASE
+        let mods = tty_code & (ui.tty.MOD_SHIFT | ui.tty.MOD_CTRL | ui.tty.MOD_META)
+        let ch_byte8: u32 = 4194048u32 + b // Emacs 32 CHAR_BYTE8 (0x3FFF00 | b)
+        return runtime.value.mk_fix((ch_byte8 | mods).to_i64())
+    }
+    let kev = ui.tty.tty_key_to_keyboard_event(tty_code)
+    let raw = kev.raw
+    if (raw & ui.keyboard.MOD_SPECIAL) != 0 {
+        let base = raw & (ui.keyboard.MOD_SPECIAL | ui.keyboard.CHAR_MASK)
+        let base_name: str = if base == ui.keyboard.KEY_UP { "up" }
+            else if base == ui.keyboard.KEY_DOWN { "down" }
+            else if base == ui.keyboard.KEY_LEFT { "left" }
+            else if base == ui.keyboard.KEY_RIGHT { "right" }
+            else if base == ui.keyboard.KEY_HOME { "home" }
+            else if base == ui.keyboard.KEY_END { "end" }
+            else if base == ui.keyboard.KEY_PAGE_UP { "prior" }
+            else if base == ui.keyboard.KEY_PAGE_DOWN { "next" }
+            else if base == ui.keyboard.KEY_INSERT { "insert" }
+            else if base == ui.keyboard.KEY_DELETE { "deletechar" }
+            else if base == ui.keyboard.KEY_BACKTAB { "backtab" }
+            else if base == ui.keyboard.KEY_F1 { "f1" }
+            else if base == ui.keyboard.KEY_F2 { "f2" }
+            else if base == ui.keyboard.KEY_F3 { "f3" }
+            else if base == ui.keyboard.KEY_F4 { "f4" }
+            else if base == ui.keyboard.KEY_F5 { "f5" }
+            else if base == ui.keyboard.KEY_F6 { "f6" }
+            else if base == ui.keyboard.KEY_F7 { "f7" }
+            else if base == ui.keyboard.KEY_F8 { "f8" }
+            else if base == ui.keyboard.KEY_F9 { "f9" }
+            else if base == ui.keyboard.KEY_F10 { "f10" }
+            else if base == ui.keyboard.KEY_F11 { "f11" }
+            else if base == ui.keyboard.KEY_F12 { "f12" }
+            else if base == ui.keyboard.KEY_MOUSE { "mouse-1" }
+            else { "unknown" }
+        let full = std.bytes.Bytes.with_capacity(24)
+        if (raw & ui.keyboard.MOD_CTRL) != 0 { full.push_str("C-") }
+        if (raw & ui.keyboard.MOD_META) != 0 { full.push_str("M-") }
+        if (raw & ui.keyboard.MOD_SHIFT) != 0 { full.push_str("S-") }
+        full.push_str(base_name)
+        let sym_name = std.bytes.Bytes.into_str(move full) ?? base_name
+        return match runtime.obarray.intern_str(mut vm, sym_name) {
+            .Ok(s) => s,
+            .Err(_) => runtime.value.V_NIL,
+        }
+    }
+    runtime.value.mk_fix(raw.to_i64())
+}
+
+/// Prepends `evs[start_idx..]` in order onto `unread-command-events` (GC-rooted).
+pub fn push_unread_events_front(mut vm: runtime.gc.Vm, evs: [u64], start_idx: u64) {
+    if start_idx >= evs.len() { return }
+    let uce_sym = match runtime.obarray.intern_str(mut vm, "unread-command-events") {
+        .Ok(s) => s,
+        .Err(_) => return,
+    }
+    let existing = match runtime.obarray.symbol_value(vm, uce_sym) {
+        .Ok(v) => v,
+        .Err(_) => runtime.value.V_NIL,
+    }
+    let rmark = vm.roots_stack.len()
+    vm.roots_stack.push(existing)
+    let i = evs.len()
+    while i > start_idx {
+        i -= 1
+        let cur = vm.roots_stack[rmark]
+        match vm.alloc_cons(evs[i], cur) {
+            .Ok(c) => { vm.roots_stack[rmark] = c },
+            .Err(_) => break,
+        }
+    }
+    let updated = vm.roots_stack[rmark]
+    vm.roots_stack.truncate(rmark)
+    let _ = runtime.obarray.set_sym(mut vm, uce_sym, updated)
+}
+
+priv fn tty_write_echo_prompt(vm: runtime.gc.Vm, prompt_v: u64) needs { abi.bridge.AbiBridge } {
+    if !runtime.value.is_str(prompt_v) { return }
+    let si = runtime.value.as_idx(prompt_v)
+    if si >= vm.strings.len() || !vm.strings[si].alive { return }
+    let rows: u16 = if !vm.host.is_empty() && vm.host[0].frame.rows >= 1 { vm.host[0].frame.rows } else { 24 }
+    let pbs = vm.strings[si].bytes.view_of()
+    let out = std.bytes.Bytes.with_capacity(pbs.len() + 32)
+    out.push_byte(27u8)
+    out.push_str("[${rows};1H")
+    out.push_bytes(b"\x1b[0m\x1b[2K")
+    for k in 0..pbs.len() {
+        let b = pbs[k]
+        if b == 10u8 || b == 13u8 || b == 27u8 {
+            out.push_byte(32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    let _ = abi.bridge.AbiBridge.write_stdout_raw(out.view_of())
+}
+
 priv fn subr_read_event(
     mut vm: runtime.gc.Vm,
     arg_base: u64,
@@ -3246,7 +3686,8 @@ priv fn subr_read_event(
         .Some(v) => v != runtime.value.V_NIL,
         .None => false,
     }
-    let total_ms: i64 = if arg_len >= 3 && vm.arg_stack[arg_base + 2] != runtime.value.V_NIL {
+    let has_timeout = arg_len >= 3 && vm.arg_stack[arg_base + 2] != runtime.value.V_NIL
+    let total_ms: i64 = if has_timeout {
         let sv = vm.arg_stack[arg_base + 2]
         let secs: f64 = if runtime.value.is_fix(sv) {
             runtime.value.as_fix(sv).to_f64()
@@ -3260,6 +3701,74 @@ priv fn subr_read_event(
         50
     } else {
         0
+    }
+
+    // Live interactive `-nw` TTY input path (reads raw bytes from stdin fd 0 via `poll_read_fd`)
+    let nw_active = !is_batch
+        && (get_sym_val_opt(vm, "bloodmacs--nw-tty-active") ?? runtime.value.V_NIL) != runtime.value.V_NIL
+        && (get_sym_val_opt(vm, "executing-kbd-macro") ?? runtime.value.V_NIL) == runtime.value.V_NIL
+    if nw_active {
+        if arg_len >= 1 && runtime.value.is_str(vm.arg_stack[arg_base]) {
+            tty_write_echo_prompt(vm, vm.arg_stack[arg_base])
+            set_internal_sym(mut vm, "bloodmacs--nw-tty-dirty", runtime.value.V_T)
+        }
+        let deadline_ns = os_layer.timers.now_ns() + (total_ms.to_u64() * 1_000_000)
+        let rbuf: [u8; 256] = [0; 256]
+        let tty_evs: Vec<u32> = Vec.with_capacity(64)
+        while true {
+            let dm1 = core.host_libs_ext.drain_main_thread_events(mut vm)
+            if !(dm1 is .Ok(_)) { return dm1 }
+            match run_due_lisp_timers(mut vm) {
+                .Ok(_) => (),
+                .Err(ctrl) => return ctrl,
+            }
+            if pop_unread_command_event(mut vm) is .Some(ev) {
+                return .Ok(ev)
+            }
+            let slice_ms: i32 = if has_timeout {
+                let now = os_layer.timers.now_ns()
+                if now >= deadline_ns {
+                    0i32
+                } else {
+                    let diff_ms = ((deadline_ns - now) / 1_000_000).to_i64()
+                    if diff_ms > 50 { 50i32 } else { diff_ms.to_i32() }
+                }
+            } else {
+                50i32
+            }
+            let eof_flag: i32 = 0
+            let nread = abi.bridge.AbiBridge.poll_read_fd(0i32, slice_ms, mut rbuf, mut eof_flag)
+            if nread > 0 {
+                let nr_u = nread.to_u64()
+                tty_evs.clear()
+                let _ = ui.tty.decode_tty_bytes_raw(rbuf[0..nr_u], mut tty_evs)
+                if !tty_evs.is_empty() {
+                    let lisp_evs: Vec<u64> = Vec.with_capacity(tty_evs.len())
+                    for k in 0..tty_evs.len() {
+                        lisp_evs.push(tty_code_to_lisp_event(mut vm, tty_evs[k]))
+                    }
+                    if lisp_evs.len() > 1 {
+                        push_unread_events_front(mut vm, lisp_evs.view_of(), 1)
+                    }
+                    let first_ev = lisp_evs[0]
+                    if runtime.obarray.intern_soft_str(vm, "last-input-event") is .Some(lie) {
+                        let _ = runtime.obarray.set_sym(mut vm, lie, first_ev)
+                    }
+                    return .Ok(first_ev)
+                }
+            }
+            if eof_flag != 0 {
+                set_internal_sym(mut vm, "bloodmacs--nw-tty-eof", runtime.value.V_T)
+                return .Ok(runtime.value.V_NIL)
+            }
+            if has_timeout && os_layer.timers.now_ns() >= deadline_ns {
+                return .Ok(runtime.value.V_NIL)
+            }
+            match core.host_os.poll_processes_for_ms(mut vm, 0i32) {
+                .Ok(_) => (),
+                .Err(ctrl) => return ctrl,
+            }
+        }
     }
 
     let deadline_ns = os_layer.timers.now_ns() + (total_ms.to_u64() * 1_000_000)
