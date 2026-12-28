@@ -3568,7 +3568,10 @@ priv fn exec_pure_op(
             return (false, .None)
         },
         69 => {
-            // QOP_GET fast path (symbol plist lookup <= 128 pairs)
+            // QOP_GET fast path (symbol plist lookup <= 128 pairs; defer to `subr_get` when `overriding-plist-environment` is active)
+            if runtime.subr_data.overriding_plist_env_val(vm) != runtime.value.V_NIL {
+                return (false, .None)
+            }
             let prop = stack[sp - 1]
             let sym = stack[sp - 2]
             if runtime.symbol.sym_id_of(sym) is .Some(sid) {
@@ -4581,9 +4584,12 @@ priv fn exec_cold_op(
         },
         90 => {
             // QOP_SETCAR
+            let newval = vm.bc_stack[sp - 1]
+            let cell = vm.bc_stack[sp - 2]
+            if !runtime.value.is_cons(cell) {
+                return .Some(bc_sig_wta_pred(mut vm, "consp", cell))
+            }
             sp -= 1
-            let newval = vm.bc_stack[sp]
-            let cell = vm.bc_stack[sp - 1]
             match vm.setcar(cell, newval) {
                 .Ok(_) => { vm.bc_stack[sp - 1] = newval },
                 .Err(he) => return .Some(runtime.control.sig_of_heap_err(he)),
@@ -4591,9 +4597,12 @@ priv fn exec_cold_op(
         },
         91 => {
             // QOP_SETCDR
+            let newval = vm.bc_stack[sp - 1]
+            let cell = vm.bc_stack[sp - 2]
+            if !runtime.value.is_cons(cell) {
+                return .Some(bc_sig_wta_pred(mut vm, "consp", cell))
+            }
             sp -= 1
-            let newval = vm.bc_stack[sp]
-            let cell = vm.bc_stack[sp - 1]
             match vm.setcdr(cell, newval) {
                 .Ok(_) => { vm.bc_stack[sp - 1] = newval },
                 .Err(he) => return .Some(runtime.control.sig_of_heap_err(he)),
@@ -5164,6 +5173,197 @@ priv fn return_unwind_slow(
     (false, .Some(.Ok(ret_val)))
 }
 
+/// Advance `exec_closure_mapcar_list` after an outermost closure return from a fused-return superinstruction.
+/// Expects `vm.bc_stack` to hold the live stack; returns `.None` to continue with the next element or `.Some(ctrl)` when finished/signaled.
+@inline(never)
+priv fn mapcar_step_ret(
+    mut vm: runtime.gc.Vm,
+    mut st: BcLoopState,
+    ret_val: u64,
+    entry_bc_len: u64,
+    mut pc: u64,
+    mut end_pc: u64,
+    mut cbase: u64,
+    mut sp: u64
+) -> Option<runtime.control.Control> {
+    let rbase = st.mapcar_root_idx
+    let mcell0 = vm.alloc_cons_fast(ret_val, runtime.value.V_NIL)
+    let mcell = if mcell0 != runtime.value.V_UNBOUND {
+        mcell0
+    } else {
+        let rmk = vm.roots_stack.len()
+        vm.roots_stack.push(ret_val)
+        let ac = vm.alloc_cons(ret_val, runtime.value.V_NIL)
+        vm.roots_stack.truncate(rmk)
+        match ac {
+            .Ok(c) => c,
+            .Err(he) => return .Some(runtime.control.sig_of_heap_err(he)),
+        }
+    }
+    let mtail = vm.roots_stack[rbase + 1]
+    if mtail == runtime.value.V_NIL {
+        vm.roots_stack[rbase] = mcell
+    } else {
+        vm.cons[runtime.value.as_cons_idx(mtail)].cdr = mcell
+    }
+    vm.roots_stack[rbase + 1] = mcell
+    let mcur = vm.roots_stack[rbase + 2]
+    if runtime.value.is_cons(mcur) {
+        if mcur == vm.roots_stack[rbase + 3] {
+            return .Some(.Signal { sym: runtime.symbol.SYM_CIRCULAR_LIST, data: vm.roots_stack[rbase - 1] })
+        }
+        st.mapcar_steps += 1
+        if st.mapcar_steps == st.mapcar_limit {
+            vm.roots_stack[rbase + 3] = mcur
+            st.mapcar_limit = st.mapcar_limit << 1
+            st.mapcar_steps = 0
+        }
+        let mc = vm.cons_cell_fast(mcur)
+        vm.roots_stack[rbase + 2] = mc.cdr
+        vm.bc_stack[entry_bc_len] = mc.car
+        for mk in 1..st.mapcar_init_slots {
+            vm.bc_stack[entry_bc_len + mk] = runtime.value.V_NIL
+        }
+        st.cur_meta_idx = st.mapcar_init_meta
+        pc = st.mapcar_insn_start
+        end_pc = st.mapcar_insn_end
+        cbase = st.mapcar_cbase
+        st.base_sp = entry_bc_len
+        sp = entry_bc_len + st.mapcar_init_slots
+        st.cur_ret_slot = entry_bc_len
+        return .None
+    }
+    if mcur == runtime.value.V_NIL {
+        return .Some(.Ok(vm.roots_stack[rbase]))
+    }
+    .Some(.Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: mcur })
+}
+
+/// Cold helper to construct `(wrong-type-argument PRED ARG)` with GC rooting.
+@inline(never)
+priv fn bc_sig_wta_pred(mut vm: runtime.gc.Vm, pred_name: str, arg: u64) -> runtime.control.Control {
+    let rmark = vm.roots_stack.len()
+    vm.roots_stack.push(arg)
+    let psym = match runtime.obarray.intern_str(mut vm, pred_name) {
+        .Ok(s) => s,
+        .Err(he) => {
+            vm.roots_stack.truncate(rmark)
+            return runtime.control.sig_of_heap_err(he)
+        },
+    }
+    let live_arg = vm.roots_stack[rmark]
+    let tail = match vm.alloc_cons(live_arg, runtime.value.V_NIL) {
+        .Ok(c) => c,
+        .Err(he) => {
+            vm.roots_stack.truncate(rmark)
+            return runtime.control.sig_of_heap_err(he)
+        },
+    }
+    let data = match vm.alloc_cons(psym, tail) {
+        .Ok(c) => c,
+        .Err(he) => {
+            vm.roots_stack.truncate(rmark)
+            return runtime.control.sig_of_heap_err(he)
+        },
+    }
+    vm.roots_stack.truncate(rmark)
+    .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: data }
+}
+
+/// Cold-only synthetic backtrace frame for signaling byte-code primitives (`bytecomp--byte-op-error-backtrace`).
+@inline(never)
+priv fn push_bc_err_op_frame(mut vm: runtime.gc.Vm, err_qop: u8, err_arg: u32, sp: u64) {
+    let blen = vm.bc_stack.len()
+    if err_qop == QOP_CAR {
+        if sp >= 1 && sp - 1 < blen {
+            let a: [u64; 1] = [vm.bc_stack[sp - 1]]
+            let _ = runtime.eval.bt_push(mut vm, runtime.symbol.sym_val_of(runtime.symbol.SYM_CAR), a, true)
+        }
+        return
+    }
+    if err_qop == QOP_CDR {
+        if sp >= 1 && sp - 1 < blen {
+            let a: [u64; 1] = [vm.bc_stack[sp - 1]]
+            let _ = runtime.eval.bt_push(mut vm, runtime.symbol.sym_val_of(runtime.symbol.SYM_CDR), a, true)
+        }
+        return
+    }
+    if err_qop == QOP_SETCAR {
+        if sp >= 2 && sp - 1 < blen {
+            let a: [u64; 2] = [vm.bc_stack[sp - 2], vm.bc_stack[sp - 1]]
+            let _ = runtime.eval.bt_push(mut vm, runtime.symbol.sym_val_of(runtime.symbol.SYM_SETCAR), a, true)
+        }
+        return
+    }
+    if err_qop == QOP_SETCDR {
+        if sp >= 2 && sp - 1 < blen {
+            let a: [u64; 2] = [vm.bc_stack[sp - 2], vm.bc_stack[sp - 1]]
+            let _ = runtime.eval.bt_push(mut vm, runtime.symbol.sym_val_of(runtime.symbol.SYM_SETCDR), a, true)
+        }
+        return
+    }
+    if err_qop == QOP_NTH {
+        if sp >= 1 && sp < blen {
+            if runtime.obarray.intern_soft_str(vm, "nth") is .Some(fn_sym) {
+                let a: [u64; 2] = [vm.bc_stack[sp - 1], vm.bc_stack[sp]]
+                let _ = runtime.eval.bt_push(mut vm, fn_sym, a, true)
+            }
+        }
+        return
+    }
+    if err_qop == QOP_ELT {
+        if sp >= 1 && sp < blen {
+            if runtime.obarray.intern_soft_str(vm, "elt") is .Some(fn_sym) {
+                let a: [u64; 2] = [vm.bc_stack[sp - 1], vm.bc_stack[sp]]
+                let _ = runtime.eval.bt_push(mut vm, fn_sym, a, true)
+            }
+        }
+        return
+    }
+    if err_qop == QOP_AREF {
+        if sp >= 1 && sp < blen {
+            if runtime.obarray.intern_soft_str(vm, "aref") is .Some(fn_sym) {
+                let a: [u64; 2] = [vm.bc_stack[sp - 1], vm.bc_stack[sp]]
+                let _ = runtime.eval.bt_push(mut vm, fn_sym, a, true)
+            }
+        }
+        return
+    }
+    if err_qop == QOP_ASET {
+        if sp >= 1 && sp + 1 < blen {
+            if runtime.obarray.intern_soft_str(vm, "aset") is .Some(fn_sym) {
+                let a: [u64; 3] = [vm.bc_stack[sp - 1], vm.bc_stack[sp], vm.bc_stack[sp + 1]]
+                let _ = runtime.eval.bt_push(mut vm, fn_sym, a, true)
+            }
+        }
+        return
+    }
+    if err_qop == QOP_FUSED_REF_CDR_SET {
+        let off = err_arg.to_u64()
+        if sp > off && sp - 1 - off < blen {
+            let a: [u64; 1] = [vm.bc_stack[sp - 1 - off]]
+            let _ = runtime.eval.bt_push(mut vm, runtime.symbol.sym_val_of(runtime.symbol.SYM_CDR), a, true)
+        }
+        return
+    }
+    if err_qop == QOP_FUSED_REF_REF_CAR_PLUS_SET {
+        let k1 = (err_arg & 4095).to_u64()
+        let k2 = ((err_arg >> 12) & 4095).to_u64()
+        if sp > k1 && sp > k2 && sp - 1 - k1 < blen && (k2 == 0 || sp - k2 < blen) {
+            let v1 = vm.bc_stack[sp - 1 - k1]
+            let v2 = if k2 == 0 { v1 } else { vm.bc_stack[sp - k2] }
+            if !runtime.value.is_cons(v2) && v2 != runtime.value.V_NIL {
+                let a: [u64; 1] = [v2]
+                let _ = runtime.eval.bt_push(mut vm, runtime.symbol.sym_val_of(runtime.symbol.SYM_CAR), a, true)
+            } else {
+                let cv = if runtime.value.is_cons(v2) { vm.car_fast(v2) } else { runtime.value.V_NIL }
+                let a: [u64; 2] = [v1, cv]
+                let _ = runtime.eval.bt_push(mut vm, runtime.symbol.sym_val_of(runtime.symbol.SYM_ADD), a, true)
+            }
+        }
+    }
+}
+
 /// Cold step-by-step non-local unwinding across inline frames (C4).
 @inline(never)
 @overflow(wrap)
@@ -5172,6 +5372,8 @@ priv fn handle_non_local(
     mut cache: BcCache,
     mut st: BcLoopState,
     init_ctrl: runtime.control.Control,
+    err_qop: u8,
+    err_arg: u32,
     mut pc: u64,
     mut end_pc: u64,
     mut cbase: u64,
@@ -5180,8 +5382,65 @@ priv fn handle_non_local(
     if !st.frame_unwinds_synced { sync_frame_unwinds_cold(mut st) }
     let active_ctrl = init_ctrl
     if active_ctrl is .Signal { sym, data } {
+        if sym == runtime.symbol.SYM_WRONG_TYPE_ARGUMENT && !runtime.value.is_cons(data) {
+            if err_qop == QOP_CAR || err_qop == QOP_CDR || err_qop == QOP_FUSED_REF_CDR_SET {
+                active_ctrl = bc_sig_wta_pred(mut vm, "listp", data)
+            } else if err_qop == QOP_FUSED_REF_REF_CAR_PLUS_SET {
+                let blen = vm.bc_stack.len()
+                let k1 = (err_arg & 4095).to_u64()
+                let k2 = ((err_arg >> 12) & 4095).to_u64()
+                if sp > k1 && sp > k2 && sp - 1 - k1 < blen && (k2 == 0 || sp - k2 < blen) {
+                    let v1 = vm.bc_stack[sp - 1 - k1]
+                    let v2 = if k2 == 0 { v1 } else { vm.bc_stack[sp - k2] }
+                    if !runtime.value.is_cons(v2) && v2 != runtime.value.V_NIL {
+                        active_ctrl = bc_sig_wta_pred(mut vm, "listp", v2)
+                    } else {
+                        let cv = if runtime.value.is_cons(v2) { vm.car_fast(v2) } else { runtime.value.V_NIL }
+                        let v1_ok = runtime.value.is_fix(v1) || runtime.value.is_float(v1)
+                            || (runtime.value.is_veclike(v1) && (
+                                runtime.pool.veclike_kind(vm.veclikes[runtime.value.as_idx(v1)]) == .Bignum
+                                || runtime.pool.veclike_kind(vm.veclikes[runtime.value.as_idx(v1)]) == .Marker
+                            ))
+                        let bad_v = if !v1_ok { v1 } else { cv }
+                        active_ctrl = bc_sig_wta_pred(mut vm, "number-or-marker-p", bad_v)
+                    }
+                } else {
+                    active_ctrl = bc_sig_wta_pred(mut vm, "listp", data)
+                }
+            } else if err_qop == QOP_SETCAR || err_qop == QOP_SETCDR {
+                active_ctrl = bc_sig_wta_pred(mut vm, "consp", data)
+            }
+            if cache.gc_epoch != vm.gc_epoch || cache.mut_epoch != vm.mut_epoch {
+                cache.sync_epochs(vm, false)
+                st.last_vi = std.u64.MAX
+                st.last_closure_val = runtime.value.V_UNBOUND
+                st.last_sym_val = runtime.value.V_UNBOUND
+            }
+        }
+    }
+    if active_ctrl is .Signal { sym, data } {
         if runtime.eval.has_active_handler_bind(vm) {
+            let bt_mark_f = vm.bt_frames.len()
+            let bt_mark_a = vm.bt_args.len()
+            if st.fp > 0 {
+                for fi in 1..st.fp {
+                    let fmi = st.frames[fi].meta_idx.to_u64()
+                    if fmi < cache.metas.len() {
+                        let fval = runtime.value.mk_veclike(cache.metas[fmi].vi.to_u32())
+                        let aoff = vm.bt_args.len().to_u32()
+                        vm.bt_frames.push(runtime.gc.BtFrame { fun: fval, arg_off: aoff, arg_len: 0, evald: true })
+                    }
+                }
+                let cmi = st.cur_meta_idx.to_u64()
+                if cmi < cache.metas.len() {
+                    let fval = runtime.value.mk_veclike(cache.metas[cmi].vi.to_u32())
+                    let aoff = vm.bt_args.len().to_u32()
+                    vm.bt_frames.push(runtime.gc.BtFrame { fun: fval, arg_off: aoff, arg_len: 0, evald: true })
+                }
+            }
+            push_bc_err_op_frame(mut vm, err_qop, err_arg, sp)
             active_ctrl = runtime.eval.maybe_run_handler_binds(mut vm, sym, data)
+            runtime.eval.bt_pop(mut vm, (bt_mark_f, bt_mark_a))
             if cache.gc_epoch != vm.gc_epoch || cache.mut_epoch != vm.mut_epoch {
                 cache.sync_epochs(vm, false)
                 st.last_vi = std.u64.MAX
@@ -7034,21 +7293,38 @@ priv fn exec_bytecode_loop_inner(
                             }
                             continue
                         }
-                        ret_ctrl = .Some(.Ok(ret_val))
-                        break
+                        if st.mapcar_root_idx == std.u64.MAX {
+                            ret_ctrl = .Some(.Ok(ret_val))
+                            break
+                        }
+                        vm.bc_stack = move stack
+                        let ms42 = mapcar_step_ret(mut vm, mut st, ret_val, entry_bc_len, mut pc, mut end_pc, mut cbase, mut sp)
+                        stack = std.mem.take(mut vm.bc_stack)
+                        st.bc_cap = stack.len()
+                        if ms42 is .Some(done_c) { ret_ctrl = .Some(done_c); break }
+                        continue
                     }
                     vm.bc_stack = move stack
                     cache.insns = move insns
                     cache.consts = move consts
                     st.frames = move frames
                     let rr = return_unwind_slow(mut vm, mut cache, mut st, ret_val, mut pc, mut end_pc, mut cbase, mut sp)
+                    let ms42u: Option<runtime.control.Control> = if !rr.0 && st.mapcar_root_idx != std.u64.MAX {
+                        if rr.1 is .Some(.Ok(rv2)) {
+                            mapcar_step_ret(mut vm, mut st, rv2, entry_bc_len, mut pc, mut end_pc, mut cbase, mut sp)
+                        } else {
+                            rr.1
+                        }
+                    } else {
+                        rr.1
+                    }
                     stack = std.mem.take(mut vm.bc_stack)
                     insns = std.mem.take(mut cache.insns)
                     consts = std.mem.take(mut cache.consts)
                     frames = std.mem.take(mut st.frames)
                     st.bc_cap = stack.len()
                     if rr.0 { non_local = rr.1 }
-                    else if rr.1 is .Some(done_c) { ret_ctrl = .Some(done_c); break }
+                    else if ms42u is .Some(done_c) { ret_ctrl = .Some(done_c); break }
                 }
             },
             43 => {
@@ -7093,21 +7369,38 @@ priv fn exec_bytecode_loop_inner(
                             }
                             continue
                         }
-                        ret_ctrl = .Some(.Ok(ret_val))
-                        break
+                        if st.mapcar_root_idx == std.u64.MAX {
+                            ret_ctrl = .Some(.Ok(ret_val))
+                            break
+                        }
+                        vm.bc_stack = move stack
+                        let ms43 = mapcar_step_ret(mut vm, mut st, ret_val, entry_bc_len, mut pc, mut end_pc, mut cbase, mut sp)
+                        stack = std.mem.take(mut vm.bc_stack)
+                        st.bc_cap = stack.len()
+                        if ms43 is .Some(done_c) { ret_ctrl = .Some(done_c); break }
+                        continue
                     }
                     vm.bc_stack = move stack
                     cache.insns = move insns
                     cache.consts = move consts
                     st.frames = move frames
                     let rr = return_unwind_slow(mut vm, mut cache, mut st, ret_val, mut pc, mut end_pc, mut cbase, mut sp)
+                    let ms43u: Option<runtime.control.Control> = if !rr.0 && st.mapcar_root_idx != std.u64.MAX {
+                        if rr.1 is .Some(.Ok(rv2)) {
+                            mapcar_step_ret(mut vm, mut st, rv2, entry_bc_len, mut pc, mut end_pc, mut cbase, mut sp)
+                        } else {
+                            rr.1
+                        }
+                    } else {
+                        rr.1
+                    }
                     stack = std.mem.take(mut vm.bc_stack)
                     insns = std.mem.take(mut cache.insns)
                     consts = std.mem.take(mut cache.consts)
                     frames = std.mem.take(mut st.frames)
                     st.bc_cap = stack.len()
                     if rr.0 { non_local = rr.1 }
-                    else if rr.1 is .Some(done_c) { ret_ctrl = .Some(done_c); break }
+                    else if ms43u is .Some(done_c) { ret_ctrl = .Some(done_c); break }
                 }
             },
             44 => {
@@ -7224,21 +7517,38 @@ priv fn exec_bytecode_loop_inner(
                             }
                             continue
                         }
-                        ret_ctrl = .Some(.Ok(v1))
-                        break
+                        if st.mapcar_root_idx == std.u64.MAX {
+                            ret_ctrl = .Some(.Ok(v1))
+                            break
+                        }
+                        vm.bc_stack = move stack
+                        let ms48 = mapcar_step_ret(mut vm, mut st, v1, entry_bc_len, mut pc, mut end_pc, mut cbase, mut sp)
+                        stack = std.mem.take(mut vm.bc_stack)
+                        st.bc_cap = stack.len()
+                        if ms48 is .Some(done_c) { ret_ctrl = .Some(done_c); break }
+                        continue
                     } else {
                         vm.bc_stack = move stack
                         cache.insns = move insns
                         cache.consts = move consts
                         st.frames = move frames
                         let rr = return_unwind_slow(mut vm, mut cache, mut st, v1, mut pc, mut end_pc, mut cbase, mut sp)
+                        let ms48u: Option<runtime.control.Control> = if !rr.0 && st.mapcar_root_idx != std.u64.MAX {
+                            if rr.1 is .Some(.Ok(rv2)) {
+                                mapcar_step_ret(mut vm, mut st, rv2, entry_bc_len, mut pc, mut end_pc, mut cbase, mut sp)
+                            } else {
+                                rr.1
+                            }
+                        } else {
+                            rr.1
+                        }
                         stack = std.mem.take(mut vm.bc_stack)
                         insns = std.mem.take(mut cache.insns)
                         consts = std.mem.take(mut cache.consts)
                         frames = std.mem.take(mut st.frames)
                         st.bc_cap = stack.len()
                         if rr.0 { non_local = rr.1 }
-                        else if rr.1 is .Some(done_c) { ret_ctrl = .Some(done_c); break }
+                        else if ms48u is .Some(done_c) { ret_ctrl = .Some(done_c); break }
                     }
                 }
             },
@@ -8328,7 +8638,7 @@ priv fn exec_bytecode_loop_inner(
             cache.insns = move insns
             cache.consts = move consts
             st.frames = move frames
-            let nl_res = handle_non_local(mut vm, mut cache, mut st, ctrl, mut pc, mut end_pc, mut cbase, mut sp)
+            let nl_res = handle_non_local(mut vm, mut cache, mut st, ctrl, qop, arg, mut pc, mut end_pc, mut cbase, mut sp)
             stack = std.mem.take(mut vm.bc_stack)
             insns = std.mem.take(mut cache.insns)
             consts = std.mem.take(mut cache.consts)

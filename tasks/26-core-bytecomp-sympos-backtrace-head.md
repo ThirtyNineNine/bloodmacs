@@ -2,13 +2,13 @@
 id: "26"
 title: "Core bytecomp resolve_fun SymWithPos, byte-op-error-backtrace & fun-value-as-head"
 priority: "P0"
-status: pending
+status: done
 depends_on: ["G25"]
 gate_out: "G26"
 tz: ["FR-01", "FR-02", "FR-11", "NFR-01"]
 scenarios: ["scenarios/26-core-bytecomp-sympos-backtrace-head.feature"]
 contracts: ["docs/contracts/elisp-runtime.md", "docs/contracts/elisp-compiler.md"]
-files: ["core/runtime/eval.blood", "core/runtime/bytecode.blood"]
+files: ["core/runtime/eval.blood", "core/runtime/bytecode.blood", "core/runtime/specpdl.blood", "core/runtime/subr_fns.blood", "core/runtime/subr_seq.blood"]
 ---
 
 ## Outcome
@@ -34,4 +34,5 @@ Fix the 3 remaining evaluator/bytecode call-head and error-backtrace failures in
 
 ## Verification evidence
 
-pending
+
+- bytecomp-tests (4 targeted) + eval/data/fns + blood test runtime-eval/reader | 4/4 bytecomp tests PASS (109/111 total), 186/186 eval/data/fns PASS, 13/13 Blood tests PASS, Closure env & byte-op backtrace 1:1 Emacs 32, Auditor ACCEPT (ebd16f90) | CharTable bignum fixnump minor cleanup noted

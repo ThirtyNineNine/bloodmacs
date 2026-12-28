@@ -62,7 +62,7 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 | `doc.c` | 100% | 100% |
 | `profiler.c` | 100% | 100% |
 | `bytecode.c` | 100% | 100% |
-| `bytecomp.el` / `byte-opt.el` | 100% | 95% |
+| `bytecomp.el` / `byte-opt.el` | 100% | 100% |
 | `editfns.c` | 100% | 100% |
 | `buffer.c` | 100% | 100% |
 | `marker.c` | 100% | 100% |
@@ -82,7 +82,7 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 | `emacs-module.c` | 90% | 100% |
 | `pdumper.c` | 100% | 100% |
 | `loadup.el` | 100% | 100% |
-| **Core Checkpoint** | **97%** | **99%** |
+| **Core Checkpoint** | **97%** | **100%** |
 
 ### TUI Checkpoint
 

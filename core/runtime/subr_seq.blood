@@ -74,9 +74,9 @@ pub fn register(mut vm: runtime.gc.Vm) {
 
 pub fn dispatch(mut vm: runtime.gc.Vm, id: u16, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     match id {
-        400 => subr_aref(vm, arg_base, arg_len),
+        400 => subr_aref(mut vm, arg_base, arg_len),
         401 => subr_aset(mut vm, arg_base, arg_len),
-        402 => subr_elt(vm, arg_base, arg_len),
+        402 => subr_elt(mut vm, arg_base, arg_len),
         403 => subr_copy_sequence(mut vm, arg_base, arg_len),
         404 => subr_fillarray(mut vm, arg_base, arg_len),
         405 => subr_make_vector(mut vm, arg_base, arg_len),
@@ -133,6 +133,61 @@ priv fn sig_wta(v: u64) -> runtime.control.Control {
 @inline(always)
 priv fn sig_oob(v: u64) -> runtime.control.Control {
     .Signal { sym: runtime.symbol.SYM_ARGS_OUT_OF_RANGE, data: v }
+}
+
+@inline(never)
+priv fn sig_wta_pred(mut vm: runtime.gc.Vm, pred_name: str, arg: u64) -> runtime.control.Control {
+    let rmark = vm.roots_stack.len()
+    vm.roots_stack.push(arg)
+    let psym = match runtime.obarray.intern_str(mut vm, pred_name) {
+        .Ok(s) => s,
+        .Err(he) => {
+            vm.roots_stack.truncate(rmark)
+            return runtime.control.sig_of_heap_err(he)
+        },
+    }
+    let live_arg = vm.roots_stack[rmark]
+    let tail = match vm.alloc_cons(live_arg, runtime.value.V_NIL) {
+        .Ok(c) => c,
+        .Err(he) => {
+            vm.roots_stack.truncate(rmark)
+            return runtime.control.sig_of_heap_err(he)
+        },
+    }
+    let data = match vm.alloc_cons(psym, tail) {
+        .Ok(c) => c,
+        .Err(he) => {
+            vm.roots_stack.truncate(rmark)
+            return runtime.control.sig_of_heap_err(he)
+        },
+    }
+    vm.roots_stack.truncate(rmark)
+    .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: data }
+}
+
+@inline(never)
+priv fn sig_oob_2(mut vm: runtime.gc.Vm, seq: u64, idx: u64) -> runtime.control.Control {
+    let rmark = vm.roots_stack.len()
+    vm.roots_stack.push(seq)
+    vm.roots_stack.push(idx)
+    let live_idx = vm.roots_stack[rmark + 1]
+    let tail = match vm.alloc_cons(live_idx, runtime.value.V_NIL) {
+        .Ok(c) => c,
+        .Err(he) => {
+            vm.roots_stack.truncate(rmark)
+            return runtime.control.sig_of_heap_err(he)
+        },
+    }
+    let live_seq = vm.roots_stack[rmark]
+    let data = match vm.alloc_cons(live_seq, tail) {
+        .Ok(c) => c,
+        .Err(he) => {
+            vm.roots_stack.truncate(rmark)
+            return runtime.control.sig_of_heap_err(he)
+        },
+    }
+    vm.roots_stack.truncate(rmark)
+    .Signal { sym: runtime.symbol.SYM_ARGS_OUT_OF_RANGE, data: data }
 }
 
 @inline(always)
@@ -416,84 +471,80 @@ priv fn list_len_checked(vm: runtime.gc.Vm, list: u64) -> Result<u64, runtime.co
 // 400..=417: Generic Arrays, Vectors, Records, Char-Tables
 // =========================================================================
 
-priv fn do_aref(vm: runtime.gc.Vm, array: u64, idx_v: u64) -> runtime.control.Control {
+priv fn str_aref_char(vm: runtime.gc.Vm, si: u64, u: u64) -> Option<i64> {
+    let bs = vm.strings[si].bytes.view_of()
+    let blen = bs.len()
+    if u >= blen { return .None }
+    if !vm.strings[si].multibyte {
+        return .Some(bs[u].to_i64())
+    }
+    let .Some(pos) = mb_advance_chars(bs, 0, u) else {
+        return .None
+    }
+    if pos >= blen { return .None }
+    let dec = decode_emacs_char(bs, pos)
+    .Some(dec.0.to_i64())
+}
+
+priv fn do_aref(mut vm: runtime.gc.Vm, array: u64, idx_v: u64, array_pred: str) -> runtime.control.Control {
     if runtime.value.is_str(array) {
         let si = runtime.value.as_idx(array)
         if si >= vm.strings.len() || !vm.strings[si].alive {
-            return sig_wta(array)
+            return sig_wta_pred(mut vm, array_pred, array)
         }
-        if is_bignum(vm, idx_v) { return sig_oob(idx_v) }
-        if !runtime.value.is_fix(idx_v) { return sig_wta(idx_v) }
+        if is_bignum(vm, idx_v) { return sig_oob_2(mut vm, array, idx_v) }
+        if !runtime.value.is_fix(idx_v) { return sig_wta_pred(mut vm, "fixnump", idx_v) }
         let idx_i = runtime.value.as_fix(idx_v)
-        if idx_i < 0 { return sig_oob(idx_v) }
+        if idx_i < 0 { return sig_oob_2(mut vm, array, idx_v) }
         let u = idx_i.to_u64()
-        let bs = vm.strings[si].bytes.view_of()
-        let blen = bs.len()
-        if u >= blen { return sig_oob(idx_v) }
-        if !vm.strings[si].multibyte {
-            return .Ok(runtime.value.mk_fix(bs[u].to_i64()))
+        if str_aref_char(vm, si, u) is .Some(ch_i) {
+            return .Ok(runtime.value.mk_fix(ch_i))
         }
-        let .Some(pos) = mb_advance_chars(bs, 0, u) else {
-            return sig_oob(idx_v)
-        }
-        if pos >= blen { return sig_oob(idx_v) }
-        let dec = decode_emacs_char(bs, pos)
-        return .Ok(runtime.value.mk_fix(dec.0.to_i64()))
+        return sig_oob_2(mut vm, array, idx_v)
     }
     if runtime.value.is_veclike(array) {
         let vi = runtime.value.as_idx(array)
-        if vi >= vm.veclikes.len() { return sig_wta(array) }
-        match vm.veclikes[vi] {
-            .Vector(elems) => {
-                if is_bignum(vm, idx_v) { return sig_oob(idx_v) }
-                if !runtime.value.is_fix(idx_v) { return sig_wta(idx_v) }
-                let idx_i = runtime.value.as_fix(idx_v)
-                if idx_i < 0 || idx_i.to_u64() >= elems.len() { return sig_oob(idx_v) }
-                return .Ok(elems[idx_i.to_u64()])
-            },
-            .Record(elems) => {
-                if is_bignum(vm, idx_v) { return sig_oob(idx_v) }
-                if !runtime.value.is_fix(idx_v) { return sig_wta(idx_v) }
-                let idx_i = runtime.value.as_fix(idx_v)
-                if idx_i < 0 || idx_i.to_u64() >= elems.len() { return sig_oob(idx_v) }
-                return .Ok(elems[idx_i.to_u64()])
-            },
-            .Closure(elems) => {
-                if is_bignum(vm, idx_v) { return sig_oob(idx_v) }
-                if !runtime.value.is_fix(idx_v) { return sig_wta(idx_v) }
-                let idx_i = runtime.value.as_fix(idx_v)
-                if idx_i < 0 || idx_i.to_u64() >= elems.len() { return sig_oob(idx_v) }
-                return .Ok(elems[idx_i.to_u64()])
-            },
-            .BoolVector { len, bytes } => {
-                if is_bignum(vm, idx_v) { return sig_oob(idx_v) }
-                if !runtime.value.is_fix(idx_v) { return sig_wta(idx_v) }
-                let idx_i = runtime.value.as_fix(idx_v)
-                if idx_i < 0 || idx_i.to_u64() >= len { return sig_oob(idx_v) }
-                let u = idx_i.to_u64()
-                let bi = u >> 3
-                let set = bi < bytes.len() && (bytes[bi] & (1u8 << (u & 7).to_u8())) != 0
-                return .Ok(if set { runtime.value.V_T } else { runtime.value.V_NIL })
-            },
-            .CharTable(_) => {
-                if is_bignum(vm, idx_v) { return sig_oob(idx_v) }
-                if !runtime.value.is_fix(idx_v) { return sig_wta(idx_v) }
-                let c = runtime.value.as_fix(idx_v)
-                if c < 0 || c > MAX_CHAR_VAL { return sig_oob(idx_v) }
-                return match runtime.tables.char_table_range(vm, array, idx_v) {
-                    .Ok(v) => .Ok(v),
-                    .Err(he) => runtime.control.sig_of_heap_err(he),
-                }
-            },
-            _ => return sig_wta(array),
+        if vi >= vm.veclikes.len() { return sig_wta_pred(mut vm, array_pred, array) }
+        let kind = runtime.pool.veclike_kind(vm.veclikes[vi])
+        if kind == .CharTable {
+            if !runtime.value.is_fix(idx_v) { return sig_wta_pred(mut vm, "fixnump", idx_v) }
+            let idx_i = runtime.value.as_fix(idx_v)
+            if idx_i < 0 || idx_i > MAX_CHAR_VAL { return sig_wta_pred(mut vm, "characterp", idx_v) }
+            return match runtime.tables.char_table_range(vm, array, idx_v) {
+                .Ok(v) => .Ok(v),
+                .Err(he) => runtime.control.sig_of_heap_err(he),
+            }
         }
+        if kind == .Vector || kind == .Record || kind == .Closure || kind == .BoolVector {
+            if is_bignum(vm, idx_v) { return sig_oob_2(mut vm, array, idx_v) }
+            if !runtime.value.is_fix(idx_v) { return sig_wta_pred(mut vm, "fixnump", idx_v) }
+            let idx_i = runtime.value.as_fix(idx_v)
+            if idx_i < 0 { return sig_oob_2(mut vm, array, idx_v) }
+            let u = idx_i.to_u64()
+            let got: Option<u64> = match vm.veclikes[vi] {
+                .Vector(elems) => if u < elems.len() { .Some(elems[u]) } else { .None },
+                .Record(elems) => if u < elems.len() { .Some(elems[u]) } else { .None },
+                .Closure(elems) => if u < elems.len() { .Some(elems[u]) } else { .None },
+                .BoolVector { len, bytes } => if u < len {
+                    let bi = u >> 3
+                    let set = bi < bytes.len() && (bytes[bi] & (1u8 << (u & 7).to_u8())) != 0
+                    .Some(if set { runtime.value.V_T } else { runtime.value.V_NIL })
+                } else { .None },
+                _ => .None,
+            }
+            if got is .Some(v) {
+                return .Ok(v)
+            }
+            return sig_oob_2(mut vm, array, idx_v)
+        }
+        return sig_wta_pred(mut vm, array_pred, array)
     }
-    sig_wta(array)
+    sig_wta_pred(mut vm, array_pred, array)
 }
 
-priv fn subr_aref(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+priv fn subr_aref(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
     if arg_len != 2 { return sig_wna() }
-    do_aref(vm, vm.arg_stack[arg_base], vm.arg_stack[arg_base + 1])
+    do_aref(mut vm, vm.arg_stack[arg_base], vm.arg_stack[arg_base + 1], "arrayp")
 }
 
 priv fn subr_aset(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
@@ -505,17 +556,17 @@ priv fn subr_aset(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime
     if runtime.value.is_str(array) {
         let si = runtime.value.as_idx(array)
         if si >= vm.strings.len() || !vm.strings[si].alive {
-            return sig_wta(array)
+            return sig_wta_pred(mut vm, "arrayp", array)
         }
-        if is_bignum(vm, idx_v) { return sig_oob(idx_v) }
-        if !runtime.value.is_fix(idx_v) { return sig_wta(idx_v) }
+        if is_bignum(vm, idx_v) { return sig_oob_2(mut vm, array, idx_v) }
+        if !runtime.value.is_fix(idx_v) { return sig_wta_pred(mut vm, "fixnump", idx_v) }
         let idx_i = runtime.value.as_fix(idx_v)
-        if idx_i < 0 { return sig_oob(idx_v) }
+        if idx_i < 0 { return sig_oob_2(mut vm, array, idx_v) }
         let u = idx_i.to_u64()
-        if !is_char_val(newelt) { return sig_wta(newelt) }
+        if !is_char_val(newelt) { return sig_wta_pred(mut vm, "characterp", newelt) }
         let ch = runtime.value.as_fix(newelt).to_u32()
         let blen = vm.strings[si].bytes.len()
-        if u >= blen { return sig_oob(idx_v) }
+        if u >= blen { return sig_oob_2(mut vm, array, idx_v) }
 
         if !vm.strings[si].multibyte {
             if ch > 255 {
@@ -535,7 +586,7 @@ priv fn subr_aset(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime
         }
 
         let .Some(span) = mb_char_span_at(vm, si, u) else {
-            return sig_oob(idx_v)
+            return sig_oob_2(mut vm, array, idx_v)
         }
         let pos = span.0
         let old_len = span.1
@@ -568,20 +619,20 @@ priv fn subr_aset(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime
 
     if runtime.value.is_veclike(array) {
         let vi = runtime.value.as_idx(array)
-        if vi >= vm.veclikes.len() { return sig_wta(array) }
+        if vi >= vm.veclikes.len() { return sig_wta_pred(mut vm, "arrayp", array) }
         let kind = runtime.pool.veclike_kind(vm.veclikes[vi])
         if kind == .Vector || kind == .Record || kind == .Closure || kind == .BoolVector {
-            if is_bignum(vm, idx_v) { return sig_oob(idx_v) }
-            if !runtime.value.is_fix(idx_v) { return sig_wta(idx_v) }
+            if is_bignum(vm, idx_v) { return sig_oob_2(mut vm, array, idx_v) }
+            if !runtime.value.is_fix(idx_v) { return sig_wta_pred(mut vm, "fixnump", idx_v) }
             let idx_i = runtime.value.as_fix(idx_v)
-            if idx_i < 0 { return sig_oob(idx_v) }
+            if idx_i < 0 { return sig_oob_2(mut vm, array, idx_v) }
             let u = idx_i.to_u64()
             let old = std.Vec.replace(mut vm.veclikes, vi, move runtime.pool.VecLikeData.Free) ?? runtime.pool.VecLikeData.Free
             match move old {
                 .Vector(elems) => {
                     if u >= elems.len() {
                         let _ = std.Vec.replace(mut vm.veclikes, vi, move runtime.pool.VecLikeData.Vector(elems)) ?? runtime.pool.VecLikeData.Free
-                        return sig_oob(idx_v)
+                        return sig_oob_2(mut vm, array, idx_v)
                     }
                     elems[u] = newelt
                     let _ = std.Vec.replace(mut vm.veclikes, vi, move runtime.pool.VecLikeData.Vector(elems)) ?? runtime.pool.VecLikeData.Free
@@ -591,7 +642,7 @@ priv fn subr_aset(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime
                 .Record(elems) => {
                     if u >= elems.len() {
                         let _ = std.Vec.replace(mut vm.veclikes, vi, move runtime.pool.VecLikeData.Record(elems)) ?? runtime.pool.VecLikeData.Free
-                        return sig_oob(idx_v)
+                        return sig_oob_2(mut vm, array, idx_v)
                     }
                     elems[u] = newelt
                     let _ = std.Vec.replace(mut vm.veclikes, vi, move runtime.pool.VecLikeData.Record(elems)) ?? runtime.pool.VecLikeData.Free
@@ -600,7 +651,7 @@ priv fn subr_aset(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime
                 .Closure(elems) => {
                     if u >= elems.len() {
                         let _ = std.Vec.replace(mut vm.veclikes, vi, move runtime.pool.VecLikeData.Closure(elems)) ?? runtime.pool.VecLikeData.Free
-                        return sig_oob(idx_v)
+                        return sig_oob_2(mut vm, array, idx_v)
                     }
                     elems[u] = newelt
                     let _ = std.Vec.replace(mut vm.veclikes, vi, move runtime.pool.VecLikeData.Closure(elems)) ?? runtime.pool.VecLikeData.Free
@@ -609,7 +660,7 @@ priv fn subr_aset(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime
                 .BoolVector { len, bytes } => {
                     if u >= len {
                         let _ = std.Vec.replace(mut vm.veclikes, vi, move runtime.pool.VecLikeData.BoolVector { len: len, bytes: bytes }) ?? runtime.pool.VecLikeData.Free
-                        return sig_oob(idx_v)
+                        return sig_oob_2(mut vm, array, idx_v)
                     }
                     let bi = u >> 3
                     let mask: u8 = 1u8 << (u & 7).to_u8()
@@ -626,34 +677,33 @@ priv fn subr_aset(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime
                 },
                 other => {
                     let _ = std.Vec.replace(mut vm.veclikes, vi, move other) ?? runtime.pool.VecLikeData.Free
-                    return sig_wta(array)
+                    return sig_wta_pred(mut vm, "arrayp", array)
                 },
             }
         }
         if kind == .CharTable {
-            if is_bignum(vm, idx_v) { return sig_oob(idx_v) }
-            if !runtime.value.is_fix(idx_v) { return sig_wta(idx_v) }
+            if !runtime.value.is_fix(idx_v) { return sig_wta_pred(mut vm, "fixnump", idx_v) }
             let c = runtime.value.as_fix(idx_v)
-            if c < 0 || c > MAX_CHAR_VAL { return sig_oob(idx_v) }
+            if c < 0 || c > MAX_CHAR_VAL { return sig_wta_pred(mut vm, "characterp", idx_v) }
             return match runtime.tables.set_char_table_range(mut vm, array, idx_v, newelt) {
                 .Ok(_) => .Ok(newelt),
                 .Err(he) => runtime.control.sig_of_heap_err(he),
             }
         }
-        return sig_wta(array)
+        return sig_wta_pred(mut vm, "arrayp", array)
     }
 
-    sig_wta(array)
+    sig_wta_pred(mut vm, "arrayp", array)
 }
 
 @overflow(wrap)
-priv fn subr_elt(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+priv fn subr_elt(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
     if arg_len != 2 { return sig_wna() }
     let seq = vm.arg_stack[arg_base]
     let n_v = vm.arg_stack[arg_base + 1]
 
     if seq == runtime.value.V_NIL {
-        if !runtime.value.is_fix(n_v) && !is_bignum(vm, n_v) { return sig_wta(n_v) }
+        if !runtime.value.is_fix(n_v) && !is_bignum(vm, n_v) { return sig_wta_pred(mut vm, "integerp", n_v) }
         return .Ok(runtime.value.V_NIL)
     }
     if runtime.value.is_cons(seq) {
@@ -668,7 +718,7 @@ priv fn subr_elt(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.cont
             while rem > 0 {
                 if !runtime.value.is_cons(cur) {
                     if cur == runtime.value.V_NIL { return .Ok(runtime.value.V_NIL) }
-                    return sig_wta(cur)
+                    return sig_wta_pred(mut vm, "listp", cur)
                 }
                 cur = vm.cdr_fast(cur)
                 rem -= 1
@@ -684,7 +734,7 @@ priv fn subr_elt(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.cont
             }
             if cur == runtime.value.V_NIL { return .Ok(runtime.value.V_NIL) }
             if runtime.value.is_cons(cur) { return .Ok(vm.car_fast(cur)) }
-            return sig_wta(cur)
+            return sig_wta_pred(mut vm, "listp", cur)
         }
         if is_bignum(vm, n_v) {
             let big = match vm.veclikes[runtime.value.as_idx(n_v)] {
@@ -700,7 +750,7 @@ priv fn subr_elt(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.cont
             while true {
                 if !runtime.value.is_cons(cur) {
                     if cur == runtime.value.V_NIL { return .Ok(runtime.value.V_NIL) }
-                    return sig_wta(cur)
+                    return sig_wta_pred(mut vm, "listp", cur)
                 }
                 cur = vm.cdr_fast(cur)
                 walked += 1
@@ -722,9 +772,9 @@ priv fn subr_elt(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.cont
             }
             return .Ok(runtime.value.V_NIL)
         }
-        return sig_wta(n_v)
+        return sig_wta_pred(mut vm, "integerp", n_v)
     }
-    do_aref(vm, seq, n_v)
+    do_aref(mut vm, seq, n_v, "sequencep")
 }
 
 @overflow(wrap)

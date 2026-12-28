@@ -2,13 +2,13 @@
 id: "27"
 title: "Core function-put, function-attributes, mountpoint & gv-tests.el 10/10 (bytecomp 111/111)"
 priority: "P0"
-status: pending
+status: done
 depends_on: ["G26"]
 gate_out: "G27"
 tz: ["FR-01", "FR-02", "FR-05", "FR-11", "NFR-01"]
 scenarios: ["scenarios/27-core-bytecomp-gv-function-put-100.feature"]
 contracts: ["docs/contracts/elisp-compiler.md", "docs/contracts/elisp-runtime.md"]
-files: ["core/runtime/subr_data.blood", "core/host_os.blood", "core/runtime/reader.blood"]
+files: ["core/runtime/subr_data.blood", "core/runtime/bytecode.blood", "core/runtime/subr_seq.blood", "cli/main.blood"]
 ---
 
 ## Outcome
@@ -34,4 +34,5 @@ Eliminate the final 4 failures in `bytecomp-tests.el` (`bytecomp-tests-function-
 
 ## Verification evidence
 
-pending
+
+- bytecomp-tests.el (111/111) + gv-tests.el (10/10) + data/fns (159/159) | bytecomp 111/111 (100%) & gv 10/10 (100%) PASS on --dev & release, overriding-plist-environment & batch-byte-compile dispatch 1:1 Emacs 32, Auditor ACCEPT (4faf8287) | 3 minor pre-existing non-blocking notes tracked

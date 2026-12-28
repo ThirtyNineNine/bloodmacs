@@ -81,8 +81,8 @@ pub fn dispatch(mut vm: runtime.gc.Vm, id: u16, arg_base: u64, arg_len: u64) -> 
         302 => subr_proper_list_p(vm, arg_base, arg_len),
         303 => subr_safe_length(vm, arg_base, arg_len),
         304 => subr_length(vm, arg_base, arg_len),
-        306 => subr_nth(vm, arg_base, arg_len),
-        307 => subr_nthcdr(vm, arg_base, arg_len),
+        306 => subr_nth(mut vm, arg_base, arg_len),
+        307 => subr_nthcdr(mut vm, arg_base, arg_len),
         308 => subr_last(vm, arg_base, arg_len),
         309 => subr_butlast(mut vm, arg_base, arg_len),
         310 => subr_nbutlast(mut vm, arg_base, arg_len),
@@ -622,16 +622,45 @@ priv fn big_mod_u64_val(vm: runtime.gc.Vm, n_val: u64, m: u64) -> u64 {
     }
 }
 
+@inline(never)
+priv fn sig_wta_pred(mut vm: runtime.gc.Vm, pred_name: str, arg: u64) -> runtime.control.Control {
+    let rmark = vm.roots_stack.len()
+    vm.roots_stack.push(arg)
+    let psym = match runtime.obarray.intern_str(mut vm, pred_name) {
+        .Ok(s) => s,
+        .Err(he) => {
+            vm.roots_stack.truncate(rmark)
+            return runtime.control.sig_of_heap_err(he)
+        },
+    }
+    let live_arg = vm.roots_stack[rmark]
+    let tail = match vm.alloc_cons(live_arg, runtime.value.V_NIL) {
+        .Ok(c) => c,
+        .Err(he) => {
+            vm.roots_stack.truncate(rmark)
+            return runtime.control.sig_of_heap_err(he)
+        },
+    }
+    let data = match vm.alloc_cons(psym, tail) {
+        .Ok(c) => c,
+        .Err(he) => {
+            vm.roots_stack.truncate(rmark)
+            return runtime.control.sig_of_heap_err(he)
+        },
+    }
+    vm.roots_stack.truncate(rmark)
+    .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: data }
+}
+
 @overflow(wrap)
-priv fn nthcdr_impl(vm: runtime.gc.Vm, n_val: u64, list: u64) -> runtime.control.Control {
+priv fn nthcdr_impl(mut vm: runtime.gc.Vm, n_val: u64, list: u64) -> runtime.control.Control {
     let .Some(n_arg) = parse_int_arg(vm, n_val) else {
-        return sig_type(n_val)
+        return sig_wta_pred(mut vm, "integerp", n_val)
     }
     match n_arg {
         .Neg => .Ok(list),
         .Fix(k) => {
             if k == 0 { return .Ok(list) }
-            let cons_ro = vm.cons.view_of()
             let cur = list
             let tort = list
             let power: u64 = 1
@@ -640,9 +669,9 @@ priv fn nthcdr_impl(vm: runtime.gc.Vm, n_val: u64, list: u64) -> runtime.control
             while rem > 0 {
                 if !runtime.value.is_cons(cur) {
                     if cur == runtime.value.V_NIL { return .Ok(runtime.value.V_NIL) }
-                    return sig_type(cur)
+                    return sig_wta_pred(mut vm, "listp", cur)
                 }
-                cur = cons_ro[runtime.value.as_cons_idx(cur)].cdr
+                cur = vm.cdr_fast(cur)
                 rem -= 1
                 lam += 1
                 if cur == tort {
@@ -662,15 +691,14 @@ priv fn nthcdr_impl(vm: runtime.gc.Vm, n_val: u64, list: u64) -> runtime.control
         },
         .PosBig => {
             if list == runtime.value.V_NIL { return .Ok(runtime.value.V_NIL) }
-            if !runtime.value.is_cons(list) { return sig_type(list) }
-            let cons_ro = vm.cons.view_of()
+            if !runtime.value.is_cons(list) { return sig_wta_pred(mut vm, "listp", list) }
             let cur = list
             let tort = list
             let power: u64 = 1
             let lam: u64 = 0
             let walked: u64 = 0
             while runtime.value.is_cons(cur) {
-                cur = cons_ro[runtime.value.as_cons_idx(cur)].cdr
+                cur = vm.cdr_fast(cur)
                 walked += 1
                 lam += 1
                 if cur == tort {
@@ -682,7 +710,7 @@ priv fn nthcdr_impl(vm: runtime.gc.Vm, n_val: u64, list: u64) -> runtime.control
                         if n_mod >= w_mod { n_mod - w_mod } else { lam - (w_mod - n_mod) }
                     }
                     for _ in 0..rem {
-                        cur = cons_ro[runtime.value.as_cons_idx(cur)].cdr
+                        cur = vm.cdr_fast(cur)
                     }
                     return .Ok(cur)
                 }
@@ -693,30 +721,30 @@ priv fn nthcdr_impl(vm: runtime.gc.Vm, n_val: u64, list: u64) -> runtime.control
                 }
             }
             if cur == runtime.value.V_NIL { return .Ok(runtime.value.V_NIL) }
-            sig_type(cur)
+            sig_wta_pred(mut vm, "listp", cur)
         },
     }
 }
 
-priv fn subr_nth(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+priv fn subr_nth(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
     if arg_len != 2 { return sig_arity() }
     let n_val = vm.arg_stack[arg_base]
     let list = vm.arg_stack[arg_base + 1]
-    match nthcdr_impl(vm, n_val, list) {
+    match nthcdr_impl(mut vm, n_val, list) {
         .Ok(tail) => {
             if tail == runtime.value.V_NIL { return .Ok(runtime.value.V_NIL) }
             if runtime.value.is_cons(tail) { return .Ok(vm.car_fast(tail)) }
-            sig_type(tail)
+            sig_wta_pred(mut vm, "listp", tail)
         },
         other => other,
     }
 }
 
-priv fn subr_nthcdr(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+priv fn subr_nthcdr(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
     if arg_len != 2 { return sig_arity() }
     let n_val = vm.arg_stack[arg_base]
     let list = vm.arg_stack[arg_base + 1]
-    nthcdr_impl(vm, n_val, list)
+    nthcdr_impl(mut vm, n_val, list)
 }
 
 @overflow(wrap)

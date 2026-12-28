@@ -2,13 +2,13 @@
 id: "25"
 title: "Core bytecode stack-set & lexbind parity (bytecomp-tests-lexbind)"
 priority: "P0"
-status: pending
+status: done
 depends_on: ["G24"]
 gate_out: "G25"
 tz: ["FR-02", "FR-11", "NFR-01", "NFR-03"]
 scenarios: ["scenarios/25-core-bytecomp-stack-set-lexbind.feature"]
 contracts: ["docs/contracts/elisp-compiler.md", "docs/contracts/elisp-runtime.md"]
-files: ["core/runtime/bytecode.blood"]
+files: ["core/runtime/bytecode.blood", "core/host_editor.blood"]
 ---
 
 ## Outcome
@@ -34,4 +34,5 @@ Fix bytecode `stack-set` / lexical slot addressing and CFG stack-depth verificat
 
 ## Verification evidence
 
-pending
+
+- bytecomp-tests-lexbind + buffer-tests + data-tests + fused-return mapcar oracle | bytecomp-tests-lexbind 1/1 PASS, buffer+data 472/472 PASS, all 3 fused-return opcodes & mlv/mvbl 1:1 Emacs 32, Auditor ACCEPT (2a385603) | release bench_gate runs at RETRO-4 (Task 28)

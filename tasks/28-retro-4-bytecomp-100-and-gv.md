@@ -2,7 +2,7 @@
 id: "28"
 title: "RETRO-4 (Bytecomp 100% & gv): release build, bench_gate, README 100% & Zero-Trust audit"
 priority: "P0"
-status: pending
+status: done
 depends_on: ["G27"]
 gate_out: "G28"
 tz: ["FR-02", "FR-11", "NFR-01", "NFR-03", "NFR-09", "NFR-10"]
@@ -34,4 +34,5 @@ Verify `bytecomp-tests.el` 111/111 (100%) and `gv-tests.el` 10/10 (100%) on the 
 
 ## Verification evidence
 
-pending
+
+- judge verify-freeze && judge run --wave core --strict && bytecomp+gv 121/121 && bench_gate | RETRO-4 Batch B PASS: bytecomp 111/111 (100%), gv 10/10 (100%), Core Checkpoint 100%, bench_gate geomean=66% <= 80%, RSS<=C, Auditor ACCEPT (685be6cd) | Batch C (29-32) unlocked

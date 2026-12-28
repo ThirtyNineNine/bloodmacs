@@ -866,7 +866,7 @@ priv fn extract_closure(vm: runtime.gc.Vm, fun: u64) -> Option<ClosureParts> {
                     }
                     if elems.len() >= 3 {
                         let env = elems[2]
-                        let is_lex = env != runtime.value.V_UNBOUND
+                        let is_lex = env != runtime.value.V_NIL && env != runtime.value.V_UNBOUND
                         return .Some(ClosureParts {
                             params: elems[0],
                             body: elems[1],
@@ -879,7 +879,7 @@ priv fn extract_closure(vm: runtime.gc.Vm, fun: u64) -> Option<ClosureParts> {
                             params: elems[0],
                             body: elems[1],
                             env: runtime.value.V_NIL,
-                            is_lexical: true,
+                            is_lexical: false,
                         })
                     }
                 },
@@ -979,7 +979,7 @@ priv fn make_closure_raw(
             .Err(he) => return runtime.control.sig_of_heap_err(he),
         }
     } else {
-        runtime.value.V_UNBOUND
+        runtime.value.V_NIL
     }
     let sz: u64 = if iform != runtime.value.V_NIL { 6 } else if docstring != runtime.value.V_NIL { 5 } else { 3 }
     let elems: Vec<u64> = Vec.with_capacity(sz)
@@ -1020,7 +1020,7 @@ priv fn make_closure(mut vm: runtime.gc.Vm, params: u64, body: u64, lex_base: u6
             .Err(he) => return runtime.control.sig_of_heap_err(he),
         }
     } else {
-        runtime.value.V_UNBOUND
+        runtime.value.V_NIL
     }
     let elems: Vec<u64> = Vec.with_capacity(3)
     elems.push(params)
@@ -1293,18 +1293,31 @@ priv fn big_cmp_f64(b: runtime.value.BigInt, f: f64) -> Option<i32> {
 
 @inline(never)
 priv fn sig_wta_pred_eval(mut vm: runtime.gc.Vm, pred_name: str, arg: u64) -> runtime.control.Control {
+    let rmark = vm.roots_stack.len()
+    vm.roots_stack.push(arg)
     let psym = match runtime.obarray.intern_str(mut vm, pred_name) {
         .Ok(s) => s,
-        .Err(he) => return runtime.control.sig_of_heap_err(he),
+        .Err(he) => {
+            vm.roots_stack.truncate(rmark)
+            return runtime.control.sig_of_heap_err(he)
+        },
     }
-    let tail = match vm.alloc_cons(arg, runtime.value.V_NIL) {
+    let live_arg = vm.roots_stack[rmark]
+    let tail = match vm.alloc_cons(live_arg, runtime.value.V_NIL) {
         .Ok(c) => c,
-        .Err(he) => return runtime.control.sig_of_heap_err(he),
+        .Err(he) => {
+            vm.roots_stack.truncate(rmark)
+            return runtime.control.sig_of_heap_err(he)
+        },
     }
     let data = match vm.alloc_cons(psym, tail) {
         .Ok(c) => c,
-        .Err(he) => return runtime.control.sig_of_heap_err(he),
+        .Err(he) => {
+            vm.roots_stack.truncate(rmark)
+            return runtime.control.sig_of_heap_err(he)
+        },
     }
+    vm.roots_stack.truncate(rmark)
     .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: data }
 }
 
@@ -1519,6 +1532,40 @@ priv fn subr_makunbound_live(
     runtime.subr_data.dispatch(mut vm, 128, arg_base, arg_len)
 }
 
+@inline(never)
+priv fn subr_sym_for_id(vm: runtime.gc.Vm, sid: u32) -> u64 {
+    if sid < 100 {
+        return runtime.symbol.sym_val_of(sid)
+    }
+    let target = runtime.value.mk_subr(sid.to_u16())
+    for i in 0..vm.syms.len() {
+        if (vm.syms[i].flags & runtime.symbol.SYM_FBOUND) != 0 && vm.syms[i].func == target {
+            return runtime.symbol.sym_val_of(i.to_u32())
+        }
+    }
+    target
+}
+
+@inline(never)
+priv fn eval_builtin_signal_cold(
+    mut vm: runtime.gc.Vm,
+    sid: u32,
+    arg_base: u64,
+    arg_len: u64,
+    sym: u32,
+    data: u64
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    snapshot_bt_enabled(mut vm, sym)
+    if has_active_handler_bind(vm) && get_internal_sym_val(vm, "bloodmacs--signal-processed") == runtime.value.V_NIL {
+        let fn_sym = subr_sym_for_id(vm, sid)
+        let btm = bt_push_from_arg_stack(mut vm, fn_sym, arg_base, arg_len, true)
+        let out = maybe_run_handler_binds(mut vm, sym, data)
+        bt_pop(mut vm, btm)
+        return out
+    }
+    .Signal { sym: sym, data: data }
+}
+
 pub fn eval_builtin(
     mut vm: runtime.gc.Vm,
     sid: u32,
@@ -1527,10 +1574,7 @@ pub fn eval_builtin(
 ) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     let res = eval_builtin_inner(mut vm, sid, arg_base, arg_len)
     if res is .Signal { sym, data } {
-        snapshot_bt_enabled(mut vm, sym)
-        if has_active_handler_bind(vm) {
-            return maybe_run_handler_binds(mut vm, sym, data)
-        }
+        return eval_builtin_signal_cold(mut vm, sid, arg_base, arg_len, sym, data)
     }
     res
 }
@@ -1829,7 +1873,7 @@ priv fn eval_builtin_inner(
         let v = vm.arg_stack[arg_base]
         if v == runtime.value.V_NIL { return .Ok(runtime.value.V_NIL) }
         if runtime.value.is_cons(v) { return .Ok(vm.car_fast(v)) }
-        return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: v }
+        return sig_wta_pred_eval(mut vm, "listp", v)
     }
 
     if sid == runtime.symbol.SYM_CDR {
@@ -1839,7 +1883,7 @@ priv fn eval_builtin_inner(
         let v = vm.arg_stack[arg_base]
         if v == runtime.value.V_NIL { return .Ok(runtime.value.V_NIL) }
         if runtime.value.is_cons(v) { return .Ok(vm.cdr_fast(v)) }
-        return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: v }
+        return sig_wta_pred_eval(mut vm, "listp", v)
     }
 
     if sid == runtime.symbol.SYM_CONS {
@@ -1917,6 +1961,9 @@ priv fn eval_builtin_inner(
         }
         let cell = vm.arg_stack[arg_base]
         let nv = vm.arg_stack[arg_base + 1]
+        if !runtime.value.is_cons(cell) {
+            return sig_wta_pred_eval(mut vm, "consp", cell)
+        }
         return match vm.setcar(cell, nv) {
             .Ok(_) => .Ok(nv),
             .Err(he) => runtime.control.sig_of_heap_err(he),
@@ -1929,6 +1976,9 @@ priv fn eval_builtin_inner(
         }
         let cell = vm.arg_stack[arg_base]
         let nv = vm.arg_stack[arg_base + 1]
+        if !runtime.value.is_cons(cell) {
+            return sig_wta_pred_eval(mut vm, "consp", cell)
+        }
         return match vm.setcdr(cell, nv) {
             .Ok(_) => .Ok(nv),
             .Err(he) => runtime.control.sig_of_heap_err(he),
@@ -5918,8 +5968,6 @@ pub fn maybe_run_handler_binds(
             .Err(he) => return runtime.control.sig_of_heap_err(he),
         }
     }
-    let sig_bt_args: [u64; 2] = [sym_v, sig_data]
-    let sig_btm = bt_push(mut vm, runtime.symbol.sym_val_of(runtime.symbol.SYM_SIGNAL), sig_bt_args, true)
     let root_mark = vm.roots_stack.len()
     vm.roots_stack.push(err_cell)
     set_internal_sym_val(mut vm, "bloodmacs--active-error-cell", err_cell)
@@ -5965,7 +6013,6 @@ pub fn maybe_run_handler_binds(
                     .Ok(v) => v,
                     .Err(he) => {
                         vm.roots_stack.truncate(root_mark)
-                        bt_pop(mut vm, sig_btm)
                         return runtime.control.sig_of_heap_err(he)
                     },
                 }
@@ -5990,7 +6037,6 @@ pub fn maybe_run_handler_binds(
                     .Throw { tag, val } => {
                         clear_signal_state(mut vm)
                         vm.roots_stack.truncate(root_mark)
-                        bt_pop(mut vm, sig_btm)
                         return .Throw { tag: tag, val: val }
                     },
                     .Signal { sym: s2, data: d2 } => {
@@ -6000,13 +6046,11 @@ pub fn maybe_run_handler_binds(
                             set_internal_sym_val(mut vm, "bloodmacs--signal-skip-above", runtime.value.mk_fix(gbase_i))
                         }
                         vm.roots_stack.truncate(root_mark)
-                        bt_pop(mut vm, sig_btm)
                         return .Signal { sym: s2, data: d2 }
                     },
                     other => {
                         clear_signal_state(mut vm)
                         vm.roots_stack.truncate(root_mark)
-                        bt_pop(mut vm, sig_btm)
                         return other
                     },
                 }
@@ -6047,19 +6091,16 @@ pub fn maybe_run_handler_binds(
                         .Throw { tag, val } => {
                             clear_signal_state(mut vm)
                             vm.roots_stack.truncate(root_mark)
-                            bt_pop(mut vm, sig_btm)
                             return .Throw { tag: tag, val: val }
                         },
                         .Signal { sym: s2, data: d2 } => {
                             clear_signal_state(mut vm)
                             vm.roots_stack.truncate(root_mark)
-                            bt_pop(mut vm, sig_btm)
                             return .Signal { sym: s2, data: d2 }
                         },
                         other => {
                             clear_signal_state(mut vm)
                             vm.roots_stack.truncate(root_mark)
-                            bt_pop(mut vm, sig_btm)
                             return other
                         },
                     }
@@ -6081,7 +6122,6 @@ pub fn maybe_run_handler_binds(
         }
     }
     vm.roots_stack.truncate(root_mark)
-    bt_pop(mut vm, sig_btm)
     .Signal { sym: sig_sym, data: sig_data }
 }
 

@@ -406,6 +406,15 @@ priv fn subr_type_of(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runt
     intern_ok(mut vm, "unknown")
 }
 
+pub fn overriding_plist_env_val(vm: runtime.gc.Vm) -> u64 {
+    if runtime.obarray.intern_soft_str(vm, "overriding-plist-environment") is .Some(osym) {
+        if runtime.obarray.symbol_value(vm, osym) is .Ok(ov) {
+            return ov
+        }
+    }
+    runtime.value.V_NIL
+}
+
 @overflow(wrap)
 priv fn subr_get(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
     if arg_len != 2 { return wrong_arity() }
@@ -414,6 +423,55 @@ priv fn subr_get(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.cont
     let .Some(sid) = unwrap_sym_id(vm, sym) else { return wrong_type(sym) }
     let si = sid.to_u64()
     if si >= vm.syms.len() { return wrong_type(sym) }
+    let bare_sym = runtime.symbol.sym_val_of(sid)
+    let ov_env = overriding_plist_env_val(vm)
+    if runtime.value.is_cons(ov_env) {
+        let ecur = ov_env
+        let etort = ecur
+        let estep: u64 = 0
+        while runtime.value.is_cons(ecur) {
+            let entry = vm.car_fast(ecur)
+            if runtime.value.is_cons(entry) {
+                let esym = vm.car_fast(entry)
+                let match_sym = if unwrap_sym_id(vm, esym) is .Some(esid) {
+                    esid == sid
+                } else {
+                    vm.eq_val(esym, bare_sym)
+                }
+                if match_sym {
+                    let opl = vm.cdr_fast(entry)
+                    let ocur = opl
+                    let otort = ocur
+                    let ostep: u64 = 0
+                    while runtime.value.is_cons(ocur) {
+                        let ok = vm.car_fast(ocur)
+                        let orest = vm.cdr_fast(ocur)
+                        if !runtime.value.is_cons(orest) { break }
+                        if vm.eq_val(ok, prop) {
+                            let ov = vm.car_fast(orest)
+                            if ov != runtime.value.V_NIL {
+                                return .Ok(ov)
+                            }
+                            break
+                        }
+                        ocur = vm.cdr_fast(orest)
+                        ostep += 1
+                        if ocur == otort {
+                            return .Signal { sym: runtime.symbol.SYM_CIRCULAR_LIST, data: opl }
+                        }
+                        if (ostep & (ostep - 1)) == 0 { otort = ocur }
+                    }
+                    break
+                }
+            }
+            ecur = vm.cdr_fast(ecur)
+            estep += 1
+            if ecur == etort {
+                return .Signal { sym: runtime.symbol.SYM_CIRCULAR_LIST, data: ov_env }
+            }
+            if (estep & (estep - 1)) == 0 { etort = ecur }
+        }
+    }
     let plist = vm.syms[si].plist
     let cur = plist
     let tort = cur

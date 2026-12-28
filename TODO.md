@@ -41,10 +41,10 @@
 - [x] 22 Core read-positioning-symbols uninterned (#:foo/#_foo) & char-literal reader parity -- `tasks/22-core-reader-sympos-uninterned.md` -- G20 -> G22 -- `scenarios/22-core-reader-sympos-uninterned.feature`
 - [x] 23 Core SQLite UPSERT (ON CONFLICT DO UPDATE) & multisession-tests.el 5/5 parity -- `tasks/23-core-sqlite-upsert-multisession.md` -- G20 -> G23 -- `scenarios/23-core-sqlite-upsert-multisession.feature`
 - [x] 24 RETRO-3 (Sterile Core Batch A): release build, bench_gate, Zero-Trust & regression audit -- `tasks/24-retro-3-sterile-core-batch-a.md` -- G21, G22, G23 -> G24 -- `scenarios/24-retro-3-sterile-core-batch-a.feature`
-- [ ] 25 Core bytecode stack-set & lexbind parity (bytecomp-tests-lexbind) -- `tasks/25-core-bytecomp-stack-set-lexbind.md` -- G24 -> G25 -- `scenarios/25-core-bytecomp-stack-set-lexbind.feature`
-- [ ] 26 Core bytecomp resolve_fun SymWithPos, byte-op-error-backtrace & fun-value-as-head -- `tasks/26-core-bytecomp-sympos-backtrace-head.md` -- G25 -> G26 -- `scenarios/26-core-bytecomp-sympos-backtrace-head.feature`
-- [ ] 27 Core function-put, function-attributes, mountpoint & gv-tests.el 10/10 (bytecomp 111/111) -- `tasks/27-core-bytecomp-gv-function-put-100.md` -- G26 -> G27 -- `scenarios/27-core-bytecomp-gv-function-put-100.feature`
-- [ ] 28 RETRO-4 (Bytecomp 100% & gv): release build, bench_gate, README 100% & Zero-Trust audit -- `tasks/28-retro-4-bytecomp-100-and-gv.md` -- G27 -> G28 -- `scenarios/28-retro-4-bytecomp-100-and-gv.feature`
+- [x] 25 Core bytecode stack-set & lexbind parity (bytecomp-tests-lexbind) -- `tasks/25-core-bytecomp-stack-set-lexbind.md` -- G24 -> G25 -- `scenarios/25-core-bytecomp-stack-set-lexbind.feature`
+- [x] 26 Core bytecomp resolve_fun SymWithPos, byte-op-error-backtrace & fun-value-as-head -- `tasks/26-core-bytecomp-sympos-backtrace-head.md` -- G25 -> G26 -- `scenarios/26-core-bytecomp-sympos-backtrace-head.feature`
+- [x] 27 Core function-put, function-attributes, mountpoint & gv-tests.el 10/10 (bytecomp 111/111) -- `tasks/27-core-bytecomp-gv-function-put-100.md` -- G26 -> G27 -- `scenarios/27-core-bytecomp-gv-function-put-100.feature`
+- [x] 28 RETRO-4 (Bytecomp 100% & gv): release build, bench_gate, README 100% & Zero-Trust audit -- `tasks/28-retro-4-bytecomp-100-and-gv.md` -- G27 -> G28 -- `scenarios/28-retro-4-bytecomp-100-and-gv.feature`
 - [ ] 29 Core macroexp (6/6), cconv (18/18) & nadvice (13/13) closure/advice parity -- `tasks/29-core-macroexp-cconv-nadvice-100.md` -- G28 -> G29 -- `scenarios/29-core-macroexp-cconv-nadvice-100.feature`
 - [ ] 30 Core cl-macs (79/79), cl-seq (61/61) & cl-generic Core parity -- `tasks/30-core-cl-macs-seq-generic-100.md` -- G28 -> G30 -- `scenarios/30-core-cl-macs-seq-generic-100.feature`
 - [ ] 31 Core eieio-tests.el (46/46) Record type-error & cl-struct/oclosure parity -- `tasks/31-core-eieio-record-dispatch-100.md` -- G28 -> G31 -- `scenarios/31-core-eieio-record-dispatch-100.feature`
