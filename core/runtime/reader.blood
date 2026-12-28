@@ -1164,6 +1164,18 @@ pub fn read_from_bytes(mut vm: runtime.gc.Vm, src: [u8], start: u64) -> Result<(
 
 @overflow(wrap)
 priv fn read_from_bytes_pos(mut vm: runtime.gc.Vm, src: [u8], start: u64, mut err_pos: PosBox) -> Result<(u64, u64), runtime.pool.HeapError> {
+    read_from_bytes_pos_opts(mut vm, src, start, mut err_pos, false, 0)
+}
+
+@overflow(wrap)
+priv fn read_from_bytes_pos_opts(
+    mut vm: runtime.gc.Vm,
+    src: [u8],
+    start: u64,
+    mut err_pos: PosBox,
+    pos_syms: bool,
+    base_char_pos: i64
+) -> Result<(u64, u64), runtime.pool.HeapError> {
     let n = src.len()
     let pos = start
     let init_fc: u64 = if n > start + 512 {
@@ -1656,9 +1668,18 @@ priv fn read_from_bytes_pos(mut vm: runtime.gc.Vm, src: [u8], start: u64, mut er
                     return .Err(.InvalidReadSyntax { detail: "invalid-hash-syntax" })
                 }
             } else {
+                let atom_start = pos
                 let ar = read_atom(mut vm, src, pos)?
                 val = ar.0
                 pos = ar.1
+                if pos_syms && val != runtime.value.V_NIL && runtime.symbol.sym_id_of(val) is .Some(_) {
+                    let cpos = base_char_pos + count_utf8_chars_up_to(src, atom_start).to_i64()
+                    val = vm.alloc_veclike(move runtime.pool.VecLikeData.SymWithPos {
+                        sym: val,
+                        pos: runtime.value.mk_fix(cpos),
+                    })?
+                    vm.has_sympos = true
+                }
             }
         }
 
@@ -1902,6 +1923,11 @@ priv fn is_stream_callable(vm: runtime.gc.Vm, v0: u64) -> bool {
 /// Reads one Lisp object from `stream` (nil -> `standard-input`, string, buffer, marker, or function).
 @overflow(wrap)
 pub fn read_from_stream(mut vm: runtime.gc.Vm, stream: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    read_from_stream_opts(mut vm, stream, false)
+}
+
+@overflow(wrap)
+priv fn read_from_stream_opts(mut vm: runtime.gc.Vm, stream: u64, pos_syms: bool) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     let eff = resolve_input_stream(vm, stream)
 
     // 1. String stream
@@ -1912,7 +1938,7 @@ pub fn read_from_stream(mut vm: runtime.gc.Vm, stream: u64) -> runtime.control.C
         }
         let raw = vm.strings[si].bytes.clone()
         let ep = PosBox { pos: 0 }
-        return match read_from_bytes_pos(mut vm, raw.view_of(), 0, mut ep) {
+        return match read_from_bytes_pos_opts(mut vm, raw.view_of(), 0, mut ep, pos_syms, 0) {
             .Ok(pair) => .Ok(pair.0),
             .Err(he) => signal_read_err(mut vm, he, false, 0, 0, raw.view_of(), ep.pos),
         }
@@ -1937,7 +1963,7 @@ pub fn read_from_stream(mut vm: runtime.gc.Vm, stream: u64) -> runtime.control.C
                         .Err(_) => Vec.new(),
                     }
                     let ep = PosBox { pos: 0 }
-                    let res: runtime.control.Control = match read_from_bytes_pos(mut vm, raw.view_of(), 0, mut ep) {
+                    let res: runtime.control.Control = match read_from_bytes_pos_opts(mut vm, raw.view_of(), 0, mut ep, pos_syms, pt.to_i64()) {
                         .Ok(pair) => {
                             let cc = count_utf8_chars_up_to(raw.view_of(), pair.1)
                             let _ = vm.host[0].buffers.goto_char(pt + cc)
@@ -1965,7 +1991,7 @@ pub fn read_from_stream(mut vm: runtime.gc.Vm, stream: u64) -> runtime.control.C
                         .Err(_) => Vec.new(),
                     }
                     let ep = PosBox { pos: 0 }
-                    let res: runtime.control.Control = match read_from_bytes_pos(mut vm, raw.view_of(), 0, mut ep) {
+                    let res: runtime.control.Control = match read_from_bytes_pos_opts(mut vm, raw.view_of(), 0, mut ep, pos_syms, start_pos.to_i64()) {
                         .Ok(pair) => {
                             let cc = count_utf8_chars_up_to(raw.view_of(), pair.1)
                             let new_c = start_pos + cc
@@ -2122,7 +2148,7 @@ pub fn read_from_stream(mut vm: runtime.gc.Vm, stream: u64) -> runtime.control.C
             .Err(_) => Vec.new(),
         }
         let ep = PosBox { pos: 0 }
-        return match read_from_bytes_pos(mut vm, raw.view_of(), 0, mut ep) {
+        return match read_from_bytes_pos_opts(mut vm, raw.view_of(), 0, mut ep, pos_syms, pt.to_i64()) {
             .Ok(pair) => {
                 let cc = count_utf8_chars_up_to(raw.view_of(), pair.1)
                 let _ = vm.host[0].buffers.goto_char(pt + cc)
@@ -2140,7 +2166,7 @@ pub fn read_from_stream(mut vm: runtime.gc.Vm, stream: u64) -> runtime.control.C
 
 /// 1:1 GNU Emacs `read-positioning-symbols` helper (`emacs/src/lread.c:2484`).
 pub fn read_positioning_symbols(mut vm: runtime.gc.Vm, stream: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
-    read_from_stream(mut vm, stream)
+    read_from_stream_opts(mut vm, stream, true)
 }
 
 /// 1:1 GNU Emacs `lread--substitute-object-in-subtree` (`emacs/src/lread.c:4381`).

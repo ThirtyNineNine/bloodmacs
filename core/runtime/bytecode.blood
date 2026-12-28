@@ -399,6 +399,38 @@ priv fn buffer_op_pops(raw_op: u8) -> u32 {
     1
 }
 
+/// Collects `(const_idx << 32) | byte_off` pairs for every fixnum target inside any
+/// `HashTable` constant of `consts` (used by `QOP_SWITCH` CFG verification; 0 work when none).
+priv fn collect_switch_targets(vm: runtime.gc.Vm, consts: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    for ci in 0..consts.len() {
+        let cv = consts[ci]
+        if !runtime.value.is_veclike(cv) { continue }
+        let vi = runtime.value.as_idx(cv)
+        if vi >= vm.veclikes.len() { continue }
+        let ht_opt: Option<u32> = match vm.veclikes[vi] {
+            .HashTable(ht_id) => .Some(ht_id),
+            _ => .None,
+        }
+        let .Some(ht_id) = ht_opt else { continue }
+        let hti = ht_id.to_u64()
+        if hti >= vm.hash_tables.len() { continue }
+        let cap = vm.hash_tables[hti].ctrl.len()
+        for k in 0..cap {
+            if vm.hash_tables[hti].ctrl[k] >= 2 {
+                let tv = vm.hash_tables[hti].vals[k]
+                if runtime.value.is_fix(tv) {
+                    let boff = runtime.value.as_fix(tv)
+                    if boff >= 0 && boff <= 0x7FFFFFFF {
+                        out.push((ci << 32) | boff.to_u64())
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Decodes and validates GNU Emacs 32.0.50 bytecode with `init_slots` pre-pushed lexical arguments.
 /// Rejects invalid opcodes, truncated operands, OOB constants, invalid jump targets,
 /// stack underflow/overflow, and missing returns BEFORE execution (zero traps!).
@@ -408,6 +440,18 @@ pub fn decode_bytecode_with_arity(
     consts: [u64],
     maxdepth: u32,
     init_slots: u32
+) -> Result<QuickCode, BytecodeError> {
+    let empty_sw: [u64; 0] = []
+    decode_bytecode_impl(raw, consts, maxdepth, init_slots, empty_sw)
+}
+
+@overflow(wrap)
+priv fn decode_bytecode_impl(
+    raw: [u8],
+    consts: [u64],
+    maxdepth: u32,
+    init_slots: u32,
+    switch_pairs: [u64]
 ) -> Result<QuickCode, BytecodeError> {
     let n = raw.len()
     if n == 0 {
@@ -709,6 +753,21 @@ pub fn decode_bytecode_with_arity(
             }
             raw_insns[i].arg = tgt_idx
             is_target[tgt_idx.to_u64()] = true
+        } else if qop == QOP_SWITCH && switch_pairs.len() > 0 {
+            let match_all = !(i > 0 && raw_insns[i - 1].qop == QOP_CONST)
+            let want_ci: u64 = if !match_all { raw_insns[i - 1].arg.to_u64() } else { 0 }
+            for sp_i in 0..switch_pairs.len() {
+                let pair = switch_pairs[sp_i]
+                let pci = pair >> 32
+                if !match_all && pci != want_ci { continue }
+                let boff = pair & 0xFFFFFFFFu64
+                if boff < n {
+                    let tgt_idx = byte_to_raw[boff]
+                    if tgt_idx != INVALID_INSN {
+                        is_target[tgt_idx.to_u64()] = true
+                    }
+                }
+            }
         }
     }
 
@@ -881,6 +940,36 @@ pub fn decode_bytecode_with_arity(
                     }
                 } else {
                     return .Err(.StackDepthMismatch { offset: raw_insns[tidx].byte_off.to_u64(), expected: prev.to_u32(), got: jmp_depth })
+                }
+            }
+        }
+        if qop == QOP_SWITCH && switch_pairs.len() > 0 {
+            let sw_depth = next_d
+            let match_all = !(idx > 0 && raw_insns[idx - 1].qop == QOP_CONST)
+            let want_ci: u64 = if !match_all { raw_insns[idx - 1].arg.to_u64() } else { 0 }
+            for sp_i in 0..switch_pairs.len() {
+                let pair = switch_pairs[sp_i]
+                let pci = pair >> 32
+                if !match_all && pci != want_ci { continue }
+                let boff = pair & 0xFFFFFFFFu64
+                if boff < n {
+                    let tgt_u32 = byte_to_raw[boff]
+                    if tgt_u32 != INVALID_INSN {
+                        let tidx = tgt_u32.to_u64()
+                        let prev = depths[tidx]
+                        if prev == UNVISITED_DEPTH {
+                            depths[tidx] = sw_depth.to_i32()
+                            work.push(tgt_u32)
+                        } else if prev != sw_depth.to_i32() {
+                            if raw_insns[tidx].qop == QOP_RETURN {
+                                if sw_depth < 1 {
+                                    return .Err(.StackUnderflow { offset: raw_insns[tidx].byte_off.to_u64() })
+                                }
+                            } else {
+                                return .Err(.StackDepthMismatch { offset: raw_insns[tidx].byte_off.to_u64(), expected: prev.to_u32(), got: sw_depth })
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2670,11 +2759,13 @@ priv fn BcCache.resolve_closure_slow(
         .Vector(ce) => ce.clone(),
         _ => return .Err(.Signal { sym: runtime.symbol.SYM_ERROR, data: constvec }),
     }
-    let q = match decode_bytecode_with_arity(
+    let sw_targets = collect_switch_targets(vm, const_elems.view_of())
+    let q = match decode_bytecode_impl(
         vm.strings[bsi].bytes.view_of(),
         const_elems.view_of(),
         maxdepth,
-        init_slots
+        init_slots,
+        sw_targets.view_of()
     ) {
         .Ok(qc) => qc,
         .Err(_) => return .Err(.Signal { sym: runtime.symbol.SYM_ERROR, data: closure_val }),
@@ -2759,11 +2850,13 @@ priv fn BcCache.resolve_raw_bc(
         .Vector(ce) => ce.clone(),
         _ => return .None,
     }
-    let q = match decode_bytecode_with_arity(
+    let sw_targets = collect_switch_targets(vm, const_elems.view_of())
+    let q = match decode_bytecode_impl(
         vm.strings[bsi].bytes.view_of(),
         const_elems.view_of(),
         maxdepth,
-        0
+        0,
+        sw_targets.view_of()
     ) {
         .Ok(qc) => qc,
         .Err(_) => return .None,
@@ -4799,7 +4892,36 @@ priv fn call_slow_path(
                     vm.arg_stack.truncate(arg_base)
                     return .Some(.Signal { sym: runtime.symbol.SYM_ERROR, data: runtime.value.V_NIL })
                 }
+                // Cold-only bytecode call-frame snapshot for `mapbacktrace`/`backtrace-frame--internal`/
+                // `signal`/`handler-bind-1`/`call-interactively`/`funcall-interactively` (0 hot-loop cost!).
+                let need_bt = subr_id == 587 || subr_id == 1196 || subr_id == 1119 || subr_id == 1120
+                    || subr_id == runtime.symbol.SYM_SIGNAL || subr_id == 581
+                    || subr_id == 1068 || subr_id == 1069
+                let bt_mark_f = vm.bt_frames.len()
+                let bt_mark_a = vm.bt_args.len()
+                if need_bt {
+                    // Push nested bytecode frames beyond frame 0 (frame 0 is already pushed by `apply_fun_fast`)
+                    for fi in 1..st.fp {
+                        let fmi = st.frames[fi].meta_idx.to_u64()
+                        if fmi < cache.metas.len() {
+                            let fval = runtime.value.mk_veclike(cache.metas[fmi].vi.to_u32())
+                            let aoff = vm.bt_args.len().to_u32()
+                            vm.bt_frames.push(runtime.gc.BtFrame { fun: fval, arg_off: aoff, arg_len: 0, evald: true })
+                        }
+                    }
+                    if st.fp > 0 {
+                        let cmi = st.cur_meta_idx.to_u64()
+                        if cmi < cache.metas.len() {
+                            let fval = runtime.value.mk_veclike(cache.metas[cmi].vi.to_u32())
+                            let aoff = vm.bt_args.len().to_u32()
+                            vm.bt_frames.push(runtime.gc.BtFrame { fun: fval, arg_off: aoff, arg_len: 0, evald: true })
+                        }
+                    }
+                }
                 let cres = runtime.eval.eval_builtin(mut vm, subr_id, arg_base, subr_nargs)
+                if need_bt {
+                    runtime.eval.bt_pop(mut vm, (bt_mark_f, bt_mark_a))
+                }
                 vm.arg_stack.truncate(arg_base)
                 if cache.gc_epoch != vm.gc_epoch || cache.mut_epoch != vm.mut_epoch {
                     cache.sync_epochs(vm, false)

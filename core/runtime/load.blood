@@ -1846,8 +1846,17 @@ priv fn subr_autoload(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> run
     let si = sid.to_u64()
     if si >= vm.syms.len() { return sig_type(fn_sym) }
 
-    // 1:1 Emacs 32: if already fbound to a non-autoload, do nothing and return nil!
-    if (vm.syms[si].flags & runtime.symbol.SYM_FBOUND) != 0 && !is_autoload_obj(vm, vm.syms[si].func) {
+    // 1:1 Emacs 32: if already fbound to a non-autoload, do nothing and return nil —
+    // EXCEPT legacy bootstrap macro subrs (509..=525, 542..=543) from `macro.blood`
+    // which exist only for pre-loadup bare-Vm tests and MUST yield to `loaddefs.el` autoloads
+    // (`setf`, `cl-letf`, `cl-incf`, `cl-decf`, `cl-assert`, etc.)!
+    let is_bootstrap_macro = if runtime.value.is_subr(vm.syms[si].func) {
+        let bsid = runtime.value.as_subr_id(vm.syms[si].func)
+        (bsid >= 509 && bsid <= 525) || bsid == 542 || bsid == 543
+    } else {
+        false
+    }
+    if (vm.syms[si].flags & runtime.symbol.SYM_FBOUND) != 0 && !is_autoload_obj(vm, vm.syms[si].func) && !is_bootstrap_macro {
         return .Ok(runtime.value.V_NIL)
     }
 
