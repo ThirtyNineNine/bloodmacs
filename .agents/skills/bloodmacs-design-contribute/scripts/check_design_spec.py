@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Deterministic quality gate for Bloodmacs Track A analytical domain specs.
+"""Relentless deterministic quality gate for Bloodmacs Track A design bundles.
 
 Validates:
   - Global general specs (`docs/design/common/general_*_{base,qol}.yaml`)
   - Global reusable Lens registry (`docs/design/lenses.yaml`)
   - Global generic failure scenarios (`docs/design/common/generic-failures.feature`)
   - Target Vector Base Contract (`docs/design/vectors/<vector>/CONTRACT.md`)
-  - Domain bundle:
+  - Domain bundle (`docs/design/domains/<technology>/`):
       base_<vector>.yaml, qol_<vector>.yaml, use-cases.md, competitors.md, scenarios.feature
 
 Exit codes:
@@ -31,6 +31,14 @@ import yaml
 
 REQUIRED_MD_FILES = ("use-cases.md", "competitors.md", "scenarios.feature")
 VALID_VECTORS = {"inspector", "mutator", "generator", "lens", "ai-native"}
+
+MIN_BASE_CAPS = 10
+MIN_QOL_CAPS = 5
+MIN_DISTINCT_ROLES = 3
+MIN_DEVELOPER_CAPS = 3
+MIN_ANALYST_CAPS = 2
+MIN_NATIVE_EXAMPLE_CHARS = 30
+MIN_QOL_LOCAL_GHERKIN_RATIO = 0.70
 
 MIN_USE_CASES = 3
 MIN_DOD_PER_UC = 3
@@ -606,6 +614,7 @@ def parse_and_check_gherkin(
         findings.append(Finding("GHERKIN_FEATURE_COUNT", fname, f"Expected exactly 1 'Feature:' block per file; found {feature_count}."))
 
     seen_titles: set[str] = set()
+    seen_step_signatures: dict[tuple[str, ...], str] = {}
     expanded_cases = 0
     dim_counts = {
         "happy": 0,
@@ -623,6 +632,20 @@ def parse_and_check_gherkin(
         if norm_title in seen_titles:
             findings.append(Finding("GHERKIN_DUPLICATE_TITLE", fname, f"Duplicate scenario title: '{sc.title}'.", sc.line))
         seen_titles.add(norm_title)
+
+        # Anti-padding check: block copy-paste identical step bodies under renamed titles
+        sig = tuple(re.sub(r"\s+", " ", body.lower()).strip() for _, _, body in sc.steps)
+        if sig and sig in seen_step_signatures:
+            findings.append(
+                Finding(
+                    "GHERKIN_STEP_DUPLICATE",
+                    fname,
+                    f"Scenario '{sc.title}' duplicates step body of '{seen_step_signatures[sig]}' (anti-padding rule).",
+                    sc.line,
+                )
+            )
+        elif sig:
+            seen_step_signatures[sig] = sc.title
 
         if sc.kind == "Scenario Outline":
             if sc.examples_row_count == 0:
@@ -714,13 +737,7 @@ def parse_and_check_gherkin(
     if dim_counts["bad"] < MIN_BAD:
         findings.append(Finding("DIM_BAD_LOW", fname, f"Found {dim_counts['bad']} @bad scenario(s); minimum is {MIN_BAD}."))
     if dim_counts["bad"] < 2 * dim_counts["happy"]:
-        findings.append(
-            Finding(
-                "DIM_BAD_RATIO",
-                fname,
-                f"@bad scenarios ({dim_counts['bad']}) must be at least 2x @happy scenarios ({dim_counts['happy']}; need >= {2 * dim_counts['happy']}).",
-            )
-        )
+        findings.append(Finding("DIM_BAD_RATIO", fname, f"@bad scenarios ({dim_counts['bad']}) must be at least 2x @happy scenarios ({dim_counts['happy']}; need >= {2 * dim_counts['happy']})."))
     if dim_counts["edge"] < MIN_EDGE:
         findings.append(Finding("DIM_EDGE_LOW", fname, f"Found {dim_counts['edge']} @edge scenario(s); minimum is {MIN_EDGE}."))
     if dim_counts["recovery"] < MIN_RECOVERY:
@@ -763,7 +780,9 @@ def validate_yaml_specs(
     generic_tags = load_generic_failure_tags(repo_root)
     general_ids = load_general_yaml_ids(repo_root)
 
-    expected_yaml_files = (f"base_{vector}.yaml", f"qol_{vector}.yaml")
+    base_yname = f"base_{vector}.yaml"
+    qol_yname = f"qol_{vector}.yaml"
+    expected_yaml_files = (base_yname, qol_yname)
     loaded: dict[str, dict] = {}
     local_ids: dict[str, set[str]] = {}
 
@@ -802,6 +821,7 @@ def validate_yaml_specs(
 
     valid_contract_caps = set(contract["caps"]) if contract else set()
     counts: dict[str, int] = {}
+    role_counts: dict[str, int] = {}
 
     for yname, doc in loaded.items():
         ext = doc.get("extends")
@@ -814,6 +834,13 @@ def validate_yaml_specs(
 
         caps = doc.get("capabilities") or []
         counts[yname] = len(caps)
+        if yname == base_yname and len(caps) < MIN_BASE_CAPS:
+            findings.append(Finding("YAML_BASE_CAPS_LOW", yname, f"Found {len(caps)} base capability item(s); minimum is {MIN_BASE_CAPS} atomic operations for 100% technology coverage."))
+        if yname == qol_yname and len(caps) < MIN_QOL_CAPS:
+            findings.append(Finding("YAML_QOL_CAPS_LOW", yname, f"Found {len(caps)} QoL capability item(s); minimum is {MIN_QOL_CAPS} multi-role QoL superpowers."))
+
+        qol_local_ref_hits = 0
+
         for cap in caps:
             if not isinstance(cap, dict):
                 findings.append(Finding("YAML_CAP_TYPE", yname, "Each entry in 'capabilities' must be a mapping."))
@@ -821,17 +848,36 @@ def validate_yaml_specs(
             cid = str(cap.get("id", "<missing>"))
 
             if "corner_cases" in cap:
-                findings.append(
-                    Finding(
-                        "YAML_PROSE_CORNER_CASES",
-                        yname,
-                        f"Capability '{cid}' uses prose 'corner_cases'; express corner cases directly via 'gherkin_refs' instead.",
-                    )
-                )
+                findings.append(Finding("YAML_PROSE_CORNER_CASES", yname, f"Capability '{cid}' uses prose 'corner_cases'; express corner cases directly via 'gherkin_refs' instead."))
 
-            for req in ("id", "group", "title", "contract_cap", "lenses", "native_example", "output_example", "safety_limits", "gherkin_refs"):
+            for req in ("id", "group", "title", "roles", "contract_cap", "lenses", "native_example", "output_example", "safety_limits", "gherkin_refs"):
                 if not cap.get(req):
                     findings.append(Finding("YAML_FIELD_MISSING", yname, f"Capability '{cid}' missing required non-empty field '{req}'."))
+
+            roles = cap.get("roles")
+            if isinstance(roles, list):
+                for r in roles:
+                    rn = str(r).strip().lower()
+                    role_counts[rn] = role_counts.get(rn, 0) + 1
+
+            # Verify non-trivial native_example and structured output_example
+            nex = cap.get("native_example")
+            if isinstance(nex, dict):
+                payload_text = " ".join(str(v) for k, v in nex.items() if k != "protocol").strip()
+                if len(payload_text) < MIN_NATIVE_EXAMPLE_CHARS:
+                    findings.append(Finding("YAML_NATIVE_EXAMPLE_THIN", yname, f"Capability '{cid}' native_example is too thin (< {MIN_NATIVE_EXAMPLE_CHARS} chars); provide a concrete real query/command/request."))
+            elif nex is not None:
+                findings.append(Finding("YAML_NATIVE_EXAMPLE_THIN", yname, f"Capability '{cid}' native_example must be a structured mapping (e.g. {{protocol, query/call}})."))
+
+            oex = cap.get("output_example")
+            if isinstance(oex, dict):
+                if len(oex.keys()) < 2:
+                    findings.append(Finding("YAML_OUTPUT_EXAMPLE_THIN", yname, f"Capability '{cid}' output_example must have >= 2 structured fields (including meta)."))
+            elif isinstance(oex, list):
+                if not oex or not isinstance(oex[0], dict):
+                    findings.append(Finding("YAML_OUTPUT_EXAMPLE_THIN", yname, f"Capability '{cid}' output_example list must contain structured record mappings."))
+            elif oex is not None:
+                findings.append(Finding("YAML_OUTPUT_EXAMPLE_THIN", yname, f"Capability '{cid}' output_example must be a structured mapping or list of mappings."))
 
             ccap = str(cap.get("contract_cap", ""))
             if valid_contract_caps and ccap and ccap not in valid_contract_caps:
@@ -845,15 +891,10 @@ def validate_yaml_specs(
                 if vector == "inspector" and cap.get("data_kind") not in ("binary", "raw_stream"):
                     for req_lens in mandatory_base:
                         if req_lens not in lenses:
-                            findings.append(
-                                Finding(
-                                    "MISSING_MANDATORY_LENS",
-                                    yname,
-                                    f"Structured Inspector capability '{cid}' must include mandatory base lens '{req_lens}'.",
-                                )
-                            )
+                            findings.append(Finding("MISSING_MANDATORY_LENS", yname, f"Structured Inspector capability '{cid}' must include mandatory base lens '{req_lens}'."))
 
             refs = cap.get("gherkin_refs") or []
+            has_local_scen = False
             if isinstance(refs, list):
                 for ref in refs:
                     if not isinstance(ref, str) or "#" not in ref:
@@ -864,6 +905,7 @@ def validate_yaml_specs(
                         if frag not in generic_tags:
                             findings.append(Finding("BROKEN_GHERKIN_REF", yname, f"Capability '{cid}' references unknown generic scenario '{ref}'."))
                     elif target == "scenarios.feature":
+                        has_local_scen = True
                         if frag not in local_scenario_tags:
                             findings.append(Finding("BROKEN_GHERKIN_REF", yname, f"Capability '{cid}' references unknown local scenario tag '@{frag}' in scenarios.feature."))
                     elif target == "self":
@@ -877,6 +919,28 @@ def validate_yaml_specs(
                             findings.append(Finding("BROKEN_GHERKIN_REF", yname, f"Capability '{cid}' has broken general YAML reference '{ref}'."))
                     else:
                         findings.append(Finding("BROKEN_GHERKIN_REF", yname, f"Capability '{cid}' references unknown target '{target}' in '{ref}'."))
+            if has_local_scen:
+                qol_local_ref_hits += 1
+
+        if yname == qol_yname and caps:
+            ratio = qol_local_ref_hits / len(caps)
+            if ratio < MIN_QOL_LOCAL_GHERKIN_RATIO:
+                findings.append(
+                    Finding(
+                        "YAML_QOL_DOMAIN_GHERKIN_LOW",
+                        yname,
+                        f"Only {qol_local_ref_hits}/{len(caps)} QoL items reference local scenarios.feature tags; minimum ratio is {int(MIN_QOL_LOCAL_GHERKIN_RATIO * 100)}%.",
+                    )
+                )
+
+    # Role balance check across base + qol
+    if loaded:
+        if len(role_counts) < MIN_DISTINCT_ROLES:
+            findings.append(Finding("YAML_ROLE_BALANCE", base_yname, f"Only {len(role_counts)} distinct role(s) covered ({sorted(role_counts)}); minimum is {MIN_DISTINCT_ROLES}."))
+        if role_counts.get("developer", 0) < MIN_DEVELOPER_CAPS:
+            findings.append(Finding("YAML_ROLE_BALANCE", base_yname, f"Role 'developer' covered in only {role_counts.get('developer', 0)} capability(ies); minimum is {MIN_DEVELOPER_CAPS} (do not neglect primary daily users)."))
+        if role_counts.get("analyst", 0) < MIN_ANALYST_CAPS:
+            findings.append(Finding("YAML_ROLE_BALANCE", base_yname, f"Role 'analyst' covered in only {role_counts.get('analyst', 0)} capability(ies); minimum is {MIN_ANALYST_CAPS} (do not neglect daily analytical users)."))
 
     return counts
 
@@ -998,6 +1062,22 @@ def validate_bundle(bundle_dir: Path, repo_root: Path, *, allow_preview: bool = 
     }
 
 
+def check_backlog_sync(repo_root: Path) -> list[str]:
+    errors: list[str] = []
+    domains_dir = repo_root / "docs" / "design" / "domains"
+    backlog_dir = repo_root / "docs" / "design" / "backlog"
+    if not domains_dir.is_dir() or not backlog_dir.is_dir():
+        return errors
+    for tech_dir in sorted(p for p in domains_dir.iterdir() if p.is_dir()):
+        for yfile in tech_dir.glob("*.yaml"):
+            stale_stub = backlog_dir / tech_dir.name / yfile.name
+            if stale_stub.exists():
+                errors.append(
+                    f"Completed spec '{yfile.relative_to(repo_root)}' still has an open backlog stub at '{stale_stub.relative_to(repo_root)}'. Delete the closed stub."
+                )
+    return errors
+
+
 def run_self_test(repo_root: Path) -> int:
     gen_res = validate_general_layer(repo_root)
     if not gen_res["ok"]:
@@ -1006,6 +1086,14 @@ def run_self_test(repo_root: Path) -> int:
             print(f"  - [{f['code']}] {f['file']}: {f['message']}", file=sys.stderr)
         return 2
     print(f"  [PASS] general layer passed -> {len(gen_res['files'])} files, {gen_res['lenses']} lenses, {gen_res['generic_tags']} @GEN tags")
+
+    backlog_errs = check_backlog_sync(repo_root)
+    if backlog_errs:
+        print("SELF-TEST FAIL: Backlog sync errors:", file=sys.stderr)
+        for e in backlog_errs:
+            print(f"  - {e}", file=sys.stderr)
+        return 2
+    print("  [PASS] backlog sync clean (0 stale stubs for completed domains)")
 
     golden = repo_root / "docs" / "design" / "domains" / "postgresql"
     if not golden.is_dir():
@@ -1041,8 +1129,27 @@ def run_self_test(repo_root: Path) -> int:
             return True
 
     print(f"  [PASS] golden postgresql bundle passed -> {golden_res['summary']}")
+
+    def trim_base_to_two(d: Path) -> None:
+        doc = yaml.safe_load(golden_files["base_inspector.yaml"])
+        doc["capabilities"] = doc["capabilities"][:2]
+        (d / "base_inspector.yaml").write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+
+    def drop_dev_analyst_roles(d: Path) -> None:
+        for fn in ("base_inspector.yaml", "qol_inspector.yaml"):
+            text = re.sub(r"\b(?:developer|analyst)\b", "dba", golden_files[fn])
+            (d / fn).write_text(text, encoding="utf-8")
+
+    def thin_native_ex(d: Path) -> None:
+        doc = yaml.safe_load(golden_files["base_inspector.yaml"])
+        doc["capabilities"][0]["native_example"] = {"protocol": "sql-ro", "query": "SELECT 1"}
+        (d / "base_inspector.yaml").write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+
     checks = [
         ("missing_base_yaml", lambda d: (d / "base_inspector.yaml").unlink(), {"MISSING_YAML_SPEC"}),
+        ("too_few_base_caps", trim_base_to_two, {"YAML_BASE_CAPS_LOW"}),
+        ("missing_dev_analyst_roles", drop_dev_analyst_roles, {"YAML_ROLE_BALANCE"}),
+        ("thin_native_example", thin_native_ex, {"YAML_NATIVE_EXAMPLE_THIN"}),
         (
             "unknown_lens_ref",
             lambda d: (d / "base_inspector.yaml").write_text(
@@ -1139,6 +1246,15 @@ def run_self_test(repo_root: Path) -> int:
             {"BAD_ASSERTION_THIN"},
         ),
         (
+            "duplicate_padded_scenario",
+            lambda d: (d / "scenarios.feature").write_text(
+                golden_files["scenarios.feature"]
+                + "\n  @bad @UC-01\n  Scenario: Renamed copy-paste padding\n    Given the credential vault for \"prod-orders\" is locked\n    When the user opens the \"prod-orders\" PostgreSQL Inspector\n    Then the Inspector refuses to open a network socket and reports \"vault_secret_unavailable\"\n    And zero plaintext secrets appear in logs, error notices, or workspace history\n",
+                encoding="utf-8",
+            ),
+            {"GHERKIN_STEP_DUPLICATE"},
+        ),
+        (
             "unresolved_domain_gap_blocked",
             lambda d: (d / "use-cases.md").write_text(
                 golden_files["use-cases.md"] + "\n- `[GAP-99]` Unanswered domain question offloaded to maintainer.\n",
@@ -1172,12 +1288,13 @@ def run_self_test(repo_root: Path) -> int:
 
 
 def main(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(description="Validate a Bloodmacs Track A analytical design bundle against its Vector CONTRACT.md, general specs, lenses.yaml, and generic-failures.feature.")
+    parser = argparse.ArgumentParser(description="Relentless validator for Bloodmacs Track A analytical design bundles.")
     parser.add_argument("bundle", nargs="?", help="Path to domain bundle directory (e.g., docs/design/domains/postgresql)")
     parser.add_argument("--json", action="store_true", help="Print machine-readable JSON output")
     parser.add_argument("--check-general", action="store_true", help="Validate all docs/design/common/general_*.yaml files")
+    parser.add_argument("--check-all-domains", action="store_true", help="Validate every domain directory under docs/design/domains/* and backlog sync")
     parser.add_argument("--allow-preview", action="store_true", help="Allow validating bundles targeting Preview (Wave 2) vectors")
-    parser.add_argument("--self-test", action="store_true", help="Run calibration against general specs, golden postgresql bundle, and planted defects")
+    parser.add_argument("--self-test", action="store_true", help="Run calibration against general specs, golden postgresql bundle, and 21 planted defects")
     args = parser.parse_args(argv)
 
     repo_root = Path(__file__).resolve().parents[4]
@@ -1196,6 +1313,30 @@ def main(argv: list[str]) -> int:
             for f in res["findings"]:
                 print(f"  - [{f['code']}] {f['file']}: {f['message']}")
         return 0 if res["ok"] else 2
+
+    if args.check_all_domains:
+        domains_dir = repo_root / "docs" / "design" / "domains"
+        dirs = sorted(p for p in domains_dir.iterdir() if p.is_dir()) if domains_dir.is_dir() else []
+        if not dirs:
+            print("ERROR: No domain bundles found under docs/design/domains/", file=sys.stderr)
+            return 1
+        all_ok = True
+        for d in dirs:
+            res = validate_bundle(d, repo_root, allow_preview=args.allow_preview)
+            if res["ok"]:
+                s = res["summary"]
+                print(f"PASS: {d.relative_to(repo_root)} (yaml={s['yaml_capabilities']}, scenarios={s['scenario_blocks']}, cases={s['expanded_cases']})")
+            else:
+                all_ok = False
+                print(f"FAIL: {d.relative_to(repo_root)} ({len(res['findings'])} violation(s))")
+                for f in res["findings"]:
+                    print(f"  - [{f['code']}] {f['file']}: {f['message']}")
+        backlog_errs = check_backlog_sync(repo_root)
+        if backlog_errs:
+            all_ok = False
+            for e in backlog_errs:
+                print(f"FAIL [BACKLOG_SYNC]: {e}")
+        return 0 if all_ok else 2
 
     if not args.bundle:
         parser.print_help(sys.stderr)
