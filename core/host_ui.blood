@@ -5065,26 +5065,24 @@ pub fn dispatch(
             let empty_args: Vec<u64> = Vec.new()
             for k in 0..arg_len {
                 let hsym = vm.arg_stack[arg_base + k]
-                let .Some(hsid) = runtime.symbol.sym_id_of(hsym) else { return core.host.wrong_type(hsym) }
+                let .Some(hsid0) = runtime.symbol.sym_id_of(hsym) else { return core.host.wrong_type(hsym) }
+                let hsid = runtime.eval.resolve_var_alias(vm, hsid0)
                 let hsi = hsid.to_u64()
                 if hsi >= vm.syms.len() || (vm.syms[hsi].flags & runtime.symbol.SYM_BOUND) == 0 { continue }
                 let hval = vm.syms[hsi].val
                 if hval == runtime.value.V_NIL { continue }
-                if runtime.value.is_cons(hval) {
-                    let cur = hval
-                    let steps: u64 = 0
-                    while runtime.value.is_cons(cur) && steps < 4096 {
-                        let fn_v = vm.car_fast(cur)
-                        cur = vm.cdr_fast(cur)
-                        steps += 1
-                        if fn_v == runtime.value.V_T || fn_v == runtime.value.V_NIL { continue }
-                        let r = runtime.eval.funcall(mut vm, fn_v, empty_args.view_of())
-                        if !(r is .Ok(_)) { return r }
+                let root_mark = vm.roots_stack.len()
+                core.host_editor_edit.push_hook_list_roots(mut vm, hval, hsid, true)
+                let fn_count = vm.roots_stack.len() - root_mark
+                for i in 0..fn_count {
+                    let fn_v = vm.roots_stack[root_mark + i]
+                    let r = runtime.eval.funcall(mut vm, fn_v, empty_args.view_of())
+                    if !(r is .Ok(_)) {
+                        vm.roots_stack.truncate(root_mark)
+                        return r
                     }
-                } else {
-                    let r = runtime.eval.funcall(mut vm, hval, empty_args.view_of())
-                    if !(r is .Ok(_)) { return r }
                 }
+                vm.roots_stack.truncate(root_mark)
             }
             .Ok(runtime.value.V_NIL)
         },
@@ -5092,7 +5090,8 @@ pub fn dispatch(
             // (run-hook-with-args[-until-success|-until-failure] HOOK &rest ARGS)
             if arg_len < 1 { return core.host.wrong_arity() }
             let hsym = vm.arg_stack[arg_base]
-            let .Some(hsid) = runtime.symbol.sym_id_of(hsym) else { return core.host.wrong_type(hsym) }
+            let .Some(hsid0) = runtime.symbol.sym_id_of(hsym) else { return core.host.wrong_type(hsym) }
+            let hsid = runtime.eval.resolve_var_alias(vm, hsid0)
             let call_args: Vec<u64> = Vec.with_capacity(arg_len - 1)
             for k in 1..arg_len { call_args.push(vm.arg_stack[arg_base + k]) }
             let hsi = hsid.to_u64()
@@ -5102,32 +5101,30 @@ pub fn dispatch(
             }
             let hval = vm.syms[hsi].val
             if hval == runtime.value.V_NIL { return .Ok(default_res) }
-            if runtime.value.is_cons(hval) {
-                let cur = hval
-                let steps: u64 = 0
-                while runtime.value.is_cons(cur) && steps < 4096 {
-                    let fn_v = vm.car_fast(cur)
-                    cur = vm.cdr_fast(cur)
-                    steps += 1
-                    if fn_v == runtime.value.V_T || fn_v == runtime.value.V_NIL { continue }
-                    match runtime.eval.funcall(mut vm, fn_v, call_args.view_of()) {
-                        .Ok(rv) => {
-                            if sid == 1146 && rv != runtime.value.V_NIL { return .Ok(rv) }
-                            if sid == 1147 && rv == runtime.value.V_NIL { return .Ok(runtime.value.V_NIL) }
-                        },
-                        other => return other,
-                    }
+            let root_mark = vm.roots_stack.len()
+            core.host_editor_edit.push_hook_list_roots(mut vm, hval, hsid, true)
+            let fn_count = vm.roots_stack.len() - root_mark
+            for i in 0..fn_count {
+                let fn_v = vm.roots_stack[root_mark + i]
+                match runtime.eval.funcall(mut vm, fn_v, call_args.view_of()) {
+                    .Ok(rv) => {
+                        if sid == 1146 && rv != runtime.value.V_NIL {
+                            vm.roots_stack.truncate(root_mark)
+                            return .Ok(rv)
+                        }
+                        if sid == 1147 && rv == runtime.value.V_NIL {
+                            vm.roots_stack.truncate(root_mark)
+                            return .Ok(runtime.value.V_NIL)
+                        }
+                    },
+                    other => {
+                        vm.roots_stack.truncate(root_mark)
+                        return other
+                    },
                 }
-                return .Ok(default_res)
             }
-            match runtime.eval.funcall(mut vm, hval, call_args.view_of()) {
-                .Ok(rv) => {
-                    if sid == 1146 { .Ok(rv) }
-                    else if sid == 1147 { .Ok(if rv == runtime.value.V_NIL { runtime.value.V_NIL } else { runtime.value.V_T }) }
-                    else { .Ok(runtime.value.V_NIL) }
-                },
-                other => other,
-            }
+            vm.roots_stack.truncate(root_mark)
+            .Ok(default_res)
         },
         1148 => {
             // (secure-hash-algorithms)

@@ -2,7 +2,7 @@
 id: "34"
 title: "Core pp (5/5), unsafep (5/5) & copyright (4/4) printer/editing parity"
 priority: "P0"
-status: pending
+status: done
 depends_on: ["G32"]
 gate_out: "G34"
 tz: ["FR-01", "FR-03", "FR-04", "FR-11", "NFR-01"]
@@ -33,4 +33,5 @@ Eliminate the remaining 6 failures across `pp-tests.el` (4/5 -> 5/5), `unsafep-t
 
 ## Verification evidence
 
-pending
+
+- EMACS_TEST_DIRECTORY=$PWD/emacs/test ./artifacts/tools/bloodmacs --batch -l ert -l emacs/test/lisp/emacs-lisp/pp-tests.el -l emacs/test/lisp/emacs-lisp/unsafep-tests.el -l emacs/test/lisp/emacs-lisp/copyright-tests.el -f ert-run-tests-batch-and-exit | 14/14 PASS, 0 unexpected; 19/19 DEFVAR_PER_BUFFER 1:1 Oracle | Core scope only; TUI display deferred to Wave 2

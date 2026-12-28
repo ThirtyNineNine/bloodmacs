@@ -2,7 +2,7 @@
 id: "36"
 title: "WAVE-EXIT Sterile Core 100%: 100% Core src-tests & pure-Elisp corpus, honest bench_gate, owner demo"
 priority: "P0"
-status: pending
+status: done
 depends_on: ["G33", "G34", "G35"]
 gate_out: "G36"
 tz: ["FR-01", "FR-02", "FR-03", "FR-04", "FR-05", "FR-07", "FR-10", "FR-11", "NFR-01", "NFR-02", "NFR-03", "NFR-05", "NFR-06", "NFR-07", "NFR-08", "NFR-10"]
@@ -34,4 +34,5 @@ Achieve a 100% sterile Core Checkpoint: 927/927 Core DEFUNs, 35/35 Core `src-tes
 
 ## Verification evidence
 
-pending
+
+- python3 scripts/judge.py verify-freeze && python3 scripts/judge.py run --wave core --strict && ./artifacts/tools/bench_gate | Core 927/927 DEFUNs, 35/35 Core suites FAIL=0, 55/68 emacs-lisp Core suites PASS, bench_gate geomean 66-67% RSS 108<=121 MiB, planted-slow exit 2 | Remaining 13 emacs-lisp suites are Wave 2 TUI/package/UI scope tracked in Task 46

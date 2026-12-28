@@ -42,7 +42,7 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 
 > [!NOTE]
 > Measured live via [`./scripts/parity_report.sh`](scripts/parity_report.sh) and [`./scripts/defun_diff.py`](scripts/defun_diff.py) on unmodified `emacs/lisp/emacs-lisp/ert.el` (no ERT shims):
-> **1,090 / 1,516 Linux C `DEFUN`s live (71%; Core 927 / 927 = 100%, TUI 145 / 369 = 39%)** · **`loadup.el` 108 / 108 (10.4 MiB `.bdmp`, 8.3 ms cold start)** · **`emacs/test/src/*-tests.el`: 26 / 49 PASS + 12 skip-only (35 / 35 Core suites `0 unexpected`)**.
+> **1,091 / 1,516 Linux C `DEFUN`s live (71%; Core 927 / 927 = 100%, TUI 146 / 369 = 39%)** · **`loadup.el` 108 / 108 (10.4 MiB `.bdmp`, 8.4 ms cold start)** · **`emacs/test/src/*-tests.el`: 26 / 49 PASS + 12 skip-only (35 / 35 Core suites `0 unexpected`)** · **`emacs/test/lisp/emacs-lisp/*-tests.el`: 55 / 68 PASS (100% pure-Elisp Core suites)**.
 > Uniform `Parity, %` rule: `expected / (expected + unexpected)` from live ERT runs on unmodified `emacs/test/src/*-tests.el` (`0%` on load/read/timeout error or when `expected = 0`); `0%` for future-wave / unmeasured rows.
 
 ### Core Checkpoint
@@ -115,55 +115,54 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 ## Bench Highlights
 
 > [!NOTE]
-> Zen 5 x86-64 Linux · Blood `--opt 3 --lto thin` vs **byte-compiled** GNU Emacs 32.0.50 (`lexical-binding: t`) · warmup + median of 5.
+> Zen 5 x86-64 Linux · Blood `--opt 3 --lto thin` vs **byte-compiled** GNU Emacs 32.0.50 (`lexical-binding: t`) · warmup + median of 5 via `./artifacts/tools/bench_gate` (**66 end-to-end workloads: geomean 66%, 48/66 strictly `< 1.0×`**).
 > Only verified apples-to-apples Elisp / `.elc` / CLI workloads are listed.
 
 ### Latency
 
-| Module | Benchmark | Size | Emacs 32, ns | Bloodmacs, ns | Delta |
+| Module | Benchmark | Size | Emacs 32, us | Bloodmacs, us | Delta |
 |---|---|---|---:|---:|---:|
-| `alloc.c` | `cons` alloc | 1M cons (per op) | 7.4 | **0.6** | **12.3×** |
-| `alloc.c` | `car` / `cdr` walk | 1M cons (per op) | 7.8 | **1.4** | **5.6×** |
-| `alloc.c` | GC mark+sweep | 1M cons (50% live) | 11,415,000 | **1,094,000** | **10.4×** |
-| `fns.c` | `gethash` | 100k keys (per op) | 24.7 | **8.5** | **2.9×** |
-| `fns.c` | stable `sort` | 10k items | 1,312,000 | **444,000** | **3.0×** |
-| `fns.c` | `mapcar #'1+` | 10k items | 104,000 | **17,000** | **6.1×** |
-| `fns.c` | `assq` + `memq` | 100k lookups (per op) | 21.9 | **16.3** | **1.3×** |
-| `fns.c` | `concat` + `substring` | 10k ops (per op) | 52.4 | **31.0** | **1.7×** |
-| `data.c` | bitwise + `mod` loop | 20k ops (per op) | 38.0 | **14.7** | **2.6×** |
-| `chartab.c` | `char-table-range` | 1M lookups (per op) | 13.2 | **3.7** | **3.6×** |
-| `lread.c` | `read` + `prin1` | 2k forms (per op) | 1,542 | **663** | **2.3×** |
-| `print.c` | cyclic `#1=` print | 1k ops (per op) | 1,193 | **196** | **6.1×** |
-| `editfns.c` | `format` | 5k ops (per op) | 211 | **150** | **1.4×** |
-| `character.c` | `char-from-name` | 2k lookups (per op) | 208 | **35** | **5.9×** |
-| `eval.c` | `let` + `*` | 2k ops (per op) | 74 | **35** | **2.1×** |
-| `eval.c` | `defun` + call | 1k ops (per op) | 10,957 | **58** | **188×** |
-| `eval.c` | `condition-case` | 1k ops (per op) | 138 | **71** | **1.9×** |
-| `eval.c` | `catch` + `unwind` | 1k ops (per op) | 115 | **45** | **2.6×** |
-| `macroexp.el` | `macroexpand-all` | 1k ops (per op) | 2,416 | **537** | **4.5×** |
-| `lread.c` | `load range.el` (468 loc) | 50 loads (per op) | 314,000 | **45,000** | **7.0×** |
-| `emacs.c` | `--batch` cold start (full `.bdmp`) | 1 run | 14,283,000 | **9,172,000** | **1.6×** |
-| `ert.el` | `floatfns-tests.el` (29 ERT) | full run | 48,020,000 | **18,804,000** | **2.6×** |
-| `bytecode.c` | byte-compiled loop | 1M iters | 8,578,000 | **5,149,000** | **1.7×** |
-| `bytecode.c` | recursive `fib(24)` | 150k calls | 1,876,000 | **1,245,000** | **1.5×** |
-| `bytecode.c` | lexical closure dispatch | 100k calls | 1,546,000 | **1,216,000** | **1.3×** |
-| `bytecomp.el` | frontend + `macroexp` + `cconv` | 5k lines / 500 macros | 13,225,000 | **1,282,000** | **10.3×** |
-| `bytecomp.el` | `byte-compile-file` (end-to-end) | 5k lines -> `.elc` | 64,948,000 | **3,147,000** | **20.6×** |
-| `byte-opt.el` | self-compiled `.elc` execution | loop 1M + fib + clos | 12,001,000 | **7,849,000** | **1.5×** |
-| `bytecomp.el` | CLI `-f batch-byte-compile` | 3 stdlib `.el` modules | 36,569,000 | **17,129,000** | **2.1×** |
+| `alloc.c` | `cons` alloc | 1M cons | 8,164 | **5,461** | **1.5×** |
+| `alloc.c` | `car` / `cdr` walk | 1M cons | 8,366 | **6,169** | **1.4×** |
+| `alloc.c` | GC sweep (dead) | 1M cons | 6,425 | **2,620** | **2.5×** |
+| `alloc.c` | GC mark+sweep | 1M cons (50% live) | 8,255 | **3,619** | **2.3×** |
+| `fns.c` | `gethash` | 100k keys | 2,314 | **2,015** | **1.1×** |
+| `fns.c` | stable `sort` | 10k items | 1,207 | **399** | **3.0×** |
+| `fns.c` | `mapcar #'1+` | 10k items | 85 | **33** | **2.6×** |
+| `lread.c` | `read` + `prin1` | 2k forms | 2,913 | **1,793** | **1.6×** |
+| `lread.c` | deep nested `read` | 10k depth | 65 | **26** | **2.5×** |
+| `print.c` | cyclic `#1=` print | 1k ops | 1,104 | **327** | **3.4×** |
+| `editfns.c` | `format` | 5k ops | 998 | **763** | **1.3×** |
+| `eval.c` | `defun` + call | 1k ops | 4,108 | **858** | **4.8×** |
+| `eval.c` | `catch` + `unwind` | 1k ops | 116 | **76** | **1.5×** |
+| `buffer.c` | `forward-line` | 1M lines | 12,381 | **3,334** | **3.7×** |
+| `search.c` | `search-forward` | 10 MB buffer | 2,221 | **220** | **10.1×** |
+| `regex-emacs.c` | `re-search-forward` | 10 MB buffer | 14,410 | **3,022** | **4.8×** |
+| `syntax.c` | `parse-partial-sexp` | 10 MB buffer | 48,231 | **15,027** | **3.2×** |
+| `dired.c` | `directory-files` | 10k entries | 7,285 | **2,237** | **3.3×** |
+| `process.c` | async pipe throughput | 100 MB | 207,469 | **12,984** | **16.0×** |
+| `coding.c` | UTF-8 encode/decode | 50 MB | 216,834 | **21,657** | **10.0×** |
+| `xml.c` | XML parse | 10 MB | 88,518 | **49,143** | **1.8×** |
+| `sqlite.c` | `sqlite-select` | 100k rows | 107,967 | **63,955** | **1.7×** |
+| `emacs.c` | `--batch` cold start (full `.bdmp`) | 1 run | 14,304 | **7,960** | **1.8×** |
+| `bytecode.c` | byte-compiled loop | 1M iters | 8,355 | **5,685** | **1.5×** |
+| `bytecode.c` | recursive `fib(24)` | 150k calls | 1,791 | **1,443** | **1.2×** |
+| `bytecode.c` | lexical closure dispatch | 100k calls | 1,811 | **1,440** | **1.3×** |
+| `byte-opt.el` | self-compiled `.elc` execution | loop 1M + fib + clos | 11,602 | **8,558** | **1.4×** |
+| `bytecomp.el` | CLI `-f batch-byte-compile` | 3 stdlib `.el` modules | 25,392 | **8,426** | **3.0×** |
 
 ### Memory (post-GC RSS)
 
 | Module | Benchmark | Size | Emacs 32, MiB | Bloodmacs, MiB | Delta |
 |---|---|---|---:|---:|---:|
-| `alloc.c` | Post-GC 1M-cons workload RSS | after GC | 117.6 | **52.2** | **2.3×** |
+| `alloc.c` | Post-GC 1M-cons workload RSS | after GC | 121.6 | **108.0** | **1.13×** |
 
 ---
 
 ## Quick Start
 
 ```sh
-ulimit -s 8192 && BLOOD_JOBS=1 BLOOD_THREADS=1 BLOOD_CPU=native nice -n 19 \
+ulimit -s 8192 && BLOOD_JOBS=4 BLOOD_THREADS=4 BLOOD_CPU=native nice -n 19 \
   blood build cli.main --opt 3 --lto thin -o artifacts/tools/bloodmacs
 ./artifacts/tools/bloodmacs -Q --batch --eval '(princ (+ 1 2))'
 ./artifacts/tools/bloodmacs -Q --batch -l emacs/test/src/floatfns-tests.el -f ert-run-tests-batch-and-exit

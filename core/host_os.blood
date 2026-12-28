@@ -1535,13 +1535,27 @@ priv fn subr_insert_file_contents(
     if replace {
         let pmin = vm.host[0].buffers.point_min()
         let pmax = vm.host[0].buffers.point_max()
-        if vm.host[0].buffers.delete_region(pmin, pmax) is .Err(be) {
-            return core.host.buf_err_ctrl(be)
+        if pmax > pmin {
+            match core.host_editor.do_buf_delete_region_hooked(mut vm, pmin, pmax) {
+                .Ok(_) => (),
+                other => return other,
+            }
         }
         let _ = vm.host[0].buffers.goto_char(pmin)
     }
 
     let old_pt = vm.host[0].buffers.point()
+    let cur_ifc = vm.host[0].buffers.current_buf
+    if payload.len() > 0 {
+        if core.host_editor_edit.run_first_change_if_unmodified(mut vm, cur_ifc) is .Some(sig) {
+            return sig
+        }
+        let b_args: [u64; 2] = [runtime.value.mk_fix(old_pt.to_i64()), runtime.value.mk_fix(old_pt.to_i64())]
+        if core.host_editor_edit.run_change_hooks(mut vm, "before-change-functions", b_args) is .Some(sig) {
+            return sig
+        }
+    }
+    let ins_pt = vm.host[0].buffers.point()
     let old_chars = vm.host[0].buffers.buffer_size()
     let payload_len = payload.len()
     let ins_res = if literally || !buf_mb {
@@ -1554,7 +1568,7 @@ priv fn subr_insert_file_contents(
     }
     let new_chars = vm.host[0].buffers.buffer_size()
     // 1:1 GNU Emacs: `insert-file-contents` leaves point BEFORE the inserted text.
-    let _ = vm.host[0].buffers.goto_char(old_pt)
+    let _ = vm.host[0].buffers.goto_char(ins_pt)
 
     let inserted_count: u64 = if literally {
         payload_len
@@ -1562,6 +1576,17 @@ priv fn subr_insert_file_contents(
         new_chars - old_chars
     } else {
         payload_len
+    }
+
+    if inserted_count > 0 {
+        let a_args: [u64; 3] = [
+            runtime.value.mk_fix(ins_pt.to_i64()),
+            runtime.value.mk_fix((ins_pt + inserted_count).to_i64()),
+            runtime.value.mk_fix(0),
+        ]
+        if core.host_editor_edit.run_change_hooks(mut vm, "after-change-functions", a_args) is .Some(sig) {
+            return sig
+        }
     }
 
     if !literally {

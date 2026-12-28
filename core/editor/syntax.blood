@@ -481,6 +481,33 @@ pub fn ParsePartialSexpState.reset(mut s: ParsePartialSexpState) {
     s.location = 0
 }
 
+/// Single byte-offset span overriding the buffer's `SyntaxTable` via a `syntax-table` text property.
+/// `start_byte` and `end_byte` are relative to the accessible buffer slice `[begv_byte..zv_byte)`.
+@derive(Copy, Eq, Show)
+pub struct SyntaxPropRun {
+    pub start_byte: u64
+    pub end_byte: u64
+    pub entry: u32
+    pub is_table: bool
+}
+
+/// Exact GNU Emacs `xsignal3(Qscan_error, msg, last_good, from)` payload in relative byte offsets.
+@derive(Copy, Eq, Show)
+pub struct ScanError {
+    pub kind: u8
+    pub start_rel: u64
+    pub end_rel: u64
+    pub has_start: bool
+}
+
+pub fn ScanError.message(e: ScanError) -> str {
+    if e.kind == 1 {
+        "Containing expression ends prematurely"
+    } else {
+        "Unbalanced parentheses"
+    }
+}
+
 @inline(always)
 priv fn lookup_at(buf: [u8], pos: u64, tbl: SyntaxTable) -> (u32, u32, u64) {
     let b = buf[pos]
@@ -490,6 +517,79 @@ priv fn lookup_at(buf: [u8], pos: u64, tbl: SyntaxTable) -> (u32, u32, u64) {
     let dec = editor.casefiddle.decode_utf8(buf, pos)
     let step = if dec.1 > 0 { dec.1 } else { 1 }
     (dec.0, tbl.lookup(dec.0), step)
+}
+
+@inline(always)
+priv fn find_prop_run(pos: u64, runs: [SyntaxPropRun]) -> Option<u64> {
+    let lo: u64 = 0
+    let hi: u64 = runs.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        if pos < runs[mid].start_byte {
+            hi = mid
+        } else if pos >= runs[mid].end_byte {
+            lo = mid + 1
+        } else {
+            return .Some(mid)
+        }
+    }
+    .None
+}
+
+@inline(always)
+pub fn lookup_entry_props(
+    cp: u32,
+    rel_byte: u64,
+    tbl: SyntaxTable,
+    runs: [SyntaxPropRun],
+    override_tables: [SyntaxTable],
+) -> u32 {
+    if runs.len() > 0 {
+        if find_prop_run(rel_byte, runs) is .Some(ri) {
+            let run = runs[ri]
+            if !run.is_table {
+                return run.entry
+            }
+            let ti = run.entry.to_u64()
+            if ti < override_tables.len() {
+                return override_tables[ti].lookup(cp)
+            }
+        }
+    }
+    tbl.lookup(cp)
+}
+
+@inline(always)
+priv fn lookup_at_props(
+    buf: [u8],
+    pos: u64,
+    tbl: SyntaxTable,
+    runs: [SyntaxPropRun],
+    override_tables: [SyntaxTable],
+) -> (u32, u32, u64) {
+    if runs.len() == 0 {
+        return lookup_at(buf, pos, tbl)
+    }
+    let b = buf[pos]
+    let cp: u32 = if b < 128 { b.to_u32() } else { 0u32 }
+    let step: u64 = 1
+    if b >= 128 {
+        let dec = editor.casefiddle.decode_utf8(buf, pos)
+        cp = dec.0
+        step = if dec.1 > 0 { dec.1 } else { 1 }
+    }
+    if find_prop_run(pos, runs) is .Some(ri) {
+        let run = runs[ri]
+        if !run.is_table {
+            return (cp, run.entry, step)
+        }
+        let ti = run.entry.to_u64()
+        if ti < override_tables.len() {
+            return (cp, override_tables[ti].lookup(cp), step)
+        }
+    }
+    let entry = if b < 128 { tbl.ascii[b.to_u64()] } else { tbl.lookup(cp) }
+    (cp, entry, step)
 }
 
 /// Exact GNU Emacs `SYNTAX_FLAGS_COMMENT_STYLE` (`syntax.c:112-120`):
@@ -539,6 +639,8 @@ priv fn forw_comment_impl(
     style: u8,
     prev_syntax0: u32,
     tbl: SyntaxTable,
+    runs: [SyntaxPropRun],
+    override_tables: [SyntaxTable],
     comment_end_can_be_escaped: bool,
 ) -> (bool, u64, i64, u32) {
     let nesting: i64 = if nesting0 <= 0 { -1 } else { nesting0 }
@@ -548,7 +650,7 @@ priv fn forw_comment_impl(
 
     // Enter in the middle if `prev_syntax0 != 0` so we detect a 2-char ender/nested-starter split across calls.
     if syntax != 0 && pos < stop {
-        let cur_info = lookup_at(buf, pos, tbl)
+        let cur_info = lookup_at_props(buf, pos, tbl, runs, override_tables)
         let ce = cur_info.1
         if (syntax & FLAG_COMEND_FIRST) != 0
             && (ce & FLAG_COMEND_SECOND) != 0
@@ -588,7 +690,7 @@ priv fn forw_comment_impl(
             }
             return (false, pos, nesting, last_syn)
         }
-        let info = lookup_at(buf, pos, tbl)
+        let info = lookup_at_props(buf, pos, tbl, runs, override_tables)
         prev_syntax = syntax
         syntax = info.1
         let cls = entry_class(syntax)
@@ -630,7 +732,7 @@ priv fn forw_comment_impl(
             if pos >= stop {
                 continue
             }
-            let esc_info = lookup_at(buf, pos, tbl)
+            let esc_info = lookup_at_props(buf, pos, tbl, runs, override_tables)
             prev_syntax = syntax
             syntax = 0
             pos += esc_info.2
@@ -644,7 +746,7 @@ priv fn forw_comment_impl(
 
         // Check 2-char comment ender (syntax = char just consumed, next = char at pos)
         if (syntax & FLAG_COMEND_FIRST) != 0 {
-            let ninfo = lookup_at(buf, pos, tbl)
+            let ninfo = lookup_at_props(buf, pos, tbl, runs, override_tables)
             let ne = ninfo.1
             if (ne & FLAG_COMEND_SECOND) != 0
                 && two_char_end_style(syntax, ne) == style
@@ -661,7 +763,7 @@ priv fn forw_comment_impl(
         }
         // Check nested 2-char comment starter
         if nesting > 0 && (syntax & FLAG_COMSTART_FIRST) != 0 {
-            let ninfo = lookup_at(buf, pos, tbl)
+            let ninfo = lookup_at_props(buf, pos, tbl, runs, override_tables)
             let ne = ninfo.1
             if (ne & FLAG_COMSTART_SECOND) != 0
                 && two_char_start_style(syntax, ne) == style
@@ -678,12 +780,18 @@ priv fn forw_comment_impl(
 }
 
 /// Checks if byte at `pos` is preceded by an odd number of escape/charquote characters.
-priv fn is_escaped_at(buf: [u8], pos: u64, tbl: SyntaxTable) -> bool {
+priv fn is_escaped_at(
+    buf: [u8],
+    pos: u64,
+    tbl: SyntaxTable,
+    runs: [SyntaxPropRun],
+    override_tables: [SyntaxTable],
+) -> bool {
     let escapes: u64 = 0
     let p = pos
     while p > 0 {
         let prev = editor.casefiddle.prev_utf8_pos(buf, p)
-        let cls = entry_class(lookup_at(buf, prev, tbl).1)
+        let cls = entry_class(lookup_at_props(buf, prev, tbl, runs, override_tables).1)
         if cls == SYNTAX_ESCAPE || cls == SYNTAX_CHAR_QUOTE {
             escapes += 1
             p = prev
@@ -694,13 +802,16 @@ priv fn is_escaped_at(buf: [u8], pos: u64, tbl: SyntaxTable) -> bool {
     (escapes & 1) == 1
 }
 
-/// Full-featured `parse-partial-sexp` over `buf[from..to]` (1:1 `syntax.c:scan_sexps_forward`).
+/// Full-featured `parse-partial-sexp` over `buf[from..to]` (1:1 `syntax.c:scan_sexps_forward`)
+/// with optional `syntax-table` text property override runs.
 /// Updates all 11 fields of `state` including `prev_syntax` and `location`.
-pub fn parse_partial_sexp_opts(
+pub fn parse_partial_sexp_props(
     buf: [u8],
     from: u64,
     to: u64,
     tbl: SyntaxTable,
+    runs: [SyntaxPropRun],
+    override_tables: [SyntaxTable],
     opts: PpssOpts,
     mut state: ParsePartialSexpState,
 ) {
@@ -721,7 +832,7 @@ pub fn parse_partial_sexp_opts(
     if state.in_comment != 0 {
         if state.comment_style == COMMENT_STYLE_GENERIC {
             while pos < end {
-                let info = lookup_at(buf, pos, tbl)
+                let info = lookup_at_props(buf, pos, tbl, runs, override_tables)
                 pos += info.2
                 if entry_class(info.1) == SYNTAX_GENERIC_COMMENT {
                     state.in_comment = 0
@@ -745,7 +856,7 @@ pub fn parse_partial_sexp_opts(
             let fc = forw_comment_impl(
                 buf, pos, end, state.in_comment, state.comment_style,
                 if pos == 0 { 0u32 } else { prev_syntax },
-                tbl, opts.comment_end_can_be_escaped,
+                tbl, runs, override_tables, opts.comment_end_can_be_escaped,
             )
             pos = fc.1
             if !fc.0 {
@@ -772,11 +883,11 @@ pub fn parse_partial_sexp_opts(
         // Resume inside string
         let delim = delim0
         if start_quoted && pos < end {
-            let qinfo = lookup_at(buf, pos, tbl)
+            let qinfo = lookup_at_props(buf, pos, tbl, runs, override_tables)
             pos += qinfo.2
         }
         while pos < end {
-            let info = lookup_at(buf, pos, tbl)
+            let info = lookup_at_props(buf, pos, tbl, runs, override_tables)
             let cls = entry_class(info.1)
             pos += info.2
             if cls == SYNTAX_ESCAPE || cls == SYNTAX_CHAR_QUOTE {
@@ -786,7 +897,7 @@ pub fn parse_partial_sexp_opts(
                     state.location = pos
                     return
                 }
-                let qinfo = lookup_at(buf, pos, tbl)
+                let qinfo = lookup_at_props(buf, pos, tbl, runs, override_tables)
                 pos += qinfo.2
             } else if (delim == 0 && cls == SYNTAX_GENERIC_STRING)
                 || (delim != 0 && cls == SYNTAX_STRING && info.0 == delim)
@@ -813,12 +924,12 @@ pub fn parse_partial_sexp_opts(
         }
     } else if start_quoted {
         // Resume right after escape outside string/comment (escaped char cannot start a 2-char comment!)
-        let qinfo = lookup_at(buf, pos, tbl)
+        let qinfo = lookup_at_props(buf, pos, tbl, runs, override_tables)
         let sexp_start = if pos > 0 { editor.casefiddle.prev_utf8_pos(buf, pos) } else { pos }
         pos += qinfo.2
         prev_syntax = 0
         while pos < end {
-            let cur_info = lookup_at(buf, pos, tbl)
+            let cur_info = lookup_at_props(buf, pos, tbl, runs, override_tables)
             if (prev_syntax & FLAG_COMSTART_FIRST) != 0 && (cur_info.1 & FLAG_COMSTART_SECOND) != 0 {
                 let prev_p = editor.casefiddle.prev_utf8_pos(buf, pos)
                 state.comment_style = two_char_start_style(prev_syntax, cur_info.1)
@@ -833,7 +944,7 @@ pub fn parse_partial_sexp_opts(
                 }
                 let fc = forw_comment_impl(
                     buf, pos, end, state.in_comment, state.comment_style, 0u32,
-                    tbl, opts.comment_end_can_be_escaped,
+                    tbl, runs, override_tables, opts.comment_end_can_be_escaped,
                 )
                 pos = fc.1
                 if !fc.0 {
@@ -866,7 +977,7 @@ pub fn parse_partial_sexp_opts(
                     state.location = pos
                     return
                 }
-                let ei = lookup_at(buf, pos, tbl)
+                let ei = lookup_at_props(buf, pos, tbl, runs, override_tables)
                 pos += ei.2
                 prev_syntax = 0
             } else {
@@ -876,7 +987,7 @@ pub fn parse_partial_sexp_opts(
         }
     } else if prev_syntax != 0 && pos < end && (prev_syntax & FLAG_COMSTART_FIRST) != 0 {
         // Continue cleanly when previous parse stopped after 1st char of a 2-char comment starter.
-        let cur_info = lookup_at(buf, pos, tbl)
+        let cur_info = lookup_at_props(buf, pos, tbl, runs, override_tables)
         let ce = cur_info.1
         if (ce & FLAG_COMSTART_SECOND) != 0 {
             let prev_pos = if pos > 0 { editor.casefiddle.prev_utf8_pos(buf, pos) } else { 0 }
@@ -905,7 +1016,7 @@ pub fn parse_partial_sexp_opts(
             }
             let fc = forw_comment_impl(
                 buf, pos, end, state.in_comment, state.comment_style, 0u32,
-                tbl, opts.comment_end_can_be_escaped,
+                tbl, runs, override_tables, opts.comment_end_can_be_escaped,
             )
             pos = fc.1
             if !fc.0 {
@@ -929,7 +1040,7 @@ pub fn parse_partial_sexp_opts(
 
     // Main loop (normal code state)
     while pos < end {
-        let info = lookup_at(buf, pos, tbl)
+        let info = lookup_at_props(buf, pos, tbl, runs, override_tables)
         let cp = info.0
         let entry = info.1
         let step = info.2
@@ -938,7 +1049,7 @@ pub fn parse_partial_sexp_opts(
 
         // Check 2-char comment starter BEFORE open parens / symbols
         if (entry & FLAG_COMSTART_FIRST) != 0 && next_pos < end {
-            let ninfo = lookup_at(buf, next_pos, tbl)
+            let ninfo = lookup_at_props(buf, next_pos, tbl, runs, override_tables)
             if (ninfo.1 & FLAG_COMSTART_SECOND) != 0 {
                 state.comment_style = two_char_start_style(entry, ninfo.1)
                 state.in_comment = if two_char_nested(entry, ninfo.1) { 1 } else { -1 }
@@ -952,7 +1063,7 @@ pub fn parse_partial_sexp_opts(
                 }
                 let fc = forw_comment_impl(
                     buf, pos, end, state.in_comment, state.comment_style, 0u32,
-                    tbl, opts.comment_end_can_be_escaped,
+                    tbl, runs, override_tables, opts.comment_end_can_be_escaped,
                 )
                 pos = fc.1
                 if !fc.0 {
@@ -995,11 +1106,11 @@ pub fn parse_partial_sexp_opts(
                 state.location = pos
                 return
             }
-            let einfo = lookup_at(buf, pos, tbl)
+            let einfo = lookup_at_props(buf, pos, tbl, runs, override_tables)
             pos += einfo.2
             prev_syntax = 0
             while pos < end {
-                let winfo = lookup_at(buf, pos, tbl)
+                let winfo = lookup_at_props(buf, pos, tbl, runs, override_tables)
                 if (prev_syntax & FLAG_COMSTART_FIRST) != 0 && (winfo.1 & FLAG_COMSTART_SECOND) != 0 {
                     let prev_p = editor.casefiddle.prev_utf8_pos(buf, pos)
                     state.comment_style = two_char_start_style(prev_syntax, winfo.1)
@@ -1014,7 +1125,7 @@ pub fn parse_partial_sexp_opts(
                     }
                     let fc = forw_comment_impl(
                         buf, pos, end, state.in_comment, state.comment_style, 0u32,
-                        tbl, opts.comment_end_can_be_escaped,
+                        tbl, runs, override_tables, opts.comment_end_can_be_escaped,
                     )
                     pos = fc.1
                     if !fc.0 {
@@ -1047,7 +1158,7 @@ pub fn parse_partial_sexp_opts(
                         state.location = pos
                         return
                     }
-                    let e2 = lookup_at(buf, pos, tbl)
+                    let e2 = lookup_at_props(buf, pos, tbl, runs, override_tables)
                     pos += e2.2
                     prev_syntax = 0
                 } else {
@@ -1113,7 +1224,7 @@ pub fn parse_partial_sexp_opts(
                 return
             }
             while pos < end {
-                let si = lookup_at(buf, pos, tbl)
+                let si = lookup_at_props(buf, pos, tbl, runs, override_tables)
                 let scls = entry_class(si.1)
                 pos += si.2
                 if scls == SYNTAX_ESCAPE || scls == SYNTAX_CHAR_QUOTE {
@@ -1123,7 +1234,7 @@ pub fn parse_partial_sexp_opts(
                         state.location = pos
                         return
                     }
-                    let q2 = lookup_at(buf, pos, tbl)
+                    let q2 = lookup_at_props(buf, pos, tbl, runs, override_tables)
                     pos += q2.2
                 } else if (delim == 0 && scls == SYNTAX_GENERIC_STRING)
                     || (delim != 0 && scls == SYNTAX_STRING && si.0 == delim)
@@ -1165,7 +1276,7 @@ pub fn parse_partial_sexp_opts(
             }
             if state.comment_style == COMMENT_STYLE_GENERIC {
                 while pos < end {
-                    let ci = lookup_at(buf, pos, tbl)
+                    let ci = lookup_at_props(buf, pos, tbl, runs, override_tables)
                     pos += ci.2
                     if entry_class(ci.1) == SYNTAX_GENERIC_COMMENT {
                         state.in_comment = 0
@@ -1187,7 +1298,7 @@ pub fn parse_partial_sexp_opts(
             } else {
                 let fc = forw_comment_impl(
                     buf, pos, end, state.in_comment, state.comment_style, 0u32,
-                    tbl, opts.comment_end_can_be_escaped,
+                    tbl, runs, override_tables, opts.comment_end_can_be_escaped,
                 )
                 pos = fc.1
                 if !fc.0 {
@@ -1218,7 +1329,7 @@ pub fn parse_partial_sexp_opts(
             prev_syntax = entry
             let broke_for_comment = false
             while pos < end {
-                let winfo = lookup_at(buf, pos, tbl)
+                let winfo = lookup_at_props(buf, pos, tbl, runs, override_tables)
                 if (prev_syntax & FLAG_COMSTART_FIRST) != 0 && (winfo.1 & FLAG_COMSTART_SECOND) != 0 {
                     let prev_p = editor.casefiddle.prev_utf8_pos(buf, pos)
                     state.comment_style = two_char_start_style(prev_syntax, winfo.1)
@@ -1233,7 +1344,7 @@ pub fn parse_partial_sexp_opts(
                     }
                     let fc = forw_comment_impl(
                         buf, pos, end, state.in_comment, state.comment_style, 0u32,
-                        tbl, opts.comment_end_can_be_escaped,
+                        tbl, runs, override_tables, opts.comment_end_can_be_escaped,
                     )
                     pos = fc.1
                     if !fc.0 {
@@ -1267,7 +1378,7 @@ pub fn parse_partial_sexp_opts(
                         state.location = pos
                         return
                     }
-                    let einfo = lookup_at(buf, pos, tbl)
+                    let einfo = lookup_at_props(buf, pos, tbl, runs, override_tables)
                     pos += einfo.2
                     prev_syntax = 0
                 } else {
@@ -1288,6 +1399,20 @@ pub fn parse_partial_sexp_opts(
         0
     }
     state.location = pos
+}
+
+/// Full-featured `parse-partial-sexp` over `buf[from..to]` (no text-property overrides).
+pub fn parse_partial_sexp_opts(
+    buf: [u8],
+    from: u64,
+    to: u64,
+    tbl: SyntaxTable,
+    opts: PpssOpts,
+    mut state: ParsePartialSexpState,
+) {
+    let empty_runs: Vec<SyntaxPropRun> = Vec.new()
+    let empty_tbls: Vec<SyntaxTable> = Vec.new()
+    parse_partial_sexp_props(buf, from, to, tbl, empty_runs.view_of(), empty_tbls.view_of(), opts, mut state)
 }
 
 /// Zero-allocation in-place `parse-partial-sexp` over `buf[from..to]`.
@@ -1328,6 +1453,8 @@ priv fn back_comment_impl(
     comnested: bool,
     comstyle: u8,
     tbl: SyntaxTable,
+    runs: [SyntaxPropRun],
+    override_tables: [SyntaxTable],
     comment_end_can_be_escaped: bool,
 ) -> Option<u64> {
     let string_style: i64 = -1
@@ -1343,7 +1470,7 @@ priv fn back_comment_impl(
         from = editor.casefiddle.prev_utf8_pos(buf, from)
         if from < stop { break }
         let prev_syntax = syntax
-        let info = lookup_at(buf, from, tbl)
+        let info = lookup_at_props(buf, from, tbl, runs, override_tables)
         let cp = info.0
         syntax = info.1
         let code = entry_class(syntax)
@@ -1362,7 +1489,7 @@ priv fn back_comment_impl(
         if from > stop && (com2end || comstart) {
             let next_p = editor.casefiddle.prev_utf8_pos(buf, from)
             if next_p >= stop {
-                let next_syn = lookup_at(buf, next_p, tbl).1
+                let next_syn = lookup_at_props(buf, next_p, tbl, runs, override_tables).1
                 let overlap1 = (comstart || comnested)
                     && (syntax & FLAG_COMEND_SECOND) != 0
                     && (next_syn & FLAG_COMEND_FIRST) != 0
@@ -1394,7 +1521,7 @@ priv fn back_comment_impl(
         }
 
         if (comment_end_can_be_escaped || eff_code != SYNTAX_END_COMMENT)
-            && is_escaped_at(buf, from, tbl)
+            && is_escaped_at(buf, from, tbl, runs, override_tables)
         {
             continue
         }
@@ -1454,7 +1581,7 @@ priv fn back_comment_impl(
         return comstart_pos
     }
 
-    // Lossage fallback: scan forward with `parse_partial_sexp_opts` from `stop` to `comment_end`.
+    // Lossage fallback: scan forward with `parse_partial_sexp_props` from `stop` to `comment_end`.
     let opts = PpssOpts {
         target_depth: 0,
         has_target_depth: false,
@@ -1468,7 +1595,7 @@ priv fn back_comment_impl(
     while scan_start < comment_end && guard < 1024 {
         guard += 1
         state.reset()
-        parse_partial_sexp_opts(buf, scan_start, comment_end, tbl, opts, mut state)
+        parse_partial_sexp_props(buf, scan_start, comment_end, tbl, runs, override_tables, opts, mut state)
         let want_in = if comnested { 1i64 } else { -1i64 }
         if state.in_comment == want_in && state.comment_style == comstyle {
             return state.comment_or_string_start
@@ -1487,13 +1614,16 @@ priv fn back_comment_impl(
     .None
 }
 
-/// Full GNU Emacs `forward-comment` (`count > 0` forward, `count < 0` backward, `count == 0` noop).
+/// Full GNU Emacs `forward-comment` (`count > 0` forward, `count < 0` backward, `count == 0` noop)
+/// with optional `syntax-table` text property override runs.
 /// Returns `(succeeded, new_byte_pos)`.
-pub fn forward_comment_opts(
+pub fn forward_comment_props(
     buf: [u8],
     from0: u64,
     count0: i64,
     tbl: SyntaxTable,
+    runs: [SyntaxPropRun],
+    override_tables: [SyntaxTable],
     comment_end_can_be_escaped: bool,
 ) -> (bool, u64) {
     let blen = buf.len()
@@ -1508,7 +1638,7 @@ pub fn forward_comment_opts(
             if pos >= blen {
                 return (false, pos)
             }
-            let info = lookup_at(buf, pos, tbl)
+            let info = lookup_at_props(buf, pos, tbl, runs, override_tables)
             let cp = info.0
             let syn = info.1
             code = entry_class(syn)
@@ -1517,7 +1647,7 @@ pub fn forward_comment_opts(
             comstyle = one_char_style(syn)
             let next_pos = pos + info.2
             if next_pos < blen && comstart_first {
-                let ninfo = lookup_at(buf, next_pos, tbl)
+                let ninfo = lookup_at_props(buf, next_pos, tbl, runs, override_tables)
                 if (ninfo.1 & FLAG_COMSTART_SECOND) != 0 {
                     code = SYNTAX_COMMENT
                     comstyle = two_char_start_style(syn, ninfo.1)
@@ -1542,7 +1672,7 @@ pub fn forward_comment_opts(
             return (false, pos)
         }
         let nest_init: i64 = if comnested { 1 } else { -1 }
-        let fc = forw_comment_impl(buf, pos, blen, nest_init, comstyle, 0u32, tbl, comment_end_can_be_escaped)
+        let fc = forw_comment_impl(buf, pos, blen, nest_init, comstyle, 0u32, tbl, runs, override_tables, comment_end_can_be_escaped)
         pos = fc.1
         if !fc.0 {
             return (false, pos)
@@ -1557,8 +1687,8 @@ pub fn forward_comment_opts(
             }
             let saved_after = pos
             let prev = editor.casefiddle.prev_utf8_pos(buf, pos)
-            let quoted = is_escaped_at(buf, prev, tbl)
-            let info = lookup_at(buf, prev, tbl)
+            let quoted = is_escaped_at(buf, prev, tbl, runs, override_tables)
+            let info = lookup_at_props(buf, prev, tbl, runs, override_tables)
             let cp = info.0
             let syn = info.1
             let orig_cls = entry_class(syn)
@@ -1570,14 +1700,14 @@ pub fn forward_comment_opts(
 
             if prev > 0 && (syn & FLAG_COMEND_SECOND) != 0 {
                 let p2 = editor.casefiddle.prev_utf8_pos(buf, prev)
-                let i2 = lookup_at(buf, p2, tbl)
-                if (i2.1 & FLAG_COMEND_FIRST) != 0 && !is_escaped_at(buf, p2, tbl) {
+                let i2 = lookup_at_props(buf, p2, tbl, runs, override_tables)
+                if (i2.1 & FLAG_COMEND_FIRST) != 0 && !is_escaped_at(buf, p2, tbl, runs, override_tables) {
                     cur_pos = p2
                     code = SYNTAX_END_COMMENT
                     comstyle = two_char_end_style(i2.1, syn)
                     comnested = two_char_nested(i2.1, syn)
                     two_char_ender = true
-                    quoted = is_escaped_at(buf, p2, tbl)
+                    quoted = is_escaped_at(buf, p2, tbl, runs, override_tables)
                 }
             }
 
@@ -1586,8 +1716,8 @@ pub fn forward_comment_opts(
                 let p = cur_pos
                 while p > 0 {
                     p = editor.casefiddle.prev_utf8_pos(buf, p)
-                    let fi = lookup_at(buf, p, tbl)
-                    if entry_class(fi.1) == SYNTAX_GENERIC_COMMENT && !is_escaped_at(buf, p, tbl) {
+                    let fi = lookup_at_props(buf, p, tbl, runs, override_tables)
+                    if entry_class(fi.1) == SYNTAX_GENERIC_COMMENT && !is_escaped_at(buf, p, tbl, runs, override_tables) {
                         found_fence = .Some(p)
                         break
                     }
@@ -1599,7 +1729,7 @@ pub fn forward_comment_opts(
             } else if code == SYNTAX_END_COMMENT {
                 let can_match = !quoted || !comment_end_can_be_escaped
                 let found: Option<u64> = if can_match {
-                    back_comment_impl(buf, cur_pos, 0, comnested, comstyle, tbl, comment_end_can_be_escaped)
+                    back_comment_impl(buf, cur_pos, 0, comnested, comstyle, tbl, runs, override_tables, comment_end_can_be_escaped)
                 } else {
                     .None
                 }
@@ -1629,10 +1759,401 @@ pub fn forward_comment_opts(
     (true, pos)
 }
 
+/// Full GNU Emacs `forward-comment` without text-property overrides.
+pub fn forward_comment_opts(
+    buf: [u8],
+    from0: u64,
+    count0: i64,
+    tbl: SyntaxTable,
+    comment_end_can_be_escaped: bool,
+) -> (bool, u64) {
+    let empty_runs: Vec<SyntaxPropRun> = Vec.new()
+    let empty_tbls: Vec<SyntaxTable> = Vec.new()
+    forward_comment_props(buf, from0, count0, tbl, empty_runs.view_of(), empty_tbls.view_of(), comment_end_can_be_escaped)
+}
+
+/// Exact 1:1 port of GNU Emacs `syntax.c:scan_lists` with `syntax-table` text property overrides
+/// and structured 3-element `ScanError` payloads (`msg`, `last_good`, `from`).
+pub fn scan_lists_props(
+    buf: [u8],
+    from: u64,
+    count: i64,
+    depth: i64,
+    tbl: SyntaxTable,
+    runs: [SyntaxPropRun],
+    override_tables: [SyntaxTable],
+    sexp_flag: bool,
+    ignore_comments: bool,
+    comment_end_can_be_escaped: bool,
+    multibyte_syntax_as_symbol: bool,
+) -> Result<Option<u64>, ScanError> {
+    let blen = buf.len()
+    let pos = if from > blen { blen } else { from }
+    if count == 0 { return .Ok(.Some(pos)) }
+
+    let mb_sym = sexp_flag && multibyte_syntax_as_symbol
+    let cur_depth = depth
+    let min_depth = if depth > 0 { 0 } else { depth }
+    let last_good: u64 = pos
+    let has_last_good: bool = false
+    let mathexit: bool = false
+
+    if count > 0 {
+        let rem = count
+        while rem > 0 {
+            let found_one: bool = false
+            while pos < blen {
+                let info = lookup_at_props(buf, pos, tbl, runs, override_tables)
+                let cp = info.0
+                let entry = info.1
+                let step = info.2
+                let cls = if cp >= 128 && mb_sym { SYNTAX_SYMBOL } else { entry_class(entry) }
+                let comstart_first = (entry & FLAG_COMSTART_FIRST) != 0
+                let comnested = (entry & FLAG_COMMENT_NESTED) != 0
+                let comstyle = one_char_style(entry)
+                let prefix = (entry & FLAG_PREFIX) != 0
+                if cur_depth == min_depth {
+                    last_good = pos
+                    has_last_good = true
+                }
+                pos += step
+
+                // Check 2-char comment starter when `parse-sexp-ignore-comments` is non-nil
+                if pos < blen && comstart_first && ignore_comments {
+                    let ninfo = lookup_at_props(buf, pos, tbl, runs, override_tables)
+                    if (ninfo.1 & FLAG_COMSTART_SECOND) != 0 {
+                        cls = SYNTAX_COMMENT
+                        comstyle = two_char_start_style(entry, ninfo.1)
+                        comnested = comnested || ((ninfo.1 & FLAG_COMMENT_NESTED) != 0)
+                        pos += ninfo.2
+                    }
+                }
+
+                if prefix {
+                    continue
+                }
+
+                if cls == SYNTAX_ESCAPE || cls == SYNTAX_CHAR_QUOTE {
+                    if pos >= blen {
+                        return .Err(ScanError { kind: 0, start_rel: last_good, end_rel: pos, has_start: has_last_good })
+                    }
+                    pos += lookup_at_props(buf, pos, tbl, runs, override_tables).2
+                    if cur_depth == 0 && sexp_flag {
+                        while pos < blen {
+                            let wi = lookup_at_props(buf, pos, tbl, runs, override_tables)
+                            let wc = if wi.0 >= 128 && mb_sym { SYNTAX_SYMBOL } else { entry_class(wi.1) }
+                            if wc == SYNTAX_ESCAPE || wc == SYNTAX_CHAR_QUOTE {
+                                pos += wi.2
+                                if pos >= blen {
+                                    return .Err(ScanError { kind: 0, start_rel: last_good, end_rel: pos, has_start: has_last_good })
+                                }
+                                pos += lookup_at_props(buf, pos, tbl, runs, override_tables).2
+                            } else if wc == SYNTAX_WORD || wc == SYNTAX_SYMBOL || wc == SYNTAX_QUOTE {
+                                pos += wi.2
+                            } else {
+                                break
+                            }
+                        }
+                        found_one = true
+                        break
+                    }
+                    continue
+                }
+                if cls == SYNTAX_WORD || cls == SYNTAX_SYMBOL {
+                    if cur_depth == 0 && sexp_flag {
+                        while pos < blen {
+                            let wi = lookup_at_props(buf, pos, tbl, runs, override_tables)
+                            let wc = if wi.0 >= 128 && mb_sym { SYNTAX_SYMBOL } else { entry_class(wi.1) }
+                            if wc == SYNTAX_ESCAPE || wc == SYNTAX_CHAR_QUOTE {
+                                pos += wi.2
+                                if pos >= blen {
+                                    return .Err(ScanError { kind: 0, start_rel: last_good, end_rel: pos, has_start: has_last_good })
+                                }
+                                pos += lookup_at_props(buf, pos, tbl, runs, override_tables).2
+                            } else if wc == SYNTAX_WORD || wc == SYNTAX_SYMBOL || wc == SYNTAX_QUOTE {
+                                pos += wi.2
+                            } else {
+                                break
+                            }
+                        }
+                        found_one = true
+                        break
+                    }
+                    continue
+                }
+                if cls == SYNTAX_GENERIC_COMMENT || cls == SYNTAX_COMMENT {
+                    if ignore_comments {
+                        let cstyle = if cls == SYNTAX_GENERIC_COMMENT { COMMENT_STYLE_GENERIC } else { comstyle }
+                        let nest: i64 = if cls == SYNTAX_GENERIC_COMMENT { -1 } else if comnested { 1 } else { -1 }
+                        let fc = forw_comment_impl(
+                            buf, pos, blen, nest, cstyle, 0u32,
+                            tbl, runs, override_tables, comment_end_can_be_escaped,
+                        )
+                        pos = fc.1
+                        if !fc.0 {
+                            if cur_depth == 0 {
+                                found_one = true
+                                break
+                            }
+                            return .Err(ScanError { kind: 0, start_rel: last_good, end_rel: pos, has_start: has_last_good })
+                        }
+                    }
+                    continue
+                }
+                if cls == SYNTAX_MATH {
+                    if !sexp_flag {
+                        continue
+                    }
+                    if pos < blen {
+                        let mi = lookup_at_props(buf, pos, tbl, runs, override_tables)
+                        if mi.0 == cp { pos += mi.2 }
+                    }
+                    if mathexit {
+                        mathexit = false
+                        cur_depth -= 1
+                        if cur_depth == 0 {
+                            found_one = true
+                            break
+                        }
+                        if cur_depth < min_depth {
+                            return .Err(ScanError { kind: 1, start_rel: last_good, end_rel: pos, has_start: has_last_good })
+                        }
+                        continue
+                    }
+                    mathexit = true
+                    cur_depth += 1
+                    if cur_depth == 0 {
+                        found_one = true
+                        break
+                    }
+                    continue
+                }
+                if cls == SYNTAX_OPEN {
+                    cur_depth += 1
+                    if cur_depth == 0 {
+                        found_one = true
+                        break
+                    }
+                    continue
+                }
+                if cls == SYNTAX_CLOSE {
+                    cur_depth -= 1
+                    if cur_depth == 0 {
+                        found_one = true
+                        break
+                    }
+                    if cur_depth < min_depth {
+                        return .Err(ScanError { kind: 1, start_rel: last_good, end_rel: pos, has_start: has_last_good })
+                    }
+                    continue
+                }
+                if cls == SYNTAX_STRING || cls == SYNTAX_GENERIC_STRING {
+                    let delim: u32 = if cls == SYNTAX_GENERIC_STRING { 0 } else { cp }
+                    while true {
+                        if pos >= blen {
+                            return .Err(ScanError { kind: 0, start_rel: last_good, end_rel: pos, has_start: has_last_good })
+                        }
+                        let si = lookup_at_props(buf, pos, tbl, runs, override_tables)
+                        let scls = if si.0 >= 128 && mb_sym { SYNTAX_SYMBOL } else { entry_class(si.1) }
+                        if (cls == SYNTAX_STRING && si.0 == delim && scls == SYNTAX_STRING)
+                            || (cls == SYNTAX_GENERIC_STRING && scls == SYNTAX_GENERIC_STRING)
+                        {
+                            pos += si.2
+                            break
+                        }
+                        pos += si.2
+                        if scls == SYNTAX_ESCAPE || scls == SYNTAX_CHAR_QUOTE {
+                            if pos < blen {
+                                pos += lookup_at_props(buf, pos, tbl, runs, override_tables).2
+                            }
+                        }
+                    }
+                    if cur_depth == 0 && sexp_flag {
+                        found_one = true
+                        break
+                    }
+                    continue
+                }
+                // Default: ignore whitespace, punctuation, quote, endcomment (`syntax.c:2853`).
+            }
+            if !found_one {
+                if cur_depth != 0 {
+                    return .Err(ScanError { kind: 0, start_rel: last_good, end_rel: pos, has_start: has_last_good })
+                }
+                return .Ok(.None)
+            }
+            rem -= 1
+        }
+        return .Ok(.Some(pos))
+    }
+
+    // Backward scan (`count < 0`, 1:1 `syntax.c:2866-3043`)
+    let rem = -count
+    while rem > 0 {
+        let found_one: bool = false
+        while pos > 0 {
+            pos = editor.casefiddle.prev_utf8_pos(buf, pos)
+            let info = lookup_at_props(buf, pos, tbl, runs, override_tables)
+            let cp = info.0
+            let entry = info.1
+            let cls = if cp >= 128 && mb_sym { SYNTAX_SYMBOL } else { entry_class(entry) }
+            if cur_depth == min_depth {
+                last_good = pos
+                has_last_good = true
+            }
+            let comstyle: u8 = if cls == SYNTAX_END_COMMENT { one_char_style(entry) } else { 0u8 }
+            let comnested: bool = (entry & FLAG_COMMENT_NESTED) != 0
+            let two_char_comend = false
+
+            if pos > 0 && (entry & FLAG_COMEND_SECOND) != 0 && ignore_comments {
+                let p2 = editor.casefiddle.prev_utf8_pos(buf, pos)
+                let i2 = lookup_at_props(buf, p2, tbl, runs, override_tables)
+                if (i2.1 & FLAG_COMEND_FIRST) != 0 && !is_escaped_at(buf, p2, tbl, runs, override_tables) {
+                    pos = p2
+                    cls = SYNTAX_END_COMMENT
+                    comstyle = two_char_end_style(i2.1, entry)
+                    comnested = comnested || ((i2.1 & FLAG_COMMENT_NESTED) != 0)
+                    two_char_comend = true
+                }
+            }
+
+            if !two_char_comend && cls != SYNTAX_END_COMMENT && is_escaped_at(buf, pos, tbl, runs, override_tables) {
+                pos = editor.casefiddle.prev_utf8_pos(buf, pos)
+                cls = SYNTAX_WORD
+            } else if !two_char_comend && (entry & FLAG_PREFIX) != 0 {
+                continue
+            }
+
+            if cls == SYNTAX_WORD || cls == SYNTAX_SYMBOL || cls == SYNTAX_ESCAPE || cls == SYNTAX_CHAR_QUOTE {
+                if cur_depth == 0 && sexp_flag {
+                    while pos > 0 {
+                        let pp = editor.casefiddle.prev_utf8_pos(buf, pos)
+                        let pi = lookup_at_props(buf, pp, tbl, runs, override_tables)
+                        let pc = if pi.0 >= 128 && mb_sym { SYNTAX_SYMBOL } else { entry_class(pi.1) }
+                        if pc == SYNTAX_END_COMMENT {
+                            break
+                        }
+                        let quoted = is_escaped_at(buf, pp, tbl, runs, override_tables)
+                        if quoted {
+                            pos = editor.casefiddle.prev_utf8_pos(buf, pp)
+                        } else if pc == SYNTAX_WORD || pc == SYNTAX_SYMBOL || pc == SYNTAX_QUOTE {
+                            pos = pp
+                        } else {
+                            break
+                        }
+                    }
+                    found_one = true
+                    break
+                }
+                continue
+            }
+            if cls == SYNTAX_MATH {
+                if !sexp_flag {
+                    continue
+                }
+                if pos > 0 {
+                    let pp = editor.casefiddle.prev_utf8_pos(buf, pos)
+                    let pi = lookup_at_props(buf, pp, tbl, runs, override_tables)
+                    if pi.0 == cp { pos = pp }
+                }
+                if mathexit {
+                    mathexit = false
+                    cur_depth -= 1
+                    if cur_depth == 0 {
+                        found_one = true
+                        break
+                    }
+                    if cur_depth < min_depth {
+                        return .Err(ScanError { kind: 1, start_rel: last_good, end_rel: pos, has_start: has_last_good })
+                    }
+                    continue
+                }
+                mathexit = true
+                cur_depth += 1
+                if cur_depth == 0 {
+                    found_one = true
+                    break
+                }
+                continue
+            }
+            if cls == SYNTAX_CLOSE {
+                cur_depth += 1
+                if cur_depth == 0 {
+                    found_one = true
+                    break
+                }
+                continue
+            }
+            if cls == SYNTAX_OPEN {
+                cur_depth -= 1
+                if cur_depth == 0 {
+                    found_one = true
+                    break
+                }
+                if cur_depth < min_depth {
+                    return .Err(ScanError { kind: 1, start_rel: last_good, end_rel: pos, has_start: has_last_good })
+                }
+                continue
+            }
+            if cls == SYNTAX_END_COMMENT {
+                if ignore_comments {
+                    if back_comment_impl(buf, pos, 0, comnested, comstyle, tbl, runs, override_tables, comment_end_can_be_escaped) is .Some(cs) {
+                        pos = cs
+                    }
+                }
+                continue
+            }
+            if cls == SYNTAX_GENERIC_COMMENT || cls == SYNTAX_GENERIC_STRING {
+                while true {
+                    if pos == 0 {
+                        return .Err(ScanError { kind: 0, start_rel: last_good, end_rel: pos, has_start: has_last_good })
+                    }
+                    pos = editor.casefiddle.prev_utf8_pos(buf, pos)
+                    if !is_escaped_at(buf, pos, tbl, runs, override_tables) {
+                        let si = lookup_at_props(buf, pos, tbl, runs, override_tables)
+                        let scls = if si.0 >= 128 && mb_sym { SYNTAX_SYMBOL } else { entry_class(si.1) }
+                        if scls == cls { break }
+                    }
+                }
+                if cls == SYNTAX_GENERIC_STRING && cur_depth == 0 && sexp_flag {
+                    found_one = true
+                    break
+                }
+                continue
+            }
+            if cls == SYNTAX_STRING {
+                while true {
+                    if pos == 0 {
+                        return .Err(ScanError { kind: 0, start_rel: last_good, end_rel: pos, has_start: has_last_good })
+                    }
+                    pos = editor.casefiddle.prev_utf8_pos(buf, pos)
+                    if !is_escaped_at(buf, pos, tbl, runs, override_tables) {
+                        let si = lookup_at_props(buf, pos, tbl, runs, override_tables)
+                        let scls = if si.0 >= 128 && mb_sym { SYNTAX_SYMBOL } else { entry_class(si.1) }
+                        if si.0 == cp && scls == SYNTAX_STRING { break }
+                    }
+                }
+                if cur_depth == 0 && sexp_flag {
+                    found_one = true
+                    break
+                }
+                continue
+            }
+            // Default: ignore whitespace, punctuation, quote, etc. (`syntax.c:3025`).
+        }
+        if !found_one {
+            if cur_depth != 0 {
+                return .Err(ScanError { kind: 0, start_rel: last_good, end_rel: pos, has_start: has_last_good })
+            }
+            return .Ok(.None)
+        }
+        rem -= 1
+    }
+    .Ok(.Some(pos))
+}
+
 /// Scans `count` balanced lists or sexps forward (`count > 0`) or backward (`count < 0`)
-/// starting at `from` with initial `depth`.
-/// Returns `.Ok(.Some(pos))`, `.Ok(.None)` if boundary reached at depth 0 before count exhausted,
-/// or `.Err("scan-error: ...")` on unbalanced parens/strings.
+/// starting at `from` with initial `depth` (no text-property overrides).
 pub fn scan_lists_opts(
     buf: [u8],
     from: u64,
@@ -1643,373 +2164,19 @@ pub fn scan_lists_opts(
     ignore_comments: bool,
     comment_end_can_be_escaped: bool,
 ) -> Result<Option<u64>, str> {
-    let blen = buf.len()
-    let pos = if from > blen { blen } else { from }
-    if count == 0 { return .Ok(.Some(pos)) }
-
-    if count > 0 {
-        let rem = count
-        let cur_depth = depth
-        let min_depth = if depth > 0 { 0 } else { depth }
-        while rem > 0 {
-            let found_one: bool = false
-            while pos < blen {
-                let info = lookup_at(buf, pos, tbl)
-                let cp = info.0
-                let entry = info.1
-                let step = info.2
-                let cls = entry_class(entry)
-                let next_pos = pos + step
-
-                // Skip comments when `parse-sexp-ignore-comments` is non-nil
-                if ignore_comments {
-                    if (entry & FLAG_COMSTART_FIRST) != 0 && next_pos < blen {
-                        let ninfo = lookup_at(buf, next_pos, tbl)
-                        if (ninfo.1 & FLAG_COMSTART_SECOND) != 0 {
-                            let style = two_char_start_style(entry, ninfo.1)
-                            let nest: i64 = if two_char_nested(entry, ninfo.1) { 1 } else { -1 }
-                            let fc = forw_comment_impl(
-                                buf, next_pos + ninfo.2, blen, nest, style, 0u32,
-                                tbl, comment_end_can_be_escaped,
-                            )
-                            pos = fc.1
-                            continue
-                        }
-                    }
-                    if cls == SYNTAX_COMMENT {
-                        let style = one_char_style(entry)
-                        let nest: i64 = if (entry & FLAG_COMMENT_NESTED) != 0 { 1 } else { -1 }
-                        let fc = forw_comment_impl(
-                            buf, next_pos, blen, nest, style, 0u32,
-                            tbl, comment_end_can_be_escaped,
-                        )
-                        pos = fc.1
-                        continue
-                    }
-                    if cls == SYNTAX_GENERIC_COMMENT {
-                        let fc = forw_comment_impl(
-                            buf, next_pos, blen, -1, COMMENT_STYLE_GENERIC, 0u32,
-                            tbl, comment_end_can_be_escaped,
-                        )
-                        pos = fc.1
-                        continue
-                    }
-                }
-
-                if cls == SYNTAX_WHITESPACE || cls == SYNTAX_END_COMMENT {
-                    pos = next_pos
-                    continue
-                }
-                if cls == SYNTAX_QUOTE || ((entry & FLAG_PREFIX) != 0 && cur_depth == 0) {
-                    pos = next_pos
-                    continue
-                }
-                if cls == SYNTAX_ESCAPE || cls == SYNTAX_CHAR_QUOTE {
-                    pos = next_pos
-                    if pos >= blen {
-                        return .Err("scan-error: Premature end of escape sequence")
-                    }
-                    let einfo = lookup_at(buf, pos, tbl)
-                    pos += einfo.2
-                    if cur_depth == 0 && sexp_flag {
-                        while pos < blen {
-                            let wi = lookup_at(buf, pos, tbl)
-                            let wc = entry_class(wi.1)
-                            if wc == SYNTAX_WORD || wc == SYNTAX_SYMBOL {
-                                pos += wi.2
-                            } else if wc == SYNTAX_ESCAPE || wc == SYNTAX_CHAR_QUOTE {
-                                pos += wi.2
-                                if pos < blen { pos += lookup_at(buf, pos, tbl).2 }
-                            } else {
-                                break
-                            }
-                        }
-                        found_one = true
-                        break
-                    }
-                    continue
-                }
-                if cls == SYNTAX_OPEN {
-                    cur_depth += 1
-                    pos = next_pos
-                    if cur_depth == 0 {
-                        found_one = true
-                        break
-                    }
-                    continue
-                }
-                if cls == SYNTAX_CLOSE {
-                    cur_depth -= 1
-                    if cur_depth < min_depth {
-                        return .Err("scan-error: Containing expression ends prematurely")
-                    }
-                    pos = next_pos
-                    if cur_depth == 0 {
-                        found_one = true
-                        break
-                    }
-                    continue
-                }
-                if cls == SYNTAX_STRING || cls == SYNTAX_GENERIC_STRING || cls == SYNTAX_MATH {
-                    let delim: u32 = if cls == SYNTAX_GENERIC_STRING { 0 } else { cp }
-                    pos = next_pos
-                    let closed: bool = false
-                    while pos < blen {
-                        let si = lookup_at(buf, pos, tbl)
-                        let scls = entry_class(si.1)
-                        pos += si.2
-                        if scls == SYNTAX_ESCAPE || scls == SYNTAX_CHAR_QUOTE {
-                            if pos < blen {
-                                pos += lookup_at(buf, pos, tbl).2
-                            }
-                        } else if (delim == 0 && scls == SYNTAX_GENERIC_STRING)
-                            || (delim != 0 && scls == cls && si.0 == delim)
-                        {
-                            closed = true
-                            break
-                        }
-                    }
-                    if !closed {
-                        return .Err("scan-error: Unterminated string")
-                    }
-                    if cur_depth == 0 && sexp_flag {
-                        found_one = true
-                        break
-                    }
-                    continue
-                }
-                if cls == SYNTAX_WORD || cls == SYNTAX_SYMBOL {
-                    pos = next_pos
-                    while pos < blen {
-                        let wi = lookup_at(buf, pos, tbl)
-                        if ignore_comments && (wi.1 & FLAG_COMSTART_FIRST) != 0 && pos + wi.2 < blen {
-                            let ni = lookup_at(buf, pos + wi.2, tbl)
-                            if (ni.1 & FLAG_COMSTART_SECOND) != 0 { break }
-                        }
-                        let wc = entry_class(wi.1)
-                        if wc == SYNTAX_WORD || wc == SYNTAX_SYMBOL {
-                            pos += wi.2
-                        } else if wc == SYNTAX_ESCAPE || wc == SYNTAX_CHAR_QUOTE {
-                            pos += wi.2
-                            if pos < blen { pos += lookup_at(buf, pos, tbl).2 }
-                        } else {
-                            break
-                        }
-                    }
-                    if cur_depth == 0 && sexp_flag {
-                        found_one = true
-                        break
-                    }
-                    continue
-                }
-                pos = next_pos
-                if cur_depth == 0 && sexp_flag {
-                    found_one = true
-                    break
-                }
-            }
-            if !found_one {
-                if cur_depth != 0 {
-                    return .Err("scan-error: Unbalanced parentheses")
-                }
-                return .Ok(.None)
-            }
-            rem -= 1
-        }
-        return .Ok(.Some(pos))
+    let empty_runs: Vec<SyntaxPropRun> = Vec.new()
+    let empty_tbls: Vec<SyntaxTable> = Vec.new()
+    match scan_lists_props(
+        buf, from, count, depth, tbl, empty_runs.view_of(), empty_tbls.view_of(),
+        sexp_flag, ignore_comments, comment_end_can_be_escaped, false,
+    ) {
+        .Ok(opt) => .Ok(opt),
+        .Err(se) => if se.kind == 1 {
+            .Err("scan-error: Containing expression ends prematurely")
+        } else {
+            .Err("scan-error: Unbalanced parentheses")
+        },
     }
-
-    // Backward scan (`count < 0`)
-    let rem = -count
-    let cur_depth = depth
-    let min_depth = if depth > 0 { 0 } else { depth }
-    while rem > 0 {
-        let found_one: bool = false
-        while pos > 0 {
-            let prev = editor.casefiddle.prev_utf8_pos(buf, pos)
-            let info = lookup_at(buf, prev, tbl)
-            let cp = info.0
-            let entry = info.1
-            let cls = entry_class(entry)
-            let quoted = is_escaped_at(buf, prev, tbl)
-
-            // Skip escaped chars as part of atoms
-            if quoted {
-                pos = prev
-                if cur_depth == 0 && sexp_flag {
-                    while pos > 0 {
-                        let pp = editor.casefiddle.prev_utf8_pos(buf, pos)
-                        let pc = entry_class(lookup_at(buf, pp, tbl).1)
-                        if pc == SYNTAX_WORD || pc == SYNTAX_SYMBOL || pc == SYNTAX_ESCAPE
-                            || pc == SYNTAX_CHAR_QUOTE || is_escaped_at(buf, pp, tbl)
-                        {
-                            pos = pp
-                        } else {
-                            break
-                        }
-                    }
-                    found_one = true
-                    break
-                }
-                continue
-            }
-
-            if ignore_comments {
-                // Check 2-char comment ender backward
-                if (entry & FLAG_COMEND_SECOND) != 0 && prev > 0 {
-                    let p2 = editor.casefiddle.prev_utf8_pos(buf, prev)
-                    let i2 = lookup_at(buf, p2, tbl)
-                    if (i2.1 & FLAG_COMEND_FIRST) != 0 && !is_escaped_at(buf, p2, tbl) {
-                        let style = two_char_end_style(i2.1, entry)
-                        let nested = two_char_nested(i2.1, entry)
-                        if back_comment_impl(buf, p2, 0, nested, style, tbl, comment_end_can_be_escaped) is .Some(cs) {
-                            pos = cs
-                            continue
-                        }
-                    }
-                }
-                // Check 1-char comment ender backward
-                if cls == SYNTAX_END_COMMENT {
-                    let style = one_char_style(entry)
-                    let nested = (entry & FLAG_COMMENT_NESTED) != 0
-                    let can_m = !quoted || !comment_end_can_be_escaped
-                    if can_m {
-                        if back_comment_impl(buf, prev, 0, nested, style, tbl, comment_end_can_be_escaped) is .Some(cs) {
-                            pos = cs
-                            continue
-                        }
-                    }
-                    pos = prev
-                    continue
-                }
-                // Generic comment fence backward
-                if cls == SYNTAX_GENERIC_COMMENT {
-                    let p = prev
-                    let found_f: Option<u64> = .None
-                    while p > 0 {
-                        p = editor.casefiddle.prev_utf8_pos(buf, p)
-                        if entry_class(lookup_at(buf, p, tbl).1) == SYNTAX_GENERIC_COMMENT
-                            && !is_escaped_at(buf, p, tbl)
-                        {
-                            found_f = .Some(p)
-                            break
-                        }
-                    }
-                    if found_f is .Some(fp) {
-                        pos = fp
-                        continue
-                    }
-                }
-            }
-
-            if cls == SYNTAX_WHITESPACE || cls == SYNTAX_QUOTE || cls == SYNTAX_END_COMMENT {
-                pos = prev
-                continue
-            }
-            if cls == SYNTAX_CLOSE {
-                cur_depth += 1
-                pos = prev
-                if cur_depth == 0 {
-                    found_one = true
-                    break
-                }
-                continue
-            }
-            if cls == SYNTAX_OPEN {
-                cur_depth -= 1
-                if cur_depth < min_depth {
-                    return .Err("scan-error: Containing expression ends prematurely")
-                }
-                pos = prev
-                if cur_depth == 0 {
-                    while pos > 0 {
-                        let pp = editor.casefiddle.prev_utf8_pos(buf, pos)
-                        let pe = lookup_at(buf, pp, tbl).1
-                        let pc = entry_class(pe)
-                        if (pc == SYNTAX_QUOTE || (pe & FLAG_PREFIX) != 0) && !is_escaped_at(buf, pp, tbl) {
-                            pos = pp
-                        } else {
-                            break
-                        }
-                    }
-                    found_one = true
-                    break
-                }
-                continue
-            }
-            if cls == SYNTAX_STRING || cls == SYNTAX_GENERIC_STRING || cls == SYNTAX_MATH {
-                let delim: u32 = if cls == SYNTAX_GENERIC_STRING { 0 } else { cp }
-                pos = prev
-                let opened: bool = false
-                while pos > 0 {
-                    let sp = editor.casefiddle.prev_utf8_pos(buf, pos)
-                    let si = lookup_at(buf, sp, tbl)
-                    let scls = entry_class(si.1)
-                    pos = sp
-                    if !is_escaped_at(buf, sp, tbl) {
-                        if (delim == 0 && scls == SYNTAX_GENERIC_STRING)
-                            || (delim != 0 && scls == cls && si.0 == delim)
-                        {
-                            opened = true
-                            break
-                        }
-                    }
-                }
-                if !opened {
-                    return .Err("scan-error: Unterminated string")
-                }
-                if cur_depth == 0 && sexp_flag {
-                    found_one = true
-                    break
-                }
-                continue
-            }
-            if cls == SYNTAX_WORD || cls == SYNTAX_SYMBOL {
-                pos = prev
-                while pos > 0 {
-                    let pp = editor.casefiddle.prev_utf8_pos(buf, pos)
-                    let pe = lookup_at(buf, pp, tbl).1
-                    let pc = entry_class(pe)
-                    if pc == SYNTAX_WORD || pc == SYNTAX_SYMBOL
-                        || pc == SYNTAX_ESCAPE || pc == SYNTAX_CHAR_QUOTE
-                        || is_escaped_at(buf, pp, tbl)
-                    {
-                        pos = pp
-                    } else {
-                        break
-                    }
-                }
-                if cur_depth == 0 && sexp_flag {
-                    while pos > 0 {
-                        let pp = editor.casefiddle.prev_utf8_pos(buf, pos)
-                        let pe = lookup_at(buf, pp, tbl).1
-                        let pc = entry_class(pe)
-                        if (pc == SYNTAX_QUOTE || (pe & FLAG_PREFIX) != 0) && !is_escaped_at(buf, pp, tbl) {
-                            pos = pp
-                        } else {
-                            break
-                        }
-                    }
-                    found_one = true
-                    break
-                }
-                continue
-            }
-            pos = prev
-            if cur_depth == 0 && sexp_flag {
-                found_one = true
-                break
-            }
-        }
-        if !found_one {
-            if cur_depth != 0 {
-                return .Err("scan-error: Unbalanced parentheses")
-            }
-            return .Ok(.None)
-        }
-        rem -= 1
-    }
-    .Ok(.Some(pos))
 }
 
 /// Backwards-compatible wrapper around `scan_lists_opts` (ignores comments by default).
@@ -2033,9 +2200,19 @@ pub fn scan_lists(
 }
 
 /// Scans `count` balanced sexps forward (`count > 0`) or backward (`count < 0`) from `from`.
-/// Matches GNU Emacs `scan-sexps` (`scan_lists(from, count, 0, true)`).
+/// Legacy standalone wrapper used by Blood unit tests (also backs over prefix chars when `count < 0`).
 pub fn scan_sexps(buf: [u8], from: u64, count: i64, tbl: SyntaxTable) -> Result<u64, str> {
-    scan_lists(buf, from, count, 0, tbl, true)
+    match scan_lists(buf, from, count, 0, tbl, true) {
+        .Ok(p) => {
+            if count < 0 {
+                let empty_runs: Vec<SyntaxPropRun> = Vec.new()
+                let empty_tbls: Vec<SyntaxTable> = Vec.new()
+                return .Ok(backward_prefix_chars_props(buf, p, tbl, empty_runs.view_of(), empty_tbls.view_of()))
+            }
+            .Ok(p)
+        },
+        .Err(e) => .Err(e),
+    }
 }
 
 /// Moves forward past `count` comments and intervening whitespace (matching `forward-comment`).
@@ -2043,13 +2220,40 @@ pub fn forward_comment(buf: [u8], from: u64, count: u64, tbl: SyntaxTable) -> u6
     forward_comment_opts(buf, from, count.to_i64(), tbl, false).1
 }
 
-/// Scans `count` words forward (`count > 0`) or backward (`count < 0`) from `from` (1:1 `syntax.c:scan_words`).
-/// Returns `.Some(new_pos)` if all `count` words were found, or `.None` if an edge was hit.
-pub fn scan_words(
+/// Exact 1:1 `syntax.c:Fbackward_prefix_chars` over `buf[0..from]` with `syntax-table` overrides.
+pub fn backward_prefix_chars_props(
+    buf: [u8],
+    from0: u64,
+    tbl: SyntaxTable,
+    runs: [SyntaxPropRun],
+    override_tables: [SyntaxTable],
+) -> u64 {
+    let blen = buf.len()
+    let pos = if from0 > blen { blen } else { from0 }
+    while pos > 0 {
+        let prev = editor.casefiddle.prev_utf8_pos(buf, pos)
+        if is_escaped_at(buf, prev, tbl, runs, override_tables) {
+            break
+        }
+        let entry = lookup_at_props(buf, prev, tbl, runs, override_tables).1
+        if entry_class(entry) == SYNTAX_QUOTE || (entry & FLAG_PREFIX) != 0 {
+            pos = prev
+        } else {
+            break
+        }
+    }
+    pos
+}
+
+/// Scans `count` words forward (`count > 0`) or backward (`count < 0`) from `from` (1:1 `syntax.c:scan_words`)
+/// with optional `syntax-table` text property override runs.
+pub fn scan_words_props(
     buf: [u8],
     from0: u64,
     count0: i64,
     tbl: SyntaxTable,
+    runs: [SyntaxPropRun],
+    override_tables: [SyntaxTable],
     words_include_escapes: bool,
 ) -> Option<u64> {
     let blen = buf.len()
@@ -2058,7 +2262,7 @@ pub fn scan_words(
     while count > 0 {
         while true {
             if pos >= blen { return .None }
-            let info = lookup_at(buf, pos, tbl)
+            let info = lookup_at_props(buf, pos, tbl, runs, override_tables)
             let cls = entry_class(info.1)
             pos += info.2
             if cls == SYNTAX_WORD
@@ -2068,7 +2272,7 @@ pub fn scan_words(
             }
         }
         while pos < blen {
-            let info = lookup_at(buf, pos, tbl)
+            let info = lookup_at_props(buf, pos, tbl, runs, override_tables)
             let cls = entry_class(info.1)
             if cls != SYNTAX_WORD
                 && (!words_include_escapes || (cls != SYNTAX_ESCAPE && cls != SYNTAX_CHAR_QUOTE))
@@ -2083,7 +2287,7 @@ pub fn scan_words(
         while true {
             if pos == 0 { return .None }
             let prev = editor.casefiddle.prev_utf8_pos(buf, pos)
-            let info = lookup_at(buf, prev, tbl)
+            let info = lookup_at_props(buf, prev, tbl, runs, override_tables)
             let cls = entry_class(info.1)
             pos = prev
             if cls == SYNTAX_WORD
@@ -2094,7 +2298,7 @@ pub fn scan_words(
         }
         while pos > 0 {
             let prev = editor.casefiddle.prev_utf8_pos(buf, pos)
-            let info = lookup_at(buf, prev, tbl)
+            let info = lookup_at_props(buf, prev, tbl, runs, override_tables)
             let cls = entry_class(info.1)
             if cls != SYNTAX_WORD
                 && (!words_include_escapes || (cls != SYNTAX_ESCAPE && cls != SYNTAX_CHAR_QUOTE))
@@ -2106,4 +2310,18 @@ pub fn scan_words(
         count += 1
     }
     .Some(pos)
+}
+
+/// Scans `count` words forward (`count > 0`) or backward (`count < 0`) from `from` (1:1 `syntax.c:scan_words`).
+/// Returns `.Some(new_pos)` if all `count` words were found, or `.None` if an edge was hit.
+pub fn scan_words(
+    buf: [u8],
+    from0: u64,
+    count0: i64,
+    tbl: SyntaxTable,
+    words_include_escapes: bool,
+) -> Option<u64> {
+    let empty_runs: Vec<SyntaxPropRun> = Vec.new()
+    let empty_tbls: Vec<SyntaxTable> = Vec.new()
+    scan_words_props(buf, from0, count0, tbl, empty_runs.view_of(), empty_tbls.view_of(), words_include_escapes)
 }

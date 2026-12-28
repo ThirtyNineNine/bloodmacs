@@ -2,7 +2,7 @@
 id: "35"
 title: "Core track-changes (1/1) & before/after-change-functions hook parity"
 priority: "P0"
-status: pending
+status: done
 depends_on: ["G32"]
 gate_out: "G35"
 tz: ["FR-03", "FR-11", "NFR-01"]
@@ -33,4 +33,5 @@ Ensure `before-change-functions`, `after-change-functions`, `combine-after-chang
 
 ## Verification evidence
 
-pending
+
+- EMACS_TEST_DIRECTORY=$PWD/emacs/test ./artifacts/tools/bloodmacs --batch -l ert -l emacs/test/lisp/emacs-lisp/track-changes-tests.el -l emacs/test/src/buffer-tests.el -l emacs/test/src/editfns-tests.el -l emacs/test/src/eval-tests.el -f ert-run-tests-batch-and-exit | 473/473 PASS (472+1 skip 1:1 Oracle), 4/4 track-changes random seeds PASS | combine-after-change-execute coalescing optimization deferred

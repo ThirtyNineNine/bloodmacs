@@ -2,7 +2,7 @@
 id: "33"
 title: "Core syntax (1/1), lisp (36/36) & lisp-mode (25/25) parse-partial-sexp parity"
 priority: "P0"
-status: pending
+status: done
 depends_on: ["G32"]
 gate_out: "G33"
 tz: ["FR-03", "FR-04", "FR-11", "NFR-01"]
@@ -33,4 +33,5 @@ Fix `parse-partial-sexp`, `scan-sexps`, and syntax-table property scanning in `c
 
 ## Verification evidence
 
-pending
+
+- EMACS_TEST_DIRECTORY=$PWD/emacs/test ./artifacts/tools/bloodmacs --batch -l ert -l emacs/test/lisp/emacs-lisp/syntax-tests.el -l emacs/test/lisp/emacs-lisp/lisp-tests.el -l emacs/test/lisp/emacs-lisp/lisp-mode-tests.el -f ert-run-tests-batch-and-exit | 62/62 PASS, 0 unexpected; src/syntax-tests 100/100 PASS | Core scope only; TUI display deferred to Wave 2

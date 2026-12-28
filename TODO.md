@@ -49,10 +49,10 @@
 - [x] 30 Core cl-macs (79/79), cl-seq (61/61) & cl-generic Core parity -- `tasks/30-core-cl-macs-seq-generic-100.md` -- G28 -> G30 -- `scenarios/30-core-cl-macs-seq-generic-100.feature`
 - [x] 31 Core eieio-tests.el (46/46) Record type-error & cl-struct/oclosure parity -- `tasks/31-core-eieio-record-dispatch-100.md` -- G28 -> G31 -- `scenarios/31-core-eieio-record-dispatch-100.feature`
 - [x] 32 RETRO-5 (Core Stdlib & EIEIO): release build, bench_gate, Zero-Trust & regression audit -- `tasks/32-retro-5-core-stdlib-eieio.md` -- G29, G30, G31 -> G32 -- `scenarios/32-retro-5-core-stdlib-eieio.feature`
-- [ ] 33 Core syntax (1/1), lisp (36/36) & lisp-mode (25/25) parse-partial-sexp parity -- `tasks/33-core-syntax-lisp-mode-100.md` -- G32 -> G33 -- `scenarios/33-core-syntax-lisp-mode-100.feature`
-- [ ] 34 Core pp (5/5), unsafep (5/5) & copyright (4/4) printer/editing parity -- `tasks/34-core-pp-unsafep-copyright-100.md` -- G32 -> G34 -- `scenarios/34-core-pp-unsafep-copyright-100.feature`
-- [ ] 35 Core track-changes (1/1) & before/after-change-functions hook parity -- `tasks/35-core-track-changes-hooks-100.md` -- G32 -> G35 -- `scenarios/35-core-track-changes-hooks-100.feature`
-- [ ] 36 WAVE-EXIT Sterile Core 100%: 100% Core src-tests & pure-Elisp corpus, honest bench_gate, owner demo -- `tasks/36-wave-exit-sterile-core-100.md` -- G33, G34, G35 -> G36 -- `scenarios/36-wave-exit-sterile-core-100.feature`
+- [x] 33 Core syntax (1/1), lisp (36/36) & lisp-mode (25/25) parse-partial-sexp parity -- `tasks/33-core-syntax-lisp-mode-100.md` -- G32 -> G33 -- `scenarios/33-core-syntax-lisp-mode-100.feature`
+- [x] 34 Core pp (5/5), unsafep (5/5) & copyright (4/4) printer/editing parity -- `tasks/34-core-pp-unsafep-copyright-100.md` -- G32 -> G34 -- `scenarios/34-core-pp-unsafep-copyright-100.feature`
+- [x] 35 Core track-changes (1/1) & before/after-change-functions hook parity -- `tasks/35-core-track-changes-hooks-100.md` -- G32 -> G35 -- `scenarios/35-core-track-changes-hooks-100.feature`
+- [x] 36 WAVE-EXIT Sterile Core 100%: 100% Core src-tests & pure-Elisp corpus, honest bench_gate, owner demo -- `tasks/36-wave-exit-sterile-core-100.md` -- G33, G34, G35 -> G36 -- `scenarios/36-wave-exit-sterile-core-100.feature`
 
 ---
 

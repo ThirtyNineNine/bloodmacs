@@ -6998,10 +6998,13 @@ priv fn subr_run_hook_wrapped(
         return funcall(mut vm, wrap_fn, call_args.view_of())
     }
 
+    let root_mark = vm.roots_stack.len()
     let cur = val
-    while runtime.value.is_cons(cur) {
+    let steps: u64 = 0
+    while runtime.value.is_cons(cur) && steps < 4096 {
         let elem = vm.car_fast(cur)
         cur = vm.cdr_fast(cur)
+        steps += 1
         if elem == runtime.value.V_T {
             // Buffer-local hook sentinel `t`: also run default value!
             let def_v = if !vm.host.is_empty() {
@@ -7014,38 +7017,42 @@ priv fn subr_run_hook_wrapped(
                     || vm.car_fast(def_v) == runtime.symbol.sym_val_of(runtime.symbol.SYM_LAMBDA)
                     || vm.car_fast(def_v) == runtime.symbol.sym_val_of(runtime.symbol.SYM_CLOSURE)
                 if def_single {
-                    let call_args: Vec<u64> = Vec.with_capacity(1 + extra_n)
-                    call_args.push(def_v)
-                    for i in 0..extra_n { call_args.push(extra[i]) }
-                    match funcall(mut vm, wrap_fn, call_args.view_of()) {
-                        .Ok(r) => if r != runtime.value.V_NIL { return .Ok(r) },
-                        other => return other,
-                    }
+                    vm.roots_stack.push(def_v)
                 } else {
                     let gcur = def_v
-                    while runtime.value.is_cons(gcur) {
+                    let gsteps: u64 = 0
+                    while runtime.value.is_cons(gcur) && gsteps < 4096 {
                         let ge = vm.car_fast(gcur)
                         gcur = vm.cdr_fast(gcur)
-                        let call_args: Vec<u64> = Vec.with_capacity(1 + extra_n)
-                        call_args.push(ge)
-                        for i in 0..extra_n { call_args.push(extra[i]) }
-                        match funcall(mut vm, wrap_fn, call_args.view_of()) {
-                            .Ok(r) => if r != runtime.value.V_NIL { return .Ok(r) },
-                            other => return other,
+                        gsteps += 1
+                        if ge != runtime.value.V_T && ge != runtime.value.V_NIL {
+                            vm.roots_stack.push(ge)
                         }
                     }
                 }
             }
-        } else {
-            let call_args: Vec<u64> = Vec.with_capacity(1 + extra_n)
-            call_args.push(elem)
-            for i in 0..extra_n { call_args.push(extra[i]) }
-            match funcall(mut vm, wrap_fn, call_args.view_of()) {
-                .Ok(r) => if r != runtime.value.V_NIL { return .Ok(r) },
-                other => return other,
-            }
+        } else if elem != runtime.value.V_NIL {
+            vm.roots_stack.push(elem)
         }
     }
+    let fn_count = vm.roots_stack.len() - root_mark
+    for i in 0..fn_count {
+        let f = vm.roots_stack[root_mark + i]
+        let call_args: Vec<u64> = Vec.with_capacity(1 + extra_n)
+        call_args.push(f)
+        for j in 0..extra_n { call_args.push(extra[j]) }
+        match funcall(mut vm, wrap_fn, call_args.view_of()) {
+            .Ok(r) => if r != runtime.value.V_NIL {
+                vm.roots_stack.truncate(root_mark)
+                return .Ok(r)
+            },
+            other => {
+                vm.roots_stack.truncate(root_mark)
+                return other
+            },
+        }
+    }
+    vm.roots_stack.truncate(root_mark)
     .Ok(runtime.value.V_NIL)
 }
 

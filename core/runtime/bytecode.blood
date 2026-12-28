@@ -8102,8 +8102,12 @@ priv fn exec_bytecode_loop_inner(
                     } else if raw_op == OP_DELETE_REGION {
                         let sv = stack[sp - 2]
                         let ev = stack[sp - 1]
-                        if runtime.value.is_fix(sv) && runtime.value.is_fix(ev) {
-                            match core.host_editor.fast_delete_region(mut vm, sv, ev) {
+                        if runtime.value.is_fix(sv) && runtime.value.is_fix(ev) && core.host_editor_edit.can_fast_edit_no_hooks(vm) {
+                            vm.bc_stack = move stack
+                            let dr = core.host_editor.fast_delete_region(mut vm, sv, ev)
+                            stack = std.mem.take(mut vm.bc_stack)
+                            st.bc_cap = stack.len()
+                            match dr {
                                 .Ok(rv) => {
                                     stack[sp - 2] = rv
                                     sp -= 1
@@ -8170,9 +8174,14 @@ priv fn exec_bytecode_loop_inner(
                 st.bc_cap = stack.len()
             },
             101 => {
-                // QOP_INSERTN: fast 1-arg string insert (`buf_ins_del_200k`, `undo_50k`)
-                if arg == 1 && !vm.host.is_empty() && runtime.value.is_str(stack[sp - 1]) {
-                    match core.host_editor.fast_insert_1(mut vm, stack[sp - 1]) {
+                // QOP_INSERTN: fast 1-arg string insert (`buf_ins_del_200k`, `undo_50k`) when no Elisp hooks/overlays can run
+                if arg == 1 && !vm.host.is_empty() && runtime.value.is_str(stack[sp - 1]) && core.host_editor_edit.can_fast_edit_no_hooks(vm) {
+                    let s_arg = stack[sp - 1]
+                    vm.bc_stack = move stack
+                    let ir = core.host_editor.fast_insert_1(mut vm, s_arg)
+                    stack = std.mem.take(mut vm.bc_stack)
+                    st.bc_cap = stack.len()
+                    match ir {
                         .Ok(iv) => {
                             stack[sp - 1] = iv
                             continue
