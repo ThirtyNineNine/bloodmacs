@@ -41,74 +41,140 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 ## Modules
 
 > [!NOTE]
-> Measured live via [`./scripts/parity_report.sh`](scripts/parity_report.sh) and [`./scripts/defun_diff.py`](scripts/defun_diff.py) on unmodified `emacs/lisp/emacs-lisp/ert.el` (no ERT shims):
-> **1,317 / 1,516 Linux C `DEFUN`s live (86%; Core 927 / 927 = 100%, TUI 369 / 369 = 100%)** · **`loadup.el` 108 / 108 (10.59 MiB `.bdmp`, 9.2 ms cold start)** · **`emacs/test/src/*-tests.el`: 32 / 49 PASS + 14 skip-only (43 / 43 Core+TUI suites `0 unexpected`)** · **`emacs/test/lisp/emacs-lisp/*-tests.el`: 68 / 68 1:1 Oracle parity (67 / 68 `0 unexpected` + `package-vc-tests.el` exact Oracle match)**.
-> Uniform `Parity, %` rule: `expected / (expected + unexpected)` from live ERT runs on unmodified `emacs/test/src/*-tests.el` (`0%` on load/read/timeout error or when `expected = 0`); `0%` for future-wave / unmeasured rows.
+> Measured live via [`./scripts/judge.py`](scripts/judge.py), [`./scripts/defun_diff.py`](scripts/defun_diff.py), and [`./scripts/parity_report.sh`](scripts/parity_report.sh) against frozen **GNU Emacs 32.0.50** on unmodified `emacs/test/` (zero shims):
+> **1,451 / 1,516 Linux C `DEFUN`s live (95%)** · **716 / 732 C `DEFVAR`s bound (97%)** · **`loadup.el` 108 / 108 (11.0 MiB `.bdmp`, 8.5 ms cold start)** · **`emacs/test/src/*-tests.el`: 47 / 49 clean (709 expected, 0 unexpected; `comp-tests.el` FAIL, `treesit-tests.el` not wired)** · **`emacs/test/lisp/`: 68 / 460 test files verified (`emacs-lisp` 100%; remaining 392 stdlib/mode test files pending full-corpus run)**.
+> Strict `Parity, %` rule: `expected / (expected + unexpected)` from live unmodified ERT runs (`0%` on load/read/runtime failure, unmeasured suites, or unverified interactive/GUI sessions).
 
-### Core Checkpoint
+### 1. Elisp Runtime & Bootstrap
 
-| Name | Min, % | Parity, % |
-|---|---:|---:|
-| `alloc.c` | 100% | 100% |
-| `chartab.c` | 100% | 100% |
-| `character.c` | 100% | 100% |
-| `floatfns.c` | 100% | 100% |
-| `bignum.c` | 100% | 100% |
-| `lread.c` | 100% | 100% |
-| `print.c` | 100% | 100% |
-| `eval.c` | 100% | 100% |
-| `data.c` | 100% | 100% |
-| `fns.c` | 100% | 100% |
-| `doc.c` | 100% | 100% |
-| `profiler.c` | 100% | 100% |
-| `bytecode.c` | 100% | 100% |
-| `bytecomp.el` / `byte-opt.el` | 100% | 100% |
-| `editfns.c` | 100% | 100% |
-| `buffer.c` | 100% | 100% |
-| `marker.c` | 100% | 100% |
-| `intervals.c` / `itree.c` | 90% | 100% |
-| `undo.c` | 90% | 100% |
-| `search.c` | 100% | 100% |
-| `regex-emacs.c` | 100% | 100% |
-| `syntax.c` | 90% | 100% |
-| `fileio.c` / `filelock.c` | 100% | 100% |
-| `process.c` / `callproc.c` | 90% | 100% |
-| `coding.c` / `charset.c` | 85% | 100% |
-| `inotify.c` | 80% | 100% |
-| `json.c` | 100% | 100% |
-| `xml.c` | 100% | 100% |
-| `decompress.c` | 100% | 100% |
-| `sqlite.c` | 100% | 100% |
-| `emacs-module.c` | 90% | 100% |
-| `pdumper.c` | 100% | 100% |
-| `loadup.el` | 100% | 100% |
-| **Core Checkpoint** | **97%** | **100%** |
+| Name | Min, % | Parity, % | Description |
+|---|---:|---:|---|
+| `alloc.c` | 100% | 100% | Memory & GC |
+| `data.c` | 100% | 100% | Types & variables |
+| `eval.c` | 100% | 100% | Elisp evaluator |
+| `fns.c` | 100% | 100% | Lists & hash-tables |
+| `bytecode.c` | 100% | 100% | Bytecode VM |
+| `lread.c` | 100% | 100% | Lisp reader |
+| `print.c` | 100% | 100% | Lisp printer |
+| `floatfns.c` | 100% | 100% | Floating-point math |
+| `character.c` | 100% | 100% | Unicode characters |
+| `chartab.c` | 100% | 100% | Character tables |
+| `doc.c` | 100% | 100% | Docstring loader |
+| `profiler.c` | 100% | 100% | CPU/mem profiler |
+| `emacs.c` | 100% | 100% | Entrypoint & signals |
+| `pdumper.c` | 100% | 100% | Portable dumper |
+| `loadup.el` | 100% | 100% | Standard bootstrap |
+| **Elisp Runtime & Bootstrap** | **100%** | **100%** | **Core VM & dump** |
 
-### TUI Checkpoint
+### 2. Editing & Text Engine
 
-| Name | Min, % | Parity, % |
-|---|---:|---:|
-| `keymap.c` | 100% | 100% |
-| `keyboard.c` | 95% | 100% |
-| `minibuf.c` | 100% | 100% |
-| `window.c` | 95% | 100% |
-| `xdisp.c` | 85% | 100% |
-| `term.c` | 95% | 100% |
-| `bidi.c` | 80% | 100% |
-| `startup.el` | 100% | 100% |
-| `package.el` / `use-package.el` | 95% | 100% |
-| **TUI Checkpoint** | **94%** | **100%** |
+| Name | Min, % | Parity, % | Description |
+|---|---:|---:|---|
+| `buffer.c` | 100% | 100% | Buffer management |
+| `insdel.c` | 100% | 100% | Gap-buffer edits |
+| `editfns.c` | 100% | 100% | Point & regions |
+| `marker.c` | 100% | 100% | Buffer markers |
+| `textprop.c` | 95% | 100% | Text properties |
+| `undo.c` | 95% | 100% | Undo history |
+| `search.c` | 100% | 100% | String search |
+| `regex-emacs.c` | 100% | 100% | Regex engine |
+| `syntax.c` | 95% | 100% | Syntax tables |
+| `casefiddle.c` | 100% | 100% | Case conversion |
+| `casetab.c` | 100% | 100% | Case tables |
+| `category.c` | 95% | 100% | Char categories |
+| `composite.c` | 95% | 100% | Glyph composition |
+| **Editing & Text Engine** | **98%** | **100%** | **Buffer & text core** |
 
-### UI Checkpoint
+### 3. OS, I/O, Encodings & Native Formats
 
-| Name | Min, % | Parity, % |
-|---|---:|---:|
-| `pgtk` | 95% | 0% |
-| `xfaces.c` / `font.c` | 90% | 0% |
-| `image.c` | 85% | 0% |
-| `comp.c` | 90% | 45% |
-| `treesit.c` | 95% | 0% |
-| **UI Checkpoint** | **91%** | **9%** |
+| Name | Min, % | Parity, % | Description |
+|---|---:|---:|---|
+| `fileio.c` | 100% | 100% | File I/O |
+| `filelock.c` | 100% | 100% | File locking |
+| `dired.c` | 100% | 100% | Directory listing |
+| `process.c` | 95% | 100% | Async processes |
+| `callproc.c` | 95% | 100% | Sync subprocesses |
+| `sysdep.c` | 95% | 100% | POSIX syscalls |
+| `timefns.c` | 100% | 100% | Time & clocks |
+| `atimer.c` | 95% | 100% | Async timers |
+| `inotify.c` | 90% | 100% | File notifications |
+| `thread.c` | 95% | 100% | Cooperative threads |
+| `coding.c` | 90% | 100% | Coding systems |
+| `charset.c` | 90% | 100% | Character sets |
+| `ccl.c` | 90% | 100% | CCL bytecode |
+| `gnutls.c` | 90% | 100% | TLS networking |
+| `json.c` | 100% | 100% | JSON parser |
+| `xml.c` | 100% | 100% | XML/HTML parser |
+| `decompress.c` | 100% | 100% | Zlib decompression |
+| `sqlite.c` | 100% | 100% | SQLite engine |
+| `emacs-module.c` | 95% | 100% | Dynamic C modules |
+| **OS, I/O, Encodings & Formats** | **96%** | **100%** | **System & format layer** |
+
+### 4. Interactive TUI & Editor Shell
+
+| Name | Min, % | Parity, % | Description |
+|---|---:|---:|---|
+| `keymap.c` | 100% | 100% | Key bindings |
+| `keyboard.c` | 95% | 100% | Input event loop |
+| `callint.c` | 100% | 100% | Interactive commands |
+| `cmds.c` | 100% | 100% | Basic edit commands |
+| `minibuf.c` | 100% | 100% | Minibuffer completion |
+| `window.c` | 95% | 100% | Window layout |
+| `frame.c` | 95% | 100% | Frame management |
+| `dispnew.c` | 90% | 100% | Screen updates |
+| `xdisp.c` | 90% | 100% | Display & redisplay |
+| `indent.c` | 95% | 100% | Column & indent |
+| `term.c` | 95% | 100% | TTY output |
+| `terminal.c` | 95% | 100% | Terminal handles |
+| `menu.c` | 90% | 100% | Menus & dialogs |
+| `textconv.c` | 90% | 100% | Input conversion |
+| `bidi.c` | 85% | 100% | Bidirectional text |
+| `emacs -nw` | 95% | 0% | Live TTY editing |
+| **Interactive TUI & Shell** | **94%** | **94%** | **Terminal editor** |
+
+### 5. GUI, Native Compilation, Tree-sitter & Daemon
+
+| Name | Min, % | Parity, % | Description |
+|---|---:|---:|---|
+| `xfaces.c` | 95% | 100% | Faces & colors |
+| `font.c` | 95% | 100% | Font engine |
+| `fontset.c` | 90% | 100% | Fontset mapping |
+| `fringe.c` | 90% | 100% | Window fringes |
+| `image.c` | 90% | 100% | Image decoding |
+| `lcms.c` | 95% | 100% | Color management |
+| `pgtk` | 95% | 0% | Live Wayland/X11 GUI |
+| `comp.c` | 95% | 0% | Native Elisp compiler |
+| `treesit.c` | 95% | 0% | Tree-sitter AST |
+| `dbusbind.c` | 90% | 0% | D-Bus IPC |
+| `sound.c` | 85% | 0% | Audio playback |
+| `emacsclient` | 95% | 0% | Daemon & client |
+| **GUI, Comp, Tree-sitter & Daemon** | **93%** | **50%** | **Full desktop Emacs** |
+
+### 6. Standard Lisp Ecosystem (`emacs/test/lisp/`)
+
+| Name | Min, % | Parity, % | Description |
+|---|---:|---:|---|
+| `lisp/emacs-lisp` | 100% | 100% | Core Elisp libraries |
+| `startup.el` | 100% | 100% | Startup & CLI |
+| `package.el` | 95% | 100% | Package manager |
+| `use-package.el` | 95% | 100% | Package configuration |
+| `lisp/files` | 95% | 0% | Files, dired, buffers |
+| `lisp/progmodes` | 95% | 0% | Programming modes |
+| `lisp/textmodes` | 95% | 0% | Text & markup modes |
+| `lisp/org` | 95% | 0% | Org mode |
+| `lisp/vc` | 95% | 0% | Version control |
+| `lisp/eshell` | 95% | 0% | Emacs shell |
+| `lisp/net` | 90% | 0% | Network & TRAMP |
+| `lisp/url` | 90% | 0% | HTTP/URL client |
+| `lisp/mail` | 90% | 0% | Mail & MIME |
+| `lisp/gnus` | 90% | 0% | News & mail reader |
+| `lisp/erc` | 90% | 0% | IRC client |
+| `lisp/calendar` | 90% | 0% | Calendar & diary |
+| `lisp/international` | 90% | 0% | Multilingual & Mule |
+| `lisp/image` | 90% | 0% | Image viewing |
+| `lisp/calc` | 90% | 0% | Calculator |
+| `lisp/so-long` | 95% | 0% | Long-line handling |
+| **Standard Lisp Ecosystem** | **94%** | **20%** | **Full `emacs/test/lisp/`** |
 
 ---
 
