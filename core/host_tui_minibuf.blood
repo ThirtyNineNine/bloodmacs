@@ -1,0 +1,3031 @@
+namespace core.host_tui_minibuf
+
+// Wave 2 Task 39: GNU Emacs 32.0.50 `minibuf.c` & completion C-primitives (`sid` 1800..=1839).
+// Registered AFTER `core.host_ui` and `core.host_editor` so missing primitives are added and
+// upgraded primitives cleanly override older implementations.
+//
+// SubrId allocation (`1800..=1824`):
+//   1800: abort-minibuffers
+//   1801: active-minibuffer-window
+//   1802: completing-read
+//   1803: completion--flex-cost-gotoh
+//   1804: innermost-minibuffer-p
+//   1805: internal-complete-buffer
+//   1806: minibuffer-contents
+//   1807: minibuffer-contents-no-properties
+//   1808: minibuffer-innermost-command-loop-p
+//   1809: minibuffer-prompt
+//   1810: read-buffer
+//   1811: read-command
+//   1812: read-function
+//   1813: read-string
+//   1814: read-variable
+//   1815: set-minibuffer-window
+//   1816: read-from-minibuffer       (upgrade override)
+//   1817: try-completion             (upgrade override)
+//   1818: all-completions            (upgrade override)
+//   1819: test-completion            (upgrade override)
+//   1820: minibuffer-depth           (upgrade override)
+//   1821: minibufferp                (upgrade override)
+//   1822: minibuffer-prompt-end      (upgrade override)
+//   1823: yes-or-no-p                (upgrade override — inhibit-interaction parity)
+//   1824: assoc-string               (upgrade override — bare string/symbol + Unicode fold)
+
+priv const COLL_FUNCTION: u8 = 0
+priv const COLL_LIST: u8 = 1
+priv const COLL_OBARRAY_HT: u8 = 2
+priv const COLL_OBARRAY_VEC: u8 = 3
+priv const COLL_HASH_TABLE: u8 = 4
+
+priv const FLEX_MAX_MATRIX_SIZE: u64 = 65536
+priv const FLEX_GAP_OPEN_COST: i32 = 10
+priv const FLEX_GAP_EXTEND_COST: i32 = 1
+priv const FLEX_POS_INF: i32 = 1073741823
+
+// =========================================================================
+// Registration (STRICTLY 0-alloc — safe for tiny `Vm.new(16)` unit tests!)
+// =========================================================================
+
+pub fn register(mut vm: runtime.gc.Vm) {
+    // 16 newly wired `minibuf.c` DEFUNs (1800..=1815)
+    runtime.obarray.register_subr(mut vm, "abort-minibuffers", 1800)
+    runtime.obarray.register_subr(mut vm, "active-minibuffer-window", 1801)
+    runtime.obarray.register_subr(mut vm, "completing-read", 1802)
+    runtime.obarray.register_subr(mut vm, "completion--flex-cost-gotoh", 1803)
+    runtime.obarray.register_subr(mut vm, "innermost-minibuffer-p", 1804)
+    runtime.obarray.register_subr(mut vm, "internal-complete-buffer", 1805)
+    runtime.obarray.register_subr(mut vm, "minibuffer-contents", 1806)
+    runtime.obarray.register_subr(mut vm, "minibuffer-contents-no-properties", 1807)
+    runtime.obarray.register_subr(mut vm, "minibuffer-innermost-command-loop-p", 1808)
+    runtime.obarray.register_subr(mut vm, "minibuffer-prompt", 1809)
+    runtime.obarray.register_subr(mut vm, "read-buffer", 1810)
+    runtime.obarray.register_subr(mut vm, "read-command", 1811)
+    runtime.obarray.register_subr(mut vm, "read-function", 1812)
+    runtime.obarray.register_subr(mut vm, "read-string", 1813)
+    runtime.obarray.register_subr(mut vm, "read-variable", 1814)
+    runtime.obarray.register_subr(mut vm, "set-minibuffer-window", 1815)
+
+    // Upgraded `minibuf.c` overrides (1816..=1824)
+    runtime.obarray.register_subr(mut vm, "read-from-minibuffer", 1816)
+    runtime.obarray.register_subr(mut vm, "try-completion", 1817)
+    runtime.obarray.register_subr(mut vm, "all-completions", 1818)
+    runtime.obarray.register_subr(mut vm, "test-completion", 1819)
+    runtime.obarray.register_subr(mut vm, "minibuffer-depth", 1820)
+    runtime.obarray.register_subr(mut vm, "minibufferp", 1821)
+    runtime.obarray.register_subr(mut vm, "minibuffer-prompt-end", 1822)
+    runtime.obarray.register_subr(mut vm, "yes-or-no-p", 1823)
+    runtime.obarray.register_subr(mut vm, "assoc-string", 1824)
+}
+
+pub fn dispatch(
+    mut vm: runtime.gc.Vm,
+    sid: u16,
+    arg_base: u64,
+    arg_len: u64,
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    match sid {
+        1800 => subr_abort_minibuffers(mut vm, arg_len),
+        1801 => subr_active_minibuffer_window(mut vm, arg_len),
+        1802 => subr_completing_read(mut vm, arg_base, arg_len),
+        1803 => subr_completion_flex_cost_gotoh(mut vm, arg_base, arg_len),
+        1804 => subr_innermost_minibuffer_p(mut vm, arg_base, arg_len),
+        1805 => subr_internal_complete_buffer(mut vm, arg_base, arg_len),
+        1806 => subr_minibuffer_contents(mut vm, arg_len, true),
+        1807 => subr_minibuffer_contents(mut vm, arg_len, false),
+        1808 => subr_minibuffer_innermost_command_loop_p(mut vm, arg_base, arg_len),
+        1809 => subr_minibuffer_prompt(mut vm, arg_len),
+        1810 => subr_read_buffer(mut vm, arg_base, arg_len),
+        1811 => subr_read_command(mut vm, arg_base, arg_len),
+        1812 => subr_read_function(mut vm, arg_base, arg_len),
+        1813 => subr_read_string(mut vm, arg_base, arg_len),
+        1814 => subr_read_variable(mut vm, arg_base, arg_len),
+        1815 => subr_set_minibuffer_window(mut vm, arg_base, arg_len),
+        1816 => subr_read_from_minibuffer(mut vm, arg_base, arg_len),
+        1817 => subr_try_completion(mut vm, arg_base, arg_len),
+        1818 => subr_all_completions(mut vm, arg_base, arg_len),
+        1819 => subr_test_completion(mut vm, arg_base, arg_len),
+        1820 => subr_minibuffer_depth(mut vm, arg_len),
+        1821 => subr_minibufferp(mut vm, arg_base, arg_len),
+        1822 => subr_minibuffer_prompt_end(mut vm, arg_len),
+        1823 => subr_yes_or_no_p(mut vm, arg_base, arg_len),
+        1824 => subr_assoc_string(mut vm, arg_base, arg_len),
+        _ => .Signal { sym: runtime.symbol.SYM_VOID_FUNCTION, data: runtime.symbol.sym_val_of(sid.to_u32()) },
+    }
+}
+
+// =========================================================================
+// Shared Internal Helpers (Symbol / Signal / Window / Buffer / String)
+// =========================================================================
+
+@inline(always)
+priv fn is_live_str(vm: runtime.gc.Vm, v: u64) -> bool {
+    if !runtime.value.is_str(v) { return false }
+    let si = runtime.value.as_idx(v)
+    si < vm.strings.len() && vm.strings[si].alive
+}
+
+priv fn is_sym_named(vm: runtime.gc.Vm, v: u64, target: str) -> bool {
+    if runtime.symbol.sym_id_of(v) is .Some(sid) {
+        let si = sid.to_u64()
+        return si < vm.syms.len() && vm.syms[si].name == target
+    }
+    false
+}
+
+priv fn intern_sym(mut vm: runtime.gc.Vm, name: str) -> Result<u64, runtime.control.Control> {
+    match runtime.obarray.intern_str(mut vm, name) {
+        .Ok(v) => .Ok(v),
+        .Err(he) => .Err(runtime.control.sig_of_heap_err(he)),
+    }
+}
+
+priv fn get_sym_val_opt(vm: runtime.gc.Vm, name: str) -> Option<u64> {
+    if runtime.obarray.intern_soft_str(vm, name) is .Some(sv) {
+        if runtime.symbol.sym_id_of(sv) is .Some(sid) {
+            let si = sid.to_u64()
+            if si < vm.syms.len() && (vm.syms[si].flags & runtime.symbol.SYM_BOUND) != 0 {
+                return .Some(vm.syms[si].val)
+            }
+        }
+    }
+    .None
+}
+
+priv fn set_internal_sym(mut vm: runtime.gc.Vm, name: str, val: u64) {
+    if runtime.obarray.intern_str(mut vm, name) is .Ok(sv) {
+        if runtime.symbol.sym_id_of(sv) is .Some(sid) {
+            let si = sid.to_u64()
+            if si < vm.syms.len() {
+                vm.syms[si].val = val
+                vm.syms[si].flags = vm.syms[si].flags | runtime.symbol.SYM_BOUND
+            }
+        }
+    }
+}
+
+priv fn is_sym_fbound(vm: runtime.gc.Vm, name: str) -> Option<u64> {
+    if runtime.obarray.intern_soft_str(vm, name) is .Some(sv) {
+        if runtime.symbol.sym_id_of(sv) is .Some(sid) {
+            let si = sid.to_u64()
+            if si < vm.syms.len() && (vm.syms[si].flags & runtime.symbol.SYM_FBOUND) != 0 {
+                return .Some(sv)
+            }
+        }
+    }
+    .None
+}
+
+priv fn signal_error_msg(mut vm: runtime.gc.Vm, msg: str) -> runtime.control.Control {
+    let bs: [u8] = msg
+    match vm.alloc_bytes(bs, true) {
+        .Ok(ms) => match vm.alloc_cons(ms, runtime.value.V_NIL) {
+            .Ok(cell) => .Signal { sym: runtime.symbol.SYM_ERROR, data: cell },
+            .Err(he) => runtime.control.sig_of_heap_err(he),
+        },
+        .Err(he) => runtime.control.sig_of_heap_err(he),
+    }
+}
+
+priv fn signal_invalid_read_syntax(mut vm: runtime.gc.Vm, msg: str) -> runtime.control.Control {
+    let bs: [u8] = msg
+    match vm.alloc_bytes(bs, true) {
+        .Ok(ms) => match vm.alloc_cons(ms, runtime.value.V_NIL) {
+            .Ok(cell) => .Signal { sym: runtime.symbol.SYM_INVALID_READ_SYNTAX, data: cell },
+            .Err(he) => runtime.control.sig_of_heap_err(he),
+        },
+        .Err(he) => runtime.control.sig_of_heap_err(he),
+    }
+}
+
+priv fn ensure_inhibited_interaction_conds(mut vm: runtime.gc.Vm, csid: u32) {
+    let ci = csid.to_u64()
+    if ci >= vm.syms.len() { return }
+    let ec_key = runtime.symbol.sym_val_of(runtime.symbol.SYM_ERROR_CONDITIONS)
+    let cur = vm.syms[ci].plist
+    let steps: u32 = 0
+    while runtime.value.is_cons(cur) && steps < 256 {
+        let k = vm.car_fast(cur)
+        let rest = vm.cdr_fast(cur)
+        if !runtime.value.is_cons(rest) { break }
+        if k == ec_key && vm.car_fast(rest) != runtime.value.V_NIL {
+            return
+        }
+        cur = vm.cdr_fast(rest)
+        steps += 1
+    }
+    let err_v = runtime.symbol.sym_val_of(runtime.symbol.SYM_ERROR)
+    let self_v = runtime.symbol.sym_val_of(csid)
+    if vm.alloc_cons(err_v, runtime.value.V_NIL) is .Ok(c1) {
+        if vm.alloc_cons(self_v, c1) is .Ok(conds) {
+            let old_p = vm.syms[ci].plist
+            if vm.alloc_cons(conds, old_p) is .Ok(p1) {
+                if vm.alloc_cons(ec_key, p1) is .Ok(p2) {
+                    vm.syms[ci].plist = p2
+                }
+            }
+        }
+    }
+}
+
+/// 1:1 GNU Emacs `minibuf.c:barf_if_interaction_inhibited`:
+/// Signals `'inhibited-interaction` with `error-conditions` `(inhibited-interaction error)`
+/// whenever `inhibit-interaction` is non-nil.
+priv fn barf_if_interaction_inhibited(mut vm: runtime.gc.Vm) -> Option<runtime.control.Control> {
+    if get_sym_val_opt(vm, "inhibit-interaction") is .Some(v) {
+        if v != runtime.value.V_NIL {
+            if runtime.obarray.intern_str(mut vm, "inhibited-interaction") is .Ok(sym_v) {
+                if runtime.symbol.sym_id_of(sym_v) is .Some(csid) {
+                    ensure_inhibited_interaction_conds(mut vm, csid)
+                    return .Some(.Signal { sym: csid, data: runtime.value.V_NIL })
+                }
+            }
+            return .Some(signal_error_msg(mut vm, "Interaction inhibited"))
+        }
+    }
+    .None
+}
+
+priv fn spec_bind_named(mut vm: runtime.gc.Vm, name: str, val: u64) {
+    if runtime.obarray.intern_str(mut vm, name) is .Ok(sv) {
+        if runtime.symbol.sym_id_of(sv) is .Some(sid) {
+            runtime.eval.spec_bind_dyn(mut vm, sid, val)
+        }
+    }
+}
+
+priv fn completion_ignore_case_on(mut vm: runtime.gc.Vm) -> bool {
+    core.host.ensure_sym_cache(mut vm)
+    let sid = vm.host[0].sym_cache.completion_ignore_case
+    core.host.fast_sym_val_or_nil(vm, sid) != runtime.value.V_NIL
+}
+
+priv fn alist_get_eq(vm: runtime.gc.Vm, alist: u64, key: u64) -> Option<u64> {
+    let cur = alist
+    let steps: u32 = 0
+    while runtime.value.is_cons(cur) && steps < 1024 {
+        let pair = vm.car_fast(cur)
+        if runtime.value.is_cons(pair) && vm.car_fast(pair) == key {
+            return .Some(vm.cdr_fast(pair))
+        }
+        cur = vm.cdr_fast(cur)
+        steps += 1
+    }
+    .None
+}
+
+priv fn alist_set_eq(mut vm: runtime.gc.Vm, alist: u64, key: u64, val: u64) -> Result<u64, runtime.control.Control> {
+    let cur = alist
+    let steps: u32 = 0
+    while runtime.value.is_cons(cur) && steps < 1024 {
+        let pair = vm.car_fast(cur)
+        if runtime.value.is_cons(pair) && vm.car_fast(pair) == key {
+            let pidx = runtime.value.as_cons_idx(pair)
+            vm.cons[pidx].cdr = val
+            return .Ok(alist)
+        }
+        cur = vm.cdr_fast(cur)
+        steps += 1
+    }
+    let cell = match vm.alloc_cons(key, val) {
+        .Ok(c) => c,
+        .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
+    }
+    match vm.alloc_cons(cell, alist) {
+        .Ok(head) => .Ok(head),
+        .Err(he) => .Err(runtime.control.sig_of_heap_err(he)),
+    }
+}
+
+priv fn get_or_alloc_window_handle(mut vm: runtime.gc.Vm, win_id: u32) -> Result<u64, runtime.control.Control> {
+    let key = runtime.value.mk_fix(win_id.to_i64())
+    let alist = get_sym_val_opt(vm, "internal--window-handles") ?? runtime.value.V_NIL
+    if alist_get_eq(vm, alist, key) is .Some(h) {
+        return .Ok(h)
+    }
+    let handle = match vm.alloc_veclike(move runtime.pool.VecLikeData.Window(win_id)) {
+        .Ok(v) => v,
+        .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
+    }
+    let updated = alist_set_eq(mut vm, alist, key, handle)?
+    set_internal_sym(mut vm, "internal--window-handles", updated)
+    .Ok(handle)
+}
+
+priv fn ensure_live_current_buf(mut vm: runtime.gc.Vm) -> u32 {
+    core.host.ensure_host(mut vm)
+    let cur = vm.host[0].buffers.current_buf
+    if cur != editor.buffer.BUF_NONE && vm.host[0].buffers.is_alive(cur) {
+        return cur
+    }
+    let sid = vm.host[0].buffers.get_buffer_create("*scratch*")
+    let _ = vm.host[0].buffers.set_buffer(sid)
+    sid
+}
+
+priv fn current_buf_handle(mut vm: runtime.gc.Vm) -> Result<u64, runtime.control.Control> {
+    let cur = ensure_live_current_buf(mut vm)
+    match core.host.get_or_alloc_buf_handle(mut vm, cur) {
+        .Ok(h) => .Ok(h),
+        .Err(he) => .Err(runtime.control.sig_of_heap_err(he)),
+    }
+}
+
+/// Ensures `" *Minibuf-0*"` exists at slot 0 of `minibuffer-list` (1:1 `minibuf.c:init_minibuf_once`).
+priv fn ensure_minibuf_0(mut vm: runtime.gc.Vm) -> u64 {
+    core.host.ensure_host(mut vm)
+    let ml = get_sym_val_opt(vm, "minibuffer-list") ?? runtime.value.V_NIL
+    if runtime.value.is_cons(ml) {
+        return ml
+    }
+    let prev_cur = vm.host[0].buffers.current_buf
+    let mb0_id = vm.host[0].buffers.get_buffer_create_inhibit(" *Minibuf-0*", true).0
+    if prev_cur != editor.buffer.BUF_NONE && vm.host[0].buffers.is_alive(prev_cur) {
+        let _ = vm.host[0].buffers.set_buffer(prev_cur)
+    }
+    let mb0_h = match core.host.get_or_alloc_buf_handle(mut vm, mb0_id) {
+        .Ok(h) => h,
+        .Err(_) => return runtime.value.V_NIL,
+    }
+    let list0 = match vm.alloc_cons(mb0_h, runtime.value.V_NIL) {
+        .Ok(c) => c,
+        .Err(_) => return runtime.value.V_NIL,
+    }
+    set_internal_sym(mut vm, "minibuffer-list", list0)
+    list0
+}
+
+priv fn nth_list_elem(vm: runtime.gc.Vm, list: u64, n: u64) -> u64 {
+    let cur = list
+    let i: u64 = 0
+    while runtime.value.is_cons(cur) && i < n {
+        cur = vm.cdr_fast(cur)
+        i += 1
+    }
+    if runtime.value.is_cons(cur) { vm.car_fast(cur) } else { runtime.value.V_NIL }
+}
+
+priv fn memq_list(vm: runtime.gc.Vm, item: u64, list: u64) -> bool {
+    let cur = list
+    let steps: u32 = 0
+    while runtime.value.is_cons(cur) && steps < 65536 {
+        if vm.car_fast(cur) == item { return true }
+        cur = vm.cdr_fast(cur)
+        steps += 1
+    }
+    false
+}
+
+/// 1:1 `minibuf.c:this_minibuffer_depth`: returns 1..=minibuf_level if `buf_h` is an active
+/// minibuffer, or 0 otherwise.
+priv fn this_minibuffer_depth(vm: runtime.gc.Vm, buf_h: u64) -> u64 {
+    if vm.host.is_empty() { return 0 }
+    let level = vm.host[0].minibuf.depth.to_u64()
+    if level == 0 { return 0 }
+    let ml = get_sym_val_opt(vm, "minibuffer-list") ?? runtime.value.V_NIL
+    if !runtime.value.is_cons(ml) { return 0 }
+    let cur = vm.cdr_fast(ml)
+    let i: u64 = 1
+    while runtime.value.is_cons(cur) && i <= level {
+        if vm.car_fast(cur) == buf_h {
+            return i
+        }
+        cur = vm.cdr_fast(cur)
+        i += 1
+    }
+    0
+}
+
+/// 1:1 `minibuf.c:live_minibuffer_p`: `*Minibuf-0*` is never live; active slots `1..=minibuf_level` are.
+priv fn live_minibuffer_p(vm: runtime.gc.Vm, buf_h: u64) -> bool {
+    let ml = get_sym_val_opt(vm, "minibuffer-list") ?? runtime.value.V_NIL
+    if !runtime.value.is_cons(ml) { return false }
+    if vm.car_fast(ml) == buf_h { return false }
+    this_minibuffer_depth(vm, buf_h) > 0
+}
+
+priv fn current_command_loop_level(mut vm: runtime.gc.Vm) -> i64 needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if is_sym_fbound(vm, "recursion-depth") is .Some(rd_sym) {
+        let no_args: [u64; 0] = []
+        if runtime.eval.funcall(mut vm, rd_sym, no_args) is .Ok(v) {
+            if runtime.value.is_fix(v) {
+                return runtime.value.as_fix(v)
+            }
+        }
+    }
+    core.host.ensure_host(mut vm)
+    vm.host[0].minibuf.depth.to_i64()
+}
+
+priv fn minibuf_c_loop_level(vm: runtime.gc.Vm, depth: u64) -> i64 {
+    let cll = get_sym_val_opt(vm, "bloodmacs--minibuf-cmd-loop-levels") ?? runtime.value.V_NIL
+    let v = nth_list_elem(vm, cll, depth)
+    if runtime.value.is_fix(v) {
+        runtime.value.as_fix(v)
+    } else {
+        depth.to_i64()
+    }
+}
+
+priv fn alloc_sym_name_str(mut vm: runtime.gc.Vm, sid: u32) -> Result<u64, runtime.control.Control> {
+    let si = sid.to_u64()
+    if si >= vm.syms.len() {
+        return .Err(core.host.wrong_type(runtime.symbol.sym_val_of(sid)))
+    }
+    if (vm.syms[si].flags & runtime.symbol.SYM_UNIBYTE) != 0 {
+        let raw_opt: Option<Vec<u8>> = match vm.sym_raw_names.get_view(sid) {
+            .Some(rv) => .Some(rv.to_owned()),
+            .None => .None,
+        }
+        if raw_opt is .Some(rvec) {
+            return match vm.alloc_bytes(rvec.view_of(), false) {
+                .Ok(sv) => .Ok(sv),
+                .Err(he) => .Err(runtime.control.sig_of_heap_err(he)),
+            }
+        }
+        let s_copy = vm.syms[si].name.clone()
+        let bs: [u8] = s_copy
+        return match vm.alloc_bytes(bs, false) {
+            .Ok(sv) => .Ok(sv),
+            .Err(he) => .Err(runtime.control.sig_of_heap_err(he)),
+        }
+    }
+    let s_copy = vm.syms[si].name.clone()
+    let bs: [u8] = s_copy
+    let has_hi = false
+    for k in 0..bs.len() {
+        if bs[k] >= 128u8 {
+            has_hi = true
+            break
+        }
+    }
+    match vm.alloc_bytes(bs, has_hi) {
+        .Ok(sv) => .Ok(sv),
+        .Err(he) => .Err(runtime.control.sig_of_heap_err(he)),
+    }
+}
+
+// =========================================================================
+// Multibyte / Unibyte Emacs Character Decoding & String Comparison Engine
+// =========================================================================
+
+@inline(always)
+@overflow(wrap)
+priv fn decode_emacs_char(bs: [u8], pos: u64, mb: bool, any_mb: bool) -> (u32, u64) {
+    let n = bs.len()
+    if !mb {
+        let b = bs[pos].to_u32()
+        let cp = if any_mb && b >= 128u32 { 0x3FFF00u32 | b } else { b }
+        return (cp, 1)
+    }
+    let b0 = bs[pos].to_u32()
+    if b0 < 128u32 {
+        return (b0, 1)
+    }
+    if (b0 == 0xC0u32 || b0 == 0xC1u32) && pos + 1 < n && (bs[pos + 1].to_u32() & 0xC0u32) == 0x80u32 {
+        let raw = ((b0 & 1u32) << 6) | (bs[pos + 1].to_u32() & 0x3Fu32)
+        return (0x3FFF80u32 | raw, 2)
+    }
+    if (b0 & 0xE0u32) == 0xC0u32 && pos + 1 < n && (bs[pos + 1].to_u32() & 0xC0u32) == 0x80u32 {
+        let cp = ((b0 & 0x1Fu32) << 6) | (bs[pos + 1].to_u32() & 0x3Fu32)
+        return (cp, 2)
+    }
+    if (b0 & 0xF0u32) == 0xE0u32 && pos + 2 < n
+        && (bs[pos + 1].to_u32() & 0xC0u32) == 0x80u32
+        && (bs[pos + 2].to_u32() & 0xC0u32) == 0x80u32
+    {
+        let cp = ((b0 & 0x0Fu32) << 12) | ((bs[pos + 1].to_u32() & 0x3Fu32) << 6) | (bs[pos + 2].to_u32() & 0x3Fu32)
+        return (cp, 3)
+    }
+    if (b0 & 0xF8u32) == 0xF0u32 && pos + 3 < n
+        && (bs[pos + 1].to_u32() & 0xC0u32) == 0x80u32
+        && (bs[pos + 2].to_u32() & 0xC0u32) == 0x80u32
+        && (bs[pos + 3].to_u32() & 0xC0u32) == 0x80u32
+    {
+        let cp = ((b0 & 0x07u32) << 18) | ((bs[pos + 1].to_u32() & 0x3Fu32) << 12) | ((bs[pos + 2].to_u32() & 0x3Fu32) << 6) | (bs[pos + 3].to_u32() & 0x3Fu32)
+        return (cp, 4)
+    }
+    (0x3FFF00u32 | b0, 1)
+}
+
+@inline(always)
+priv fn fold_char(cp: u32) -> u32 {
+    if cp < 128u32 {
+        if cp >= 65u32 && cp <= 90u32 { cp + 32u32 } else { cp }
+    } else {
+        editor.casefiddle.downcase_char(cp)
+    }
+}
+
+priv fn bytes_char_len(bs: [u8], mb: bool) -> u64 {
+    let n = bs.len()
+    if !mb { return n }
+    let p: u64 = 0
+    let c: u64 = 0
+    while p < n {
+        if bs[p] < 128u8 {
+            p += 1
+        } else {
+            let d = decode_emacs_char(bs, p, true, true)
+            p += d.1
+        }
+        c += 1
+    }
+    c
+}
+
+priv fn str_char_len_val(vm: runtime.gc.Vm, v: u64) -> u64 {
+    let si = runtime.value.as_idx(v)
+    let mb = vm.strings[si].multibyte
+    bytes_char_len(vm.strings[si].bytes.view_of(), mb)
+}
+
+priv fn str_has_prefix(vm: runtime.gc.Vm, cand: u64, prefix: u64, ignore_case: bool) -> bool {
+    let ci = runtime.value.as_idx(cand)
+    let pi = runtime.value.as_idx(prefix)
+    let mb_c = vm.strings[ci].multibyte
+    let mb_p = vm.strings[pi].multibyte
+    let bs_c = vm.strings[ci].bytes.view_of()
+    let bs_p = vm.strings[pi].bytes.view_of()
+    let nc = bs_c.len()
+    let np = bs_p.len()
+    if np == 0 { return true }
+    if !ignore_case && mb_c == mb_p {
+        if nc < np { return false }
+        if bs_c[0] != bs_p[0] { return false }
+        for k in 1..np {
+            if bs_c[k] != bs_p[k] { return false }
+        }
+        return true
+    }
+    let any_mb = mb_c || mb_p
+    let pc: u64 = 0
+    let pp: u64 = 0
+    while pp < np {
+        if pc >= nc { return false }
+        let bc = bs_c[pc]
+        let bp = bs_p[pp]
+        if bc < 128u8 && bp < 128u8 {
+            if ignore_case {
+                let lc = if bc >= 65u8 && bc <= 90u8 { bc + 32u8 } else { bc }
+                let lp = if bp >= 65u8 && bp <= 90u8 { bp + 32u8 } else { bp }
+                if lc != lp { return false }
+            } else if bc != bp {
+                return false
+            }
+            pc += 1
+            pp += 1
+        } else {
+            let dc = decode_emacs_char(bs_c, pc, mb_c, any_mb)
+            let dp = decode_emacs_char(bs_p, pp, mb_p, any_mb)
+            let cc = if ignore_case { fold_char(dc.0) } else { dc.0 }
+            let cp = if ignore_case { fold_char(dp.0) } else { dp.0 }
+            if cc != cp { return false }
+            pc += dc.1
+            pp += dp.1
+        }
+    }
+    true
+}
+
+priv fn str_eq_val(vm: runtime.gc.Vm, a: u64, b: u64, ignore_case: bool) -> bool {
+    if a == b { return true }
+    let ai = runtime.value.as_idx(a)
+    let bi = runtime.value.as_idx(b)
+    let mb_a = vm.strings[ai].multibyte
+    let mb_b = vm.strings[bi].multibyte
+    let bs_a = vm.strings[ai].bytes.view_of()
+    let bs_b = vm.strings[bi].bytes.view_of()
+    let na = bs_a.len()
+    let nb = bs_b.len()
+    if !ignore_case && mb_a == mb_b {
+        if na != nb { return false }
+        for k in 0..na {
+            if bs_a[k] != bs_b[k] { return false }
+        }
+        return true
+    }
+    let any_mb = mb_a || mb_b
+    let pa: u64 = 0
+    let pb: u64 = 0
+    while pa < na && pb < nb {
+        let ba = bs_a[pa]
+        let bb = bs_b[pb]
+        if ba < 128u8 && bb < 128u8 {
+            if ignore_case {
+                let la = if ba >= 65u8 && ba <= 90u8 { ba + 32u8 } else { ba }
+                let lb = if bb >= 65u8 && bb <= 90u8 { bb + 32u8 } else { bb }
+                if la != lb { return false }
+            } else if ba != bb {
+                return false
+            }
+            pa += 1
+            pb += 1
+        } else {
+            let da = decode_emacs_char(bs_a, pa, mb_a, any_mb)
+            let db = decode_emacs_char(bs_b, pb, mb_b, any_mb)
+            let ca = if ignore_case { fold_char(da.0) } else { da.0 }
+            let cb = if ignore_case { fold_char(db.0) } else { db.0 }
+            if ca != cb { return false }
+            pa += da.1
+            pb += db.1
+        }
+    }
+    pa == na && pb == nb
+}
+
+/// Counts matching leading characters of `a` and `b` up to `max_chars` (1:1 `Fcompare_strings`).
+priv fn str_common_prefix_chars(vm: runtime.gc.Vm, a: u64, b: u64, max_chars: u64, ignore_case: bool) -> u64 {
+    let ai = runtime.value.as_idx(a)
+    let bi = runtime.value.as_idx(b)
+    let mb_a = vm.strings[ai].multibyte
+    let mb_b = vm.strings[bi].multibyte
+    let bs_a = vm.strings[ai].bytes.view_of()
+    let bs_b = vm.strings[bi].bytes.view_of()
+    let na = bs_a.len()
+    let nb = bs_b.len()
+    let any_mb = mb_a || mb_b
+    let pa: u64 = 0
+    let pb: u64 = 0
+    let matched: u64 = 0
+    while matched < max_chars && pa < na && pb < nb {
+        let ba = bs_a[pa]
+        let bb = bs_b[pb]
+        if ba < 128u8 && bb < 128u8 {
+            if ignore_case {
+                let la = if ba >= 65u8 && ba <= 90u8 { ba + 32u8 } else { ba }
+                let lb = if bb >= 65u8 && bb <= 90u8 { bb + 32u8 } else { bb }
+                if la != lb { break }
+            } else if ba != bb {
+                break
+            }
+            pa += 1
+            pb += 1
+        } else {
+            let da = decode_emacs_char(bs_a, pa, mb_a, any_mb)
+            let db = decode_emacs_char(bs_b, pb, mb_b, any_mb)
+            let ca = if ignore_case { fold_char(da.0) } else { da.0 }
+            let cb = if ignore_case { fold_char(db.0) } else { db.0 }
+            if ca != cb { break }
+            pa += da.1
+            pb += db.1
+        }
+        matched += 1
+    }
+    matched
+}
+
+priv fn str_prefix_substr(mut vm: runtime.gc.Vm, s: u64, nchars: u64) -> Result<u64, runtime.control.Control> {
+    let si = runtime.value.as_idx(s)
+    let mb = vm.strings[si].multibyte
+    let total_b = vm.strings[si].bytes.len()
+    let end_b: u64 = if !mb {
+        if nchars < total_b { nchars } else { total_b }
+    } else {
+        let bs = vm.strings[si].bytes.view_of()
+        let p: u64 = 0
+        let c: u64 = 0
+        while c < nchars && p < total_b {
+            if bs[p] < 128u8 {
+                p += 1
+            } else {
+                let d = decode_emacs_char(bs, p, true, true)
+                p += d.1
+            }
+            c += 1
+        }
+        p
+    }
+    let out: Vec<u8> = Vec.with_capacity(end_b)
+    for k in 0..end_b {
+        out.push(vm.strings[si].bytes[k])
+    }
+    match vm.alloc_bytes(out.view_of(), mb) {
+        .Ok(v) => .Ok(v),
+        .Err(he) => .Err(runtime.control.sig_of_heap_err(he)),
+    }
+}
+
+priv fn decode_str_chars(vm: runtime.gc.Vm, s: u64, fold: bool) -> Vec<u32> {
+    let si = runtime.value.as_idx(s)
+    let mb = vm.strings[si].multibyte
+    let bs = vm.strings[si].bytes.view_of()
+    let n = bs.len()
+    let out: Vec<u32> = Vec.with_capacity(n)
+    let p: u64 = 0
+    while p < n {
+        let d = decode_emacs_char(bs, p, mb, mb)
+        let cp = if fold { fold_char(d.0) } else { d.0 }
+        out.push(cp)
+        p += d.1
+    }
+    out
+}
+
+// =========================================================================
+// Completion Helpers: Collection Classifier, `completion-regexp-list`, Predicate
+// =========================================================================
+
+priv fn custom_obarray_ht(vm: runtime.gc.Vm, ob: u64) -> Option<u64> {
+    if !runtime.value.is_veclike(ob) { return .None }
+    let vi = runtime.value.as_idx(ob)
+    if vi >= vm.veclikes.len() { return .None }
+    match vm.veclikes[vi] {
+        .Record(elems) => {
+            if elems.len() >= 2 && is_sym_named(vm, elems[0], "obarray") {
+                .Some(elems[1])
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn is_cons_function(vm: runtime.gc.Vm, c: u64) -> bool {
+    let h = vm.car_fast(c)
+    h == runtime.symbol.sym_val_of(runtime.symbol.SYM_LAMBDA)
+        || h == runtime.symbol.sym_val_of(runtime.symbol.SYM_CLOSURE)
+        || is_sym_named(vm, h, "autoload")
+}
+
+/// 1:1 `minibuf.c` collection type classifier:
+/// - `COLL_HASH_TABLE`: hash-table
+/// - `COLL_OBARRAY_HT`: `obarray-make` record `#s(obarray <ht>)`
+/// - `COLL_OBARRAY_VEC`: legacy vector obarray
+/// - `COLL_LIST`: `nil` or non-function cons (string/symbol list or alist)
+/// - `COLL_FUNCTION`: callable completion function
+priv fn classify_collection(vm: runtime.gc.Vm, coll: u64) -> u8 {
+    if coll == runtime.value.V_NIL {
+        return COLL_LIST
+    }
+    if runtime.value.is_cons(coll) {
+        return if is_cons_function(vm, coll) { COLL_FUNCTION } else { COLL_LIST }
+    }
+    if runtime.value.is_veclike(coll) {
+        let vi = runtime.value.as_idx(coll)
+        if vi < vm.veclikes.len() {
+            let k = runtime.pool.veclike_kind(vm.veclikes[vi])
+            if k == .HashTable {
+                return COLL_HASH_TABLE
+            }
+            if k == .Vector {
+                return COLL_OBARRAY_VEC
+            }
+            if k == .Record {
+                if custom_obarray_ht(vm, coll) is .Some(_) {
+                    return COLL_OBARRAY_HT
+                }
+            }
+        }
+    }
+    COLL_FUNCTION
+}
+
+priv fn hash_table_id_of(vm: runtime.gc.Vm, ht_v: u64) -> Option<u64> {
+    if !runtime.value.is_veclike(ht_v) { return .None }
+    let vi = runtime.value.as_idx(ht_v)
+    if vi >= vm.veclikes.len() { return .None }
+    match vm.veclikes[vi] {
+        .HashTable(hid) => {
+            let hi = hid.to_u64()
+            if hi < vm.hash_tables.len() { .Some(hi) } else { .None }
+        },
+        _ => .None,
+    }
+}
+
+priv fn vec_len_of(vm: runtime.gc.Vm, v: u64) -> u64 {
+    if !runtime.value.is_veclike(v) { return 0 }
+    let vi = runtime.value.as_idx(v)
+    if vi >= vm.veclikes.len() { return 0 }
+    match vm.veclikes[vi] {
+        .Vector(elems) => elems.len(),
+        _ => 0,
+    }
+}
+
+priv fn vec_elem_of(vm: runtime.gc.Vm, v: u64, idx: u64) -> Option<u64> {
+    if !runtime.value.is_veclike(v) { return .None }
+    let vi = runtime.value.as_idx(v)
+    if vi >= vm.veclikes.len() { return .None }
+    match vm.veclikes[vi] {
+        .Vector(elems) => if idx < elems.len() { .Some(elems[idx]) } else { .None },
+        _ => .None,
+    }
+}
+
+/// 1:1 `minibuf.c:match_regexps`: tests `str_v` against every regexp in `re_list`
+/// using `ignore_case` without modifying `match-data`.
+priv fn match_completion_regexps(
+    mut vm: runtime.gc.Vm,
+    str_v: u64,
+    re_list: u64,
+    ignore_case: bool,
+) -> Result<bool, runtime.control.Control> {
+    if re_list == runtime.value.V_NIL {
+        return .Ok(true)
+    }
+    core.host.ensure_host(mut vm)
+    let si = runtime.value.as_idx(str_v)
+    if si >= vm.strings.len() || !vm.strings[si].alive {
+        return .Ok(false)
+    }
+    let str_mb = vm.strings[si].multibyte
+    let cur = re_list
+    let steps: u32 = 0
+    while runtime.value.is_cons(cur) && steps < 4096 {
+        let re_v = vm.car_fast(cur)
+        cur = vm.cdr_fast(cur)
+        steps += 1
+        if !is_live_str(vm, re_v) {
+            return .Err(core.host.wrong_type(re_v))
+        }
+        let ri = runtime.value.as_idx(re_v)
+        let pat_mb = vm.strings[ri].multibyte
+        let pat_bytes = std.mem.take(mut vm.strings[ri].bytes)
+        let slot_res = vm.host[0].regex_cache.get_or_compile_id(re_v, vm.mut_epoch, pat_bytes.view_of(), ignore_case, pat_mb)
+        vm.strings[ri].bytes = move pat_bytes
+        let slot = match slot_res {
+            .Ok(s) => s,
+            .Err(msg) => return .Err(core.host_editor.signal_invalid_regexp(mut vm, msg)),
+        }
+        let str_bytes = std.mem.take(mut vm.strings[si].bytes)
+        let stbl = vm.host[0].syntax_table
+        let res_raw = vm.host[0].regex_cache.exec_slot_forward(
+            slot,
+            str_bytes.view_of(),
+            0,
+            str_bytes.len(),
+            stbl,
+            editor.regex.ExecLimits.default(),
+            { => false },
+            str_mb,
+            false,
+        )
+        vm.strings[si].bytes = move str_bytes
+        match res_raw {
+            .Ok(.Some(_)) => (),
+            .Ok(.None) => return .Ok(false),
+            .Err(msg) => return .Err(signal_error_msg(mut vm, msg)),
+        }
+    }
+    .Ok(true)
+}
+
+priv fn call_completion_pred(
+    mut vm: runtime.gc.Vm,
+    pred: u64,
+    ctype: u8,
+    elt: u64,
+    val: u64,
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if ctype == COLL_HASH_TABLE {
+        let pargs2: [u64; 2] = [elt, val]
+        return runtime.eval.funcall(mut vm, pred, pargs2)
+    }
+    let pargs1: [u64; 1] = [elt]
+    runtime.eval.funcall(mut vm, pred, pargs1)
+}
+
+/// Converts a candidate key (string or symbol) into a Lisp string value, or `.None` if neither.
+priv fn key_to_lisp_str(mut vm: runtime.gc.Vm, key_v: u64) -> Result<Option<u64>, runtime.control.Control> {
+    if is_live_str(vm, key_v) {
+        return .Ok(.Some(key_v))
+    }
+    if runtime.symbol.sym_id_of(key_v) is .Some(sid) {
+        let sv = alloc_sym_name_str(mut vm, sid)?
+        return .Ok(.Some(sv))
+    }
+    .Ok(.None)
+}
+
+// =========================================================================
+// 1817: `try-completion` (exact GNU Emacs 32 `minibuf.c:1615-1834`)
+// =========================================================================
+
+priv fn try_completion_impl(
+    mut vm: runtime.gc.Vm,
+    str_v_in: u64,
+    coll_in: u64,
+    pred_in: u64,
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if !is_live_str(vm, str_v_in) {
+        return core.host.wrong_type(str_v_in)
+    }
+    let ctype = classify_collection(vm, coll_in)
+    if ctype == COLL_FUNCTION {
+        let fargs: [u64; 3] = [str_v_in, pred_in, runtime.value.V_NIL]
+        return runtime.eval.funcall(mut vm, coll_in, fargs)
+    }
+
+    let ic = completion_ignore_case_on(mut vm)
+    let re_list_in = get_sym_val_opt(vm, "completion-regexp-list") ?? runtime.value.V_NIL
+    let str_chars = str_char_len_val(vm, str_v_in)
+
+    let store_coll = if ctype == COLL_OBARRAY_HT {
+        match custom_obarray_ht(vm, coll_in) {
+            .Some(ht) => ht,
+            .None => return .Ok(runtime.value.V_NIL),
+        }
+    } else {
+        coll_in
+    }
+
+    // GC-rooted state slots:
+    //   +0: str_v   +1: store_coll   +2: pred   +3: re_list
+    //   +4: tail    +5: bestmatch    +6: elt    +7: eltstring
+    //   +8: elt_val
+    let rmark = vm.roots_stack.len()
+    vm.roots_stack.push(str_v_in)
+    vm.roots_stack.push(store_coll)
+    vm.roots_stack.push(pred_in)
+    vm.roots_stack.push(re_list_in)
+    vm.roots_stack.push(store_coll)
+    vm.roots_stack.push(runtime.value.V_NIL)
+    vm.roots_stack.push(runtime.value.V_NIL)
+    vm.roots_stack.push(runtime.value.V_NIL)
+    vm.roots_stack.push(runtime.value.V_NIL)
+
+    let bestmatchsize: u64 = 0
+    let matchcount: u64 = 0
+    let idx: u64 = 0
+    let list_steps: u64 = 0
+
+    while true {
+        let elt: u64 = runtime.value.V_NIL
+        let elt_val: u64 = runtime.value.V_NIL
+        let raw_key: u64 = runtime.value.V_NIL
+
+        if ctype == COLL_LIST {
+            let tail = vm.roots_stack[rmark + 4]
+            if !runtime.value.is_cons(tail) || list_steps >= 2000000 {
+                break
+            }
+            elt = vm.car_fast(tail)
+            vm.roots_stack[rmark + 4] = vm.cdr_fast(tail)
+            list_steps += 1
+            raw_key = if runtime.value.is_cons(elt) { vm.car_fast(elt) } else { elt }
+        } else if ctype == COLL_OBARRAY_VEC {
+            let live_v = vm.roots_stack[rmark + 1]
+            let vlen = vec_len_of(vm, live_v)
+            let found_v = false
+            while idx < vlen {
+                let cur_idx = idx
+                idx += 1
+                if vec_elem_of(vm, live_v, cur_idx) is .Some(ev) {
+                    if ev != runtime.value.V_NIL && ev != runtime.value.mk_fix(0) {
+                        elt = ev
+                        raw_key = ev
+                        found_v = true
+                        break
+                    }
+                }
+            }
+            if !found_v { break }
+        } else {
+            // COLL_OBARRAY_HT or COLL_HASH_TABLE
+            let live_ht = vm.roots_stack[rmark + 1]
+            let .Some(hi) = hash_table_id_of(vm, live_ht) else { break }
+            let cap = vm.hash_tables[hi].ctrl.len()
+            let found_h = false
+            while idx < cap {
+                let cur_idx = idx
+                idx += 1
+                if vm.hash_tables[hi].ctrl[cur_idx] >= 2u8 {
+                    let hk = vm.hash_tables[hi].keys[cur_idx]
+                    let hv = vm.hash_tables[hi].vals[cur_idx]
+                    if ctype == COLL_OBARRAY_HT {
+                        elt = hv
+                        raw_key = hk
+                    } else {
+                        elt = hk
+                        elt_val = hv
+                        raw_key = hk
+                    }
+                    found_h = true
+                    break
+                }
+            }
+            if !found_h { break }
+        }
+
+        vm.roots_stack[rmark + 6] = elt
+        vm.roots_stack[rmark + 8] = elt_val
+        let eltstr_opt = match key_to_lisp_str(mut vm, raw_key) {
+            .Ok(o) => o,
+            .Err(sig) => {
+                vm.roots_stack.truncate(rmark)
+                return sig
+            },
+        }
+        let .Some(eltstring) = eltstr_opt else { continue }
+        vm.roots_stack[rmark + 7] = eltstring
+
+        let live_str = vm.roots_stack[rmark]
+        if !str_has_prefix(vm, eltstring, live_str, ic) {
+            continue
+        }
+
+        let live_re = vm.roots_stack[rmark + 3]
+        if live_re != runtime.value.V_NIL {
+            match match_completion_regexps(mut vm, eltstring, live_re, ic) {
+                .Ok(true) => (),
+                .Ok(false) => continue,
+                .Err(sig) => {
+                    vm.roots_stack.truncate(rmark)
+                    return sig
+                },
+            }
+        }
+
+        let live_pred = vm.roots_stack[rmark + 2]
+        if live_pred != runtime.value.V_NIL {
+            let live_elt = vm.roots_stack[rmark + 6]
+            let live_val = vm.roots_stack[rmark + 8]
+            match call_completion_pred(mut vm, live_pred, ctype, live_elt, live_val) {
+                .Ok(pv) => {
+                    if pv == runtime.value.V_NIL { continue }
+                },
+                other => {
+                    vm.roots_stack.truncate(rmark)
+                    return other
+                },
+            }
+        }
+
+        // Reload GC-rooted values after possible predicate funcall
+        let cur_eltstr = vm.roots_stack[rmark + 7]
+        let cur_str = vm.roots_stack[rmark]
+        let cur_best = vm.roots_stack[rmark + 5]
+        let elt_chars = str_char_len_val(vm, cur_eltstr)
+
+        if cur_best == runtime.value.V_NIL {
+            matchcount = 1
+            vm.roots_stack[rmark + 5] = cur_eltstr
+            bestmatchsize = elt_chars
+        } else {
+            let compare = if bestmatchsize < elt_chars { bestmatchsize } else { elt_chars }
+            let matchsize = str_common_prefix_chars(vm, cur_best, cur_eltstr, compare, ic)
+            let old_best = cur_best
+            if ic {
+                let best_chars = str_char_len_val(vm, cur_best)
+                let elt_is_exact = matchsize == elt_chars
+                let best_is_exact = matchsize == best_chars
+                // 1:1 `minibuf.c:1780-1805`:
+                // 1. Prefer an exact match (except for case) over a longer non-exact match
+                // 2. On tie (both exact or neither exact), prefer a candidate preserving input's exact case
+                let switch_best = (elt_is_exact && matchsize < best_chars)
+                    || (elt_is_exact == best_is_exact
+                        && str_has_prefix(vm, cur_eltstr, cur_str, false)
+                        && !str_has_prefix(vm, cur_best, cur_str, false))
+                if switch_best {
+                    vm.roots_stack[rmark + 5] = cur_eltstr
+                }
+            }
+            // 1:1 `minibuf.c:1808-1816` (bug#11339: distinguish case-different matches under ignore-case!)
+            let distinct = bestmatchsize != elt_chars
+                || bestmatchsize != matchsize
+                || (ic && str_common_prefix_chars(vm, old_best, cur_eltstr, compare, false) < compare)
+            if distinct && matchcount <= 1 {
+                matchcount += 1
+            }
+            bestmatchsize = matchsize
+            if matchsize <= str_chars && !ic && matchcount > 1 {
+                break
+            }
+        }
+    }
+
+    let final_best = vm.roots_stack[rmark + 5]
+    let final_str = vm.roots_stack[rmark]
+    vm.roots_stack.truncate(rmark)
+
+    if final_best == runtime.value.V_NIL {
+        return .Ok(runtime.value.V_NIL)
+    }
+    if matchcount == 1 && str_eq_val(vm, final_best, final_str, false) {
+        return .Ok(runtime.value.V_T)
+    }
+    match str_prefix_substr(mut vm, final_best, bestmatchsize) {
+        .Ok(sv) => .Ok(sv),
+        .Err(sig) => sig,
+    }
+}
+
+priv fn subr_try_completion(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if arg_len < 2 || arg_len > 3 { return core.host.wrong_arity() }
+    let str_v = vm.arg_stack[arg_base]
+    let coll = vm.arg_stack[arg_base + 1]
+    let pred = if arg_len >= 3 { vm.arg_stack[arg_base + 2] } else { runtime.value.V_NIL }
+    try_completion_impl(mut vm, str_v, coll, pred)
+}
+
+// =========================================================================
+// 1818: `all-completions` (ultra-fast `bench_gate` path + exact `minibuf.c:1846-1984`)
+// =========================================================================
+
+priv fn all_completions_impl(
+    mut vm: runtime.gc.Vm,
+    str_v_in: u64,
+    coll_in: u64,
+    pred_in: u64,
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if !is_live_str(vm, str_v_in) {
+        return core.host.wrong_type(str_v_in)
+    }
+    let ctype = classify_collection(vm, coll_in)
+    if ctype == COLL_FUNCTION {
+        let fargs: [u64; 3] = [str_v_in, pred_in, runtime.value.V_T]
+        return runtime.eval.funcall(mut vm, coll_in, fargs)
+    }
+
+    let ic = completion_ignore_case_on(mut vm)
+    let re_list_in = get_sym_val_opt(vm, "completion-regexp-list") ?? runtime.value.V_NIL
+
+    // Ultra-fast zero-string-alloc path for string lists (`pred == nil && !ic && re_list == nil`).
+    // Keeps `bench_gate` `all_completions_20k` well below 45% vs GNU Emacs 32!
+    if ctype == COLL_LIST && pred_in == runtime.value.V_NIL && !ic && re_list_in == runtime.value.V_NIL {
+        if coll_in == runtime.value.V_NIL {
+            return .Ok(runtime.value.V_NIL)
+        }
+        let psi = runtime.value.as_idx(str_v_in)
+        let p_len = vm.strings[psi].bytes.len()
+        let p_mb = vm.strings[psi].multibyte
+        let p_ascii = true
+        for k in 0..p_len {
+            if vm.strings[psi].bytes[k] >= 128u8 {
+                p_ascii = false
+                break
+            }
+        }
+        let p0: u8 = if p_len > 0 { vm.strings[psi].bytes[0] } else { 0u8 }
+        let hit_vals: Vec<u64> = Vec.with_capacity(64)
+        let all_fast = true
+        let slow = coll_in
+        let fast = coll_in
+        let step: u64 = 0
+        let cyclic = false
+        while runtime.value.is_cons(fast) {
+            let elt = vm.car_fast(fast)
+            if !runtime.value.is_str(elt) {
+                all_fast = false
+                break
+            }
+            let esi = runtime.value.as_idx(elt)
+            if esi >= vm.strings.len() || !vm.strings[esi].alive {
+                all_fast = false
+                break
+            }
+            if !p_ascii && vm.strings[esi].multibyte != p_mb {
+                all_fast = false
+                break
+            }
+            let elen = vm.strings[esi].bytes.len()
+            if elen >= p_len && (p_len == 0 || vm.strings[esi].bytes[0] == p0) {
+                let matched = true
+                let k: u64 = 1
+                while k < p_len {
+                    if vm.strings[esi].bytes[k] != vm.strings[psi].bytes[k] {
+                        matched = false
+                        break
+                    }
+                    k += 1
+                }
+                if matched {
+                    hit_vals.push(elt)
+                }
+            }
+            fast = vm.cdr_fast(fast)
+            step += 1
+            if (step & 1) == 0 && runtime.value.is_cons(slow) {
+                slow = vm.cdr_fast(slow)
+                if fast == slow {
+                    cyclic = true
+                    break
+                }
+            }
+        }
+        if !cyclic && all_fast && fast == runtime.value.V_NIL {
+            let list_acc = runtime.value.V_NIL
+            let j = hit_vals.len()
+            while j > 0 {
+                j -= 1
+                let c_fast = vm.alloc_cons_fast(hit_vals[j], list_acc)
+                if c_fast != runtime.value.V_UNBOUND {
+                    list_acc = c_fast
+                } else {
+                    list_acc = match vm.alloc_cons(hit_vals[j], list_acc) {
+                        .Ok(c) => c,
+                        .Err(he) => return runtime.control.sig_of_heap_err(he),
+                    }
+                }
+            }
+            return .Ok(list_acc)
+        }
+    }
+
+    let store_coll = if ctype == COLL_OBARRAY_HT {
+        match custom_obarray_ht(vm, coll_in) {
+            .Some(ht) => ht,
+            .None => return .Ok(runtime.value.V_NIL),
+        }
+    } else {
+        coll_in
+    }
+
+    // GC-rooted state slots:
+    //   +0: str_v   +1: store_coll   +2: pred   +3: re_list
+    //   +4: tail    +5: rev_matches  +6: elt    +7: eltstring
+    //   +8: elt_val
+    let rmark = vm.roots_stack.len()
+    vm.roots_stack.push(str_v_in)
+    vm.roots_stack.push(store_coll)
+    vm.roots_stack.push(pred_in)
+    vm.roots_stack.push(re_list_in)
+    vm.roots_stack.push(store_coll)
+    vm.roots_stack.push(runtime.value.V_NIL)
+    vm.roots_stack.push(runtime.value.V_NIL)
+    vm.roots_stack.push(runtime.value.V_NIL)
+    vm.roots_stack.push(runtime.value.V_NIL)
+
+    let idx: u64 = 0
+    let list_steps: u64 = 0
+
+    while true {
+        let elt: u64 = runtime.value.V_NIL
+        let elt_val: u64 = runtime.value.V_NIL
+        let raw_key: u64 = runtime.value.V_NIL
+
+        if ctype == COLL_LIST {
+            let tail = vm.roots_stack[rmark + 4]
+            if !runtime.value.is_cons(tail) || list_steps >= 2000000 {
+                break
+            }
+            elt = vm.car_fast(tail)
+            vm.roots_stack[rmark + 4] = vm.cdr_fast(tail)
+            list_steps += 1
+            raw_key = if runtime.value.is_cons(elt) { vm.car_fast(elt) } else { elt }
+        } else if ctype == COLL_OBARRAY_VEC {
+            let live_v = vm.roots_stack[rmark + 1]
+            let vlen = vec_len_of(vm, live_v)
+            let found_v = false
+            while idx < vlen {
+                let cur_idx = idx
+                idx += 1
+                if vec_elem_of(vm, live_v, cur_idx) is .Some(ev) {
+                    if ev != runtime.value.V_NIL && ev != runtime.value.mk_fix(0) {
+                        elt = ev
+                        raw_key = ev
+                        found_v = true
+                        break
+                    }
+                }
+            }
+            if !found_v { break }
+        } else {
+            let live_ht = vm.roots_stack[rmark + 1]
+            let .Some(hi) = hash_table_id_of(vm, live_ht) else { break }
+            let cap = vm.hash_tables[hi].ctrl.len()
+            let found_h = false
+            while idx < cap {
+                let cur_idx = idx
+                idx += 1
+                if vm.hash_tables[hi].ctrl[cur_idx] >= 2u8 {
+                    let hk = vm.hash_tables[hi].keys[cur_idx]
+                    let hv = vm.hash_tables[hi].vals[cur_idx]
+                    if ctype == COLL_OBARRAY_HT {
+                        elt = hv
+                        raw_key = hk
+                    } else {
+                        elt = hk
+                        elt_val = hv
+                        raw_key = hk
+                    }
+                    found_h = true
+                    break
+                }
+            }
+            if !found_h { break }
+        }
+
+        vm.roots_stack[rmark + 6] = elt
+        vm.roots_stack[rmark + 8] = elt_val
+        let eltstr_opt = match key_to_lisp_str(mut vm, raw_key) {
+            .Ok(o) => o,
+            .Err(sig) => {
+                vm.roots_stack.truncate(rmark)
+                return sig
+            },
+        }
+        let .Some(eltstring) = eltstr_opt else { continue }
+        vm.roots_stack[rmark + 7] = eltstring
+
+        let live_str = vm.roots_stack[rmark]
+        if !str_has_prefix(vm, eltstring, live_str, ic) {
+            continue
+        }
+
+        let live_re = vm.roots_stack[rmark + 3]
+        if live_re != runtime.value.V_NIL {
+            match match_completion_regexps(mut vm, eltstring, live_re, ic) {
+                .Ok(true) => (),
+                .Ok(false) => continue,
+                .Err(sig) => {
+                    vm.roots_stack.truncate(rmark)
+                    return sig
+                },
+            }
+        }
+
+        let live_pred = vm.roots_stack[rmark + 2]
+        if live_pred != runtime.value.V_NIL {
+            let live_elt = vm.roots_stack[rmark + 6]
+            let live_val = vm.roots_stack[rmark + 8]
+            match call_completion_pred(mut vm, live_pred, ctype, live_elt, live_val) {
+                .Ok(pv) => {
+                    if pv == runtime.value.V_NIL { continue }
+                },
+                other => {
+                    vm.roots_stack.truncate(rmark)
+                    return other
+                },
+            }
+        }
+
+        let live_es = vm.roots_stack[rmark + 7]
+        let live_acc = vm.roots_stack[rmark + 5]
+        let cell = match vm.alloc_cons(live_es, live_acc) {
+            .Ok(c) => c,
+            .Err(he) => {
+                vm.roots_stack.truncate(rmark)
+                return runtime.control.sig_of_heap_err(he)
+            },
+        }
+        vm.roots_stack[rmark + 5] = cell
+    }
+
+    // Reverse `rev_matches` in place (1:1 `Fnreverse (allmatches)` in `minibuf.c:1979`)
+    let rev = vm.roots_stack[rmark + 5]
+    vm.roots_stack.truncate(rmark)
+    let out = runtime.value.V_NIL
+    let cur = rev
+    while runtime.value.is_cons(cur) {
+        let next = vm.cdr_fast(cur)
+        let cidx = runtime.value.as_cons_idx(cur)
+        vm.cons[cidx].cdr = out
+        out = cur
+        cur = next
+    }
+    .Ok(out)
+}
+
+priv fn subr_all_completions(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if arg_len < 2 || arg_len > 3 { return core.host.wrong_arity() }
+    let str_v = vm.arg_stack[arg_base]
+    let coll = vm.arg_stack[arg_base + 1]
+    let pred = if arg_len >= 3 { vm.arg_stack[arg_base + 2] } else { runtime.value.V_NIL }
+    all_completions_impl(mut vm, str_v, coll, pred)
+}
+
+// =========================================================================
+// 1824: `assoc-string` (exact GNU Emacs 32 `minibuf.c:2204-2238`)
+// =========================================================================
+
+priv fn assoc_string_impl(
+    mut vm: runtime.gc.Vm,
+    key_v_in: u64,
+    list_in: u64,
+    fold: bool,
+) -> runtime.control.Control {
+    let key_str = match key_to_lisp_str(mut vm, key_v_in) {
+        .Ok(.Some(sv)) => sv,
+        .Ok(.None) => return core.host.wrong_type(key_v_in),
+        .Err(sig) => return sig,
+    }
+    let rmark = vm.roots_stack.len()
+    vm.roots_stack.push(key_str)
+    vm.roots_stack.push(list_in)
+    let steps: u64 = 0
+    while true {
+        let cur = vm.roots_stack[rmark + 1]
+        if !runtime.value.is_cons(cur) || steps >= 2000000 {
+            break
+        }
+        let elt = vm.car_fast(cur)
+        vm.roots_stack[rmark + 1] = vm.cdr_fast(cur)
+        steps += 1
+        let thiscar = if runtime.value.is_cons(elt) { vm.car_fast(elt) } else { elt }
+        if is_live_str(vm, thiscar) {
+            let live_key = vm.roots_stack[rmark]
+            if str_eq_val(vm, thiscar, live_key, fold) {
+                vm.roots_stack.truncate(rmark)
+                return .Ok(elt)
+            }
+        } else if runtime.symbol.sym_id_of(thiscar) is .Some(sid) {
+            vm.roots_stack.push(elt)
+            let sym_str = match alloc_sym_name_str(mut vm, sid) {
+                .Ok(sv) => sv,
+                .Err(sig) => {
+                    vm.roots_stack.truncate(rmark)
+                    return sig
+                },
+            }
+            let live_elt = vm.roots_stack[rmark + 2]
+            vm.roots_stack.truncate(rmark + 2)
+            let live_key = vm.roots_stack[rmark]
+            if str_eq_val(vm, sym_str, live_key, fold) {
+                vm.roots_stack.truncate(rmark)
+                return .Ok(live_elt)
+            }
+        }
+    }
+    vm.roots_stack.truncate(rmark)
+    .Ok(runtime.value.V_NIL)
+}
+
+priv fn subr_assoc_string(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len < 2 || arg_len > 3 { return core.host.wrong_arity() }
+    let key_v = vm.arg_stack[arg_base]
+    let list_v = vm.arg_stack[arg_base + 1]
+    let fold = arg_len == 3 && vm.arg_stack[arg_base + 2] != runtime.value.V_NIL
+    assoc_string_impl(mut vm, key_v, list_v, fold)
+}
+
+// =========================================================================
+// 1819: `test-completion` (exact GNU Emacs 32 `minibuf.c:2062-2154`)
+// =========================================================================
+
+priv fn test_completion_impl(
+    mut vm: runtime.gc.Vm,
+    str_v_in: u64,
+    coll_in: u64,
+    pred_in: u64,
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if !is_live_str(vm, str_v_in) {
+        return core.host.wrong_type(str_v_in)
+    }
+    let ctype = classify_collection(vm, coll_in)
+    if ctype == COLL_FUNCTION {
+        let fargs: [u64; 3] = [str_v_in, pred_in, runtime.symbol.sym_val_of(runtime.symbol.SYM_LAMBDA)]
+        return runtime.eval.funcall(mut vm, coll_in, fargs)
+    }
+
+    let ic = completion_ignore_case_on(mut vm)
+    let re_list_in = get_sym_val_opt(vm, "completion-regexp-list") ?? runtime.value.V_NIL
+
+    let rmark = vm.roots_stack.len()
+    vm.roots_stack.push(str_v_in)
+    vm.roots_stack.push(coll_in)
+    vm.roots_stack.push(pred_in)
+    vm.roots_stack.push(re_list_in)
+
+    let tem: u64 = runtime.value.V_NIL
+    let arg_val: u64 = runtime.value.V_NIL
+    let found = false
+
+    if ctype == COLL_LIST {
+        match assoc_string_impl(mut vm, str_v_in, coll_in, ic) {
+            .Ok(v) => {
+                if v != runtime.value.V_NIL {
+                    tem = v
+                    found = true
+                }
+            },
+            other => {
+                vm.roots_stack.truncate(rmark)
+                return other
+            },
+        }
+    } else if ctype == COLL_OBARRAY_HT {
+        let .Some(ht) = custom_obarray_ht(vm, coll_in) else {
+            vm.roots_stack.truncate(rmark)
+            return .Ok(runtime.value.V_NIL)
+        }
+        // O(1) direct hash lookup first (1:1 `minibuf.c:2086`)
+        match runtime.tables.gethash(vm, ht, str_v_in, runtime.value.V_UNBOUND) {
+            .Ok(fv) => {
+                if fv != runtime.value.V_UNBOUND {
+                    tem = fv
+                    found = true
+                }
+            },
+            .Err(he) => {
+                vm.roots_stack.truncate(rmark)
+                return runtime.control.sig_of_heap_err(he)
+            },
+        }
+        if !found && ic {
+            if hash_table_id_of(vm, ht) is .Some(hi) {
+                let cap = vm.hash_tables[hi].ctrl.len()
+                for idx in 0..cap {
+                    if vm.hash_tables[hi].ctrl[idx] >= 2u8 {
+                        let hk = vm.hash_tables[hi].keys[idx]
+                        if is_live_str(vm, hk) && str_eq_val(vm, str_v_in, hk, true) {
+                            tem = vm.hash_tables[hi].vals[idx]
+                            found = true
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    } else if ctype == COLL_OBARRAY_VEC {
+        let vlen = vec_len_of(vm, coll_in)
+        for idx in 0..vlen {
+            let live_coll = vm.roots_stack[rmark + 1]
+            let .Some(ev) = vec_elem_of(vm, live_coll, idx) else { continue }
+            if ev == runtime.value.V_NIL || ev == runtime.value.mk_fix(0) { continue }
+            let kstr_opt = match key_to_lisp_str(mut vm, ev) {
+                .Ok(o) => o,
+                .Err(sig) => {
+                    vm.roots_stack.truncate(rmark)
+                    return sig
+                },
+            }
+            if kstr_opt is .Some(kstr) {
+                let live_str = vm.roots_stack[rmark]
+                if str_eq_val(vm, live_str, kstr, ic) {
+                    tem = ev
+                    found = true
+                    break
+                }
+            }
+        }
+    } else {
+        // COLL_HASH_TABLE
+        match runtime.tables.gethash(vm, coll_in, str_v_in, runtime.value.V_UNBOUND) {
+            .Ok(fv) => {
+                if fv != runtime.value.V_UNBOUND {
+                    tem = str_v_in
+                    arg_val = fv
+                    found = true
+                }
+            },
+            .Err(he) => {
+                vm.roots_stack.truncate(rmark)
+                return runtime.control.sig_of_heap_err(he)
+            },
+        }
+        if !found {
+            if hash_table_id_of(vm, coll_in) is .Some(hi) {
+                let cap = vm.hash_tables[hi].ctrl.len()
+                for idx in 0..cap {
+                    let live_ht = vm.roots_stack[rmark + 1]
+                    let .Some(hi2) = hash_table_id_of(vm, live_ht) else { break }
+                    if idx >= vm.hash_tables[hi2].ctrl.len() { break }
+                    if vm.hash_tables[hi2].ctrl[idx] < 2u8 { continue }
+                    let hk = vm.hash_tables[hi2].keys[idx]
+                    let hv = vm.hash_tables[hi2].vals[idx]
+                    if is_live_str(vm, hk) {
+                        let live_str = vm.roots_stack[rmark]
+                        if str_eq_val(vm, live_str, hk, ic) {
+                            tem = hk
+                            arg_val = hv
+                            found = true
+                            break
+                        }
+                    } else if runtime.symbol.sym_id_of(hk) is .Some(sid) {
+                        let kstr = match alloc_sym_name_str(mut vm, sid) {
+                            .Ok(sv) => sv,
+                            .Err(sig) => {
+                                vm.roots_stack.truncate(rmark)
+                                return sig
+                            },
+                        }
+                        let live_str = vm.roots_stack[rmark]
+                        if str_eq_val(vm, live_str, kstr, ic) {
+                            tem = hk
+                            arg_val = hv
+                            found = true
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !found {
+        vm.roots_stack.truncate(rmark)
+        return .Ok(runtime.value.V_NIL)
+    }
+
+    vm.roots_stack.push(tem)
+    vm.roots_stack.push(arg_val)
+
+    let live_re = vm.roots_stack[rmark + 3]
+    let live_str = vm.roots_stack[rmark]
+    if live_re != runtime.value.V_NIL {
+        match match_completion_regexps(mut vm, live_str, live_re, ic) {
+            .Ok(true) => (),
+            .Ok(false) => {
+                vm.roots_stack.truncate(rmark)
+                return .Ok(runtime.value.V_NIL)
+            },
+            .Err(sig) => {
+                vm.roots_stack.truncate(rmark)
+                return sig
+            },
+        }
+    }
+
+    let live_pred = vm.roots_stack[rmark + 2]
+    let live_tem = vm.roots_stack[rmark + 4]
+    let live_arg = vm.roots_stack[rmark + 5]
+    vm.roots_stack.truncate(rmark)
+
+    if live_pred != runtime.value.V_NIL {
+        return call_completion_pred(mut vm, live_pred, ctype, live_tem, live_arg)
+    }
+    .Ok(runtime.value.V_T)
+}
+
+priv fn subr_test_completion(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if arg_len < 2 || arg_len > 3 { return core.host.wrong_arity() }
+    let str_v = vm.arg_stack[arg_base]
+    let coll = vm.arg_stack[arg_base + 1]
+    let pred = if arg_len >= 3 { vm.arg_stack[arg_base + 2] } else { runtime.value.V_NIL }
+    test_completion_impl(mut vm, str_v, coll, pred)
+}
+
+// =========================================================================
+// 1803: `completion--flex-cost-gotoh` (exact GNU Emacs 32 `minibuf.c:2346-2485`)
+// =========================================================================
+
+priv fn subr_completion_flex_cost_gotoh(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+) -> runtime.control.Control {
+    if arg_len != 2 { return core.host.wrong_arity() }
+    let pat_v = vm.arg_stack[arg_base]
+    let str_v = vm.arg_stack[arg_base + 1]
+    if !is_live_str(vm, pat_v) { return core.host.wrong_type(pat_v) }
+    if !is_live_str(vm, str_v) { return core.host.wrong_type(str_v) }
+
+    let ic = completion_ignore_case_on(mut vm)
+    let pat_chars = decode_str_chars(vm, pat_v, ic)
+    let str_chars = decode_str_chars(vm, str_v, ic)
+    let patlen = pat_chars.len()
+    let strlen = str_chars.len()
+    if patlen == 0 || strlen == 0 {
+        return .Ok(runtime.value.V_NIL)
+    }
+    let width = strlen + 1
+    let size = (patlen + 1) * width
+    if size > FLEX_MAX_MATRIX_SIZE {
+        return .Ok(runtime.value.V_NIL)
+    }
+
+    // Cheap O(N) subsequence bailout before O(N*M) Gotoh DP
+    let spi: u64 = 0
+    for ssi in 0..strlen {
+        if str_chars[ssi] == pat_chars[spi] {
+            spi += 1
+            if spi == patlen { break }
+        }
+    }
+    if spi < patlen {
+        return .Ok(runtime.value.V_NIL)
+    }
+
+    let mat_m: Vec<i32> = Vec.filled(size, FLEX_POS_INF)
+    let mat_d: Vec<i32> = Vec.filled(size, FLEX_POS_INF)
+    let lead_cost: i32 = FLEX_GAP_OPEN_COST / 2
+    for j in 0..width {
+        mat_d[j] = lead_cost
+    }
+    mat_d[0] = 0
+
+    let prev_match: u64 = 0
+    for i in 0..patlen {
+        let pc = pat_chars[i]
+        let match_seen = false
+        let row_off = (i + 1) * width
+        let prev_row_off = i * width
+        let j = prev_match
+        while j < strlen {
+            if pc == str_chars[j] {
+                if !match_seen {
+                    match_seen = true
+                    prev_match = j
+                }
+                let m_prev = mat_m[prev_row_off + j]
+                let d_prev = mat_d[prev_row_off + j]
+                mat_m[row_off + j + 1] = if m_prev < d_prev { m_prev } else { d_prev }
+            }
+            let open_c = mat_m[row_off + j] + FLEX_GAP_OPEN_COST
+            let ext_c = mat_d[row_off + j] + FLEX_GAP_EXTEND_COST
+            mat_d[row_off + j + 1] = if open_c < ext_c { open_c } else { ext_c }
+            j += 1
+        }
+    }
+
+    let best_cost: i32 = FLEX_POS_INF
+    let lastcol: i64 = -1
+    let last_row_off = patlen * width
+    for j in 0..strlen {
+        let cost = mat_m[last_row_off + j + 1]
+        if cost < best_cost {
+            best_cost = cost
+            lastcol = j.to_i64()
+        }
+    }
+    if lastcol < 0 || best_cost >= FLEX_POS_INF {
+        return .Ok(runtime.value.V_NIL)
+    }
+
+    let matches = match vm.alloc_cons(runtime.value.mk_fix(lastcol), runtime.value.V_NIL) {
+        .Ok(c) => c,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let rmark = vm.roots_stack.len()
+    vm.roots_stack.push(matches)
+    if patlen >= 2 {
+        let l: i64 = lastcol
+        let ri: i64 = (patlen - 2).to_i64()
+        while ri >= 0 {
+            let r_off = (ri.to_u64() + 1) * width
+            l -= 1
+            while l >= 0 {
+                let col_idx = r_off + l.to_u64() + 1
+                if mat_m[col_idx] < mat_d[col_idx] {
+                    break
+                }
+                l -= 1
+            }
+            let cur_m = vm.roots_stack[rmark]
+            let next_m = match vm.alloc_cons(runtime.value.mk_fix(l), cur_m) {
+                .Ok(c) => c,
+                .Err(he) => {
+                    vm.roots_stack.truncate(rmark)
+                    return runtime.control.sig_of_heap_err(he)
+                },
+            }
+            vm.roots_stack[rmark] = next_m
+            ri -= 1
+        }
+    }
+    let final_m = vm.roots_stack[rmark]
+    vm.roots_stack.truncate(rmark)
+    match vm.alloc_cons(runtime.value.mk_fix(best_cost.to_i64()), final_m) {
+        .Ok(res) => .Ok(res),
+        .Err(he) => runtime.control.sig_of_heap_err(he),
+    }
+}
+
+// =========================================================================
+// 1805: `internal-complete-buffer` (exact GNU Emacs 32 `minibuf.c:2156-2200`)
+// =========================================================================
+
+priv fn build_buffer_alist(mut vm: runtime.gc.Vm) -> Result<(u64, u64), runtime.control.Control> {
+    let cur = ensure_live_current_buf(mut vm)
+    let nbufs = vm.host[0].buffers.bufs.len()
+    let ids: Vec<u32> = Vec.with_capacity(nbufs)
+    if vm.host[0].buffers.is_alive(cur) {
+        ids.push(cur)
+    }
+    for i in 0..nbufs {
+        let id = i.to_u32()
+        if id != cur && vm.host[0].buffers.bufs[i].alive {
+            ids.push(id)
+        }
+    }
+    let total = ids.len()
+    let rmark = vm.roots_stack.len()
+    vm.roots_stack.push(runtime.value.V_NIL)
+    let j = total
+    while j > 0 {
+        j -= 1
+        let bid = ids[j]
+        let bi = bid.to_u64()
+        let bname = vm.host[0].buffers.bufs[bi].name.clone()
+        let nbs: [u8] = bname
+        let has_hi = false
+        for k in 0..nbs.len() {
+            if nbs[k] >= 128u8 {
+                has_hi = true
+                break
+            }
+        }
+        let name_v = match vm.alloc_bytes(nbs, has_hi) {
+            .Ok(v) => v,
+            .Err(he) => {
+                vm.roots_stack.truncate(rmark)
+                return .Err(runtime.control.sig_of_heap_err(he))
+            },
+        }
+        vm.roots_stack.push(name_v)
+        let buf_h = match core.host.get_or_alloc_buf_handle(mut vm, bid) {
+            .Ok(h) => h,
+            .Err(he) => {
+                vm.roots_stack.truncate(rmark)
+                return .Err(runtime.control.sig_of_heap_err(he))
+            },
+        }
+        let live_name = vm.roots_stack[rmark + 1]
+        vm.roots_stack.truncate(rmark + 1)
+        let pair = match vm.alloc_cons(live_name, buf_h) {
+            .Ok(c) => c,
+            .Err(he) => {
+                vm.roots_stack.truncate(rmark)
+                return .Err(runtime.control.sig_of_heap_err(he))
+            },
+        }
+        let live_acc = vm.roots_stack[rmark]
+        let next_acc = match vm.alloc_cons(pair, live_acc) {
+            .Ok(c) => c,
+            .Err(he) => {
+                vm.roots_stack.truncate(rmark)
+                return .Err(runtime.control.sig_of_heap_err(he))
+            },
+        }
+        vm.roots_stack[rmark] = next_acc
+    }
+    let res = vm.roots_stack[rmark]
+    vm.roots_stack.truncate(rmark)
+    .Ok((res, total))
+}
+
+priv fn str_starts_with_space(vm: runtime.gc.Vm, v: u64) -> bool {
+    if !is_live_str(vm, v) { return false }
+    let si = runtime.value.as_idx(v)
+    vm.strings[si].bytes.len() > 0 && vm.strings[si].bytes[0] == 32u8
+}
+
+priv fn subr_internal_complete_buffer(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if arg_len != 3 { return core.host.wrong_arity() }
+    let str_v = vm.arg_stack[arg_base]
+    let pred = vm.arg_stack[arg_base + 1]
+    let flag = vm.arg_stack[arg_base + 2]
+
+    if is_sym_named(vm, flag, "metadata") {
+        let s_meta = match intern_sym(mut vm, "metadata") { .Ok(s) => s, .Err(c) => return c }
+        let s_cat = match intern_sym(mut vm, "category") { .Ok(s) => s, .Err(c) => return c }
+        let s_buf = match intern_sym(mut vm, "buffer") { .Ok(s) => s, .Err(c) => return c }
+        let s_cyc = match intern_sym(mut vm, "cycle-sort-function") { .Ok(s) => s, .Err(c) => return c }
+        let s_id = match intern_sym(mut vm, "identity") { .Ok(s) => s, .Err(c) => return c }
+        let mmark = vm.roots_stack.len()
+        let p2 = match vm.alloc_cons(s_cyc, s_id) { .Ok(c) => c, .Err(he) => return runtime.control.sig_of_heap_err(he) }
+        vm.roots_stack.push(p2)
+        let l2 = match vm.alloc_cons(vm.roots_stack[mmark], runtime.value.V_NIL) {
+            .Ok(c) => c,
+            .Err(he) => { vm.roots_stack.truncate(mmark); return runtime.control.sig_of_heap_err(he) },
+        }
+        vm.roots_stack[mmark] = l2
+        let p1 = match vm.alloc_cons(s_cat, s_buf) {
+            .Ok(c) => c,
+            .Err(he) => { vm.roots_stack.truncate(mmark); return runtime.control.sig_of_heap_err(he) },
+        }
+        vm.roots_stack.push(p1)
+        let l1 = match vm.alloc_cons(vm.roots_stack[mmark + 1], vm.roots_stack[mmark]) {
+            .Ok(c) => c,
+            .Err(he) => { vm.roots_stack.truncate(mmark); return runtime.control.sig_of_heap_err(he) },
+        }
+        vm.roots_stack.truncate(mmark)
+        return match vm.alloc_cons(s_meta, l1) { .Ok(c) => .Ok(c), .Err(he) => runtime.control.sig_of_heap_err(he) }
+    }
+
+    let rmark = vm.roots_stack.len()
+    vm.roots_stack.push(str_v)
+    vm.roots_stack.push(pred)
+    vm.roots_stack.push(flag)
+
+    let balist_pair = match build_buffer_alist(mut vm) {
+        .Ok(p) => p,
+        .Err(sig) => {
+            vm.roots_stack.truncate(rmark)
+            return sig
+        },
+    }
+    let buf_alist = balist_pair.0
+    let total_bufs = balist_pair.1
+    let live_str = vm.roots_stack[rmark]
+    let live_pred = vm.roots_stack[rmark + 1]
+    let live_flag = vm.roots_stack[rmark + 2]
+    vm.roots_stack.truncate(rmark)
+
+    if live_flag == runtime.value.V_NIL {
+        return try_completion_impl(mut vm, live_str, buf_alist, live_pred)
+    }
+    if live_flag == runtime.value.V_T {
+        let is_empty = is_live_str(vm, live_str) && str_char_len_val(vm, live_str) == 0
+        let res = match all_completions_impl(mut vm, live_str, buf_alist, live_pred) {
+            .Ok(v) => v,
+            other => return other,
+        }
+        if !is_empty {
+            return .Ok(res)
+        }
+        // Strip internal (space-prefixed) buffers unless ALL buffers are internal
+        let bufs = res
+        let res_len: u64 = 0
+        let scan = res
+        while runtime.value.is_cons(scan) {
+            res_len += 1
+            scan = vm.cdr_fast(scan)
+        }
+        while runtime.value.is_cons(bufs) && str_starts_with_space(vm, vm.car_fast(bufs)) {
+            bufs = vm.cdr_fast(bufs)
+        }
+        if bufs == runtime.value.V_NIL {
+            return .Ok(if res_len == total_bufs { res } else { runtime.value.V_NIL })
+        }
+        let head = bufs
+        let cur = head
+        while runtime.value.is_cons(vm.cdr_fast(cur)) {
+            let next = vm.cdr_fast(cur)
+            if str_starts_with_space(vm, vm.car_fast(next)) {
+                let cidx = runtime.value.as_cons_idx(cur)
+                vm.cons[cidx].cdr = vm.cdr_fast(next)
+            } else {
+                cur = next
+            }
+        }
+        return .Ok(head)
+    }
+    if live_flag == runtime.symbol.sym_val_of(runtime.symbol.SYM_LAMBDA) {
+        return test_completion_impl(mut vm, live_str, buf_alist, live_pred)
+    }
+    .Ok(runtime.value.V_NIL)
+}
+
+// =========================================================================
+// Minibuffer State, Window & Content Primitives (1800, 1801, 1804, 1806..1809, 1815, 1820..1822)
+// =========================================================================
+
+// 1820: (minibuffer-depth)
+priv fn subr_minibuffer_depth(mut vm: runtime.gc.Vm, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 0 { return core.host.wrong_arity() }
+    core.host.ensure_host(mut vm)
+    .Ok(runtime.value.mk_fix(vm.host[0].minibuf.depth.to_i64()))
+}
+
+// 1809: (minibuffer-prompt)
+priv fn subr_minibuffer_prompt(mut vm: runtime.gc.Vm, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 0 { return core.host.wrong_arity() }
+    core.host.ensure_host(mut vm)
+    if vm.host[0].minibuf.depth == 0 {
+        return .Ok(runtime.value.V_NIL)
+    }
+    if get_sym_val_opt(vm, "bloodmacs--minibuf-prompt") is .Some(pv) {
+        if is_live_str(vm, pv) {
+            let si = runtime.value.as_idx(pv)
+            let mb = vm.strings[si].multibyte
+            let copy_bs = vm.strings[si].bytes.clone()
+            return match vm.alloc_bytes(copy_bs.view_of(), mb) {
+                .Ok(sv) => .Ok(sv),
+                .Err(he) => runtime.control.sig_of_heap_err(he),
+            }
+        }
+    }
+    .Ok(runtime.value.V_NIL)
+}
+
+// 1801: (active-minibuffer-window)
+priv fn subr_active_minibuffer_window(mut vm: runtime.gc.Vm, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 0 { return core.host.wrong_arity() }
+    core.host.ensure_host(mut vm)
+    if vm.host[0].minibuf.depth == 0 {
+        return .Ok(runtime.value.V_NIL)
+    }
+    if get_sym_val_opt(vm, "bloodmacs--minibuf-window") is .Some(wv) {
+        if runtime.value.is_veclike(wv) {
+            let vi = runtime.value.as_idx(wv)
+            if vi < vm.veclikes.len() {
+                if vm.veclikes[vi] is .Window(wid) {
+                    if vm.host[0].frame.windows.get_window(wid) is .Some(w) {
+                        if w.alive { return .Ok(wv) }
+                    }
+                }
+            }
+        }
+    }
+    let mb_id = vm.host[0].frame.windows.minibuf_id
+    match get_or_alloc_window_handle(mut vm, mb_id) {
+        .Ok(h) => .Ok(h),
+        .Err(sig) => sig,
+    }
+}
+
+// 1815: (set-minibuffer-window WINDOW)
+priv fn subr_set_minibuffer_window(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    core.host.ensure_host(mut vm)
+    let win_v = vm.arg_stack[arg_base]
+    let wid_opt: Option<u32> = if runtime.value.is_veclike(win_v) {
+        let vi = runtime.value.as_idx(win_v)
+        if vi < vm.veclikes.len() {
+            match vm.veclikes[vi] {
+                .Window(id) => .Some(id),
+                _ => .None,
+            }
+        } else { .None }
+    } else { .None }
+    let .Some(wid) = wid_opt else {
+        return core.host.wrong_type(win_v)
+    }
+    let is_mb_win = match vm.host[0].frame.windows.get_window(wid) {
+        .Some(w) => w.alive && w.is_minibuf,
+        .None => false,
+    }
+    if !is_mb_win {
+        return signal_error_msg(mut vm, "Window is not a minibuffer window")
+    }
+    vm.host[0].frame.windows.minibuf_id = wid
+    set_internal_sym(mut vm, "bloodmacs--minibuf-window", win_v)
+    .Ok(win_v)
+}
+
+// 1821: (minibufferp &optional BUFFER LIVE)
+priv fn subr_minibufferp(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len > 2 { return core.host.wrong_arity() }
+    let ml = ensure_minibuf_0(mut vm)
+    let b_arg = if arg_len >= 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
+    let live = arg_len >= 2 && vm.arg_stack[arg_base + 1] != runtime.value.V_NIL
+
+    let buf_h: u64 = if b_arg == runtime.value.V_NIL {
+        match current_buf_handle(mut vm) {
+            .Ok(h) => h,
+            .Err(sig) => return sig,
+        }
+    } else if is_live_str(vm, b_arg) {
+        let .Some(name) = core.host.extract_str(vm, b_arg) else {
+            return .Ok(runtime.value.V_NIL)
+        }
+        let .Some(bid) = vm.host[0].buffers.get_buffer(name) else {
+            return .Ok(runtime.value.V_NIL)
+        }
+        match core.host.get_or_alloc_buf_handle(mut vm, bid) {
+            .Ok(h) => h,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+    } else if core.host.is_vl_kind(vm, b_arg, .Buffer) {
+        b_arg
+    } else {
+        return core.host.wrong_type(b_arg)
+    }
+
+    let ok = if live {
+        live_minibuffer_p(vm, buf_h)
+    } else {
+        memq_list(vm, buf_h, ml)
+    }
+    .Ok(core.host.bool_val(ok))
+}
+
+// 1804: (innermost-minibuffer-p &optional BUFFER)
+priv fn subr_innermost_minibuffer_p(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len > 1 { return core.host.wrong_arity() }
+    let ml = ensure_minibuf_0(mut vm)
+    let buf_h: u64 = if arg_len == 0 || vm.arg_stack[arg_base] == runtime.value.V_NIL {
+        match current_buf_handle(mut vm) {
+            .Ok(h) => h,
+            .Err(sig) => return sig,
+        }
+    } else {
+        vm.arg_stack[arg_base]
+    }
+    let level = vm.host[0].minibuf.depth.to_u64()
+    let target = nth_list_elem(vm, ml, level)
+    .Ok(core.host.bool_val(target != runtime.value.V_NIL && buf_h == target))
+}
+
+// 1808: (minibuffer-innermost-command-loop-p &optional BUFFER)
+priv fn subr_minibuffer_innermost_command_loop_p(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if arg_len > 1 { return core.host.wrong_arity() }
+    let _ = ensure_minibuf_0(mut vm)
+    let buf_h: u64 = if arg_len == 0 || vm.arg_stack[arg_base] == runtime.value.V_NIL {
+        match current_buf_handle(mut vm) {
+            .Ok(h) => h,
+            .Err(sig) => return sig,
+        }
+    } else {
+        vm.arg_stack[arg_base]
+    }
+    let depth = this_minibuffer_depth(vm, buf_h)
+    if depth == 0 {
+        return .Ok(runtime.value.V_NIL)
+    }
+    let rec_cll = minibuf_c_loop_level(vm, depth)
+    let cur_cll = current_command_loop_level(mut vm)
+    .Ok(core.host.bool_val(rec_cll == cur_cll))
+}
+
+// 1800: (abort-minibuffers)
+priv fn subr_abort_minibuffers(
+    mut vm: runtime.gc.Vm,
+    arg_len: u64,
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if arg_len != 0 { return core.host.wrong_arity() }
+    let _ = ensure_minibuf_0(mut vm)
+    let cur_h = match current_buf_handle(mut vm) {
+        .Ok(h) => h,
+        .Err(sig) => return sig,
+    }
+    let mb_depth = this_minibuffer_depth(vm, cur_h)
+    if mb_depth == 0 {
+        return signal_error_msg(mut vm, "Not in a minibuffer")
+    }
+    let rec_cll = minibuf_c_loop_level(vm, mb_depth)
+    let cur_cll = current_command_loop_level(mut vm)
+    if rec_cll != cur_cll {
+        return signal_error_msg(mut vm, "Not in most nested command loop")
+    }
+    let level = vm.host[0].minibuf.depth.to_u64()
+    if mb_depth < level {
+        let diff = (level - mb_depth + 1).to_i64()
+        let qstr = "Abort ${diff} minibuffer levels? "
+        let qbs: [u8] = qstr
+        let qv = match vm.alloc_bytes(qbs, false) {
+            .Ok(v) => v,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+        let yn_sym = match intern_sym(mut vm, "yes-or-no-p") {
+            .Ok(s) => s,
+            .Err(sig) => return sig,
+        }
+        let yn_args: [u64; 1] = [qv]
+        let ans = match runtime.eval.funcall(mut vm, yn_sym, yn_args) {
+            .Ok(v) => v,
+            other => return other,
+        }
+        if ans != runtime.value.V_NIL {
+            if is_sym_fbound(vm, "minibuffer-quit-recursive-edit") is .Some(qsym) {
+                let qargs: [u64; 1] = [runtime.value.mk_fix(diff)]
+                return runtime.eval.funcall(mut vm, qsym, qargs)
+            }
+            let exit_tag = match intern_sym(mut vm, "exit") {
+                .Ok(s) => s,
+                .Err(sig) => return sig,
+            }
+            return .Throw { tag: exit_tag, val: runtime.value.V_T }
+        }
+        return .Ok(runtime.value.V_NIL)
+    }
+    if is_sym_fbound(vm, "minibuffer-quit-recursive-edit") is .Some(qsym) {
+        let no_args: [u64; 0] = []
+        return runtime.eval.funcall(mut vm, qsym, no_args)
+    }
+    let exit_tag = match intern_sym(mut vm, "exit") {
+        .Ok(s) => s,
+        .Err(sig) => return sig,
+    }
+    .Throw { tag: exit_tag, val: runtime.value.V_T }
+}
+
+priv fn minibuffer_prompt_end_val(mut vm: runtime.gc.Vm) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let ml = ensure_minibuf_0(mut vm)
+    let cb = ensure_live_current_buf(mut vm)
+    let ci = cb.to_u64()
+    let beg_i: i64 = vm.host[0].buffers.bufs[ci].begv_char.to_i64()
+    let zv_i: i64 = vm.host[0].buffers.bufs[ci].zv_char.to_i64()
+    let beg_v = runtime.value.mk_fix(beg_i)
+    let cur_h = match core.host.get_or_alloc_buf_handle(mut vm, cb) {
+        .Ok(h) => h,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    if !memq_list(vm, cur_h, ml) {
+        return .Ok(beg_v)
+    }
+    let sym_fe = match intern_sym(mut vm, "field-end") {
+        .Ok(s) => s,
+        .Err(sig) => return sig,
+    }
+    let fargs: [u64; 3] = [beg_v, runtime.value.V_NIL, runtime.value.V_NIL]
+    let end_v = match runtime.eval.funcall(mut vm, sym_fe, fargs) {
+        .Ok(v) => v,
+        other => return other,
+    }
+    let at_zv = runtime.value.is_fix(end_v) && runtime.value.as_fix(end_v) == zv_i
+    if !at_zv {
+        return .Ok(end_v)
+    }
+    let sym_gcp = match intern_sym(mut vm, "get-char-property") {
+        .Ok(s) => s,
+        .Err(sig) => return sig,
+    }
+    let sym_field = match intern_sym(mut vm, "field") {
+        .Ok(s) => s,
+        .Err(sig) => return sig,
+    }
+    let gargs: [u64; 3] = [beg_v, sym_field, runtime.value.V_NIL]
+    match runtime.eval.funcall(mut vm, sym_gcp, gargs) {
+        .Ok(v) => .Ok(if v == runtime.value.V_NIL { beg_v } else { end_v }),
+        other => other,
+    }
+}
+
+// 1822: (minibuffer-prompt-end)
+priv fn subr_minibuffer_prompt_end(
+    mut vm: runtime.gc.Vm,
+    arg_len: u64,
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if arg_len != 0 { return core.host.wrong_arity() }
+    minibuffer_prompt_end_val(mut vm)
+}
+
+// 1806 & 1807: (minibuffer-contents) / (minibuffer-contents-no-properties)
+priv fn subr_minibuffer_contents(
+    mut vm: runtime.gc.Vm,
+    arg_len: u64,
+    with_props: bool,
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if arg_len != 0 { return core.host.wrong_arity() }
+    let prompt_end = match minibuffer_prompt_end_val(mut vm) {
+        .Ok(v) => v,
+        other => return other,
+    }
+    let cb = ensure_live_current_buf(mut vm)
+    let ci = cb.to_u64()
+    let zv_v = runtime.value.mk_fix(vm.host[0].buffers.bufs[ci].zv_char.to_i64())
+    let fn_name = if with_props { "buffer-substring" } else { "buffer-substring-no-properties" }
+    let sub_sym = match intern_sym(mut vm, fn_name) {
+        .Ok(s) => s,
+        .Err(sig) => return sig,
+    }
+    let sargs: [u64; 2] = [prompt_end, zv_v]
+    runtime.eval.funcall(mut vm, sub_sym, sargs)
+}
+
+// =========================================================================
+// 1816: `read-from-minibuffer` & Interactive/Noninteractive Reading Helpers
+// =========================================================================
+
+/// 1:1 `minibuf.c:string_to_object`: reads one Lisp object from `val_v` (or `defalt` if empty),
+/// rejecting non-whitespace trailing garbage with `invalid-read-syntax`.
+priv fn string_to_object(
+    mut vm: runtime.gc.Vm,
+    val_v: u64,
+    defalt: u64,
+) -> runtime.control.Control {
+    let src_v = val_v
+    if is_live_str(vm, src_v) {
+        let si = runtime.value.as_idx(src_v)
+        if vm.strings[si].bytes.is_empty() {
+            if is_live_str(vm, defalt) {
+                src_v = defalt
+            } else if runtime.value.is_cons(defalt) && is_live_str(vm, vm.car_fast(defalt)) {
+                src_v = vm.car_fast(defalt)
+            }
+        }
+    }
+    if !is_live_str(vm, src_v) {
+        return core.host.wrong_type(src_v)
+    }
+    let sidx = runtime.value.as_idx(src_v)
+    let copy_bs = vm.strings[sidx].bytes.clone()
+    let pair = match runtime.reader.read_from_bytes(mut vm, copy_bs.view_of(), 0) {
+        .Ok(p) => p,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let obj = pair.0
+    let pos = pair.1
+    let n = copy_bs.len()
+    let i = pos
+    while i < n {
+        let b = copy_bs[i]
+        if b != 32u8 && b != 9u8 && b != 10u8 && b != 13u8 {
+            return signal_invalid_read_syntax(mut vm, "Trailing garbage following expression")
+        }
+        i += 1
+    }
+    .Ok(obj)
+}
+
+priv fn read_from_minibuffer_impl(
+    mut vm: runtime.gc.Vm,
+    prompt_v: u64,
+    initial_v: u64,
+    keymap_v: u64,
+    read_v: u64,
+    hist_v: u64,
+    def_v: u64,
+    inherit_v: u64,
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let _ = initial_v
+    let _ = keymap_v
+    let _ = inherit_v
+
+    // 1. Check `inhibit-interaction` FIRST — NEVER hang on stdin!
+    if barf_if_interaction_inhibited(mut vm) is .Some(sig) {
+        return sig
+    }
+
+    // 2. Validate PROMPT is a string
+    if !is_live_str(vm, prompt_v) {
+        return core.host.wrong_type(prompt_v)
+    }
+
+    // 3. Flush buffered stdout and write prompt directly to FD 1 (1:1 `read_minibuf_noninteractive`)
+    let psi = runtime.value.as_idx(prompt_v)
+    if !vm.stdout_buf.is_empty() {
+        let buffered = vm.stdout_buf.clone()
+        vm.stdout_buf.clear()
+        let _ = abi.bridge.AbiBridge.write_stdout_raw(buffered.view_of())
+    }
+    let pbs = vm.strings[psi].bytes.clone()
+    if !pbs.is_empty() {
+        let _ = abi.bridge.AbiBridge.write_stdout_raw(pbs.view_of())
+    }
+
+    // 4. Read one line from FD 0
+    let lbuf: [u8; 8192] = [0; 8192]
+    let llen: u64 = 0
+    let rrc = abi.bridge.AbiBridge.read_stdin_line(mut lbuf, mut llen)
+    if rrc == 0 {
+        let emsg = match vm.alloc_bytes(b"Error reading from stdin", false) {
+            .Ok(v) => v,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+        let edata = match vm.alloc_cons(emsg, runtime.value.V_NIL) {
+            .Ok(c) => c,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+        return .Signal { sym: runtime.symbol.SYM_END_OF_FILE, data: edata }
+    }
+
+    let lim = if llen <= 8192 { llen } else { 8192 }
+    let slice = lbuf[0..lim]
+    let all_ascii = for i in 0..lim {
+        if slice[i] >= 128u8 { break false }
+    } else {
+        true
+    }
+    let is_mb = if all_ascii {
+        false
+    } else {
+        try { std.bytes.validate_utf8(slice)?; true } catch { std.Malformed { .. } => false }
+    }
+    let str_res = match vm.alloc_bytes(slice, is_mb) {
+        .Ok(sv) => sv,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+
+    // Record history if `history-add-new-input` is non-nil and `hist` is not `t`
+    let add_hist = match get_sym_val_opt(vm, "history-add-new-input") {
+        .Some(v) => v != runtime.value.V_NIL,
+        .None => true,
+    }
+    if add_hist && hist_v != runtime.value.V_T {
+        let histvar = if runtime.value.is_cons(hist_v) {
+            vm.car_fast(hist_v)
+        } else if hist_v != runtime.value.V_NIL {
+            hist_v
+        } else {
+            match intern_sym(mut vm, "minibuffer-history") {
+                .Ok(s) => s,
+                .Err(_) => runtime.value.V_NIL,
+            }
+        }
+        let hist_str = if lim > 0 {
+            str_res
+        } else if is_live_str(vm, def_v) {
+            def_v
+        } else if runtime.value.is_cons(def_v) && is_live_str(vm, vm.car_fast(def_v)) {
+            vm.car_fast(def_v)
+        } else {
+            runtime.value.V_NIL
+        }
+        if histvar != runtime.value.V_NIL && histvar != runtime.value.V_T && hist_str != runtime.value.V_NIL {
+            if is_sym_fbound(vm, "add-to-history") is .Some(ath) {
+                let rmark = vm.roots_stack.len()
+                vm.roots_stack.push(str_res)
+                vm.roots_stack.push(def_v)
+                let hargs: [u64; 2] = [histvar, hist_str]
+                let _ = runtime.eval.funcall(mut vm, ath, hargs)
+                let live_res = vm.roots_stack[rmark]
+                let live_def = vm.roots_stack[rmark + 1]
+                vm.roots_stack.truncate(rmark)
+                if read_v != runtime.value.V_NIL {
+                    return string_to_object(mut vm, live_res, live_def)
+                }
+                return .Ok(live_res)
+            }
+        }
+    }
+
+    if read_v != runtime.value.V_NIL {
+        return string_to_object(mut vm, str_res, def_v)
+    }
+    .Ok(str_res)
+}
+
+// 1816: (read-from-minibuffer PROMPT &optional INITIAL-CONTENTS KEYMAP READ HIST DEFAULT-VALUE INHERIT-INPUT-METHOD)
+priv fn subr_read_from_minibuffer(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if arg_len < 1 || arg_len > 7 { return core.host.wrong_arity() }
+    let prompt_v = vm.arg_stack[arg_base]
+    let init_v = if arg_len >= 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
+    let kmap_v = if arg_len >= 3 { vm.arg_stack[arg_base + 2] } else { runtime.value.V_NIL }
+    let read_v = if arg_len >= 4 { vm.arg_stack[arg_base + 3] } else { runtime.value.V_NIL }
+    let hist_v = if arg_len >= 5 { vm.arg_stack[arg_base + 4] } else { runtime.value.V_NIL }
+    let def_v = if arg_len >= 6 { vm.arg_stack[arg_base + 5] } else { runtime.value.V_NIL }
+    let inh_v = if arg_len >= 7 { vm.arg_stack[arg_base + 6] } else { runtime.value.V_NIL }
+    read_from_minibuffer_impl(mut vm, prompt_v, init_v, kmap_v, read_v, hist_v, def_v, inh_v)
+}
+
+// =========================================================================
+// 1802, 1810..1814, 1823: `completing-read`, `read-string`, `read-command`,
+//                         `read-function`, `read-variable`, `read-buffer`, `yes-or-no-p`
+// =========================================================================
+
+priv fn completing_read_impl(
+    mut vm: runtime.gc.Vm,
+    prompt_v: u64,
+    coll_v: u64,
+    pred_v: u64,
+    req_v: u64,
+    init_v: u64,
+    hist_v: u64,
+    def_v: u64,
+    inh_v: u64,
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if get_sym_val_opt(vm, "completing-read-function") is .Some(crf) {
+        if crf != runtime.value.V_NIL {
+            let args8: [u64; 8] = [prompt_v, coll_v, pred_v, req_v, init_v, hist_v, def_v, inh_v]
+            return runtime.eval.funcall(mut vm, crf, args8)
+        }
+    }
+    // Fallback when `minibuffer.el` is not loaded (e.g. `BLOODMACS_NO_DUMP=1`)
+    let rmark = vm.roots_stack.len()
+    vm.roots_stack.push(def_v)
+    let res = match read_from_minibuffer_impl(mut vm, prompt_v, init_v, runtime.value.V_NIL, runtime.value.V_NIL, hist_v, def_v, inh_v) {
+        .Ok(v) => v,
+        other => {
+            vm.roots_stack.truncate(rmark)
+            return other
+        },
+    }
+    let live_def = vm.roots_stack[rmark]
+    vm.roots_stack.truncate(rmark)
+    if is_live_str(vm, res) && str_char_len_val(vm, res) == 0 && live_def != runtime.value.V_NIL {
+        if runtime.value.is_cons(live_def) {
+            return .Ok(vm.car_fast(live_def))
+        }
+        return .Ok(live_def)
+    }
+    .Ok(res)
+}
+
+// 1802: (completing-read PROMPT COLLECTION &optional PREDICATE REQUIRE-MATCH INITIAL-INPUT HIST DEF INHERIT-INPUT-METHOD)
+priv fn subr_completing_read(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if arg_len < 2 || arg_len > 8 { return core.host.wrong_arity() }
+    let p = vm.arg_stack[arg_base]
+    let c = vm.arg_stack[arg_base + 1]
+    let pr = if arg_len >= 3 { vm.arg_stack[arg_base + 2] } else { runtime.value.V_NIL }
+    let rm = if arg_len >= 4 { vm.arg_stack[arg_base + 3] } else { runtime.value.V_NIL }
+    let ii = if arg_len >= 5 { vm.arg_stack[arg_base + 4] } else { runtime.value.V_NIL }
+    let hi = if arg_len >= 6 { vm.arg_stack[arg_base + 5] } else { runtime.value.V_NIL }
+    let df = if arg_len >= 7 { vm.arg_stack[arg_base + 6] } else { runtime.value.V_NIL }
+    let im = if arg_len >= 8 { vm.arg_stack[arg_base + 7] } else { runtime.value.V_NIL }
+    completing_read_impl(mut vm, p, c, pr, rm, ii, hi, df, im)
+}
+
+// 1813: (read-string PROMPT &optional INITIAL-INPUT HISTORY DEFAULT-VALUE INHERIT-INPUT-METHOD)
+priv fn subr_read_string(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if arg_len < 1 || arg_len > 5 { return core.host.wrong_arity() }
+    let prompt_v = vm.arg_stack[arg_base]
+    let init_v = if arg_len >= 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
+    let hist_v = if arg_len >= 3 { vm.arg_stack[arg_base + 2] } else { runtime.value.V_NIL }
+    let def_v = if arg_len >= 4 { vm.arg_stack[arg_base + 3] } else { runtime.value.V_NIL }
+    let inh_v = if arg_len >= 5 { vm.arg_stack[arg_base + 4] } else { runtime.value.V_NIL }
+
+    let spec_mark = vm.specpdl.len().to_u32()
+    spec_bind_named(mut vm, "minibuffer-completion-table", runtime.value.V_NIL)
+
+    let rmark = vm.roots_stack.len()
+    vm.roots_stack.push(def_v)
+    let ctrl = read_from_minibuffer_impl(
+        mut vm,
+        prompt_v,
+        init_v,
+        runtime.value.V_NIL,
+        runtime.value.V_NIL,
+        hist_v,
+        def_v,
+        inh_v,
+    )
+    let live_def = vm.roots_stack[rmark]
+    vm.roots_stack.truncate(rmark)
+    runtime.eval.spec_unwind_to(mut vm, spec_mark)
+
+    match ctrl {
+        .Ok(val) => {
+            if is_live_str(vm, val) && str_char_len_val(vm, val) == 0 && live_def != runtime.value.V_NIL {
+                if runtime.value.is_cons(live_def) {
+                    return .Ok(vm.car_fast(live_def))
+                }
+                return .Ok(live_def)
+            }
+            .Ok(val)
+        },
+        other => other,
+    }
+}
+
+priv fn global_obarray_collection(mut vm: runtime.gc.Vm) -> Result<u64, runtime.control.Control> {
+    if get_sym_val_opt(vm, "obarray") is .Some(ob) {
+        if ob != runtime.value.V_NIL {
+            return .Ok(ob)
+        }
+    }
+    let n = vm.syms.len()
+    let syms: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        if (vm.syms[i].flags & runtime.symbol.SYM_INTERNED) != 0 {
+            syms.push(runtime.symbol.sym_val_of(i.to_u32()))
+        }
+    }
+    match vm.alloc_vector(move syms) {
+        .Ok(v) => .Ok(v),
+        .Err(he) => .Err(runtime.control.sig_of_heap_err(he)),
+    }
+}
+
+priv fn intern_result_name(mut vm: runtime.gc.Vm, name_v: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if name_v == runtime.value.V_NIL {
+        return .Ok(runtime.value.V_NIL)
+    }
+    let intern_sym_v = match intern_sym(mut vm, "intern") {
+        .Ok(s) => s,
+        .Err(sig) => return sig,
+    }
+    let iargs: [u64; 1] = [name_v]
+    runtime.eval.funcall(mut vm, intern_sym_v, iargs)
+}
+
+// 1811: (read-command PROMPT &optional DEFAULT-VALUE)
+priv fn subr_read_command(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if arg_len < 1 || arg_len > 2 { return core.host.wrong_arity() }
+    let rmark = vm.roots_stack.len()
+    vm.roots_stack.push(vm.arg_stack[arg_base])
+    let def_raw = if arg_len >= 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
+    vm.roots_stack.push(def_raw)
+
+    let def_str: u64 = if def_raw == runtime.value.V_NIL {
+        runtime.value.V_NIL
+    } else if runtime.symbol.sym_id_of(def_raw) is .Some(sid) {
+        match alloc_sym_name_str(mut vm, sid) {
+            .Ok(sv) => sv,
+            .Err(sig) => {
+                vm.roots_stack.truncate(rmark)
+                return sig
+            },
+        }
+    } else {
+        def_raw
+    }
+    vm.roots_stack[rmark + 1] = def_str
+
+    let ob = match global_obarray_collection(mut vm) {
+        .Ok(v) => v,
+        .Err(sig) => {
+            vm.roots_stack.truncate(rmark)
+            return sig
+        },
+    }
+    vm.roots_stack.push(ob)
+    let pred_cmd = match intern_sym(mut vm, "commandp") {
+        .Ok(s) => s,
+        .Err(sig) => {
+            vm.roots_stack.truncate(rmark)
+            return sig
+        },
+    }
+    let lp = vm.roots_stack[rmark]
+    let ld = vm.roots_stack[rmark + 1]
+    let lob = vm.roots_stack[rmark + 2]
+    vm.roots_stack.truncate(rmark)
+
+    let name_v = match completing_read_impl(
+        mut vm,
+        lp,
+        lob,
+        pred_cmd,
+        runtime.value.V_T,
+        runtime.value.V_NIL,
+        runtime.value.V_NIL,
+        ld,
+        runtime.value.V_NIL,
+    ) {
+        .Ok(v) => v,
+        other => return other,
+    }
+    intern_result_name(mut vm, name_v)
+}
+
+// 1812: (read-function PROMPT)
+priv fn subr_read_function(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let rmark = vm.roots_stack.len()
+    vm.roots_stack.push(vm.arg_stack[arg_base])
+    let ob = match global_obarray_collection(mut vm) {
+        .Ok(v) => v,
+        .Err(sig) => {
+            vm.roots_stack.truncate(rmark)
+            return sig
+        },
+    }
+    vm.roots_stack.push(ob)
+    let pred_fb = match intern_sym(mut vm, "fboundp") {
+        .Ok(s) => s,
+        .Err(sig) => {
+            vm.roots_stack.truncate(rmark)
+            return sig
+        },
+    }
+    let lp = vm.roots_stack[rmark]
+    let lob = vm.roots_stack[rmark + 1]
+    vm.roots_stack.truncate(rmark)
+
+    let name_v = match completing_read_impl(
+        mut vm,
+        lp,
+        lob,
+        pred_fb,
+        runtime.value.V_T,
+        runtime.value.V_NIL,
+        runtime.value.V_NIL,
+        runtime.value.V_NIL,
+        runtime.value.V_NIL,
+    ) {
+        .Ok(v) => v,
+        other => return other,
+    }
+    intern_result_name(mut vm, name_v)
+}
+
+// 1814: (read-variable PROMPT &optional DEFAULT-VALUE)
+priv fn subr_read_variable(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if arg_len < 1 || arg_len > 2 { return core.host.wrong_arity() }
+    let rmark = vm.roots_stack.len()
+    vm.roots_stack.push(vm.arg_stack[arg_base])
+    let def_raw = if arg_len >= 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
+    vm.roots_stack.push(def_raw)
+
+    let def_str: u64 = if def_raw == runtime.value.V_NIL {
+        runtime.value.V_NIL
+    } else if runtime.symbol.sym_id_of(def_raw) is .Some(sid) {
+        match alloc_sym_name_str(mut vm, sid) {
+            .Ok(sv) => sv,
+            .Err(sig) => {
+                vm.roots_stack.truncate(rmark)
+                return sig
+            },
+        }
+    } else {
+        def_raw
+    }
+    vm.roots_stack[rmark + 1] = def_str
+
+    let ob = match global_obarray_collection(mut vm) {
+        .Ok(v) => v,
+        .Err(sig) => {
+            vm.roots_stack.truncate(rmark)
+            return sig
+        },
+    }
+    vm.roots_stack.push(ob)
+    let pred_cv = match intern_sym(mut vm, "custom-variable-p") {
+        .Ok(s) => s,
+        .Err(sig) => {
+            vm.roots_stack.truncate(rmark)
+            return sig
+        },
+    }
+    let hist_cv = match intern_sym(mut vm, "custom-variable-history") {
+        .Ok(s) => s,
+        .Err(sig) => {
+            vm.roots_stack.truncate(rmark)
+            return sig
+        },
+    }
+    let lp = vm.roots_stack[rmark]
+    let ld = vm.roots_stack[rmark + 1]
+    let lob = vm.roots_stack[rmark + 2]
+    vm.roots_stack.truncate(rmark)
+
+    let name_v = match completing_read_impl(
+        mut vm,
+        lp,
+        lob,
+        pred_cv,
+        runtime.value.V_T,
+        runtime.value.V_NIL,
+        hist_cv,
+        ld,
+        runtime.value.V_NIL,
+    ) {
+        .Ok(v) => v,
+        other => return other,
+    }
+    intern_result_name(mut vm, name_v)
+}
+
+// 1810: (read-buffer PROMPT &optional DEF REQUIRE-MATCH PREDICATE)
+priv fn subr_read_buffer(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if arg_len < 1 || arg_len > 4 { return core.host.wrong_arity() }
+    core.host.ensure_host(mut vm)
+    let rmark = vm.roots_stack.len()
+    vm.roots_stack.push(vm.arg_stack[arg_base])
+    vm.roots_stack.push(if arg_len >= 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL })
+    vm.roots_stack.push(if arg_len >= 3 { vm.arg_stack[arg_base + 2] } else { runtime.value.V_NIL })
+    vm.roots_stack.push(if arg_len >= 4 { vm.arg_stack[arg_base + 3] } else { runtime.value.V_NIL })
+
+    // If DEF is a buffer, extract its buffer name string (1:1 `minibuf.c:1550`)
+    let def_cur = vm.roots_stack[rmark + 1]
+    if runtime.value.is_veclike(def_cur) {
+        let vi = runtime.value.as_idx(def_cur)
+        if vi < vm.veclikes.len() {
+            let bid_opt: Option<u32> = match vm.veclikes[vi] {
+                .Buffer(bid) => .Some(bid),
+                _ => .None,
+            }
+            if bid_opt is .Some(bid) {
+                let bi = bid.to_u64()
+                if bi < vm.host[0].buffers.bufs.len() && vm.host[0].buffers.bufs[bi].alive {
+                    let bname = vm.host[0].buffers.bufs[bi].name.clone()
+                    let nbs: [u8] = bname
+                    match vm.alloc_bytes(nbs, true) {
+                        .Ok(sv) => { vm.roots_stack[rmark + 1] = sv },
+                        .Err(he) => {
+                            vm.roots_stack.truncate(rmark)
+                            return runtime.control.sig_of_heap_err(he)
+                        },
+                    }
+                }
+            }
+        }
+    }
+
+    let rbcic = match get_sym_val_opt(vm, "read-buffer-completion-ignore-case") {
+        .Some(v) => if v != runtime.value.V_NIL { runtime.value.V_T } else { runtime.value.V_NIL },
+        .None => runtime.value.V_NIL,
+    }
+    let spec_mark = vm.specpdl.len().to_u32()
+    spec_bind_named(mut vm, "completion-ignore-case", rbcic)
+
+    let rbf = get_sym_val_opt(vm, "read-buffer-function") ?? runtime.value.V_NIL
+    if rbf != runtime.value.V_NIL {
+        let lp0 = vm.roots_stack[rmark]
+        let ld0 = vm.roots_stack[rmark + 1]
+        let lr0 = vm.roots_stack[rmark + 2]
+        let lpr0 = vm.roots_stack[rmark + 3]
+        vm.roots_stack.truncate(rmark)
+        let ctrl: runtime.control.Control = if lpr0 == runtime.value.V_NIL {
+            let args3: [u64; 3] = [lp0, ld0, lr0]
+            runtime.eval.funcall(mut vm, rbf, args3)
+        } else {
+            let args4: [u64; 4] = [lp0, ld0, lr0, lpr0]
+            runtime.eval.funcall(mut vm, rbf, args4)
+        }
+        runtime.eval.spec_unwind_to(mut vm, spec_mark)
+        return ctrl
+    }
+
+    let eff_prompt = vm.roots_stack[rmark]
+    if vm.roots_stack[rmark + 1] != runtime.value.V_NIL {
+        if is_live_str(vm, eff_prompt) {
+            let psi = runtime.value.as_idx(eff_prompt)
+            let p_mb = vm.strings[psi].multibyte
+            let plen = vm.strings[psi].bytes.len()
+            let trim_len = plen
+            if trim_len >= 2 && vm.strings[psi].bytes[trim_len - 2] == 58u8 && vm.strings[psi].bytes[trim_len - 1] == 32u8 {
+                trim_len -= 2
+            } else if trim_len >= 1 && (vm.strings[psi].bytes[trim_len - 1] == 58u8 || vm.strings[psi].bytes[trim_len - 1] == 32u8) {
+                trim_len -= 1
+            }
+            if trim_len != plen {
+                let trimmed: Vec<u8> = Vec.with_capacity(trim_len)
+                for k in 0..trim_len {
+                    trimmed.push(vm.strings[psi].bytes[k])
+                }
+                eff_prompt = match vm.alloc_bytes(trimmed.view_of(), p_mb) {
+                    .Ok(sv) => sv,
+                    .Err(he) => {
+                        vm.roots_stack.truncate(rmark)
+                        runtime.eval.spec_unwind_to(mut vm, spec_mark)
+                        return runtime.control.sig_of_heap_err(he)
+                    },
+                }
+                vm.roots_stack[rmark] = eff_prompt
+            }
+        }
+        if is_sym_fbound(vm, "format-prompt") is .Some(fp_sym) {
+            let live_def = vm.roots_stack[rmark + 1]
+            let def_arg = if runtime.value.is_cons(live_def) { vm.car_fast(live_def) } else { live_def }
+            let fp_args: [u64; 2] = [vm.roots_stack[rmark], def_arg]
+            match runtime.eval.funcall(mut vm, fp_sym, fp_args) {
+                .Ok(fp_v) => { vm.roots_stack[rmark] = fp_v },
+                other => {
+                    vm.roots_stack.truncate(rmark)
+                    runtime.eval.spec_unwind_to(mut vm, spec_mark)
+                    return other
+                },
+            }
+        }
+    }
+
+    let icb_sym = match intern_sym(mut vm, "internal-complete-buffer") {
+        .Ok(s) => s,
+        .Err(sig) => {
+            vm.roots_stack.truncate(rmark)
+            runtime.eval.spec_unwind_to(mut vm, spec_mark)
+            return sig
+        },
+    }
+    let bnh_sym = match intern_sym(mut vm, "buffer-name-history") {
+        .Ok(s) => s,
+        .Err(sig) => {
+            vm.roots_stack.truncate(rmark)
+            runtime.eval.spec_unwind_to(mut vm, spec_mark)
+            return sig
+        },
+    }
+    let lp = vm.roots_stack[rmark]
+    let ld = vm.roots_stack[rmark + 1]
+    let lr = vm.roots_stack[rmark + 2]
+    let lpr = vm.roots_stack[rmark + 3]
+    vm.roots_stack.truncate(rmark)
+
+    let ctrl = completing_read_impl(
+        mut vm,
+        lp,
+        icb_sym,
+        lpr,
+        lr,
+        runtime.value.V_NIL,
+        bnh_sym,
+        ld,
+        runtime.value.V_NIL,
+    )
+    runtime.eval.spec_unwind_to(mut vm, spec_mark)
+    ctrl
+}
+
+// 1823: (yes-or-no-p PROMPT) — 1:1 `fns.c:Fyes_or_no_p` with `inhibit-interaction` parity
+priv fn subr_yes_or_no_p(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let prompt_v = vm.arg_stack[arg_base]
+    if !is_live_str(vm, prompt_v) {
+        return core.host.wrong_type(prompt_v)
+    }
+    if get_sym_val_opt(vm, "use-short-answers") is .Some(usa) {
+        if usa != runtime.value.V_NIL {
+            if is_sym_fbound(vm, "y-or-n-p") is .Some(yn_sym) {
+                let yargs: [u64; 1] = [prompt_v]
+                return runtime.eval.funcall(mut vm, yn_sym, yargs)
+            }
+        }
+    }
+    if barf_if_interaction_inhibited(mut vm) is .Some(sig) {
+        return sig
+    }
+
+    // Build full prompt: PROMPT + (optional " ") + `yes-or-no-prompt`
+    let psi = runtime.value.as_idx(prompt_v)
+    let out: Vec<u8> = vm.strings[psi].bytes.clone()
+    let plen = out.len()
+    if plen > 0 && out[plen - 1] != 32u8 && out[plen - 1] != 9u8 {
+        out.push(32u8)
+    }
+    let suffix_added = false
+    if get_sym_val_opt(vm, "yes-or-no-prompt") is .Some(ynp) {
+        if is_live_str(vm, ynp) {
+            let ysi = runtime.value.as_idx(ynp)
+            let ylen = vm.strings[ysi].bytes.len()
+            out.reserve(ylen)
+            for k in 0..ylen {
+                out.push(vm.strings[ysi].bytes[k])
+            }
+            suffix_added = true
+        }
+    }
+    if !suffix_added {
+        let def_sfx_str: str = "(yes or no) "
+        let def_sfx: [u8] = def_sfx_str
+        out.reserve(def_sfx.len())
+        for k in 0..def_sfx.len() {
+            out.push(def_sfx[k])
+        }
+    }
+    let full_prompt = match vm.alloc_bytes(out.view_of(), vm.strings[psi].multibyte) {
+        .Ok(v) => v,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+
+    let hist_sym = match intern_sym(mut vm, "yes-or-no-p-history") {
+        .Ok(s) => s,
+        .Err(sig) => return sig,
+    }
+    let spec_mark = vm.specpdl.len().to_u32()
+    spec_bind_named(mut vm, "enable-recursive-minibuffers", runtime.value.V_T)
+
+    let rmark = vm.roots_stack.len()
+    vm.roots_stack.push(full_prompt)
+    vm.roots_stack.push(hist_sym)
+
+    while true {
+        let fp = vm.roots_stack[rmark]
+        let hs = vm.roots_stack[rmark + 1]
+        let ans = match read_from_minibuffer_impl(
+            mut vm,
+            fp,
+            runtime.value.V_NIL,
+            runtime.value.V_NIL,
+            runtime.value.V_NIL,
+            hs,
+            runtime.value.V_NIL,
+            runtime.value.V_NIL,
+        ) {
+            .Ok(v) => v,
+            other => {
+                vm.roots_stack.truncate(rmark)
+                runtime.eval.spec_unwind_to(mut vm, spec_mark)
+                return other
+            },
+        }
+        if is_live_str(vm, ans) {
+            let asi = runtime.value.as_idx(ans)
+            let alen = vm.strings[asi].bytes.len()
+            if alen == 3 {
+                let b0 = vm.strings[asi].bytes[0]
+                let b1 = vm.strings[asi].bytes[1]
+                let b2 = vm.strings[asi].bytes[2]
+                let c0 = if b0 >= 65u8 && b0 <= 90u8 { b0 + 32u8 } else { b0 }
+                let c1 = if b1 >= 65u8 && b1 <= 90u8 { b1 + 32u8 } else { b1 }
+                let c2 = if b2 >= 65u8 && b2 <= 90u8 { b2 + 32u8 } else { b2 }
+                if c0 == 121u8 && c1 == 101u8 && c2 == 115u8 {
+                    vm.roots_stack.truncate(rmark)
+                    runtime.eval.spec_unwind_to(mut vm, spec_mark)
+                    return .Ok(runtime.value.V_T)
+                }
+            } else if alen == 2 {
+                let b0 = vm.strings[asi].bytes[0]
+                let b1 = vm.strings[asi].bytes[1]
+                let c0 = if b0 >= 65u8 && b0 <= 90u8 { b0 + 32u8 } else { b0 }
+                let c1 = if b1 >= 65u8 && b1 <= 90u8 { b1 + 32u8 } else { b1 }
+                if c0 == 110u8 && c1 == 111u8 {
+                    vm.roots_stack.truncate(rmark)
+                    runtime.eval.spec_unwind_to(mut vm, spec_mark)
+                    return .Ok(runtime.value.V_NIL)
+                }
+            }
+        }
+    }
+    vm.roots_stack.truncate(rmark)
+    runtime.eval.spec_unwind_to(mut vm, spec_mark)
+    .Ok(runtime.value.V_NIL)
+}

@@ -29,6 +29,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <sys/resource.h>
 #ifdef __GLIBC__
 #include <malloc.h>
 #endif
@@ -2777,4 +2778,38 @@ int64_t bm_abi_wall_time_ns(void) {
         return 0;
     }
     return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+}
+
+/* Natural process-wide OS resource guards (RLIMIT_AS & RLIMIT_CPU).
+ * Only tightens soft/hard limits (never attempts to raise above existing rlim_max).
+ * Passing <= 0 leaves that limit unchanged. */
+int32_t bm_abi_apply_resource_limits(int64_t max_mem_mib, int64_t max_cpu_sec) {
+    int32_t rc = 0;
+    if (max_mem_mib > 0) {
+        struct rlimit rl;
+        if (getrlimit(RLIMIT_AS, &rl) == 0) {
+            uint64_t want = (uint64_t)max_mem_mib * 1024ULL * 1024ULL;
+            if (rl.rlim_max != RLIM_INFINITY && want > (uint64_t)rl.rlim_max) {
+                want = (uint64_t)rl.rlim_max;
+            }
+            if (rl.rlim_cur == RLIM_INFINITY || want < (uint64_t)rl.rlim_cur) {
+                rl.rlim_cur = (rlim_t)want;
+                if (setrlimit(RLIMIT_AS, &rl) != 0) rc = -1;
+            }
+        }
+    }
+    if (max_cpu_sec > 0) {
+        struct rlimit rl;
+        if (getrlimit(RLIMIT_CPU, &rl) == 0) {
+            uint64_t want = (uint64_t)max_cpu_sec;
+            if (rl.rlim_max != RLIM_INFINITY && want > (uint64_t)rl.rlim_max) {
+                want = (uint64_t)rl.rlim_max;
+            }
+            if (rl.rlim_cur == RLIM_INFINITY || want < (uint64_t)rl.rlim_cur) {
+                rl.rlim_cur = (rlim_t)want;
+                if (setrlimit(RLIMIT_CPU, &rl) != 0) rc = -1;
+            }
+        }
+    }
+    return rc;
 }

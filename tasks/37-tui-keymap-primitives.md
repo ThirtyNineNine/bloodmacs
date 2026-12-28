@@ -2,13 +2,13 @@
 id: "37"
 title: "TUI keymap.c primitives & keymap-tests.el 100% parity"
 priority: "P0"
-status: pending
+status: done
 depends_on: ["G36"]
 gate_out: "G37"
 tz: ["FR-06", "FR-11", "NFR-01", "NFR-02"]
 scenarios: ["scenarios/37-tui-keymap-primitives.feature"]
 contracts: ["docs/contracts/display.md", "docs/contracts/oracle.md"]
-files: ["core/ui/keymap.blood", "core/host_ui.blood"]
+files: ["core/ui/keymap.blood", "core/host_tui_keymap.blood"]
 ---
 
 ## Outcome
@@ -33,4 +33,5 @@ Wire 100% of `emacs/src/keymap.c` Linux `DEFUN`s and `DEFVAR`s into the live VM 
 
 ## Verification evidence
 
-pending
+
+- EMACS_TEST_DIRECTORY=$PWD/emacs/test timeout 30 ./artifacts/tools/bloodmacs --batch -l ert -l emacs/test/src/keymap-tests.el -f ert-run-tests-batch-and-exit | 47/47 PASS (0.058s), 29/29 keymap.c DEFUNs, lookup_key_100k 65% | TUI display/window primitives tracked in Batch F

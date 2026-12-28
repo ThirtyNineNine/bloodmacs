@@ -516,6 +516,19 @@ priv fn resolve_user_emacs_dir(init_dir_opt: Option<str>) -> str needs { std.sys
     if base.ends_with("/") { base } else { "${base}/" }
 }
 
+priv fn parse_nonneg_env_i64(s: str, fallback: i64) -> i64 {
+    let bs: [u8] = s
+    if bs.is_empty() { return fallback }
+    let acc: i64 = 0
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if b < 48u8 || b > 57u8 { return fallback }
+        if acc > 1000000000i64 { return fallback }
+        acc = acc * 10 + (b - 48u8).to_i64()
+    }
+    acc
+}
+
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
     provide { abi.bridge.AbiBridge } {
         run_cli_main()?
@@ -540,6 +553,21 @@ priv fn run_cli_main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std
         std.sys.Stdio.write_out(HELP_TEXT)?
         return 0
     }
+
+    // Apply natural OS resource ceilings (RLIMIT_AS & batch RLIMIT_CPU) so runaway
+    // Elisp or allocation bugs can never exhaust host RAM or spin CPU indefinitely.
+    // Overridable via `BLOODMACS_MAX_MEM_MIB` (default 2048 MiB, 0 = off) and
+    // `BLOODMACS_MAX_CPU_SEC` (default 300s in `--batch`, 0 = off in interactive mode).
+    let max_mem_mib: i64 = match std.sys.Env.var("BLOODMACS_MAX_MEM_MIB") {
+        .Some(v) => parse_nonneg_env_i64(v, 2048),
+        .None => 2048,
+    }
+    let default_cpu: i64 = if opts.batch { 300 } else { 0 }
+    let max_cpu_sec: i64 = match std.sys.Env.var("BLOODMACS_MAX_CPU_SEC") {
+        .Some(v) => parse_nonneg_env_i64(v, default_cpu),
+        .None => default_cpu,
+    }
+    let _ = abi.bridge.AbiBridge.apply_resource_limits(max_mem_mib, max_cpu_sec)
 
     // Load verified `.bdmp` image: explicit `--dump-file` (exit 1 on error),
     // or auto-discovered `<exe>.bdmp` (skipped when `--dump-out` or `BLOODMACS_NO_DUMP=1`;

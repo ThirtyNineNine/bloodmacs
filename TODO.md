@@ -58,10 +58,10 @@
 
 ## Wave 2 — TUI Checkpoint (Atomic TUI Parity: `37`–`48`, +369 TUI DEFUNs = 1,296, live `-nw` over `Vm`, packages & internal Doom `-nw` gate)
 
-- [ ] 37 TUI keymap.c primitives & keymap-tests.el 100% parity -- `tasks/37-tui-keymap-primitives.md` -- G36 -> G37 -- `scenarios/37-tui-keymap-primitives.feature`
-- [ ] 38 TUI keyboard.c & kbd primitives (keyboard-tests.el / kbd-tests.el 100%) -- `tasks/38-tui-keyboard-input-primitives.md` -- G36 -> G38 -- `scenarios/38-tui-keyboard-input-primitives.feature`
-- [ ] 39 TUI minibuf.c & completion primitives (minibuf-tests.el 100%) -- `tasks/39-tui-minibuf-completion-primitives.md` -- G36 -> G39 -- `scenarios/39-tui-minibuf-completion-primitives.feature`
-- [ ] 40 RETRO-6 (TUI Input/Keymap/Minibuf): release build, bench_gate & Zero-Trust audit -- `tasks/40-retro-6-tui-input-keymap-minibuf.md` -- G37, G38, G39 -> G40 -- `scenarios/40-retro-6-tui-input-keymap-minibuf.feature`
+- [x] 37 TUI keymap.c primitives & keymap-tests.el 100% parity -- `tasks/37-tui-keymap-primitives.md` -- G36 -> G37 -- `scenarios/37-tui-keymap-primitives.feature`
+- [x] 38 TUI keyboard.c & kbd primitives (keyboard-tests.el / kbd-tests.el 100%) -- `tasks/38-tui-keyboard-input-primitives.md` -- G36 -> G38 -- `scenarios/38-tui-keyboard-input-primitives.feature`
+- [x] 39 TUI minibuf.c & completion primitives (minibuf-tests.el 100%) -- `tasks/39-tui-minibuf-completion-primitives.md` -- G36 -> G39 -- `scenarios/39-tui-minibuf-completion-primitives.feature`
+- [x] 40 RETRO-6 (TUI Input/Keymap/Minibuf): release build, bench_gate & Zero-Trust audit -- `tasks/40-retro-6-tui-input-keymap-minibuf.md` -- G37, G38, G39 -> G40 -- `scenarios/40-retro-6-tui-input-keymap-minibuf.feature`
 - [ ] 41 TUI window.c & frame.c primitives (window-tests.el / frame-tests.el 100%) -- `tasks/41-tui-window-frame-primitives.md` -- G40 -> G41 -- `scenarios/41-tui-window-frame-primitives.feature`
 - [ ] 42 TUI xdisp.c, dispnew.c, indent.c & bidi.c primitives (bidi-tests.el / xdisp-tests.el 100%) -- `tasks/42-tui-xdisp-indent-bidi-primitives.md` -- G40 -> G42 -- `scenarios/42-tui-xdisp-indent-bidi-primitives.feature`
 - [ ] 43 TUI term.c, terminal.c, cm.c & terminfo primitives (term-tests.el 100%) -- `tasks/43-tui-term-terminal-terminfo-primitives.md` -- G40 -> G43 -- `scenarios/43-tui-term-terminal-terminfo-primitives.feature`

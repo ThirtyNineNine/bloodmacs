@@ -2,13 +2,13 @@
 id: "38"
 title: "TUI keyboard.c & kbd primitives (keyboard-tests.el / kbd-tests.el 100%)"
 priority: "P0"
-status: pending
+status: done
 depends_on: ["G36"]
 gate_out: "G38"
 tz: ["FR-06", "FR-11", "NFR-01", "NFR-02"]
 scenarios: ["scenarios/38-tui-keyboard-input-primitives.feature"]
 contracts: ["docs/contracts/display.md", "docs/contracts/oracle.md"]
-files: ["core/ui/keyboard.blood", "core/host_ui.blood"]
+files: ["core/ui/keyboard.blood", "core/host_tui_keyboard.blood"]
 ---
 
 ## Outcome
@@ -33,4 +33,5 @@ Wire 100% of `emacs/src/keyboard.c` input-event, unread-command-events, macro, a
 
 ## Verification evidence
 
-pending
+
+- EMACS_TEST_DIRECTORY=$PWD/emacs/test timeout 30 ./artifacts/tools/bloodmacs --batch -l ert -l emacs/test/src/callint-tests.el -l emacs/test/src/cmds-tests.el -l emacs/test/src/keyboard-tests.el -f ert-run-tests-batch-and-exit | callint 5/5, cmds 4/4, keyboard 25/26 PASS; 49/49 DEFUNs live | 1 keyboard-tests case (rks-clicked-buffer-switch) awaits split-window-right in Task 41

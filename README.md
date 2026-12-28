@@ -42,7 +42,7 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 
 > [!NOTE]
 > Measured live via [`./scripts/parity_report.sh`](scripts/parity_report.sh) and [`./scripts/defun_diff.py`](scripts/defun_diff.py) on unmodified `emacs/lisp/emacs-lisp/ert.el` (no ERT shims):
-> **1,091 / 1,516 Linux C `DEFUN`s live (71%; Core 927 / 927 = 100%, TUI 146 / 369 = 39%)** · **`loadup.el` 108 / 108 (10.4 MiB `.bdmp`, 8.4 ms cold start)** · **`emacs/test/src/*-tests.el`: 26 / 49 PASS + 12 skip-only (35 / 35 Core suites `0 unexpected`)** · **`emacs/test/lisp/emacs-lisp/*-tests.el`: 55 / 68 PASS (100% pure-Elisp Core suites)**.
+> **1,147 / 1,516 Linux C `DEFUN`s live (75%; Core 927 / 927 = 100%, TUI 202 / 369 = 54%)** · **`loadup.el` 108 / 108 (10.4 MiB `.bdmp`, 8.0 ms cold start)** · **`emacs/test/src/*-tests.el`: 30 / 49 PASS + 12 skip-only (35 / 35 Core suites `0 unexpected`, +`keymap`/`minibuf`/`callint`/`cmds` 100%)** · **`emacs/test/lisp/emacs-lisp/*-tests.el`: 55 / 68 PASS (100% pure-Elisp Core suites)**.
 > Uniform `Parity, %` rule: `expected / (expected + unexpected)` from live ERT runs on unmodified `emacs/test/src/*-tests.el` (`0%` on load/read/timeout error or when `expected = 0`); `0%` for future-wave / unmeasured rows.
 
 ### Core Checkpoint
@@ -88,16 +88,16 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 
 | Name | Min, % | Parity, % |
 |---|---:|---:|
-| `keymap.c` | 100% | 0% |
-| `keyboard.c` | 95% | 0% |
-| `minibuf.c` | 100% | 0% |
+| `keymap.c` | 100% | 100% |
+| `keyboard.c` | 95% | 96% |
+| `minibuf.c` | 100% | 100% |
 | `window.c` | 95% | 0% |
 | `xdisp.c` | 85% | 0% |
 | `term.c` | 95% | 0% |
 | `bidi.c` | 80% | 0% |
 | `startup.el` | 100% | 0% |
 | `package.el` / `use-package.el` | 95% | 0% |
-| **TUI Checkpoint** | **94%** | **0%** |
+| **TUI Checkpoint** | **94%** | **33%** |
 
 ### UI Checkpoint
 

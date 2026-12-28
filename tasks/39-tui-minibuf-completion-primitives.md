@@ -2,13 +2,13 @@
 id: "39"
 title: "TUI minibuf.c & completion primitives (minibuf-tests.el 100%)"
 priority: "P0"
-status: pending
+status: done
 depends_on: ["G36"]
 gate_out: "G39"
 tz: ["FR-06", "FR-11", "NFR-01", "NFR-02"]
 scenarios: ["scenarios/39-tui-minibuf-completion-primitives.feature"]
 contracts: ["docs/contracts/display.md", "docs/contracts/oracle.md"]
-files: ["core/ui/minibuf.blood", "core/host_ui.blood"]
+files: ["core/ui/minibuf.blood", "core/host_tui_minibuf.blood"]
 ---
 
 ## Outcome
@@ -33,4 +33,5 @@ Wire 100% of `emacs/src/minibuf.c` (`try-completion`, `all-completions`, `test-c
 
 ## Verification evidence
 
-pending
+
+- EMACS_TEST_DIRECTORY=$PWD/emacs/test timeout 30 ./artifacts/tools/bloodmacs --batch -l ert -l emacs/test/src/minibuf-tests.el -f ert-run-tests-batch-and-exit | 65/65 PASS (0.007s), 24/24 minibuf.c DEFUNs, all_completions_20k 31% | Interactive minibuffer UI command-loop wired in Task 45

@@ -1008,6 +1008,10 @@ pub fn register_core_host_subrs(mut vm: runtime.gc.Vm) {
     core.host_os_coding_ext.register(mut vm)
     core.host_libs_ext.register(mut vm)
     core.host_libs_ext.register_gnutls(mut vm)
+    // Wave 2 TUI modules (registered after base modules so missing DEFUNs are added and upgrades win)
+    core.host_tui_keymap.register(mut vm)
+    core.host_tui_keyboard.register(mut vm)
+    core.host_tui_minibuf.register(mut vm)
 
     // Standard GNU Emacs 32.0.50 core C variables (ZERO heap allocs!)
     if runtime.obarray.intern_str(mut vm, "gnu/linux") is .Ok(st) {
@@ -1686,36 +1690,28 @@ pub fn init_session_vars(mut vm: runtime.gc.Vm) {
         let extras = ct_specs[i].2
         if runtime.obarray.intern_str(mut vm, pname) is .Ok(psym) {
             if runtime.tables.make_char_table(mut vm, psym, runtime.value.V_NIL, extras) is .Ok(ct) {
+                if vname == "auto-fill-chars" {
+                    let _ = runtime.tables.set_char_table_range(mut vm, ct, runtime.value.mk_fix(32), runtime.value.V_T)
+                    let _ = runtime.tables.set_char_table_range(mut vm, ct, runtime.value.mk_fix(10), runtime.value.V_T)
+                }
                 bind_special(mut vm, vname, ct)
             }
         }
     }
-    // Standard C-defined Emacs 32 keymap variables (from `keymap.c` & `minibuf.c`)
-    // `global-map` MUST be a full keymap `(keymap <char-table>)` per `keymap.c` & `mule-conf.el:260`!
+    // Standard C-defined Emacs 32 keymap variables (ONLY actual C `DEFVAR_LISP`s in
+    // `keymap.c` & `keyboard.c`! Do NOT pre-bind `global-map`, `esc-map`, `ctl-x-map`,
+    // `help-map`, `mode-specific-map`, etc. — those are initialized by `(defvar ...)` in
+    // `emacs/lisp/subr.el` & `bindings.el` during `loadup.el`!)
     let gmap = make_full_keymap_cons(mut vm)
-    bind_special(mut vm, "global-map", gmap)
     ensure_host(mut vm)
     vm.host[0].global_map = gmap
-    let km_vars: [str; 19] = [
+    let km_vars: [str; 6] = [
         "minibuffer-local-map",
-        "minibuffer-local-ns-map",
-        "minibuffer-local-completion-map",
-        "minibuffer-local-must-match-map",
-        "esc-map",
-        "ctl-x-map",
         "function-key-map",
         "key-translation-map",
-        "input-decode-map",
         "special-event-map",
-        "mode-specific-map",
-        "ctl-x-4-map",
-        "ctl-x-5-map",
-        "ctl-x-r-map",
-        "goto-map",
-        "search-map",
-        "help-map",
-        "tab-prefix-map",
-        "project-prefix-map"
+        "input-decode-map",
+        "local-function-key-map",
     ]
     for i in 0..km_vars.len() {
         let km = make_empty_keymap_cons(mut vm)
@@ -2178,6 +2174,15 @@ pub fn dispatch_host_subr(
     }
     if sid < 1650 {
         return core.host_libs_ext.dispatch_gnutls(mut vm, sid, arg_base, arg_len)
+    }
+    if sid >= 1700 && sid < 1740 {
+        return core.host_tui_keymap.dispatch(mut vm, sid, arg_base, arg_len)
+    }
+    if sid >= 1740 && sid < 1800 {
+        return core.host_tui_keyboard.dispatch(mut vm, sid, arg_base, arg_len)
+    }
+    if sid >= 1800 && sid < 1840 {
+        return core.host_tui_minibuf.dispatch(mut vm, sid, arg_base, arg_len)
     }
     .Signal { sym: runtime.symbol.SYM_VOID_FUNCTION, data: runtime.symbol.sym_val_of(sid.to_u32()) }
 }

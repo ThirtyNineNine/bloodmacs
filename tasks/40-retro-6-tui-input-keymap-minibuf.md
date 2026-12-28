@@ -2,7 +2,7 @@
 id: "40"
 title: "RETRO-6 (TUI Input/Keymap/Minibuf): release build, bench_gate & Zero-Trust audit"
 priority: "P0"
-status: pending
+status: done
 depends_on: ["G37", "G38", "G39"]
 gate_out: "G40"
 tz: ["FR-06", "NFR-01", "NFR-03", "NFR-09", "NFR-10"]
@@ -34,4 +34,5 @@ Consolidate TUI Input Batch (`G37..G39`) on release build, confirm 0 Core regres
 
 ## Verification evidence
 
-pending
+
+- python3 scripts/judge.py verify-freeze && python3 scripts/judge.py run --wave core --strict && ./artifacts/tools/bench_gate | Core 927/927 35/35 FAIL=0, TUI 202/369 (54%), total 1147/1516 (75%), 30/49 src-tests PASS, bench_gate geomean 66% RSS 102<=127 MiB, RLIMIT_AS=2GiB RLIMIT_CPU=300s | Remaining 167 TUI DEFUNs + 4 TUI suites in Batch F (Tasks 41-43)
