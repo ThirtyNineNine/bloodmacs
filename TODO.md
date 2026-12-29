@@ -32,8 +32,42 @@ Status: `[ ]` pending, `[-]` active, `[x]` done, `[!]` blocked.
   Bad paths: Ensure tty_frame_200x60 and tty_longline_500k do not regress in bench_gate. (`TZ.md` FR-06, FR-09, NFR-01, NFR-03, NFR-09).
 - [x] 102 RETRO-N2A: profile scratch bytecode decoder, surgical BcCache, and JIT-2 inline QOP_CONS before QOP_CALL IC -- `tasks/102-gate-retro-n2a-jit2-inline-cons.toml` -- G95 -> G102 -- inline fail_cases
   Bad paths: Confirm macroexpand_all_1k drops below 100% and alloc-tests/bytecomp-tests pass 100%. (`TZ.md` FR-01, FR-02, NFR-01, NFR-03, NFR-05, NFR-09).
+- [-] 103 Wire all 7 remaining -nw interactive loop hooks (loop_hooks_nw 7/14 -> 14/14 = 100%) -- `tasks/103-impl-nw-loop-remaining-7-hooks.toml` -- G88 -> G103 -- inline fail_cases
+  Bad paths: Buffer switch, window selection change, and focus-in/out events in live -nw session with erroring hook function (`TZ.md` FR-06, FR-09, NFR-01).
+- [-] 104 Wire C-invoked hooks (c_hooks_all 9/23 -> >=18/23) and replace live UI/OS no-op stubs -- `tasks/104-impl-c-hooks-and-live-ui-os-stubs.toml` -- G88 -> G104 -- inline fail_cases
+  Bad paths: Triggering post-gc-hook, window-state-change-hook, internal-lisp-face-empty-p, and frame-or-buffer-changed-p (`TZ.md` FR-05, FR-06, FR-09, NFR-01).
+- [-] 105 Wire remaining C-invoked *-function(s) callbacks (c_callbacks 11/25 -> >=20/25) -- `tasks/105-impl-c-callbacks-load-message-coding.toml` -- G88 -> G105 -- inline fail_cases
+  Bad paths: Custom load-path-filter-function and set-message-function bound during load and message (`TZ.md` FR-01, FR-05, FR-06, NFR-01).
+- [ ] 106 RETRO-P5: audit loop_hooks_nw 100%, c_hooks_all >=78%, c_callbacks >=80%, and stub elimination -- `tasks/106-gate-retro-p5-hooks-callbacks-stubs.toml` -- G103, G104, G105 -> G106 -- inline fail_cases
+  Bad paths: Verify zero ERT or bench_gate regressions from newly wired C-hooks and callbacks. (`TZ.md` FR-01, FR-05, FR-06, NFR-01, NFR-09, NFR-10).
+- [-] 107 Deep design + verified objdump PoC: Native AOT x86-64 compiler + relocatable .eln/.beln cache (replacing fake LIMPLE) -- `tasks/107-probe-native-aot-x64-compiler-design-poc.toml` -- G88 -> G107 -- inline fail_cases
+  Bad paths: Must preserve 100% exact GC rooting, dynamic specpdl unwinds, condition-case/catch handlers, fset redefinition safety, and comp-tests.el semantics without libgccjit. (`TZ.md` FR-02, FR-10, NFR-01, NFR-03, NFR-05).
+- [-] 108 Deep design + PoC: Live re-entrant (redisplay)/sit-for/which-key + full unified xdisp (display, overlays, invisible) -- `tasks/108-probe-xdisp-live-redisplay-design-poc.toml` -- G89 -> G108 -- inline fail_cases
+  Bad paths: Must keep tty_frame_200x60 <= 45% and tty_longline_500k <= 45% while avoiding re-entrant borrow conflicts when Elisp calls (redisplay) inside read-key-sequence or sit-for. (`TZ.md` FR-03, FR-06, FR-09, FR-12, NFR-01, NFR-03).
+- [-] 109 Deep root-cause probe + PoC: .bdmp v2 COW mmap arena, bench_gate 66/66 tails, and 6 Doom -nw module bugs -- `tasks/109-probe-bdmp-v2-bench66-and-doom-bugs.toml` -- G88 -> G109 -- inline fail_cases
+  Bad paths: Every root cause must be backed by a live Oracle vs Bloodmacs differential repro command, never guesswork. (`TZ.md` FR-01, FR-06, FR-07, FR-09, NFR-01, NFR-03).
 - [x] 11 Bytecode codegen, optimizer (`byte-opt`), and atomic `.elc` emitter -- `tasks/11-compiler-codegen-opt-elc.md` -- G10 -> G11 -- `scenarios/11-compiler-codegen-opt-elc.feature`
   Bad paths: see task file (`TZ.md` FR-02, NFR-01, NFR-03, NFR-04, NFR-09, NFR-10).
+- [ ] 110 Wire live re-entrant (redisplay), sit-for, and force-mode-line-update frame flush in -nw and GUI -- `tasks/110-impl-live-reentrant-redisplay-and-sit-for.toml` -- G108, G90 -> G110 -- inline fail_cases
+  Bad paths: Pressing SPC in live Doom -nw triggers which-key idle timer -> (redisplay) inside read-key-sequence (`TZ.md` FR-06, FR-09, NFR-01).
+- [ ] 111 Fix remaining live Doom -nw module failures (magit, org-fold, treesit-rust, dashboard RET, window splits -> 19/19 PASS) -- `tasks/111-impl-doom-nw-modules-magit-org-treesit-ret-splits.toml` -- G109, G110, G92 -> G111 -- inline fail_cases
+  Bad paths: Full 19-scenario live Doom -nw interactive run including magit-status, org-mode TAB fold, rust-ts-mode, SPC leader, dashboard RET, and C-x 2 splits (`TZ.md` FR-03, FR-06, FR-08, FR-09, NFR-01).
+- [ ] 112 RETRO-P6: verify Vanilla 9/9 + Doom -nw 19/19 PASS, live (redisplay), and xdisp_props >= 50% -- `tasks/112-gate-retro-p6-doom-nw-19-of-19.toml` -- G111, G93 -> G112 -- inline fail_cases
+  Bad paths: Verify --planted-bad still exits 2 on both vanilla and doom modes and zero performance regressions on tty_frame_200x60. (`TZ.md` FR-06, FR-09, NFR-01, NFR-09, NFR-10).
+- [ ] 113 Full-coverage x86-64 codegen: direct C-subr call table, native QOP_SWITCH, specpdl varbind/unbind, and bump-slab jit_alloc -- `tasks/113-impl-full-x64-codegen-subrs-switch-specpdl-slab.toml` -- G107, G96 -> G113 -- inline fail_cases
+  Bad paths: Native x86-64 function with QOP_SWITCH, dynamic let-binding (specpdl), and C-subr call that signals an error mid-execution (`TZ.md` FR-02, NFR-01, NFR-03, NFR-05).
+- [ ] 114 Persistent relocatable x86-64 AOT disk cache (.beln/.eln) and baked native core in bloodmacs.bdmp -- `tasks/114-impl-persistent-x64-aot-cache-and-bdmp-baked-native.toml` -- G119 -> G114 -- inline fail_cases
+  Bad paths: Corrupted or stale-fingerprint native cache image and read-only cache directory (`TZ.md` FR-02, FR-07, NFR-01, NFR-03).
+- [ ] 115 Replace fake LIMPLE interpreter in native_comp.blood with real x86-64 AOT backend (NATIVE_COMP 20/20, comp-tests 100%, unblock Task 50) -- `tasks/115-impl-real-native-comp-backend-unblock-50.toml` -- G114 -> G115 -- inline fail_cases
+  Bad paths: native-compile of Elisp function + subr-native-elisp-p + invalid form signaling native-compiler-error (`TZ.md` FR-02, FR-10, NFR-01, NFR-03).
+- [ ] 116 RETRO-AOT: audit true x86-64 AOT native-comp, .bdmp v2 (<3.5ms), el-bytecomp (<0.75x), and bench_gate 66/66 < 1.0x -- `tasks/116-gate-retro-aot-and-bench-66.toml` -- G115, G97, G98 -> G116 -- inline fail_cases
+  Bad paths: Verify zero regressions on RSS (<= C Emacs), comp-tests.el 100%, and honest --planted-slow exit 2. (`TZ.md` FR-02, FR-07, FR-10, NFR-01, NFR-03, NFR-09, NFR-10).
+- [ ] 117 Eliminate live PGTK GUI stubs in host_ui_pgtk.blood and build automated Wayland GUI smoke suite -- `tasks/117-impl-pgtk-gui-stubs-and-gui-smoke-harness.toml` -- G92, G106 -> G117 -- inline fail_cases
+  Bad paths: Headless/Wayland GUI launch opening buffer with styled faces, mouse-1 click, and clear-face-cache/font queries (`TZ.md` FR-06, FR-12, NFR-01, NFR-10).
+- [ ] 118 RETRO-GUI: verify composite parity >=90%, Doom -nw 19/19, PGTK GUI smoke, real AOT native-comp, and bench_gate 66/66 -- `tasks/118-gate-retro-gui-and-full-readiness.toml` -- G117, G116, G112 -> G118 -- inline fail_cases
+  Bad paths: Confirm zero remaining fake LIMPLE or silent UI stubs on the critical daily-driver path. (`TZ.md` FR-02, FR-06, FR-09, FR-10, FR-12, NFR-01, NFR-03, NFR-09, NFR-10).
+- [ ] 119 RETRO-AOT1: verify full x86-64 codegen (C-subrs, QOP_SWITCH, specpdl, bump slab) before disk AOT cache -- `tasks/119-gate-retro-aot1-codegen.toml` -- G113 -> G119 -- inline fail_cases
+  Bad paths: Confirm zero GC/specpdl unwind regressions under condition-case error stress before adding disk persistence. (`TZ.md` FR-02, NFR-01, NFR-03, NFR-05, NFR-09).
 - [x] 12 Bidirectional `.elc` Gate (`Blood <-> Emacs 32`) and MVP-2 exit -- `tasks/12-compiler-cross-elc-mvp2-gate.md` -- G11 -> G12 -- `scenarios/12-compiler-cross-elc-mvp2-gate.feature`
   Bad paths: see task file (`TZ.md` FR-02, NFR-01, NFR-03, NFR-06, NFR-10).
 - [x] 13 Core PoC pipeline: `loadup.el` 108/108 and compact `.bdmp` (<= 20 MiB, <= 20 ms) -- `tasks/13-core-loadup-and-dump.md` -- G12 -> G13 -- `scenarios/13-core-loadup-and-dump.feature`
@@ -188,7 +222,7 @@ Status: `[ ]` pending, `[-]` active, `[x]` done, `[!]` blocked.
   Bad paths: Audit all 4 Helium tasks (84-87) on code quality, speed, and oracle parity before merging into unified redisplay. (`TZ.md` FR-05, FR-06, FR-11, FR-12, NFR-01, NFR-09, NFR-10).
 - [x] 89 Wire fontified -> fontification-functions (jit-lock) and face/font-lock-face ANSI 256/truecolor in unified redisplay -- `tasks/89-impl-redisplay-fontified-jitlock-and-faces-nw.toml` -- G83 -> G89 -- inline fail_cases
   Bad paths: Buffer with unfontified viewport lines (jit-lock) and 19+ face property runs (*doom*) (`TZ.md` FR-06, FR-09, NFR-01, NFR-03).
-- [ ] 90 Implement non-image display property ((space :align-to/:width), string replacements) in unified redisplay -- `tasks/90-impl-redisplay-display-space-align-to-strings.toml` -- G89 -> G90 -- inline fail_cases
+- [-] 90 Implement non-image display property ((space :align-to/:width), string replacements) in unified redisplay -- `tasks/90-impl-redisplay-display-space-align-to-strings.toml` -- G89 -> G90 -- inline fail_cases
   Bad paths: Single space character with (display (space :align-to 21)) and button label with right-aligned shortcut string display property (`TZ.md` FR-06, FR-09, NFR-01, NFR-03).
 - [ ] 91 Implement overlays (before-string, after-string, face, priority, window) in unified redisplay -- `tasks/91-impl-redisplay-overlays-before-after-priority.toml` -- G101 -> G91 -- inline fail_cases
   Bad paths: Overlapping overlays with differing priority, window-local filter, and before-string/after-string properties (`TZ.md` FR-03, FR-06, FR-09, NFR-01).
