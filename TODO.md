@@ -44,7 +44,7 @@ Status: `[ ]` pending, `[-]` active, `[x]` done, `[!]` blocked.
   Bad paths: Must preserve 100% exact GC rooting, dynamic specpdl unwinds, condition-case/catch handlers, fset redefinition safety, and comp-tests.el semantics without libgccjit. (`TZ.md` FR-02, FR-10, NFR-01, NFR-03, NFR-05).
 - [x] 108 Deep design + PoC: Live re-entrant (redisplay)/sit-for/which-key + full unified xdisp (display, overlays, invisible) -- `tasks/108-probe-xdisp-live-redisplay-design-poc.toml` -- G89 -> G108 -- inline fail_cases
   Bad paths: Must keep tty_frame_200x60 <= 45% and tty_longline_500k <= 45% while avoiding re-entrant borrow conflicts when Elisp calls (redisplay) inside read-key-sequence or sit-for. (`TZ.md` FR-03, FR-06, FR-09, FR-12, NFR-01, NFR-03).
-- [-] 109 Deep root-cause probe + PoC: .bdmp v2 COW mmap arena, bench_gate 66/66 tails, and 6 Doom -nw module bugs -- `tasks/109-probe-bdmp-v2-bench66-and-doom-bugs.toml` -- G88 -> G109 -- inline fail_cases
+- [x] 109 Deep root-cause probe + PoC: .bdmp v2 COW mmap arena, bench_gate 66/66 tails, and 6 Doom -nw module bugs -- `tasks/109-probe-bdmp-v2-bench66-and-doom-bugs.toml` -- G88 -> G109 -- inline fail_cases
   Bad paths: Every root cause must be backed by a live Oracle vs Bloodmacs differential repro command, never guesswork. (`TZ.md` FR-01, FR-06, FR-07, FR-09, NFR-01, NFR-03).
 - [x] 11 Bytecode codegen, optimizer (`byte-opt`), and atomic `.elc` emitter -- `tasks/11-compiler-codegen-opt-elc.md` -- G10 -> G11 -- `scenarios/11-compiler-codegen-opt-elc.feature`
   Bad paths: see task file (`TZ.md` FR-02, NFR-01, NFR-03, NFR-04, NFR-09, NFR-10).
