@@ -82,7 +82,8 @@ def load_defsyms() -> dict[str, str]:
 
 
 def read_bm_sources() -> dict[str, str]:
-    nw = (ROOT / "cli/nw_loop.blood").read_text(errors="ignore")
+    host_red = (ROOT / "core/host_redisplay.blood").read_text(errors="ignore")
+    nw = (ROOT / "cli/nw_loop.blood").read_text(errors="ignore") + "\n" + host_red
     gui = (ROOT / "cli/gui_loop.blood").read_text(errors="ignore")
     red = (ROOT / "core/ui/redisplay.blood").read_text(errors="ignore")
     cli_all = "\n".join(p.read_text(errors="ignore") for p in sorted((ROOT / "cli").glob("*.blood")))

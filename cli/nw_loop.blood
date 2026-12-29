@@ -3,7 +3,7 @@ namespace cli.nw_loop
 // Real live interactive `bloodmacs -nw` command-loop driven directly by `runtime.gc.Vm`:
 // - POSIX raw termios (`stty -g` + `stty raw -echo -ixon -isig`) & alternate screen with guaranteed `defer` restore
 // - Live multi-window redisplay directly from `vm.host[0].frame.windows` + `vm.host[0].buffers` + `format-mode-line`
-// - Live `SIGWINCH` terminal resize detection & zero-flicker 1-write diff flush (`ui.tty.flush_frame`)
+// - Live `SIGWINCH` terminal resize detection & zero-flicker 1-write diff flush (`ui.tty.flush_frame_abi`)
 // - Real GNU Emacs keymap & command dispatch (`read-key-sequence-vector` -> `key-binding` -> `command-execute`)
 // - Clean recovery from `C-g` (`Quit`), Elisp errors (`End of buffer`, `ENOSPC`, read-only), and invalid UTF-8 keys.
 
@@ -126,10 +126,28 @@ priv fn format_control_err(mut vm: runtime.gc.Vm, ctrl: runtime.control.Control)
     }
 }
 
-priv fn clear_prefix_state(mut vm: runtime.gc.Vm) {
+priv fn clear_prefix_state(mut vm: runtime.gc.Vm) needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     set_sym_special(mut vm, "prefix-arg", runtime.value.V_NIL)
     set_sym_special(mut vm, "current-prefix-arg", runtime.value.V_NIL)
     set_sym_special(mut vm, "this-command", runtime.value.V_NIL)
+    let _ = core.host_tui_keyboard.dispatch(mut vm, 1741, 0, 0)
+}
+
+/// Syncs `current-buffer` to `selected-window`'s live buffer (1:1 `keyboard.c:command_loop_1`)
+/// so idle timers (`save-current-buffer`) or window switches never leave `current_buf` stale.
+priv fn sync_current_buf_to_selected_window(mut vm: runtime.gc.Vm) {
+    core.host.ensure_host(mut vm)
+    let sel_id = vm.host[0].frame.windows.selected_window
+    let .Some(sw) = vm.host[0].frame.windows.get_window(sel_id) else { return }
+    if sw.buf_id == editor.buffer.BUF_NONE || !vm.host[0].buffers.is_alive(sw.buf_id) { return }
+    let cur_b = vm.host[0].buffers.current_buf
+    if sw.buf_id != cur_b {
+        if cur_b != editor.buffer.BUF_NONE && vm.host[0].buffers.is_alive(cur_b) {
+            core.host_editor.switch_buffer_locals(mut vm, cur_b, sw.buf_id)
+        }
+        let _ = vm.host[0].buffers.set_buffer(sw.buf_id)
+        core.host_editor.sync_enable_multibyte_var(mut vm)
+    }
 }
 
 priv fn make_lisp_str_list(mut vm: runtime.gc.Vm, items: [str]) -> Result<u64, runtime.pool.HeapError> {
@@ -199,81 +217,8 @@ priv fn open_cli_files_nw(
 }
 
 // =========================================================================
-// Viewport Scrolling & Live Multi-Window Vm Redisplay
+// Live Multi-Window Vm Redisplay Helpers
 // =========================================================================
-
-priv fn line_start_offset(bytes: [u8], pos: u64) -> u64 {
-    let p = if pos > bytes.len() { bytes.len() } else { pos }
-    while p > 0 && bytes[p - 1] != 10u8 {
-        p -= 1
-    }
-    p
-}
-
-priv fn count_lines_before(bytes: [u8], pos: u64) -> u64 {
-    let lim = if pos > bytes.len() { bytes.len() } else { pos }
-    let lines: u64 = 1
-    for i in 0..lim {
-        if bytes[i] == 10u8 { lines += 1 }
-    }
-    lines
-}
-
-priv fn byte_to_char_pos(bytes: [u8], byte_off: u64) -> u64 {
-    let lim = if byte_off > bytes.len() { bytes.len() } else { byte_off }
-    let chars: u64 = 1
-    let i: u64 = 0
-    while i < lim {
-        let step = editor.casefiddle.decode_utf8(bytes, i).1
-        i += if step > 0 { step } else { 1 }
-        chars += 1
-    }
-    chars
-}
-
-priv fn step_lines_from(bytes: [u8], start: u64, delta: i64) -> u64 {
-    let n = bytes.len()
-    let p = if start > n { n } else { start }
-    if delta > 0 {
-        let rem = delta.to_u64()
-        while rem > 0 && p < n {
-            if bytes[p] == 10u8 { rem -= 1 }
-            p += 1
-        }
-        return p
-    }
-    if delta < 0 {
-        let rem = (-delta).to_u64()
-        p = line_start_offset(bytes, p)
-        while rem > 0 && p > 0 {
-            p -= 1
-            p = line_start_offset(bytes, p)
-            rem -= 1
-        }
-        return p
-    }
-    p
-}
-
-priv fn ensure_point_visible(bytes: [u8], win_start: u64, pt: u64, text_rows: u16) -> u64 {
-    let ws = line_start_offset(bytes, win_start)
-    if pt < ws {
-        return line_start_offset(bytes, pt)
-    }
-    let visible: u64 = if text_rows > 1 { text_rows.to_u64() } else { 1 }
-    let lines_between: u64 = 0
-    let i = ws
-    let lim = if pt > bytes.len() { bytes.len() } else { pt }
-    while i < lim {
-        if bytes[i] == 10u8 { lines_between += 1 }
-        i += 1
-    }
-    if lines_between >= visible {
-        let half = visible / 2
-        return step_lines_from(bytes, line_start_offset(bytes, pt), -(half.to_i64()))
-    }
-    ws
-}
 
 priv fn get_buf_var_val(vm: runtime.gc.Vm, name: str, bid: u32, cur_b: u32) -> (bool, u64) {
     if runtime.obarray.intern_soft_str(vm, name) is .Some(sv) {
@@ -409,93 +354,6 @@ priv fn collect_menu_bar_text(vm: runtime.gc.Vm) -> str {
     "File Edit Options Buffers Tools Text Help"
 }
 
-priv fn render_menu_bar_row(mut eng: ui.redisplay.DisplayEngine, cols: u16, text: str) {
-    let blank = ui.redisplay.GlyphCell {
-        ch: 32u32,
-        fg: ui.redisplay.COLOR_DEFAULT,
-        bg: ui.redisplay.COLOR_DEFAULT,
-        attrs: ui.redisplay.ATTR_INVERSE,
-        width: 1,
-    }
-    eng.desired.clear_rect(0, 0, cols, 1, blank)
-    let bs: [u8] = text
-    let x: u16 = 0
-    let i: u64 = 0
-    while i < bs.len() && x < cols {
-        let b = bs[i]
-        i += 1
-        if b >= 32 && b <= 126 {
-            eng.desired.set_cell(x, 0, ui.redisplay.GlyphCell {
-                ch: b.to_u32(),
-                fg: ui.redisplay.COLOR_DEFAULT,
-                bg: ui.redisplay.COLOR_DEFAULT,
-                attrs: ui.redisplay.ATTR_INVERSE,
-                width: 1,
-            })
-            x += 1
-        }
-    }
-}
-
-priv fn format_window_mode_line(
-    mut vm: runtime.gc.Vm,
-    wid: u32,
-    bid: u32,
-    cur_b: u32,
-    content: [u8],
-    pt_rel: u64,
-    buf_name: str,
-    modified: bool,
-    read_only: bool,
-) -> (u64, Vec<u8>) needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
-    // Check buffer-local / default value of `mode-line-format` for this window's buffer.
-    // When nil (e.g. dashboard buffers), return empty so no fake inverse bar is rendered.
-    let (mlf_bound, mlf) = get_buf_var_val(vm, "mode-line-format", bid, cur_b)
-    if !mlf_bound || mlf == runtime.value.V_NIL {
-        return (runtime.value.V_NIL, Vec.new())
-    }
-    // Call real Emacs `format-mode-line` (`sid = 1988`).
-    if core.host_ui.get_or_alloc_window_handle(mut vm, wid) is .Ok(win_h) {
-        if core.host.get_or_alloc_buf_handle(mut vm, bid) is .Ok(buf_h) {
-            let ab = vm.arg_stack.len()
-            vm.arg_stack.push(mlf)
-            vm.arg_stack.push(runtime.value.V_NIL)
-            vm.arg_stack.push(win_h)
-            vm.arg_stack.push(buf_h)
-            let ctrl = core.host_tui_xdisp.dispatch(mut vm, 1988, ab, 4)
-            vm.arg_stack.truncate(ab)
-            match ctrl {
-                .Ok(ml_v) => {
-                    if is_live_str(vm, ml_v) {
-                        let msi = runtime.value.as_idx(ml_v)
-                        return (ml_v, vm.strings[msi].bytes.clone())
-                    }
-                    return (runtime.value.V_NIL, Vec.new())
-                },
-                _ => {
-                    runtime.eval.clear_signal_state(mut vm)
-                },
-            }
-        }
-    }
-    // Fallback only when `mode-line-format` is non-nil and `format-mode-line` errored/failed.
-    let mod_tag: str = if read_only {
-        if modified { "%*" } else { "%%" }
-    } else if modified {
-        "**"
-    } else {
-        "--"
-    }
-    let line_no = count_lines_before(content, pt_rel)
-    let ls = line_start_offset(content, pt_rel)
-    let col_no = byte_to_char_pos(content[ls..pt_rel], pt_rel - ls) - 1
-    let ml_str = "-UUU:${mod_tag}--F1  ${buf_name}   L${line_no} C${col_no}  (Emacs)"
-    let ml_bs: [u8] = ml_str
-    let out: Vec<u8> = Vec.with_capacity(ml_bs.len())
-    for k in 0..ml_bs.len() { out.push(ml_bs[k]) }
-    (runtime.value.V_NIL, out)
-}
-
 priv fn detect_truecolor() -> bool needs { std.sys.Env } {
     match std.sys.Env.var("COLORTERM") {
         .Some(v) => v == "truecolor" || v == "24bit",
@@ -505,173 +363,11 @@ priv fn detect_truecolor() -> bool needs { std.sys.Env } {
 
 priv fn render_vm_frame(
     mut vm: runtime.gc.Vm,
-    mut sess: ui.tty.TtySession,
     echo_fallback: str,
-    mut content_buf: std.bytes.Bytes,
-    use_truecolor: bool,
-) -> bool needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+) -> bool needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     core.host.ensure_host(mut vm)
-
-    // Invalidate screen diff if minibuffer/read-event wrote directly to bottom TTY row
-    if get_sym_val_or_nil(vm, "bloodmacs--nw-tty-dirty") != runtime.value.V_NIL {
-        sess.eng.invalidate()
-        set_sym_special(mut vm, "bloodmacs--nw-tty-dirty", runtime.value.V_NIL)
-    }
-
-    let cur_b = core.host_editor.ensure_live_current_buf(mut vm)
-    let sel_id = vm.host[0].frame.windows.selected_window
-    if vm.host[0].frame.windows.get_window(sel_id) is .Some(sw) {
-        if sw.buf_id == editor.buffer.BUF_NONE || !vm.host[0].buffers.is_alive(sw.buf_id) {
-            vm.host[0].frame.windows.set_window_buffer(sel_id, cur_b)
-        }
-        let cbi = cur_b.to_u64()
-        let cur_pt_c = vm.host[0].buffers.bufs[cbi].pt_char
-        if sw.buf_id == cur_b || !vm.host[0].buffers.is_alive(sw.buf_id) {
-            vm.host[0].frame.windows.set_window_point(sel_id, if cur_pt_c > 0 { cur_pt_c - 1 } else { 0 })
-        }
-    }
-
-    let tab_v = get_sym_val_or_nil(vm, "tab-width")
-    let tab_w: u16 = if runtime.value.is_fix(tab_v) {
-        let tv = runtime.value.as_fix(tab_v)
-        if tv >= 1 && tv <= 32 { tv.to_u16() } else { 8 }
-    } else {
-        8
-    }
-    let trunc_lines = get_sym_val_or_nil(vm, "truncate-lines") != runtime.value.V_NIL
-
-    let frows = vm.host[0].frame.rows
-    let fcols = vm.host[0].frame.cols
-    let show_menu_bar = menu_bar_active(mut vm) && frows >= 3
-    if show_menu_bar {
-        let mb_text = collect_menu_bar_text(vm)
-        render_menu_bar_row(mut sess.eng, fcols, mb_text)
-    }
-
-    let leaves = vm.host[0].frame.windows.live_leaf_ids()
-    let cur_x: u16 = 0
-    let cur_y: u16 = 0
-
-    for i in 0..leaves.len() {
-        let wid = leaves[i]
-        let .Some(w) = vm.host[0].frame.windows.get_window(wid) else { continue }
-        let bid = if w.buf_id != editor.buffer.BUF_NONE && vm.host[0].buffers.is_alive(w.buf_id) {
-            w.buf_id
-        } else {
-            cur_b
-        }
-        let text_bid = vm.host[0].buffers.text_buf_id(bid)
-        let bi = bid.to_u64()
-        let tbi = text_bid.to_u64()
-        let begv_b = vm.host[0].buffers.bufs[bi].begv_byte
-        let zv_b = vm.host[0].buffers.bufs[bi].zv_byte
-        let begv_c = vm.host[0].buffers.bufs[bi].begv_char
-        let zv_c = vm.host[0].buffers.bufs[bi].zv_char
-        let raw_pt_c = if wid == sel_id && bid == cur_b {
-            vm.host[0].buffers.bufs[bi].pt_char
-        } else {
-            w.window_point + 1
-        }
-        let pt_c = if raw_pt_c < begv_c { begv_c } else if raw_pt_c > zv_c { zv_c } else { raw_pt_c }
-        let raw_ws_c = w.window_start + 1
-        let ws_c = if raw_ws_c < begv_c { begv_c } else if raw_ws_c > zv_c { zv_c } else { raw_ws_c }
-        let buf_name = vm.host[0].buffers.bufs[bi].name.clone()
-        let is_mod = vm.host[0].buffers.bufs[bi].modified
-        let is_ro = vm.host[0].buffers.bufs[bi].read_only
-
-        content_buf.clear()
-        if zv_b > begv_b {
-            vm.host[0].buffers.bufs[tbi].gap.copy_range(begv_b, zv_b, mut content_buf)
-        }
-        let pt_byte_abs = vm.host[0].buffers.bufs[tbi].gap.charpos_to_bytepos(pt_c)
-        let ws_byte_abs = vm.host[0].buffers.bufs[tbi].gap.charpos_to_bytepos(ws_c)
-        let clen = content_buf.len()
-        let pt_rel0 = if pt_byte_abs >= begv_b { pt_byte_abs - begv_b } else { 0 }
-        let pt_rel = if pt_rel0 > clen { clen } else { pt_rel0 }
-        let ws_rel0 = if ws_byte_abs >= begv_b { ws_byte_abs - begv_b } else { 0 }
-        let ws_rel = if ws_rel0 > clen { clen } else { ws_rel0 }
-
-        let win_top: u16 = if show_menu_bar && w.top == 0 { 1 } else { w.top }
-        let win_h: u16 = if show_menu_bar && w.top == 0 && w.height >= 2 { w.height - 1 } else { w.height }
-
-        let content_view = content_buf.view_of()
-        let (ml_val, ml_vec) = format_window_mode_line(mut vm, wid, bid, cur_b, content_view, pt_rel, buf_name, is_mod, is_ro)
-        let ml_rmk = vm.roots_stack.len()
-        vm.roots_stack.push(ml_val)
-        let has_ml = win_h >= 2 && !ml_vec.is_empty()
-        let text_h: u16 = if has_ml { win_h - 1 } else if win_h > 0 { win_h } else { 1 }
-        let new_ws_rel = ensure_point_visible(content_view, ws_rel, pt_rel, text_h)
-        let eff_ws_char = if new_ws_rel != ws_rel {
-            let nwc = vm.host[0].buffers.bufs[tbi].gap.bytepos_to_charpos(begv_b + new_ws_rel)
-            vm.host[0].frame.windows.set_window_start(wid, if nwc > 0 { nwc - 1 } else { 0 })
-            nwc
-        } else {
-            ws_c
-        }
-
-        // Trigger jit-lock (`fontification-functions`) on unfontified viewport ranges before reading faces
-        let (ff_bound, ff_v) = get_buf_var_val(vm, "fontification-functions", bid, cur_b)
-        if ff_bound && ff_v != runtime.value.V_NIL {
-            let approx_end = eff_ws_char + (text_h.to_u64() + 4) * (w.width.to_u64() + 2)
-            let font_end = if approx_end > zv_c { zv_c } else { approx_end }
-            ui.redisplay.trigger_viewport_fontification(mut vm, bid, text_bid, cur_b, eff_ws_char, font_end)
-        }
-        let rooted_ml_val = vm.roots_stack[ml_rmk]
-        vm.roots_stack.truncate(ml_rmk)
-
-        let vis_slice: [u8] = if new_ws_rel <= clen { content_view[new_ws_rel..clen] } else { content_view[clen..clen] }
-        let rel_pt = if pt_rel >= new_ws_rel { pt_rel - new_ws_rel } else { 0 }
-
-        let (wx, wy) = ui.redisplay.layout_text_into_desired(
-            mut sess.eng,
-            w.left,
-            win_top,
-            w.width,
-            win_h,
-            vis_slice,
-            rel_pt,
-            tab_w,
-            trunc_lines,
-            ml_vec.view_of(),
-        )
-        ui.redisplay.apply_window_faces_nw(
-            vm,
-            mut sess.eng,
-            bid,
-            text_bid,
-            cur_b,
-            w.left,
-            win_top,
-            w.width,
-            win_h,
-            eff_ws_char,
-            vis_slice,
-            tab_w,
-            trunc_lines,
-            use_truecolor,
-            wid == sel_id,
-            rooted_ml_val,
-            ml_vec.view_of(),
-        )
-        if wid == sel_id {
-            cur_x = wx
-            cur_y = wy
-        }
-    }
-    if frows >= 2 {
-        let live_echo = if !vm.host[0].frame.echo_area.is_empty() {
-            vm.host[0].frame.echo_area.clone()
-        } else {
-            echo_fallback.clone()
-        }
-        let echo_bs: [u8] = live_echo
-        ui.redisplay.layout_echo_area(mut sess.eng, frows - 1, fcols, echo_bs)
-    }
-
-    match ui.tty.flush_frame(mut sess, cur_x, cur_y) {
-        .Ok(_) => true,
-        .Err(_) => false,
-    }
+    core.host_redisplay.set_echo_fallback(mut vm, echo_fallback)
+    core.host_redisplay.flush_live_frame_checked(mut vm, false, false) >= 0
 }
 
 // =========================================================================
@@ -863,15 +559,12 @@ priv fn extract_tty_focus_events(raw: [u8], mut filtered: Vec<u8>) -> (bool, boo
 
 priv fn run_nw_loop(
     mut vm: runtime.gc.Vm,
-    mut sess: ui.tty.TtySession,
     initial_echo: str,
 ) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, abi.bridge.AbiBridge } {
     let echo_msg = initial_echo.clone()
-    let content_buf = std.bytes.Bytes.with_capacity(4096)
     let rbuf: [u8; 256] = [0; 256]
     let filtered_buf: Vec<u8> = Vec.with_capacity(64)
     let tty_evs: Vec<u32> = Vec.with_capacity(64)
-    let use_truecolor = detect_truecolor()
     let last_sel_win: u32 = vm.host[0].frame.windows.selected_window
     let last_win_bufs: Vec<u64> = snapshot_window_buffers(vm)
 
@@ -884,10 +577,13 @@ priv fn run_nw_loop(
             let _ = vm.gc_collect()
         }
 
+        // Sync `current-buffer` to `selected-window` if a timer or command switched window buffers
+        sync_current_buf_to_selected_window(mut vm)
+
         // Check for SIGWINCH / terminal size changes before every redisplay
         let (nc, nr) = query_tty_size()
-        if nc != sess.eng.current.cols || nr != sess.eng.current.rows {
-            sess.resize(nc, nr)
+        if nc != vm.host[0].frame.cols || nr != vm.host[0].frame.rows {
+            core.host_redisplay.resize_tty_session(mut vm, nc, nr)
             vm.host[0].frame.resize(nc, nr)
             if run_hook_with_frame_arg(mut vm, "window-size-change-functions") is .Some(code) { return code }
         }
@@ -905,15 +601,19 @@ priv fn run_nw_loop(
 
         if run_pre_redisplay_hooks(mut vm) is .Some(code) { return code }
 
-        if !render_vm_frame(mut vm, mut sess, echo_msg, mut content_buf, use_truecolor) {
+        if !render_vm_frame(mut vm, echo_msg) {
             return 0
         }
 
         // Wait for next TTY input event (unless unread-command-events already has queued keys)
         let got_eof = false
+        if !unread_events_nonempty(vm) {
+            core.host_ui.mark_idle_start(mut vm)
+        }
         while !unread_events_nonempty(vm) {
-            // Check timers & async subprocesses while idle
+            // Check wall-clock + idle timers & async subprocesses while idle
             let _ = core.host_ui.run_due_lisp_timers(mut vm)
+            sync_current_buf_to_selected_window(mut vm)
             let _ = core.host_os.poll_processes_for_ms(mut vm, 0i32)
 
             let eof_flag: i32 = 0
@@ -925,7 +625,7 @@ priv fn run_nw_loop(
                     if run_focus_hooks(mut vm, focus_res.1) is .Some(code) { return code }
                     if !focus_res.2 {
                         if run_pre_redisplay_hooks(mut vm) is .Some(code) { return code }
-                        if !render_vm_frame(mut vm, mut sess, echo_msg, mut content_buf, use_truecolor) {
+                        if !render_vm_frame(mut vm, echo_msg) {
                             return 0
                         }
                         continue
@@ -938,6 +638,7 @@ priv fn run_nw_loop(
                     let _ = ui.tty.decode_tty_bytes_raw(rbuf[0..nr_u], mut tty_evs)
                 }
                 if !tty_evs.is_empty() {
+                    core.host_ui.clear_idle_state(mut vm)
                     let lisp_evs: Vec<u64> = Vec.with_capacity(tty_evs.len())
                     for k in 0..tty_evs.len() {
                         lisp_evs.push(core.host_ui.tty_code_to_lisp_event(mut vm, tty_evs[k]))
@@ -952,12 +653,12 @@ priv fn run_nw_loop(
             }
             // Handle SIGWINCH resize immediately even while idle!
             let (ic, ir) = query_tty_size()
-            if ic != sess.eng.current.cols || ir != sess.eng.current.rows {
-                sess.resize(ic, ir)
+            if ic != vm.host[0].frame.cols || ir != vm.host[0].frame.rows {
+                core.host_redisplay.resize_tty_session(mut vm, ic, ir)
                 vm.host[0].frame.resize(ic, ir)
                 if run_hook_with_frame_arg(mut vm, "window-size-change-functions") is .Some(code) { return code }
                 if run_pre_redisplay_hooks(mut vm) is .Some(code) { return code }
-                if !render_vm_frame(mut vm, mut sess, echo_msg, mut content_buf, use_truecolor) {
+                if !render_vm_frame(mut vm, echo_msg) {
                     return 0
                 }
             }
@@ -966,9 +667,13 @@ priv fn run_nw_loop(
             return 0
         }
 
+        // Sync `current-buffer` to `selected-window` before keymap lookup & command execution
+        sync_current_buf_to_selected_window(mut vm)
+
         // Clear stale echo message when starting the next command (1:1 GNU Emacs)
         echo_msg = ""
         vm.host[0].frame.clear_echo()
+        core.host_redisplay.set_echo_fallback(mut vm, "")
 
         // 1. Read a complete key sequence via real Emacs `read-key-sequence-vector` (`sid = 1758`)
         let ab_rks = vm.arg_stack.len()
@@ -1024,10 +729,16 @@ priv fn run_nw_loop(
             },
         }
 
-        // Unbound `C-g` at end of partial prefix sequence -> clean `Quit`
+        // Unbound `C-g` at end of partial prefix sequence -> run `pre-command-hook` (hides `which-key`), clean `Quit`
         if orig_cmd == runtime.value.V_NIL && last_ev == runtime.value.mk_fix(7) {
             vm.roots_stack.truncate(rmark)
+            if is_sym_fbound(vm, "keyboard-quit") is .Some(kq_sym) {
+                set_sym_special(mut vm, "this-command", kq_sym)
+                set_sym_special(mut vm, "real-this-command", kq_sym)
+                let _ = run_hook_if_nonnil(mut vm, "pre-command-hook")
+            }
             clear_prefix_state(mut vm)
+            vm.host[0].frame.clear_echo()
             echo_msg = "Quit"
             continue
         }
@@ -1215,9 +926,20 @@ pub fn run_nw(
     let (cols, rows) = query_tty_size()
     vm.host[0].frame.resize(cols, rows)
 
-    let cur_b = core.host_editor.ensure_live_current_buf(mut vm)
     let sel_w = vm.host[0].frame.windows.selected_window
-    vm.host[0].frame.windows.set_window_buffer(sel_w, cur_b)
+    let has_live_win_buf = if vm.host[0].frame.windows.get_window(sel_w) is .Some(sw) {
+        sw.buf_id != editor.buffer.BUF_NONE && vm.host[0].buffers.is_alive(sw.buf_id)
+    } else {
+        false
+    }
+    if has_live_win_buf {
+        // 1:1 GNU Emacs: preserve the buffer selected by startup hooks (`*doom*` / `*splash*`),
+        // syncing `current-buffer` to `selected-window` instead of clobbering it with `*scratch*`!
+        sync_current_buf_to_selected_window(mut vm)
+    } else {
+        let cur_b = core.host_editor.ensure_live_current_buf(mut vm)
+        vm.host[0].frame.windows.set_window_buffer(sel_w, cur_b)
+    }
 
     if make_lisp_str_list(mut vm, opts.args_left.view_of()) is .Ok(alv) {
         set_sym_special(mut vm, "command-line-args-left", alv)
@@ -1242,9 +964,9 @@ pub fn run_nw(
 
     let (cur_cols, cur_rows) = query_tty_size()
     vm.host[0].frame.resize(cur_cols, cur_rows)
-    let sess = ui.tty.TtySession.new(cur_cols, cur_rows)
-    let _ = sess.enter_alt_screen()
-    defer sess.leave_alt_screen_quiet()
+    let use_truecolor = detect_truecolor()
+    core.host_redisplay.attach_tty_session(mut vm, cur_cols, cur_rows, use_truecolor)
+    defer core.host_redisplay.detach_tty_session(mut vm)
 
     set_sym_special(mut vm, "bloodmacs--nw-tty-active", runtime.value.V_T)
     match run_hook_if_nonnil(mut vm, "tty-setup-hook") {
@@ -1255,7 +977,7 @@ pub fn run_nw(
         },
         _ => { runtime.eval.clear_signal_state(mut vm) },
     }
-    let exit_code = run_nw_loop(mut vm, mut sess, initial_echo)
+    let exit_code = run_nw_loop(mut vm, initial_echo)
     set_sym_special(mut vm, "bloodmacs--nw-tty-active", runtime.value.V_NIL)
     exit_code
 }

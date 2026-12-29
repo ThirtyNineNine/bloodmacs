@@ -28,7 +28,7 @@ Status: `[ ]` pending, `[-]` active, `[x]` done, `[!]` blocked.
   Bad paths: see task file (`TZ.md` FR-02, NFR-01, NFR-03, NFR-05, NFR-10).
 - [ ] 100 WAVE-EXIT 2: machine parity audit >= 85%, live Doom -nw 100%, bench_gate 66/66 < 1.0x, commit & slice Wave 3 (Wayland GUI + 440-file corpus) -- `tasks/100-gate-wave-exit-2-tui-parity-and-jit2.toml` -- G93, G99, G76 -> G100 -- inline fail_cases
   Bad paths: Wave 3 leaf tasks are sliced ONLY after Wave 2 passes engine_parity_audit.py --with-live, tui-smoke-suite.py --strict --oracle-strict, bench_gate --strict-all, and todo.py validate. (`TZ.md` FR-01, FR-02, FR-05, FR-06, FR-07, FR-08, FR-09, FR-11, FR-12, NFR-01, NFR-03, NFR-07, NFR-10).
-- [ ] 101 RETRO-N1A: verify jit-lock faces, centered Doom banner, and shortcut hints in live -nw before overlays -- `tasks/101-gate-retro-n1a-redisplay-faces-display.toml` -- G90 -> G101 -- inline fail_cases
+- [x] 101 RETRO-N1A: verify jit-lock faces, centered Doom banner, and shortcut hints in live -nw before overlays -- `tasks/101-gate-retro-n1a-redisplay-faces-display.toml` -- G90 -> G101 -- inline fail_cases
   Bad paths: Ensure tty_frame_200x60 and tty_longline_500k do not regress in bench_gate. (`TZ.md` FR-06, FR-09, NFR-01, NFR-03, NFR-09).
 - [x] 102 RETRO-N2A: profile scratch bytecode decoder, surgical BcCache, and JIT-2 inline QOP_CONS before QOP_CALL IC -- `tasks/102-gate-retro-n2a-jit2-inline-cons.toml` -- G95 -> G102 -- inline fail_cases
   Bad paths: Confirm macroexpand_all_1k drops below 100% and alloc-tests/bytecomp-tests pass 100%. (`TZ.md` FR-01, FR-02, NFR-01, NFR-03, NFR-05, NFR-09).
@@ -48,7 +48,7 @@ Status: `[ ]` pending, `[-]` active, `[x]` done, `[!]` blocked.
   Bad paths: Every root cause must be backed by a live Oracle vs Bloodmacs differential repro command, never guesswork. (`TZ.md` FR-01, FR-06, FR-07, FR-09, NFR-01, NFR-03).
 - [x] 11 Bytecode codegen, optimizer (`byte-opt`), and atomic `.elc` emitter -- `tasks/11-compiler-codegen-opt-elc.md` -- G10 -> G11 -- `scenarios/11-compiler-codegen-opt-elc.feature`
   Bad paths: see task file (`TZ.md` FR-02, NFR-01, NFR-03, NFR-04, NFR-09, NFR-10).
-- [ ] 110 Wire live re-entrant (redisplay), sit-for, and force-mode-line-update frame flush in -nw and GUI -- `tasks/110-impl-live-reentrant-redisplay-and-sit-for.toml` -- G108, G90 -> G110 -- inline fail_cases
+- [x] 110 Wire live re-entrant (redisplay), sit-for, and force-mode-line-update frame flush in -nw (GUI unified in Task 92) -- `tasks/110-impl-live-reentrant-redisplay-and-sit-for.toml` -- G108, G90 -> G110 -- inline fail_cases
   Bad paths: Pressing SPC in live Doom -nw triggers which-key idle timer -> (redisplay) inside read-key-sequence (`TZ.md` FR-06, FR-09, NFR-01).
 - [ ] 111 Fix remaining live Doom -nw module failures (magit, org-fold, treesit-rust, dashboard RET, window splits -> 19/19 PASS) -- `tasks/111-impl-doom-nw-modules-magit-org-treesit-ret-splits.toml` -- G109, G110, G92 -> G111 -- inline fail_cases
   Bad paths: Full 19-scenario live Doom -nw interactive run including magit-status, org-mode TAB fold, rust-ts-mode, SPC leader, dashboard RET, and C-x 2 splits (`TZ.md` FR-03, FR-06, FR-08, FR-09, NFR-01).
@@ -222,7 +222,7 @@ Status: `[ ]` pending, `[-]` active, `[x]` done, `[!]` blocked.
   Bad paths: Audit all 4 Helium tasks (84-87) on code quality, speed, and oracle parity before merging into unified redisplay. (`TZ.md` FR-05, FR-06, FR-11, FR-12, NFR-01, NFR-09, NFR-10).
 - [x] 89 Wire fontified -> fontification-functions (jit-lock) and face/font-lock-face ANSI 256/truecolor in unified redisplay -- `tasks/89-impl-redisplay-fontified-jitlock-and-faces-nw.toml` -- G83 -> G89 -- inline fail_cases
   Bad paths: Buffer with unfontified viewport lines (jit-lock) and 19+ face property runs (*doom*) (`TZ.md` FR-06, FR-09, NFR-01, NFR-03).
-- [-] 90 Implement non-image display property ((space :align-to/:width), string replacements) in unified redisplay -- `tasks/90-impl-redisplay-display-space-align-to-strings.toml` -- G89 -> G90 -- inline fail_cases
+- [x] 90 Implement non-image display property ((space :align-to/:width), string replacements) in unified redisplay -- `tasks/90-impl-redisplay-display-space-align-to-strings.toml` -- G89 -> G90 -- inline fail_cases
   Bad paths: Single space character with (display (space :align-to 21)) and button label with right-aligned shortcut string display property (`TZ.md` FR-06, FR-09, NFR-01, NFR-03).
 - [ ] 91 Implement overlays (before-string, after-string, face, priority, window) in unified redisplay -- `tasks/91-impl-redisplay-overlays-before-after-priority.toml` -- G101 -> G91 -- inline fail_cases
   Bad paths: Overlapping overlays with differing priority, window-local filter, and before-string/after-string properties (`TZ.md` FR-03, FR-06, FR-09, NFR-01).

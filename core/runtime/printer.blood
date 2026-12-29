@@ -3243,8 +3243,25 @@ pub fn emit_bytes_to_stream(mut vm: runtime.gc.Vm, bs: [u8], stream: u64) -> run
         return .Ok(runtime.value.V_NIL)
     }
 
-    // 3. Standard output (`t` or `nil`)
-    if vm.capture_stdio {
+    // 3. Standard output (`t` or `nil`):
+    //    1:1 GNU Emacs `print.c`: when interactive (`noninteractive == nil`), printing to stream `t`
+    //    writes to the echo area (`eval-expression` `M-:` uses `(prin1 result t)`!).
+    let is_interactive_echo = if !vm.host.is_empty() {
+        match runtime.obarray.intern_soft_str(vm, "noninteractive") {
+            .Some(ns) => match runtime.obarray.symbol_value(vm, ns) {
+                .Ok(v) => v == runtime.value.V_NIL,
+                .Err(_) => false,
+            },
+            .None => false,
+        }
+    } else {
+        false
+    }
+    if is_interactive_echo && !bs.is_empty() {
+        let piece = std.text.from_utf8_lossy(bs)
+        let cur_e = vm.host[0].frame.echo_area.clone()
+        vm.host[0].frame.set_echo("${cur_e}${piece}")
+    } else if vm.capture_stdio {
         append_vec_bytes(mut vm.stdout_buf, bs)
     }
     .Ok(runtime.value.V_NIL)

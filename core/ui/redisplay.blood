@@ -1747,347 +1747,1727 @@ priv fn stamp_narrow_advance(
     col += 1
 }
 
-/// Applies `default`, buffer `face`/`font-lock-face` text properties, and `mode-line`/propertized
-/// mode-line string faces onto the already-laid-out window rectangle in `eng.desired`.
-/// Zero per-cell heap allocations (`O(runs + viewport)`).
-@overflow(wrap)
-pub fn apply_window_faces_nw(
+// =========================================================================
+// Unified Single-Pass `xdisp` Engine (`display`, `line-prefix`, `wrap-prefix`)
+// =========================================================================
+
+// Cursor shape constants shared by TTY (DECSCUSR) and PGTK (`pgtk_draw_cursor`).
+pub const CURSOR_BOX: u8 = 0
+pub const CURSOR_BAR: u8 = 1
+pub const CURSOR_HBAR: u8 = 2
+pub const CURSOR_HOLLOW: u8 = 3
+pub const CURSOR_NONE: u8 = 4
+
+// Window layout flags bitmask in `XdispWindowReq.flags`.
+pub const XWIN_TRUNCATE: u16 = 1u16
+pub const XWIN_TRUECOLOR: u16 = 2u16
+pub const XWIN_SELECTED: u16 = 4u16
+pub const XWIN_GUI: u16 = 8u16
+
+/// Compact 16-byte `Copy` result returned by `layout_window_xdisp`.
+@derive(Copy, Eq)
+pub struct XdispLayoutOut {
+    pub cursor_x: u16
+    pub cursor_y: u16
+    pub cursor_type: u8
+    pub text_left: u16
+    pub text_top: u16
+    pub text_w: u16
+    pub text_h: u16
+    pub has_hl: bool
+    pub has_ml: bool
+}
+
+/// Non-`Copy` per-window layout request (borrowed once per window, zero per-cell copies).
+pub struct XdispWindowReq {
+    pub wid: u32
+    pub bid: u32
+    pub text_bid: u32
+    pub cur_b: u32
+    pub left: u16
+    pub top: u16
+    pub width: u16
+    pub height: u16
+    pub left_margin: u16
+    pub right_margin: u16
+    pub tab_width: u16
+    pub flags: u16
+    pub cursor_type: u8
+    pub ws_char: u64
+    pub pt_char: u64
+    pub pt_byte_rel: u64
+    pub zv_char: u64
+    pub ml_val: u64
+    pub hl_val: u64
+}
+
+/// Extended interned symbol cache for unified `xdisp` (zero allocations; soft-interned once per window).
+priv struct XdispSyms {
+    f: FaceSyms
+    s_display: u64
+    s_space: u64
+    s_image: u64
+    s_when: u64
+    s_raise: u64
+    s_height_sym: u64
+    s_space_width: u64
+    s_min_width: u64
+    s_margin: u64
+    s_left_margin: u64
+    s_right_margin: u64
+    s_left_fringe: u64
+    s_right_fringe: u64
+    s_scroll_bar: u64
+    s_left: u64
+    s_right: u64
+    s_center: u64
+    s_text: u64
+    s_width_sym: u64
+    s_plus: u64
+    s_minus: u64
+    k_align_to: u64
+    k_width: u64
+    k_rel_width: u64
+    k_height: u64
+    k_rel_height: u64
+    k_ascent: u64
+    s_line_prefix: u64
+    s_wrap_prefix: u64
+    s_header_line: u64
+    s_dgp: u64
+    s_not: u64
+    s_disable_eval: u64
+}
+
+priv fn load_xdisp_syms(vm: runtime.gc.Vm, bid: u32, cur_b: u32) -> XdispSyms {
+    XdispSyms {
+        f: load_face_syms(vm, bid, cur_b),
+        s_display: soft_sym(vm, "display"),
+        s_space: soft_sym(vm, "space"),
+        s_image: soft_sym(vm, "image"),
+        s_when: soft_sym(vm, "when"),
+        s_raise: soft_sym(vm, "raise"),
+        s_height_sym: soft_sym(vm, "height"),
+        s_space_width: soft_sym(vm, "space-width"),
+        s_min_width: soft_sym(vm, "min-width"),
+        s_margin: soft_sym(vm, "margin"),
+        s_left_margin: soft_sym(vm, "left-margin"),
+        s_right_margin: soft_sym(vm, "right-margin"),
+        s_left_fringe: soft_sym(vm, "left-fringe"),
+        s_right_fringe: soft_sym(vm, "right-fringe"),
+        s_scroll_bar: soft_sym(vm, "scroll-bar"),
+        s_left: soft_sym(vm, "left"),
+        s_right: soft_sym(vm, "right"),
+        s_center: soft_sym(vm, "center"),
+        s_text: soft_sym(vm, "text"),
+        s_width_sym: soft_sym(vm, "width"),
+        s_plus: soft_sym(vm, "+"),
+        s_minus: soft_sym(vm, "-"),
+        k_align_to: soft_sym(vm, ":align-to"),
+        k_width: soft_sym(vm, ":width"),
+        k_rel_width: soft_sym(vm, ":relative-width"),
+        k_height: soft_sym(vm, ":height"),
+        k_rel_height: soft_sym(vm, ":relative-height"),
+        k_ascent: soft_sym(vm, ":ascent"),
+        s_line_prefix: soft_sym(vm, "line-prefix"),
+        s_wrap_prefix: soft_sym(vm, "wrap-prefix"),
+        s_header_line: soft_sym(vm, "header-line"),
+        s_dgp: soft_sym(vm, "display-graphic-p"),
+        s_not: soft_sym(vm, "not"),
+        s_disable_eval: soft_sym(vm, "disable-eval"),
+    }
+}
+
+@derive(Copy)
+priv struct SpaceGeom {
+    text_w: i64
+    left_margin: i64
+    right_margin: i64
+    is_gui: bool
+    bid: u32
+    cur_b: u32
+}
+
+@derive(Copy)
+priv struct CursorTrack {
+    x: u16
+    y: u16
+    found: bool
+}
+
+priv fn number_val_f64(vm: runtime.gc.Vm, v: u64) -> Option<f64> {
+    if runtime.value.is_fix(v) {
+        return .Some(runtime.value.as_fix(v).to_f64())
+    }
+    if runtime.value.is_float(v) {
+        let fi = runtime.value.as_idx(v)
+        if fi < vm.floats.len() {
+            return .Some(vm.floats[fi])
+        }
+    }
+    .None
+}
+
+/// Evaluates an Emacs `(space ...)` dimension/position expression in canonical column units.
+/// Exact 1:1 port of `emacs/src/xdisp.c:calc_pixel_width_or_height`:
+/// - When `use_align == true` and `align_to < 0`, window anchor symbols (`left`, `center`, `right`,
+///   `left-margin`, `right-margin`, `left-fringe`, `right-fringe`, `scroll-bar`) set `align_to`
+///   and return `res_out = 0.0`.
+/// - `(+ a b ...)` sums terms; `(- a)` negates `a`; `(- a b ...)` computes `a - b - ...`
+///   while preserving any anchor set by `a` (e.g. `(- center 39)` => `align_to = text_w / 2`, `res = -39.0`).
+priv fn calc_space_expr(
     vm: runtime.gc.Vm,
-    mut eng: DisplayEngine,
-    bid: u32,
+    syms: XdispSyms,
+    geom: SpaceGeom,
+    prop0: u64,
+    use_align: bool,
+    mut align_to: i64,
+    mut res_out: f64,
+    depth: u8,
+) -> bool {
+    if depth >= 12 { return false }
+    let prop = prop0
+    if prop == runtime.value.V_NIL {
+        res_out = 0.0
+        return true
+    }
+
+    if runtime.symbol.sym_id_of(prop) is .Some(sid) {
+        if prop == syms.s_width_sym || prop == syms.s_height_sym {
+            res_out = 1.0
+            return true
+        }
+        if prop == syms.s_text {
+            res_out = geom.text_w.to_f64()
+            return true
+        }
+        if use_align && align_to < 0 {
+            if prop == syms.s_left {
+                align_to = 0
+                res_out = 0.0
+                return true
+            }
+            if prop == syms.s_right {
+                align_to = geom.text_w
+                res_out = 0.0
+                return true
+            }
+            if prop == syms.s_center {
+                align_to = geom.text_w / 2
+                res_out = 0.0
+                return true
+            }
+            if prop == syms.s_left_margin {
+                align_to = 0
+                res_out = 0.0
+                return true
+            }
+            if prop == syms.s_right_margin {
+                align_to = geom.text_w
+                res_out = 0.0
+                return true
+            }
+            if prop == syms.s_left_fringe || prop == syms.s_right_fringe || prop == syms.s_scroll_bar {
+                align_to = if prop == syms.s_left_fringe { 0 } else { geom.text_w }
+                res_out = 0.0
+                return true
+            }
+        } else {
+            if prop == syms.s_left_margin {
+                res_out = geom.left_margin.to_f64()
+                return true
+            }
+            if prop == syms.s_right_margin {
+                res_out = geom.right_margin.to_f64()
+                return true
+            }
+            if prop == syms.s_left_fringe || prop == syms.s_right_fringe || prop == syms.s_scroll_bar {
+                res_out = 0.0
+                return true
+            }
+        }
+        // Variable symbol lookup (buffer-local or global)
+        let si = sid.to_u64()
+        let v_opt: Option<u64> = if geom.bid == geom.cur_b {
+            if si < vm.syms.len() && (vm.syms[si].flags & runtime.symbol.SYM_BOUND) != 0 {
+                .Some(vm.syms[si].val)
+            } else {
+                .None
+            }
+        } else if vm.host[0].buffers.buffer_local_value(sid, geom.bid) is .Some(bv) {
+            .Some(bv)
+        } else if vm.host[0].buffers.default_value(sid) is .Some(dv) {
+            .Some(dv)
+        } else if si < vm.syms.len() && (vm.syms[si].flags & runtime.symbol.SYM_BOUND) != 0 {
+            .Some(vm.syms[si].val)
+        } else {
+            .None
+        }
+        prop = match v_opt {
+            .Some(v) => v,
+            .None => runtime.value.V_NIL,
+        }
+        if prop == runtime.value.V_NIL {
+            res_out = 0.0
+            return true
+        }
+    }
+
+    if number_val_f64(vm, prop) is .Some(num) {
+        res_out = num
+        return true
+    }
+
+    if runtime.value.is_cons(prop) {
+        let head = vm.car_fast(prop)
+        let tail = vm.cdr_fast(prop)
+        if head == syms.s_plus || head == syms.s_minus {
+            let is_minus = head == syms.s_minus
+            let acc: f64 = 0.0
+            let cur = tail
+            let steps: u32 = 0
+            while runtime.value.is_cons(cur) && steps < 64 {
+                let px: f64 = 0.0
+                if !calc_space_expr(vm, syms, geom, vm.car_fast(cur), use_align, mut align_to, mut px, depth + 1) {
+                    return false
+                }
+                if steps == 0 {
+                    acc = px
+                } else if is_minus {
+                    acc = acc - px
+                } else {
+                    acc = acc + px
+                }
+                cur = vm.cdr_fast(cur)
+                steps += 1
+            }
+            if is_minus && steps == 1 {
+                acc = -acc
+            }
+            res_out = acc
+            return true
+        }
+        // `(image ...)` inside arithmetic (e.g. Doom GUI `(0.5 . image)`): estimate 0 cols on TTY
+        if head == syms.s_image {
+            res_out = 0.0
+            return true
+        }
+        // `(NUM)` pixel count or `(NUM . EXPR)` scaled factor
+        if number_val_f64(vm, head) is .Some(num) {
+            if tail == runtime.value.V_NIL {
+                res_out = if geom.is_gui { num / 9.0 } else { num }
+                return true
+            }
+            let fact: f64 = 0.0
+            if calc_space_expr(vm, syms, geom, tail, use_align, mut align_to, mut fact, depth + 1) {
+                res_out = num * fact
+                return true
+            }
+            return false
+        }
+    }
+    false
+}
+
+/// Computes the column width of a `(space . PLIST)` stretch glyph at current screen column `cur_col`.
+/// `base_char_w` is the display width of the first buffer char under the `display` property (for `:relative-width`).
+priv fn compute_space_cols(
+    vm: runtime.gc.Vm,
+    syms: XdispSyms,
+    geom: SpaceGeom,
+    plist: u64,
+    cur_col: u16,
+    base_char_w: u8,
+) -> u16 {
+    let cap: i64 = if geom.text_w > 0 { geom.text_w } else { 1 }
+    let w_prop = if syms.k_width != runtime.value.V_UNBOUND {
+        editor.intervals.plist_get(vm, plist, syms.k_width)
+    } else {
+        runtime.value.V_NIL
+    }
+    if w_prop != runtime.value.V_NIL {
+        let align_ign: i64 = -1
+        let cols_f: f64 = 0.0
+        if calc_space_expr(vm, syms, geom, w_prop, false, mut align_ign, mut cols_f, 0) {
+            let n = cols_f.to_i64()
+            if n <= 0 { return 0 }
+            return (if n > cap { cap } else { n }).to_u16()
+        }
+    }
+
+    let rw_prop = if syms.k_rel_width != runtime.value.V_UNBOUND {
+        editor.intervals.plist_get(vm, plist, syms.k_rel_width)
+    } else {
+        runtime.value.V_NIL
+    }
+    if number_val_f64(vm, rw_prop) is .Some(factor) {
+        if factor <= 0.0 { return 0u16 }
+        let bw: f64 = if base_char_w == 0 { 1.0 } else { base_char_w.to_i64().to_f64() }
+        let n = (factor * bw + 0.5).to_i64()
+        if n <= 0 { return 1u16 }
+        return (if n > cap { cap } else { n }).to_u16()
+    }
+
+    let at_prop = if syms.k_align_to != runtime.value.V_UNBOUND {
+        editor.intervals.plist_get(vm, plist, syms.k_align_to)
+    } else {
+        runtime.value.V_NIL
+    }
+    if at_prop != runtime.value.V_NIL {
+        let align_to: i64 = -1
+        let tem: f64 = 0.0
+        if calc_space_expr(vm, syms, geom, at_prop, true, mut align_to, mut tem, 0) {
+            let base = if align_to < 0 { 0 } else { align_to }
+            let target = tem.to_i64() + base
+            let diff = target - cur_col.to_i64()
+            if diff <= 0 { return 0 }
+            let max_rem = geom.text_w - cur_col.to_i64()
+            let clamped = if diff > max_rem {
+                if max_rem > 0 { max_rem } else { 0 }
+            } else {
+                diff
+            }
+            return clamped.to_u16()
+        }
+    }
+
+    // Consume `:height`, `:relative-height`, `:ascent` cleanly (xdisp.c:33128 defaults stretch width to 1 col).
+    let _ = syms.k_height
+    let _ = syms.k_rel_height
+    let _ = syms.k_ascent
+    1u16
+}
+
+/// Evaluates simple static `(when COND . VAL)` guards used by Doom dashboard without calling Elisp eval:
+/// supports `t`, `nil`, `(display-graphic-p)`, and `(not (display-graphic-p))`.
+priv fn eval_static_display_when(vm: runtime.gc.Vm, syms: XdispSyms, cond: u64, is_gui: bool) -> bool {
+    if cond == runtime.value.V_NIL { return false }
+    if cond == runtime.value.V_T { return true }
+    if runtime.value.is_cons(cond) {
+        let h = vm.car_fast(cond)
+        if h == syms.s_dgp { return is_gui }
+        if h == syms.s_not {
+            let r = vm.cdr_fast(cond)
+            if runtime.value.is_cons(r) {
+                return !eval_static_display_when(vm, syms, vm.car_fast(r), is_gui)
+            }
+        }
+    }
+    true
+}
+
+/// Unwraps `(disable-eval ...)`, `(when FORM . VAL)`, lists, and vectors of display specs to find
+/// the FIRST replacing spec (`string`, `(space ...)`, or GUI `(image ...)`).
+/// Returns `V_NIL` if `spec` only contains non-replacing modifiers like `(raise 0.0)`, `(height 1.5)`,
+/// `(space-width 2.0)`, or `(min-width N)`.
+priv fn extract_replacing_display_spec(
+    vm: runtime.gc.Vm,
+    syms: XdispSyms,
+    spec0: u64,
+    is_gui: bool,
+    depth: u8,
+) -> u64 {
+    if spec0 == runtime.value.V_NIL || depth >= 8 { return runtime.value.V_NIL }
+    let spec = spec0
+    if runtime.value.is_cons(spec) && vm.car_fast(spec) == syms.s_disable_eval {
+        let r = vm.cdr_fast(spec)
+        spec = if runtime.value.is_cons(r) { vm.car_fast(r) } else { runtime.value.V_NIL }
+    }
+    if runtime.value.is_str(spec) {
+        return spec
+    }
+    if runtime.value.is_veclike(spec) {
+        let vi = runtime.value.as_idx(spec)
+        if vi < vm.veclikes.len() {
+            if vm.veclikes[vi] is .Vector(elems) {
+                let n = elems.len()
+                for i in 0..n {
+                    let sub = extract_replacing_display_spec(vm, syms, elems[i], is_gui, depth + 1)
+                    if sub != runtime.value.V_NIL { return sub }
+                }
+            }
+        }
+        return runtime.value.V_NIL
+    }
+    if !runtime.value.is_cons(spec) { return runtime.value.V_NIL }
+
+    let head = vm.car_fast(spec)
+    if head == syms.s_when {
+        let r = vm.cdr_fast(spec)
+        if !runtime.value.is_cons(r) { return runtime.value.V_NIL }
+        if !eval_static_display_when(vm, syms, vm.car_fast(r), is_gui) {
+            return runtime.value.V_NIL
+        }
+        return extract_replacing_display_spec(vm, syms, vm.cdr_fast(r), is_gui, depth + 1)
+    }
+    if head == syms.s_space {
+        return spec
+    }
+    if head == syms.s_image {
+        return if is_gui { spec } else { runtime.value.V_NIL }
+    }
+    // Non-replacing modifiers (`xdisp.c:6006`): DO NOT hide underlying text (keeps Doom Nerd Font icons visible!)
+    if head == syms.s_raise
+        || head == syms.s_height_sym
+        || head == syms.s_space_width
+        || head == syms.s_min_width
+        || head == syms.s_left_fringe
+        || head == syms.s_right_fringe
+    {
+        return runtime.value.V_NIL
+    }
+    if runtime.value.is_cons(head) && vm.car_fast(head) == syms.s_margin {
+        return runtime.value.V_NIL
+    }
+    // List of display specs: return first replacing sub-spec
+    let cur = spec
+    let steps: u32 = 0
+    while runtime.value.is_cons(cur) && steps < 16 {
+        let sub = extract_replacing_display_spec(vm, syms, vm.car_fast(cur), is_gui, depth + 1)
+        if sub != runtime.value.V_NIL { return sub }
+        cur = vm.cdr_fast(cur)
+        steps += 1
+    }
+    runtime.value.V_NIL
+}
+
+/// O(log N) lookup of `(props, interval_end_char)` at 1-indexed `pos` directly on `IntervalTree`.
+/// Returns `(V_NIL, pos + 65536)` if `pos` is out of range or the tree is empty.
+priv fn find_interval_at(tree: editor.intervals.IntervalTree, pos: u64) -> (u64, u64) {
+    if tree.root == editor.intervals.NONE || pos < 1 {
+        return (runtime.value.V_NIL, pos + 65536)
+    }
+    let root_i = tree.root.to_u64()
+    let tot = tree.nodes[root_i].total_len
+    if pos > tot {
+        return (runtime.value.V_NIL, pos + 65536)
+    }
+    let nodes = tree.nodes.view_of()
+    let offset = pos - 1
+    let acc: u64 = 1
+    let cur = tree.root
+    while cur != editor.intervals.NONE {
+        let ci = cur.to_u64()
+        let c_left = nodes[ci].left
+        let c_len = nodes[ci].len
+        let l_len: u64 = if c_left == editor.intervals.NONE {
+            0
+        } else {
+            let cli = c_left.to_u64()
+            nodes[cli].total_len
+        }
+        if offset < l_len {
+            cur = c_left
+        } else if offset < l_len + c_len {
+            let s = acc + l_len
+            return (nodes[ci].props, s + c_len)
+        } else {
+            acc += l_len + c_len
+            offset -= l_len + c_len
+            cur = nodes[ci].right
+        }
+    }
+    (runtime.value.V_NIL, pos + 65536)
+}
+
+/// Looks up `line-prefix` or `wrap-prefix` at `char_pos` (interval text-property -> buffer/global fallback).
+priv fn lookup_prefix_at(
+    vm: runtime.gc.Vm,
     text_bid: u32,
-    cur_b: u32,
+    has_intervals: bool,
+    char_pos: u64,
+    prop_sym: u64,
+    buf_pfx: u64,
+) -> u64 {
+    if has_intervals && prop_sym != runtime.value.V_UNBOUND {
+        if vm.host[0].buf_intervals.get_view(text_bid) is .Some(tree) {
+            let iv = find_interval_at(tree, char_pos)
+            if iv.0 != runtime.value.V_NIL {
+                let pv = editor.intervals.textget(vm, iv.0, prop_sym)
+                if pv != runtime.value.V_NIL {
+                    return pv
+                }
+            }
+        }
+    }
+    buf_pfx
+}
+
+priv fn clear_row_tail_styled(mut m: GlyphMatrix, row_base: u64, from_col: u16, w: u16, fill: GlyphCell) {
+    let c = from_col.to_u64()
+    let end = w.to_u64()
+    while c < end {
+        m.cells[row_base + c] = fill
+        c += 1
+    }
+}
+
+priv fn put_trunc_marker_styled(
+    mut m: GlyphMatrix,
     left: u16,
     top: u16,
-    width: u16,
-    height: u16,
-    ws_char: u64,
-    vis_slice: [u8],
-    tab_width: u16,
+    w: u16,
+    row: u16,
+    cur_col: u16,
+    st: FaceStyle,
+) {
+    if w == 0 { return }
+    let last_x = left + w - 1
+    let y = top + row
+    if w >= 2 && cur_col >= w && m.get_cell(last_x - 1, y).width == 2 {
+        m.set_cell(last_x - 1, y, GlyphCell { ch: 32u32, fg: st.fg, bg: st.bg, attrs: st.attrs, width: 1 })
+    }
+    m.set_cell(last_x, y, GlyphCell { ch: 36u32, fg: st.fg, bg: st.bg, attrs: st.attrs, width: 1 })
+}
+
+priv fn emit_styled_narrow(
+    mut m: GlyphMatrix,
+    left: u16,
+    top: u16,
+    w: u16,
+    text_rows: u16,
+    truncate_lines: bool,
+    mut row: u16,
+    mut col: u16,
+    mut skipping: bool,
+    cp: u32,
+    st: FaceStyle,
+    def_style: FaceStyle,
+) {
+    if skipping || row >= text_rows { return }
+    if col >= w {
+        if truncate_lines {
+            put_trunc_marker_styled(mut m, left, top, w, row, col, def_style)
+            skipping = true
+            return
+        }
+        row += 1
+        col = 0
+        if row >= text_rows { return }
+    }
+    m.set_cell(left + col, top + row, GlyphCell {
+        ch: cp,
+        fg: st.fg,
+        bg: st.bg,
+        attrs: st.attrs,
+        width: 1,
+    })
+    col += 1
+}
+
+/// Renders a Lisp string `str_val` (with its own `str_props` `face`, `font-lock-face`, and `display`
+/// properties) into `eng.desired` starting at `(row, col)`.
+/// Used for `display` string replacements, `line-prefix`, and `wrap-prefix`.
+/// `max_cols_override > 0` clamps prefix rendering so a wide prefix never wraps or clobbers `$`.
+priv fn emit_lisp_string(
+    vm: runtime.gc.Vm,
+    syms: XdispSyms,
+    geom: SpaceGeom,
+    mut eng: DisplayEngine,
+    left: u16,
+    top: u16,
+    w: u16,
+    text_rows: u16,
+    tab_w: u16,
     truncate_lines: bool,
     use_truecolor: bool,
-    is_selected: bool,
-    ml_val: u64,
-    ml_bytes: [u8],
+    base_style: FaceStyle,
+    def_style: FaceStyle,
+    mut cache: Vec<(u64, FaceStyle)>,
+    str_val: u64,
+    allow_newline: bool,
+    max_cols_override: u16,
+    mut row: u16,
+    mut col: u16,
+    mut skipping: bool,
+    nest_depth: u8,
 ) {
-    let m_cols = eng.desired.cols
-    let m_rows = eng.desired.rows
-    if width == 0 || height == 0 || left >= m_cols || top >= m_rows { return }
-
-    let w: u16 = if left.to_u64() + width.to_u64() > m_cols.to_u64() { m_cols - left } else { width }
-    let h: u16 = if top.to_u64() + height.to_u64() > m_rows.to_u64() { m_rows - top } else { height }
-    let has_ml = h >= 2 && !ml_bytes.is_empty()
-    let text_rows: u16 = if has_ml { h - 1 } else { h }
-    let tw: u16 = if tab_width == 0 { 8 } else { tab_width }
-    let cols_u = m_cols.to_u64()
+    if !runtime.value.is_str(str_val) || nest_depth >= 2 || row >= text_rows || skipping { return }
+    let si = runtime.value.as_idx(str_val)
+    if si >= vm.strings.len() || !vm.strings[si].alive { return }
+    let bs = vm.strings[si].bytes.view_of()
+    let has_props = vm.strings[si].has_props
+    let si32 = si.to_u32()
+    let eff_w: u16 = if max_cols_override > 0 && max_cols_override < w { max_cols_override } else { w }
+    let eff_tw: u16 = if tab_w == 0 { 8u16 } else { tab_w }
+    let cols_u = eng.desired.cols.to_u64()
     let left_u = left.to_u64()
+    let def_blank = GlyphCell { ch: 32u32, fg: def_style.fg, bg: def_style.bg, attrs: def_style.attrs, width: 1 }
 
-    let syms = load_face_syms(vm, bid, cur_b)
-    let cache: Vec<(u64, FaceStyle)> = Vec.with_capacity(32)
+    let pos: u64 = 0
+    let n = bs.len()
+    let ch_idx: u64 = 0
+    let r_idx: u64 = 0
 
-    // 1. Base `default` face style across the window text area
-    let def_style = resolve_face_cached(vm, syms, syms.s_default, use_truecolor, mut cache)
-    if def_style.fg != COLOR_DEFAULT || def_style.bg != COLOR_DEFAULT || def_style.attrs != ATTR_NONE {
-        let y: u16 = 0
-        while y < text_rows {
-            let row_base = (top.to_u64() + y.to_u64()) * cols_u + left_u
-            let x: u64 = 0
-            let w_u = w.to_u64()
-            while x < w_u {
-                let c = eng.desired.cells[row_base + x]
-                c.fg = def_style.fg
-                c.bg = def_style.bg
-                c.attrs = def_style.attrs
-                eng.desired.cells[row_base + x] = c
-                x += 1
-            }
-            y += 1
-        }
-    }
+    while pos < n && row < text_rows && !skipping {
+        if max_cols_override > 0 && col >= eff_w { break }
 
-    // 2. Buffer `face` / `font-lock-face` runs over the visible viewport (O(runs + viewport), 0 per-cell alloc)
-    let has_intervals = !vm.host[0].buf_intervals.is_empty()
-        && (vm.host[0].buf_intervals.get_view(text_bid) is .Some(_))
-    if has_intervals && !vis_slice.is_empty() {
-        let row: u16 = 0
-        let col: u16 = 0
-        let skipping = false
-        let pos: u64 = 0
-        let n = vis_slice.len()
-        let char_pos = ws_char
-        let run_end_char: u64 = 0
-        let cur_style = def_style
-        let paint_run = false
+        // Look up string text properties (`face`, `font-lock-face`, `display`) at `ch_idx`
+        let cell_st = base_style
+        let sub_disp = runtime.value.V_NIL
+        let sub_disp_end: u64 = ch_idx + 1
 
-        while pos < n && row < text_rows {
-            if skipping {
-                // Skip remaining bytes of truncated line via AVX2 SIMD newline jump & advance `char_pos`
-                let nl_pos = find_newline_simd(vis_slice, pos)
-                let p2 = pos
-                while p2 < nl_pos {
-                    let b = vis_slice[p2]
-                    if (b & 192u8) != 128u8 { char_pos += 1 }
-                    p2 += 1
+        if has_props {
+            if vm.str_props.get_view(si32) is .Some(runs) {
+                while r_idx < runs.len() && runs[r_idx].end <= ch_idx {
+                    r_idx += 1
                 }
-                if nl_pos >= n { break }
-                char_pos += 1
-                pos = nl_pos + 1
-                row += 1
-                col = 0
-                skipping = false
-                continue
-            }
-
-            // Refresh face run when entering a new interval
-            if char_pos >= run_end_char {
-                let f_val = runtime.value.V_NIL
-                let fl_val = runtime.value.V_NIL
-                let next_c: u64 = char_pos + 4096
-                if vm.host[0].buf_intervals.get_view(text_bid) is .Some(tree) {
-                    let tot_lim = tree.total_len() + 1
-                    if char_pos < tot_lim {
-                        if syms.s_face != runtime.value.V_UNBOUND {
-                            f_val = editor.intervals.get_text_property(vm, tree, char_pos, syms.s_face)
-                            let nf = editor.intervals.next_single_property_change(vm, tree, char_pos, syms.s_face, tot_lim) ?? tot_lim
-                            if nf < next_c { next_c = nf }
-                        }
-                        if syms.s_fl_face != runtime.value.V_UNBOUND {
-                            fl_val = editor.intervals.get_text_property(vm, tree, char_pos, syms.s_fl_face)
-                            let nfl = editor.intervals.next_single_property_change(vm, tree, char_pos, syms.s_fl_face, tot_lim) ?? tot_lim
-                            if nfl < next_c { next_c = nfl }
-                        }
+                if r_idx < runs.len() && runs[r_idx].beg <= ch_idx && ch_idx < runs[r_idx].end {
+                    let pl = runs[r_idx].plist
+                    let fv = if syms.f.s_face != runtime.value.V_UNBOUND {
+                        editor.intervals.plist_get(vm, pl, syms.f.s_face)
                     } else {
-                        next_c = char_pos + 65536
+                        runtime.value.V_NIL
                     }
-                }
-                run_end_char = if next_c > char_pos { next_c } else { char_pos + 1 }
-                if f_val == runtime.value.V_NIL && fl_val == runtime.value.V_NIL {
-                    cur_style = def_style
-                    paint_run = false
-                } else {
-                    let st = FaceStyle.empty()
-                    if f_val != runtime.value.V_NIL {
-                        st = resolve_face_cached(vm, syms, f_val, use_truecolor, mut cache)
+                    let flv = if syms.f.s_fl_face != runtime.value.V_UNBOUND {
+                        editor.intervals.plist_get(vm, pl, syms.f.s_fl_face)
+                    } else {
+                        runtime.value.V_NIL
                     }
-                    if fl_val != runtime.value.V_NIL {
-                        let fls = resolve_face_cached(vm, syms, fl_val, use_truecolor, mut cache)
-                        st = merge_face_style(st, fls)
+                    if fv != runtime.value.V_NIL || flv != runtime.value.V_NIL {
+                        let rs = FaceStyle.empty()
+                        if fv != runtime.value.V_NIL {
+                            rs = resolve_face_cached(vm, syms.f, fv, use_truecolor, mut cache)
+                        }
+                        if flv != runtime.value.V_NIL {
+                            rs = merge_face_style(rs, resolve_face_cached(vm, syms.f, flv, use_truecolor, mut cache))
+                        }
+                        cell_st = merge_face_style(rs, base_style)
                     }
-                    cur_style = merge_face_style(st, def_style)
-                    paint_run = cur_style.fg != def_style.fg
-                        || cur_style.bg != def_style.bg
-                        || cur_style.attrs != def_style.attrs
+                    if syms.s_display != runtime.value.V_UNBOUND && nest_depth == 0 {
+                        let dv = editor.intervals.plist_get(vm, pl, syms.s_display)
+                        if dv != runtime.value.V_NIL {
+                            sub_disp = extract_replacing_display_spec(vm, syms, dv, geom.is_gui, 0)
+                            sub_disp_end = runs[r_idx].end
+                        }
+                    }
                 }
             }
+        }
 
-            // Fast printable ASCII run within `[char_pos .. run_end_char)`
-            let b0 = vis_slice[pos]
-            if b0 >= 32u8 && b0 <= 126u8 {
-                if col >= w {
-                    if truncate_lines {
-                        skipping = true
-                        continue
-                    }
-                    row += 1
-                    col = 0
-                    if row >= text_rows { break }
-                }
-                let row_base = (top.to_u64() + row.to_u64()) * cols_u + left_u
-                let avail_cols = (w - col).to_u64()
-                let avail_bytes = n - pos
-                let avail_run = run_end_char - char_pos
-                let run_max = if avail_cols < avail_bytes { avail_cols } else { avail_bytes }
-                let run_max2 = if run_max < avail_run { run_max } else { avail_run }
-                let end_pos = pos + run_max2
-                let cur_col = col.to_u64()
-                let start_pos = pos
-                if paint_run {
-                    while pos < end_pos {
-                        let b = vis_slice[pos]
-                        if b < 32u8 || b > 126u8 { break }
-                        let c = eng.desired.cells[row_base + cur_col]
-                        c.fg = cur_style.fg
-                        c.bg = cur_style.bg
-                        c.attrs = cur_style.attrs
-                        eng.desired.cells[row_base + cur_col] = c
-                        cur_col += 1
-                        pos += 1
-                    }
-                } else {
-                    while pos < end_pos {
-                        let b = vis_slice[pos]
-                        if b < 32u8 || b > 126u8 { break }
-                        cur_col += 1
-                        pos += 1
-                    }
-                }
-                char_pos += pos - start_pos
-                col = cur_col.to_u16()
-                continue
-            }
-
-            let step = decode_utf8_at(vis_slice, pos)
-            let cp = step.cp
-            pos = step.next
-            char_pos += 1
-
-            if cp == 10u32 {
-                row += 1
-                col = 0
-                skipping = false
-                continue
-            }
-            if (cp >= 4194176u32 && cp <= 4194303u32) || (cp >= 128u32 && cp <= 159u32) {
-                stamp_narrow_advance(mut eng.desired, left, top, w, text_rows, truncate_lines, mut row, mut col, mut skipping, cur_style, paint_run)
-                stamp_narrow_advance(mut eng.desired, left, top, w, text_rows, truncate_lines, mut row, mut col, mut skipping, cur_style, paint_run)
-                stamp_narrow_advance(mut eng.desired, left, top, w, text_rows, truncate_lines, mut row, mut col, mut skipping, cur_style, paint_run)
-                stamp_narrow_advance(mut eng.desired, left, top, w, text_rows, truncate_lines, mut row, mut col, mut skipping, cur_style, paint_run)
-                continue
-            }
-            if cp == 13u32 {
-                if pos < n && vis_slice[pos] == 10u8 { continue }
-                stamp_narrow_advance(mut eng.desired, left, top, w, text_rows, truncate_lines, mut row, mut col, mut skipping, cur_style, paint_run)
-                stamp_narrow_advance(mut eng.desired, left, top, w, text_rows, truncate_lines, mut row, mut col, mut skipping, cur_style, paint_run)
-                continue
-            }
-            if cp == 9u32 {
-                if !truncate_lines && col >= w {
-                    row += 1
-                    col = 0
-                    if row >= text_rows { break }
-                }
-                let rem = col % tw
-                let spaces = tw - rem
+        // Nested `(display (space ...))` or `(display "...")` inside propertized string (used by Doom prefix!)
+        if sub_disp != runtime.value.V_NIL {
+            if runtime.value.is_cons(sub_disp) && vm.car_fast(sub_disp) == syms.s_space {
+                let first_cp = decode_utf8_at(bs, pos).cp
+                let sp_cols = compute_space_cols(vm, syms, geom, vm.cdr_fast(sub_disp), col, char_display_width(first_cp))
                 let s: u16 = 0
-                while s < spaces && row < text_rows && !skipping {
-                    stamp_narrow_advance(mut eng.desired, left, top, w, text_rows, truncate_lines, mut row, mut col, mut skipping, cur_style, paint_run)
+                while s < sp_cols && row < text_rows && !skipping {
+                    if max_cols_override > 0 && col >= eff_w { break }
+                    emit_styled_narrow(mut eng.desired, left, top, eff_w, text_rows, truncate_lines, mut row, mut col, mut skipping, 32u32, cell_st, def_style)
                     s += 1
                 }
-                continue
+            } else if runtime.value.is_str(sub_disp) {
+                emit_lisp_string(
+                    vm, syms, geom, mut eng, left, top, eff_w, text_rows, tab_w, truncate_lines,
+                    use_truecolor, cell_st, def_style, mut cache, sub_disp, allow_newline, max_cols_override,
+                    mut row, mut col, mut skipping, nest_depth + 1,
+                )
             }
-            if cp < 32u32 || cp == 127u32 {
-                stamp_narrow_advance(mut eng.desired, left, top, w, text_rows, truncate_lines, mut row, mut col, mut skipping, cur_style, paint_run)
-                stamp_narrow_advance(mut eng.desired, left, top, w, text_rows, truncate_lines, mut row, mut col, mut skipping, cur_style, paint_run)
-                continue
+            while ch_idx < sub_disp_end && pos < n {
+                pos = decode_utf8_at(bs, pos).next
+                ch_idx += 1
             }
+            continue
+        }
 
-            let gw = char_display_width(cp)
-            if gw == 0 { continue }
-            if gw == 2 {
-                if w == 1 {
-                    stamp_narrow_advance(mut eng.desired, left, top, w, text_rows, truncate_lines, mut row, mut col, mut skipping, cur_style, paint_run)
-                    continue
-                }
-                if col + 2 > w {
-                    if truncate_lines {
-                        skipping = true
-                        continue
-                    }
-                    row += 1
-                    col = 0
-                    if row >= text_rows { break }
-                }
-                if paint_run {
-                    stamp_cell_style(mut eng.desired, left + col, top + row, cur_style)
-                    stamp_cell_style(mut eng.desired, left + col + 1, top + row, cur_style)
-                }
-                col += 2
-            } else {
-                stamp_narrow_advance(mut eng.desired, left, top, w, text_rows, truncate_lines, mut row, mut col, mut skipping, cur_style, paint_run)
+        let step = decode_utf8_at(bs, pos)
+        let cp = step.cp
+        pos = step.next
+        ch_idx += 1
+
+        if cp == 10u32 {
+            if !allow_newline { break }
+            let row_base = (top.to_u64() + row.to_u64()) * cols_u + left_u
+            clear_row_tail_styled(mut eng.desired, row_base, col, w, def_blank)
+            row += 1
+            col = 0
+            skipping = false
+            continue
+        }
+        if (cp >= 4194176u32 && cp <= 4194303u32) || (cp >= 128u32 && cp <= 159u32) {
+            let raw_b = cp & 255u32
+            let d0: u32 = 48u32 + ((raw_b >> 6) & 7u32)
+            let d1: u32 = 48u32 + ((raw_b >> 3) & 7u32)
+            let d2: u32 = 48u32 + (raw_b & 7u32)
+            if max_cols_override == 0 || col < eff_w {
+                emit_styled_narrow(mut eng.desired, left, top, eff_w, text_rows, truncate_lines, mut row, mut col, mut skipping, 92u32, cell_st, def_style)
             }
+            if max_cols_override == 0 || col < eff_w {
+                emit_styled_narrow(mut eng.desired, left, top, eff_w, text_rows, truncate_lines, mut row, mut col, mut skipping, d0, cell_st, def_style)
+            }
+            if max_cols_override == 0 || col < eff_w {
+                emit_styled_narrow(mut eng.desired, left, top, eff_w, text_rows, truncate_lines, mut row, mut col, mut skipping, d1, cell_st, def_style)
+            }
+            if max_cols_override == 0 || col < eff_w {
+                emit_styled_narrow(mut eng.desired, left, top, eff_w, text_rows, truncate_lines, mut row, mut col, mut skipping, d2, cell_st, def_style)
+            }
+            continue
+        }
+        if cp == 13u32 {
+            if pos < n && bs[pos] == 10u8 { continue }
+            if max_cols_override == 0 || col < eff_w {
+                emit_styled_narrow(mut eng.desired, left, top, eff_w, text_rows, truncate_lines, mut row, mut col, mut skipping, 94u32, cell_st, def_style)
+            }
+            if max_cols_override == 0 || col < eff_w {
+                emit_styled_narrow(mut eng.desired, left, top, eff_w, text_rows, truncate_lines, mut row, mut col, mut skipping, 77u32, cell_st, def_style)
+            }
+            continue
+        }
+        if cp == 9u32 {
+            let rem = col % eff_tw
+            let spaces = eff_tw - rem
+            let s: u16 = 0
+            while s < spaces && row < text_rows && !skipping {
+                if max_cols_override > 0 && col >= eff_w { break }
+                emit_styled_narrow(mut eng.desired, left, top, eff_w, text_rows, truncate_lines, mut row, mut col, mut skipping, 32u32, cell_st, def_style)
+                s += 1
+            }
+            continue
+        }
+        if cp < 32u32 || cp == 127u32 {
+            let ctl_ch: u32 = if cp == 127u32 { 63u32 } else { cp + 64u32 }
+            if max_cols_override == 0 || col < eff_w {
+                emit_styled_narrow(mut eng.desired, left, top, eff_w, text_rows, truncate_lines, mut row, mut col, mut skipping, 94u32, cell_st, def_style)
+            }
+            if max_cols_override == 0 || col < eff_w {
+                emit_styled_narrow(mut eng.desired, left, top, eff_w, text_rows, truncate_lines, mut row, mut col, mut skipping, ctl_ch, cell_st, def_style)
+            }
+            continue
+        }
+        let gw = char_display_width(cp)
+        if gw == 0 { continue }
+        if gw == 2 {
+            if eff_w == 1 {
+                emit_styled_narrow(mut eng.desired, left, top, eff_w, text_rows, truncate_lines, mut row, mut col, mut skipping, 63u32, cell_st, def_style)
+                continue
+            }
+            if col + 2 > eff_w {
+                if truncate_lines || max_cols_override > 0 {
+                    if truncate_lines && max_cols_override == 0 {
+                        put_trunc_marker_styled(mut eng.desired, left, top, w, row, col, def_style)
+                        skipping = true
+                    }
+                    break
+                }
+                let row_base = (top.to_u64() + row.to_u64()) * cols_u + left_u
+                clear_row_tail_styled(mut eng.desired, row_base, col, w, def_blank)
+                row += 1
+                col = 0
+                if row >= text_rows { break }
+            }
+            eng.desired.set_cell(left + col, top + row, GlyphCell { ch: cp, fg: cell_st.fg, bg: cell_st.bg, attrs: cell_st.attrs, width: 2 })
+            eng.desired.set_cell(left + col + 1, top + row, GlyphCell.continuation(cell_st.fg, cell_st.bg, cell_st.attrs))
+            col += 2
+        } else {
+            emit_styled_narrow(mut eng.desired, left, top, eff_w, text_rows, truncate_lines, mut row, mut col, mut skipping, cp, cell_st, def_style)
         }
     }
+}
 
-    // 3. Mode-line base face (`mode-line` / `mode-line-inactive`) + propertized `format-mode-line` runs
-    if has_ml {
-        let ml_y = top + h - 1
-        let ml_face_sym = if is_selected { syms.s_mode_line } else { syms.s_mode_line_inact }
-        let ml_raw = resolve_face_cached(vm, syms, ml_face_sym, use_truecolor, mut cache)
-        let ml_style = merge_face_style(ml_raw, def_style)
-        if ml_raw.fg == COLOR_DEFAULT && ml_raw.bg == COLOR_DEFAULT && (ml_raw.set_mask & FSET_INVERSE) == 0 {
-            ml_style.attrs = ml_style.attrs | ATTR_INVERSE
+/// Renders a `line-prefix` or `wrap-prefix` value (fixnum, direct `(space ...)` spec as used by
+/// Doom `-nw` banner/menu centering, or plain/propertized string) at the start of a screen row.
+priv fn emit_prefix_val(
+    vm: runtime.gc.Vm,
+    syms: XdispSyms,
+    geom: SpaceGeom,
+    mut eng: DisplayEngine,
+    left: u16,
+    top: u16,
+    w: u16,
+    text_rows: u16,
+    tab_w: u16,
+    use_truecolor: bool,
+    def_style: FaceStyle,
+    mut cache: Vec<(u64, FaceStyle)>,
+    pfx_val: u64,
+    mut row: u16,
+    mut col: u16,
+) {
+    if pfx_val == runtime.value.V_NIL || w <= 1 || row >= text_rows { return }
+    let max_pfx = w - 1
+    if col >= max_pfx { return }
+    if runtime.value.is_fix(pfx_val) {
+        let n = runtime.value.as_fix(pfx_val)
+        if n <= 0 { return }
+        let rem = (max_pfx - col).to_i64()
+        let lim = (if n > rem { rem } else { n }).to_u16()
+        let s: u16 = 0
+        while s < lim {
+            eng.desired.set_cell(left + col, top + row, GlyphCell {
+                ch: 32u32,
+                fg: def_style.fg,
+                bg: def_style.bg,
+                attrs: def_style.attrs,
+                width: 1,
+            })
+            col += 1
+            s += 1
         }
-        let ml_row_base = ml_y.to_u64() * cols_u + left_u
-        let w_u = w.to_u64()
-        for x in 0..w_u {
-            let c = eng.desired.cells[ml_row_base + x]
-            c.fg = ml_style.fg
-            c.bg = ml_style.bg
-            c.attrs = ml_style.attrs
-            eng.desired.cells[ml_row_base + x] = c
+        return
+    }
+    if runtime.value.is_str(pfx_val) {
+        let dummy_skip = false
+        emit_lisp_string(
+            vm, syms, geom, mut eng, left, top, w, text_rows, tab_w, true,
+            use_truecolor, def_style, def_style, mut cache, pfx_val, false, max_pfx,
+            mut row, mut col, mut dummy_skip, 0,
+        )
+        return
+    }
+    let rep = extract_replacing_display_spec(vm, syms, pfx_val, geom.is_gui, 0)
+    if runtime.value.is_cons(rep) && vm.car_fast(rep) == syms.s_space {
+        let sp_cols = compute_space_cols(vm, syms, geom, vm.cdr_fast(rep), col, 1u8)
+        let rem = max_pfx - col
+        let lim = if sp_cols > rem { rem } else { sp_cols }
+        let s: u16 = 0
+        while s < lim {
+            eng.desired.set_cell(left + col, top + row, GlyphCell {
+                ch: 32u32,
+                fg: def_style.fg,
+                bg: def_style.bg,
+                attrs: def_style.attrs,
+                width: 1,
+            })
+            col += 1
+            s += 1
         }
+    } else if runtime.value.is_str(rep) {
+        let dummy_skip = false
+        emit_lisp_string(
+            vm, syms, geom, mut eng, left, top, w, text_rows, tab_w, true,
+            use_truecolor, def_style, def_style, mut cache, rep, false, max_pfx,
+            mut row, mut col, mut dummy_skip, 0,
+        )
+    }
+}
 
-        // Paint per-character `face` runs from propertized `format-mode-line` string if present
-        if runtime.value.is_str(ml_val) {
-            let msi = runtime.value.as_idx(ml_val)
-            if msi < vm.strings.len() && vm.strings[msi].alive && vm.strings[msi].has_props {
-                let msi32 = msi.to_u32()
-                if vm.str_props.get_view(msi32) is .Some(runs) {
-                    if !runs.is_empty() {
-                        let ml_col: u16 = 0
-                        let ml_pos: u64 = 0
-                        let ml_char: u64 = 0
-                        let r_idx: u64 = 0
-                        while ml_pos < ml_bytes.len() && ml_col < w {
-                            let st = decode_utf8_at(ml_bytes, ml_pos)
-                            ml_pos = st.next
-                            let c = st.cp
-                            let cur_ch = ml_char
-                            ml_char += 1
-                            if c == 10u32 || c == 13u32 { break }
+/// Emits a non-ASCII / control / tab / raw-byte / wide character in Tier 1 `layout_window_xdisp`
+/// with exact cursor tracking and `wrap-prefix` application on wrapped lines.
+priv fn emit_single_char_styled(
+    vm: runtime.gc.Vm,
+    syms: XdispSyms,
+    geom: SpaceGeom,
+    mut eng: DisplayEngine,
+    text_bid: u32,
+    has_intervals: bool,
+    buf_wp: u64,
+    text_left: u16,
+    text_top: u16,
+    text_w: u16,
+    text_rows: u16,
+    tw: u16,
+    truncate_lines: bool,
+    use_truecolor: bool,
+    vis_slice: [u8],
+    next_pos: u64,
+    this_char: u64,
+    pt_char: u64,
+    cp: u32,
+    cur_style: FaceStyle,
+    def_style: FaceStyle,
+    def_blank: GlyphCell,
+    mut cache: Vec<(u64, FaceStyle)>,
+    mut cur_track: CursorTrack,
+    mut row: u16,
+    mut col: u16,
+    mut skipping: bool,
+) {
+    let n = vis_slice.len()
+    let eff_tw: u16 = if tw == 0 { 8u16 } else { tw }
+    let cols_u = eng.desired.cols.to_u64()
+    let tleft_u = text_left.to_u64()
 
-                            while r_idx < runs.len() && runs[r_idx].end <= cur_ch {
-                                r_idx += 1
-                            }
-                            let cell_st = ml_style
-                            let has_run_st = false
-                            if r_idx < runs.len() && runs[r_idx].beg <= cur_ch && cur_ch < runs[r_idx].end {
-                                let pl = runs[r_idx].plist
-                                let fv = if syms.s_face != runtime.value.V_UNBOUND {
-                                    editor.intervals.plist_get(vm, pl, syms.s_face)
-                                } else {
-                                    runtime.value.V_NIL
-                                }
-                                let flv = if syms.s_fl_face != runtime.value.V_UNBOUND {
-                                    editor.intervals.plist_get(vm, pl, syms.s_fl_face)
-                                } else {
-                                    runtime.value.V_NIL
-                                }
-                                if fv != runtime.value.V_NIL || flv != runtime.value.V_NIL {
-                                    let rs = FaceStyle.empty()
-                                    if fv != runtime.value.V_NIL {
-                                        rs = resolve_face_cached(vm, syms, fv, use_truecolor, mut cache)
-                                    }
-                                    if flv != runtime.value.V_NIL {
-                                        rs = merge_face_style(rs, resolve_face_cached(vm, syms, flv, use_truecolor, mut cache))
-                                    }
-                                    cell_st = merge_face_style(rs, ml_style)
-                                    has_run_st = true
-                                }
-                            }
+    // Raw Emacs 8-bit bytes (`0x3FFF80..0x3FFFFF`) and C1 controls (`0x80..0x9F`): 4-col octal `\200..\377`
+    if (cp >= 4194176u32 && cp <= 4194303u32) || (cp >= 128u32 && cp <= 159u32) {
+        if !truncate_lines && col >= text_w {
+            row += 1
+            col = 0
+            if row >= text_rows { return }
+            let wp = lookup_prefix_at(vm, text_bid, has_intervals, this_char, syms.s_wrap_prefix, buf_wp)
+            if wp != runtime.value.V_NIL {
+                emit_prefix_val(vm, syms, geom, mut eng, text_left, text_top, text_w, text_rows, tw, use_truecolor, def_style, mut cache, wp, mut row, mut col)
+            }
+        }
+        if !cur_track.found && pt_char == this_char {
+            cur_track.found = true
+            let cx_rel: u16 = if col < text_w { col } else { text_w - 1 }
+            cur_track.x = text_left + cx_rel
+            cur_track.y = text_top + row
+        }
+        let raw_b = cp & 255u32
+        let d0: u32 = 48u32 + ((raw_b >> 6) & 7u32)
+        let d1: u32 = 48u32 + ((raw_b >> 3) & 7u32)
+        let d2: u32 = 48u32 + (raw_b & 7u32)
+        emit_styled_narrow(mut eng.desired, text_left, text_top, text_w, text_rows, truncate_lines, mut row, mut col, mut skipping, 92u32, cur_style, def_style)
+        emit_styled_narrow(mut eng.desired, text_left, text_top, text_w, text_rows, truncate_lines, mut row, mut col, mut skipping, d0, cur_style, def_style)
+        emit_styled_narrow(mut eng.desired, text_left, text_top, text_w, text_rows, truncate_lines, mut row, mut col, mut skipping, d1, cur_style, def_style)
+        emit_styled_narrow(mut eng.desired, text_left, text_top, text_w, text_rows, truncate_lines, mut row, mut col, mut skipping, d2, cur_style, def_style)
+        return
+    }
 
-                            if c < 32u32 || c == 127u32 || (c >= 128u32 && c <= 159u32) || c >= 4194176u32 {
-                                if has_run_st { stamp_cell_style(mut eng.desired, left + ml_col, ml_y, cell_st) }
-                                ml_col += 1
-                                continue
-                            }
-                            let mw = char_display_width(c)
-                            if mw == 0 { continue }
-                            if mw == 2 {
-                                if ml_col + 2 > w { break }
-                                if has_run_st {
-                                    stamp_cell_style(mut eng.desired, left + ml_col, ml_y, cell_st)
-                                    stamp_cell_style(mut eng.desired, left + ml_col + 1, ml_y, cell_st)
-                                }
-                                ml_col += 2
-                            } else {
-                                if has_run_st { stamp_cell_style(mut eng.desired, left + ml_col, ml_y, cell_st) }
-                                ml_col += 1
-                            }
+    if cp == 13u32 {
+        if next_pos < n && vis_slice[next_pos] == 10u8 {
+            if !cur_track.found && pt_char == this_char {
+                cur_track.found = true
+                let cx_rel: u16 = if col < text_w { col } else { text_w - 1 }
+                cur_track.x = text_left + cx_rel
+                cur_track.y = text_top + row
+            }
+            return
+        }
+        if !truncate_lines && col >= text_w {
+            row += 1
+            col = 0
+            if row >= text_rows { return }
+            let wp = lookup_prefix_at(vm, text_bid, has_intervals, this_char, syms.s_wrap_prefix, buf_wp)
+            if wp != runtime.value.V_NIL {
+                emit_prefix_val(vm, syms, geom, mut eng, text_left, text_top, text_w, text_rows, tw, use_truecolor, def_style, mut cache, wp, mut row, mut col)
+            }
+        }
+        if !cur_track.found && pt_char == this_char {
+            cur_track.found = true
+            let cx_rel: u16 = if col < text_w { col } else { text_w - 1 }
+            cur_track.x = text_left + cx_rel
+            cur_track.y = text_top + row
+        }
+        emit_styled_narrow(mut eng.desired, text_left, text_top, text_w, text_rows, truncate_lines, mut row, mut col, mut skipping, 94u32, cur_style, def_style)
+        emit_styled_narrow(mut eng.desired, text_left, text_top, text_w, text_rows, truncate_lines, mut row, mut col, mut skipping, 77u32, cur_style, def_style)
+        return
+    }
+
+    if cp == 9u32 {
+        if !truncate_lines && col >= text_w {
+            row += 1
+            col = 0
+            if row >= text_rows { return }
+            let wp = lookup_prefix_at(vm, text_bid, has_intervals, this_char, syms.s_wrap_prefix, buf_wp)
+            if wp != runtime.value.V_NIL {
+                emit_prefix_val(vm, syms, geom, mut eng, text_left, text_top, text_w, text_rows, tw, use_truecolor, def_style, mut cache, wp, mut row, mut col)
+            }
+        }
+        if !cur_track.found && pt_char == this_char {
+            cur_track.found = true
+            let cx_rel: u16 = if col < text_w { col } else { text_w - 1 }
+            cur_track.x = text_left + cx_rel
+            cur_track.y = text_top + row
+        }
+        let rem = col % eff_tw
+        let spaces = eff_tw - rem
+        let s: u16 = 0
+        while s < spaces && row < text_rows && !skipping {
+            emit_styled_narrow(mut eng.desired, text_left, text_top, text_w, text_rows, truncate_lines, mut row, mut col, mut skipping, 32u32, cur_style, def_style)
+            s += 1
+        }
+        return
+    }
+
+    if cp < 32u32 || cp == 127u32 {
+        if !truncate_lines && col >= text_w {
+            row += 1
+            col = 0
+            if row >= text_rows { return }
+            let wp = lookup_prefix_at(vm, text_bid, has_intervals, this_char, syms.s_wrap_prefix, buf_wp)
+            if wp != runtime.value.V_NIL {
+                emit_prefix_val(vm, syms, geom, mut eng, text_left, text_top, text_w, text_rows, tw, use_truecolor, def_style, mut cache, wp, mut row, mut col)
+            }
+        }
+        if !cur_track.found && pt_char == this_char {
+            cur_track.found = true
+            let cx_rel: u16 = if col < text_w { col } else { text_w - 1 }
+            cur_track.x = text_left + cx_rel
+            cur_track.y = text_top + row
+        }
+        let ctl_ch: u32 = if cp == 127u32 { 63u32 } else { cp + 64u32 }
+        emit_styled_narrow(mut eng.desired, text_left, text_top, text_w, text_rows, truncate_lines, mut row, mut col, mut skipping, 94u32, cur_style, def_style)
+        emit_styled_narrow(mut eng.desired, text_left, text_top, text_w, text_rows, truncate_lines, mut row, mut col, mut skipping, ctl_ch, cur_style, def_style)
+        return
+    }
+
+    let gw = char_display_width(cp)
+    if gw == 0 {
+        if !cur_track.found && pt_char == this_char {
+            cur_track.found = true
+            let cx_rel: u16 = if col < text_w { col } else { text_w - 1 }
+            cur_track.x = text_left + cx_rel
+            cur_track.y = text_top + row
+        }
+        return
+    }
+
+    if gw == 2 {
+        if text_w == 1 {
+            if !truncate_lines && col >= text_w {
+                row += 1
+                col = 0
+                if row >= text_rows { return }
+            }
+            if !cur_track.found && pt_char == this_char {
+                cur_track.found = true
+                cur_track.x = text_left
+                cur_track.y = text_top + row
+            }
+            emit_styled_narrow(mut eng.desired, text_left, text_top, text_w, text_rows, truncate_lines, mut row, mut col, mut skipping, 63u32, cur_style, def_style)
+            return
+        }
+        if col + 2 > text_w {
+            if truncate_lines {
+                if !cur_track.found && pt_char == this_char {
+                    cur_track.found = true
+                    cur_track.x = text_left + text_w - 1
+                    cur_track.y = text_top + row
+                }
+                put_trunc_marker_styled(mut eng.desired, text_left, text_top, text_w, row, col, def_style)
+                skipping = true
+                return
+            }
+            let row_base = (text_top.to_u64() + row.to_u64()) * cols_u + tleft_u
+            clear_row_tail_styled(mut eng.desired, row_base, col, text_w, def_blank)
+            row += 1
+            col = 0
+            if row >= text_rows { return }
+            let wp = lookup_prefix_at(vm, text_bid, has_intervals, this_char, syms.s_wrap_prefix, buf_wp)
+            if wp != runtime.value.V_NIL {
+                emit_prefix_val(vm, syms, geom, mut eng, text_left, text_top, text_w, text_rows, tw, use_truecolor, def_style, mut cache, wp, mut row, mut col)
+            }
+            if col + 2 > text_w {
+                // Prefix left only 1 column; fall back safely
+                emit_styled_narrow(mut eng.desired, text_left, text_top, text_w, text_rows, truncate_lines, mut row, mut col, mut skipping, 63u32, cur_style, def_style)
+                return
+            }
+        }
+        if !cur_track.found && pt_char == this_char {
+            cur_track.found = true
+            cur_track.x = text_left + col
+            cur_track.y = text_top + row
+        }
+        eng.desired.set_cell(text_left + col, text_top + row, GlyphCell {
+            ch: cp,
+            fg: cur_style.fg,
+            bg: cur_style.bg,
+            attrs: cur_style.attrs,
+            width: 2,
+        })
+        eng.desired.set_cell(text_left + col + 1, text_top + row, GlyphCell.continuation(cur_style.fg, cur_style.bg, cur_style.attrs))
+        col += 2
+    } else {
+        if !truncate_lines && col >= text_w {
+            row += 1
+            col = 0
+            if row >= text_rows { return }
+            let wp = lookup_prefix_at(vm, text_bid, has_intervals, this_char, syms.s_wrap_prefix, buf_wp)
+            if wp != runtime.value.V_NIL {
+                emit_prefix_val(vm, syms, geom, mut eng, text_left, text_top, text_w, text_rows, tw, use_truecolor, def_style, mut cache, wp, mut row, mut col)
+            }
+        }
+        if !cur_track.found && pt_char == this_char {
+            cur_track.found = true
+            let cx_rel: u16 = if col < text_w { col } else { text_w - 1 }
+            cur_track.x = text_left + cx_rel
+            cur_track.y = text_top + row
+        }
+        emit_styled_narrow(mut eng.desired, text_left, text_top, text_w, text_rows, truncate_lines, mut row, mut col, mut skipping, cp, cur_style, def_style)
+    }
+}
+
+/// Renders and styles a single-row status bar (`mode-line` / `mode-line-inactive` / `header-line`)
+/// directly into `eng.desired`, honoring base face, per-char `face`/`font-lock-face`, and
+/// propertized `(display (space :align-to ...))` / string specs (used by right-aligned mode-lines).
+priv fn paint_bar_row(
+    vm: runtime.gc.Vm,
+    syms: XdispSyms,
+    geom: SpaceGeom,
+    mut eng: DisplayEngine,
+    left: u16,
+    y: u16,
+    w: u16,
+    bar_face_sym: u64,
+    def_style: FaceStyle,
+    use_truecolor: bool,
+    mut cache: Vec<(u64, FaceStyle)>,
+    bar_val: u64,
+    bar_bytes: [u8],
+) {
+    if w == 0 || y >= eng.desired.rows || left >= eng.desired.cols { return }
+    let bar_raw = resolve_face_cached(vm, syms.f, bar_face_sym, use_truecolor, mut cache)
+    let bar_style = merge_face_style(bar_raw, def_style)
+    if bar_raw.fg == COLOR_DEFAULT && bar_raw.bg == COLOR_DEFAULT && (bar_raw.set_mask & FSET_INVERSE) == 0 {
+        bar_style.attrs = bar_style.attrs | ATTR_INVERSE
+    }
+    let bar_blank = GlyphCell {
+        ch: 32u32,
+        fg: bar_style.fg,
+        bg: bar_style.bg,
+        attrs: bar_style.attrs,
+        width: 1,
+    }
+    eng.desired.clear_rect(left, y, w, 1, bar_blank)
+
+    let has_props = false
+    let bsi32: u32 = 0
+    if runtime.value.is_str(bar_val) {
+        let bsi = runtime.value.as_idx(bar_val)
+        if bsi < vm.strings.len() && vm.strings[bsi].alive && vm.strings[bsi].has_props {
+            has_props = true
+            bsi32 = bsi.to_u32()
+        }
+    }
+    let bar_geom = SpaceGeom {
+        text_w: w.to_i64(),
+        left_margin: 0,
+        right_margin: 0,
+        is_gui: geom.is_gui,
+        bid: geom.bid,
+        cur_b: geom.cur_b,
+    }
+
+    let col: u16 = 0
+    let pos: u64 = 0
+    let ch_idx: u64 = 0
+    let r_idx: u64 = 0
+    let n = bar_bytes.len()
+
+    while pos < n && col < w {
+        let cell_st = bar_style
+        let sub_disp = runtime.value.V_NIL
+        let sub_disp_end: u64 = ch_idx + 1
+
+        if has_props {
+            if vm.str_props.get_view(bsi32) is .Some(runs) {
+                while r_idx < runs.len() && runs[r_idx].end <= ch_idx {
+                    r_idx += 1
+                }
+                if r_idx < runs.len() && runs[r_idx].beg <= ch_idx && ch_idx < runs[r_idx].end {
+                    let pl = runs[r_idx].plist
+                    let fv = if syms.f.s_face != runtime.value.V_UNBOUND {
+                        editor.intervals.plist_get(vm, pl, syms.f.s_face)
+                    } else {
+                        runtime.value.V_NIL
+                    }
+                    let flv = if syms.f.s_fl_face != runtime.value.V_UNBOUND {
+                        editor.intervals.plist_get(vm, pl, syms.f.s_fl_face)
+                    } else {
+                        runtime.value.V_NIL
+                    }
+                    if fv != runtime.value.V_NIL || flv != runtime.value.V_NIL {
+                        let rs = FaceStyle.empty()
+                        if fv != runtime.value.V_NIL {
+                            rs = resolve_face_cached(vm, syms.f, fv, use_truecolor, mut cache)
+                        }
+                        if flv != runtime.value.V_NIL {
+                            rs = merge_face_style(rs, resolve_face_cached(vm, syms.f, flv, use_truecolor, mut cache))
+                        }
+                        cell_st = merge_face_style(rs, bar_style)
+                    }
+                    if syms.s_display != runtime.value.V_UNBOUND {
+                        let dv = editor.intervals.plist_get(vm, pl, syms.s_display)
+                        if dv != runtime.value.V_NIL {
+                            sub_disp = extract_replacing_display_spec(vm, syms, dv, geom.is_gui, 0)
+                            sub_disp_end = runs[r_idx].end
                         }
                     }
                 }
             }
         }
+
+        if sub_disp != runtime.value.V_NIL {
+            if runtime.value.is_cons(sub_disp) && vm.car_fast(sub_disp) == syms.s_space {
+                let first_cp = decode_utf8_at(bar_bytes, pos).cp
+                let sp_cols = compute_space_cols(vm, syms, bar_geom, vm.cdr_fast(sub_disp), col, char_display_width(first_cp))
+                let s: u16 = 0
+                while s < sp_cols && col < w {
+                    eng.desired.set_cell(left + col, y, GlyphCell {
+                        ch: 32u32,
+                        fg: cell_st.fg,
+                        bg: cell_st.bg,
+                        attrs: cell_st.attrs,
+                        width: 1,
+                    })
+                    col += 1
+                    s += 1
+                }
+            } else if runtime.value.is_str(sub_disp) {
+                let bar_row: u16 = 0
+                let bar_skip = false
+                emit_lisp_string(
+                    vm, syms, bar_geom, mut eng, left, y, w, 1u16, 8u16, true,
+                    use_truecolor, cell_st, bar_style, mut cache, sub_disp, false, w,
+                    mut bar_row, mut col, mut bar_skip, 1,
+                )
+            }
+            while ch_idx < sub_disp_end && pos < n {
+                pos = decode_utf8_at(bar_bytes, pos).next
+                ch_idx += 1
+            }
+            continue
+        }
+
+        let st = decode_utf8_at(bar_bytes, pos)
+        pos = st.next
+        ch_idx += 1
+        let c = st.cp
+        if c == 10u32 || c == 13u32 { break }
+        if c < 32u32 || c == 127u32 || (c >= 128u32 && c <= 159u32) || c >= 4194176u32 {
+            eng.desired.set_cell(left + col, y, GlyphCell {
+                ch: 32u32,
+                fg: cell_st.fg,
+                bg: cell_st.bg,
+                attrs: cell_st.attrs,
+                width: 1,
+            })
+            col += 1
+            continue
+        }
+        let mw = char_display_width(c)
+        if mw == 0 { continue }
+        if mw == 2 {
+            if col + 2 > w { break }
+            eng.desired.set_cell(left + col, y, GlyphCell {
+                ch: c,
+                fg: cell_st.fg,
+                bg: cell_st.bg,
+                attrs: cell_st.attrs,
+                width: 2,
+            })
+            eng.desired.set_cell(left + col + 1, y, GlyphCell.continuation(cell_st.fg, cell_st.bg, cell_st.attrs))
+            col += 2
+        } else {
+            eng.desired.set_cell(left + col, y, GlyphCell {
+                ch: c,
+                fg: cell_st.fg,
+                bg: cell_st.bg,
+                attrs: cell_st.attrs,
+                width: 1,
+            })
+            col += 1
+        }
+    }
+}
+
+/// Unified single-pass GNU Emacs `xdisp` window layout engine.
+/// - Tier 0: zero-overhead bypass to AVX2 `layout_text_into_desired` on plain buffers
+///   (no intervals, no overlays, no margins, no header-line, no buffer-local `line-prefix`/`wrap-prefix`).
+/// - Tier 1: event-driven single-pass `xdisp` supporting `line-prefix`, `wrap-prefix`,
+///   non-image `display` (`(space :align-to/:width/:relative-width/:height/:relative-height/:ascent)`,
+///   string replacements including propertized strings, `(when ...)` guards, `(disable-eval ...)`,
+///   non-replacing modifiers `(raise ...)`/`(height ...)`/`(space-width ...)`/`(min-width ...)`),
+///   replacing `display` on `\n`, merged `face`/`font-lock-face`, `mode-line`/`header-line`,
+///   and exact `cursor_x`/`cursor_y` tracking.
+@overflow(wrap)
+pub fn layout_window_xdisp(
+    vm: runtime.gc.Vm,
+    mut eng: DisplayEngine,
+    req: XdispWindowReq,
+    vis_slice: [u8],
+    ml_bytes: [u8],
+    hl_bytes: [u8],
+) -> XdispLayoutOut {
+    let m_cols = eng.desired.cols
+    let m_rows = eng.desired.rows
+    if req.width == 0 || req.height == 0 || req.left >= m_cols || req.top >= m_rows {
+        let sx = if req.left < m_cols { req.left } else { m_cols - 1 }
+        let sy = if req.top < m_rows { req.top } else { m_rows - 1 }
+        return XdispLayoutOut {
+            cursor_x: sx,
+            cursor_y: sy,
+            cursor_type: req.cursor_type,
+            text_left: sx,
+            text_top: sy,
+            text_w: 0,
+            text_h: 0,
+            has_hl: false,
+            has_ml: false,
+        }
+    }
+
+    let w: u16 = if req.left.to_u64() + req.width.to_u64() > m_cols.to_u64() { m_cols - req.left } else { req.width }
+    let h: u16 = if req.top.to_u64() + req.height.to_u64() > m_rows.to_u64() { m_rows - req.top } else { req.height }
+    let has_ml = h >= 2 && !ml_bytes.is_empty()
+    let has_hl = !hl_bytes.is_empty() && h >= (if has_ml { 3 } else { 2 })
+    let text_top: u16 = if has_hl { req.top + 1 } else { req.top }
+    let text_rows: u16 = h - (if has_ml { 1 } else { 0 }) - (if has_hl { 1 } else { 0 })
+    let tw: u16 = if req.tab_width == 0 { 8 } else { req.tab_width }
+    let truncate_lines = (req.flags & XWIN_TRUNCATE) != 0
+    let use_truecolor = (req.flags & XWIN_TRUECOLOR) != 0
+    let is_selected = (req.flags & XWIN_SELECTED) != 0
+    let is_gui = (req.flags & XWIN_GUI) != 0
+
+    // Clamp `window-margins` so `text_w >= 1` even on ultra-narrow splits!
+    let lm = req.left_margin
+    let rm = req.right_margin
+    if lm.to_u64() + rm.to_u64() >= w.to_u64() {
+        let avail: u16 = if w > 1 { w - 1 } else { 0 }
+        if lm > avail {
+            lm = avail
+            rm = 0
+        } else {
+            rm = avail - lm
+        }
+    }
+    let text_left: u16 = req.left + lm
+    let text_w: u16 = w - lm - rm
+
+    let syms = load_xdisp_syms(vm, req.bid, req.cur_b)
+    let cache: Vec<(u64, FaceStyle)> = Vec.with_capacity(32)
+    let def_style = resolve_face_cached(vm, syms.f, syms.f.s_default, use_truecolor, mut cache)
+    let def_blank = GlyphCell { ch: 32u32, fg: def_style.fg, bg: def_style.bg, attrs: def_style.attrs, width: 1 }
+    let geom = SpaceGeom {
+        text_w: text_w.to_i64(),
+        left_margin: lm.to_i64(),
+        right_margin: rm.to_i64(),
+        is_gui: is_gui,
+        bid: req.bid,
+        cur_b: req.cur_b,
+    }
+
+    // -------------------------------------------------------------------------
+    // TIER 0 FAST BYPASS: zero intervals, zero overlays, zero margins/header/prefix
+    // -------------------------------------------------------------------------
+    let has_intervals: bool = !vm.host[0].buf_intervals.is_empty()
+        && match vm.host[0].buf_intervals.get_view(req.text_bid) {
+            .Some(it) => it.node_count() > 0,
+            .None => false,
+        }
+    let has_overlays: bool = !vm.host[0].buf_overlays.is_empty()
+        && match vm.host[0].buf_overlays.get_view(req.bid) {
+            .Some(ot) => !ot.is_empty(),
+            .None => false,
+        }
+    let buf_lp = buf_or_global_var(vm, "line-prefix", req.bid, req.cur_b)
+    let buf_wp = buf_or_global_var(vm, "wrap-prefix", req.bid, req.cur_b)
+
+    if !has_intervals && !has_overlays && lm == 0 && rm == 0 && !has_hl
+        && buf_lp == runtime.value.V_NIL && buf_wp == runtime.value.V_NIL
+    {
+        let empty_ml: [u8] = b""
+        let (cx, cy) = layout_text_into_desired(
+            mut eng, req.left, req.top, w, text_rows, vis_slice, req.pt_byte_rel, tw, truncate_lines, empty_ml
+        )
+        let cols_u0 = m_cols.to_u64()
+        let left_u0 = req.left.to_u64()
+        if def_style.fg != COLOR_DEFAULT || def_style.bg != COLOR_DEFAULT || def_style.attrs != ATTR_NONE {
+            let y: u16 = 0
+            let w_u = w.to_u64()
+            while y < text_rows {
+                let row_base = (req.top.to_u64() + y.to_u64()) * cols_u0 + left_u0
+                let x: u64 = 0
+                while x < w_u {
+                    let c = eng.desired.cells[row_base + x]
+                    c.fg = def_style.fg
+                    c.bg = def_style.bg
+                    c.attrs = def_style.attrs
+                    eng.desired.cells[row_base + x] = c
+                    x += 1
+                }
+                y += 1
+            }
+        }
+        if has_ml {
+            let ml_sym = if is_selected { syms.f.s_mode_line } else { syms.f.s_mode_line_inact }
+            paint_bar_row(vm, syms, geom, mut eng, req.left, req.top + h - 1, w, ml_sym, def_style, use_truecolor, mut cache, req.ml_val, ml_bytes)
+        }
+        return XdispLayoutOut {
+            cursor_x: cx,
+            cursor_y: cy,
+            cursor_type: req.cursor_type,
+            text_left: text_left,
+            text_top: text_top,
+            text_w: text_w,
+            text_h: text_rows,
+            has_hl: false,
+            has_ml: has_ml,
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // TIER 1 UNIFIED SINGLE-PASS XDISP
+    // -------------------------------------------------------------------------
+    if lm > 0 { eng.desired.clear_rect(req.left, text_top, lm, text_rows, def_blank) }
+    if rm > 0 { eng.desired.clear_rect(text_left + text_w, text_top, rm, text_rows, def_blank) }
+
+    let cols_u = m_cols.to_u64()
+    let tleft_u = text_left.to_u64()
+    let row: u16 = 0
+    let col: u16 = 0
+    let skipping = false
+    let at_bol = true
+    let cur_track = CursorTrack { x: text_left, y: text_top, found: false }
+
+    let pos: u64 = 0
+    let n = vis_slice.len()
+    let char_pos = req.ws_char
+    let run_end_char: u64 = 0
+    let cur_style = def_style
+    let cur_disp = runtime.value.V_NIL
+    let cur_disp_end: u64 = 0
+
+    while pos < n && row < text_rows {
+        if skipping {
+            // Fast AVX2 jump to next newline while maintaining exact `char_pos`
+            let nl_pos = find_newline_simd(vis_slice, pos)
+            let p2 = pos
+            let line_chars: u64 = 0
+            while p2 < nl_pos {
+                if vis_slice[p2] < 128u8 {
+                    p2 += 1
+                    line_chars += 1
+                } else {
+                    p2 = decode_utf8_at(vis_slice, p2).next
+                    line_chars += 1
+                }
+            }
+            if !cur_track.found && req.pt_char >= char_pos && req.pt_char <= char_pos + line_chars {
+                cur_track.found = true
+                cur_track.x = text_left + text_w - 1
+                cur_track.y = text_top + row
+            }
+            if nl_pos >= n {
+                char_pos += line_chars
+                pos = n
+                break
+            }
+            char_pos += line_chars + 1
+            pos = nl_pos + 1
+            row += 1
+            col = 0
+            skipping = false
+            at_bol = true
+            cur_disp = runtime.value.V_NIL
+            run_end_char = 0
+            continue
+        }
+
+        // 1. Emit `line-prefix` at logical line start BEFORE emitting buffer glyphs or setting BOL cursor
+        if at_bol {
+            at_bol = false
+            let lp_eff = lookup_prefix_at(vm, req.text_bid, has_intervals, char_pos, syms.s_line_prefix, buf_lp)
+            if lp_eff != runtime.value.V_NIL {
+                emit_prefix_val(vm, syms, geom, mut eng, text_left, text_top, text_w, text_rows, tw, use_truecolor, def_style, mut cache, lp_eff, mut row, mut col)
+            }
+        }
+
+        // 2. Refresh interval text properties at run boundaries
+        if char_pos >= run_end_char {
+            let next_c = req.zv_char
+            let tp_props = runtime.value.V_NIL
+            if has_intervals {
+                if vm.host[0].buf_intervals.get_view(req.text_bid) is .Some(tree) {
+                    let iv = find_interval_at(tree, char_pos)
+                    tp_props = iv.0
+                    if iv.1 < next_c { next_c = iv.1 }
+                }
+            }
+            run_end_char = if next_c > char_pos { next_c } else { char_pos + 1 }
+
+            let st = FaceStyle.empty()
+            cur_disp = runtime.value.V_NIL
+            cur_disp_end = run_end_char
+
+            if tp_props != runtime.value.V_NIL {
+                if syms.f.s_face != runtime.value.V_UNBOUND {
+                    let fv = editor.intervals.textget(vm, tp_props, syms.f.s_face)
+                    if fv != runtime.value.V_NIL {
+                        st = merge_face_style(st, resolve_face_cached(vm, syms.f, fv, use_truecolor, mut cache))
+                    }
+                }
+                if syms.f.s_fl_face != runtime.value.V_UNBOUND {
+                    let flv = editor.intervals.textget(vm, tp_props, syms.f.s_fl_face)
+                    if flv != runtime.value.V_NIL {
+                        st = merge_face_style(st, resolve_face_cached(vm, syms.f, flv, use_truecolor, mut cache))
+                    }
+                }
+                if syms.s_display != runtime.value.V_UNBOUND {
+                    let dv = editor.intervals.textget(vm, tp_props, syms.s_display)
+                    if dv != runtime.value.V_NIL {
+                        let rep = extract_replacing_display_spec(vm, syms, dv, is_gui, 0)
+                        if rep != runtime.value.V_NIL {
+                            cur_disp = rep
+                            // Extend `cur_disp_end` across adjacent intervals carrying `eq`-same `display` value
+                            cur_disp_end = run_end_char
+                            if vm.host[0].buf_intervals.get_view(req.text_bid) is .Some(tree2) {
+                                let tot_lim = tree2.total_len() + 1
+                                cur_disp_end = editor.intervals.next_single_property_change(vm, tree2, char_pos, syms.s_display, tot_lim) ?? tot_lim
+                            }
+                        }
+                    }
+                }
+            }
+            cur_style = merge_face_style(st, def_style)
+        }
+
+        // 3. Replacing `display` spec (`(space ...)` or string replacement) — checked BEFORE `\n`!
+        //    In GNU Emacs `xdisp.c`, a replacing `display` on `\n` (e.g. Doom's `(space :relative-height 0.01)`)
+        //    replaces the newline with the space glyph WITHOUT breaking the line.
+        if cur_disp != runtime.value.V_NIL {
+            let span_start = char_pos
+            let target_char = if cur_disp_end > char_pos { cur_disp_end } else { char_pos + 1 }
+            if target_char > req.zv_char { target_char = req.zv_char }
+            let pt_inside = !cur_track.found && req.pt_char >= span_start && req.pt_char < target_char
+            let pre_col = col
+            let pre_row = row
+
+            if runtime.value.is_str(cur_disp) {
+                emit_lisp_string(
+                    vm, syms, geom, mut eng, text_left, text_top, text_w, text_rows, tw, truncate_lines,
+                    use_truecolor, cur_style, def_style, mut cache, cur_disp, true, 0u16,
+                    mut row, mut col, mut skipping, 0,
+                )
+            } else if runtime.value.is_cons(cur_disp) && vm.car_fast(cur_disp) == syms.s_space {
+                let first_cp = decode_utf8_at(vis_slice, pos).cp
+                let sp_cols = compute_space_cols(vm, syms, geom, vm.cdr_fast(cur_disp), col, char_display_width(first_cp))
+                let s: u16 = 0
+                while s < sp_cols && row < text_rows && !skipping {
+                    emit_styled_narrow(mut eng.desired, text_left, text_top, text_w, text_rows, truncate_lines, mut row, mut col, mut skipping, 32u32, cur_style, def_style)
+                    s += 1
+                }
+            }
+
+            if pt_inside && !cur_track.found {
+                cur_track.found = true
+                let cx_rel = if pre_col < text_w { pre_col } else { text_w - 1 }
+                cur_track.x = text_left + cx_rel
+                cur_track.y = text_top + pre_row
+            }
+            let saw_nl = false
+            while char_pos < target_char && pos < n {
+                if vis_slice[pos] == 10u8 { saw_nl = true }
+                pos = decode_utf8_at(vis_slice, pos).next
+                char_pos += 1
+            }
+            if col == 0 && (saw_nl || row > pre_row) {
+                at_bol = true
+            }
+            cur_disp = runtime.value.V_NIL
+            run_end_char = 0
+            continue
+        }
+
+        // 4. Hot inner loop: printable ASCII run bounded by `[char_pos .. run_end_char)` & `text_w`
+        let b0 = vis_slice[pos]
+        if b0 >= 32u8 && b0 <= 126u8 {
+            if col >= text_w {
+                if truncate_lines {
+                    put_trunc_marker_styled(mut eng.desired, text_left, text_top, text_w, row, col, def_style)
+                    skipping = true
+                    continue
+                }
+                row += 1
+                col = 0
+                if row >= text_rows { break }
+                let cur_wp = lookup_prefix_at(vm, req.text_bid, has_intervals, char_pos, syms.s_wrap_prefix, buf_wp)
+                if cur_wp != runtime.value.V_NIL {
+                    emit_prefix_val(vm, syms, geom, mut eng, text_left, text_top, text_w, text_rows, tw, use_truecolor, def_style, mut cache, cur_wp, mut row, mut col)
+                }
+            }
+            let row_base = (text_top.to_u64() + row.to_u64()) * cols_u + tleft_u
+            let avail_cols = (text_w - col).to_u64()
+            let avail_bytes = n - pos
+            let avail_run = if run_end_char > char_pos { run_end_char - char_pos } else { 1 }
+            let rm1 = if avail_cols < avail_bytes { avail_cols } else { avail_bytes }
+            let run_max = if rm1 < avail_run { rm1 } else { avail_run }
+            let start_pos = pos
+            let start_ch = char_pos
+            let end_pos = pos + run_max
+            let cur_col = col.to_u64()
+            while pos < end_pos {
+                let b = vis_slice[pos]
+                if b < 32u8 || b > 126u8 { break }
+                eng.desired.cells[row_base + cur_col] = GlyphCell {
+                    ch: b.to_u32(),
+                    fg: cur_style.fg,
+                    bg: cur_style.bg,
+                    attrs: cur_style.attrs,
+                    width: 1,
+                }
+                cur_col += 1
+                pos += 1
+            }
+            let wrote = pos - start_pos
+            if !cur_track.found && req.pt_char >= start_ch && req.pt_char < start_ch + wrote {
+                cur_track.found = true
+                cur_track.x = text_left + col + (req.pt_char - start_ch).to_u16()
+                cur_track.y = text_top + row
+            }
+            char_pos += wrote
+            col = cur_col.to_u16()
+            continue
+        }
+
+        // 5. Non-ASCII / control / newline / tab / wide glyph
+        let step = decode_utf8_at(vis_slice, pos)
+        let cp = step.cp
+        let this_char = char_pos
+        pos = step.next
+        char_pos += 1
+
+        if cp == 10u32 {
+            if !cur_track.found && req.pt_char == this_char {
+                cur_track.found = true
+                let cx_rel = if col < text_w { col } else { text_w - 1 }
+                cur_track.x = text_left + cx_rel
+                cur_track.y = text_top + row
+            }
+            let row_base = (text_top.to_u64() + row.to_u64()) * cols_u + tleft_u
+            clear_row_tail_styled(mut eng.desired, row_base, col, text_w, def_blank)
+            row += 1
+            col = 0
+            skipping = false
+            at_bol = true
+            continue
+        }
+        emit_single_char_styled(
+            vm, syms, geom, mut eng, req.text_bid, has_intervals, buf_wp,
+            text_left, text_top, text_w, text_rows, tw, truncate_lines, use_truecolor,
+            vis_slice, pos, this_char, req.pt_char, cp, cur_style, def_style, def_blank,
+            mut cache, mut cur_track, mut row, mut col, mut skipping,
+        )
+    }
+
+    // Clear trailing unused cells and blank lines with `def_blank`
+    if row < text_rows {
+        if !skipping {
+            let row_base = (text_top.to_u64() + row.to_u64()) * cols_u + tleft_u
+            clear_row_tail_styled(mut eng.desired, row_base, col, text_w, def_blank)
+        }
+        if row + 1 < text_rows {
+            eng.desired.clear_rect(text_left, text_top + row + 1, text_w, text_rows - (row + 1), def_blank)
+        }
+    }
+    if !cur_track.found {
+        if row < text_rows {
+            if col < text_w {
+                cur_track.x = text_left + col
+                cur_track.y = text_top + row
+            } else if !truncate_lines && row + 1 < text_rows {
+                cur_track.x = text_left
+                cur_track.y = text_top + row + 1
+            } else {
+                cur_track.x = text_left + text_w - 1
+                cur_track.y = text_top + row
+            }
+        } else {
+            cur_track.x = text_left + text_w - 1
+            cur_track.y = text_top + text_rows - 1
+        }
+    }
+
+    // Paint `header-line` (top row) and `mode-line` (bottom row) using shared single-pass helper
+    if has_hl {
+        paint_bar_row(vm, syms, geom, mut eng, req.left, req.top, w, syms.s_header_line, def_style, use_truecolor, mut cache, req.hl_val, hl_bytes)
+    }
+    if has_ml {
+        let ml_sym = if is_selected { syms.f.s_mode_line } else { syms.f.s_mode_line_inact }
+        paint_bar_row(vm, syms, geom, mut eng, req.left, req.top + h - 1, w, ml_sym, def_style, use_truecolor, mut cache, req.ml_val, ml_bytes)
+    }
+
+    XdispLayoutOut {
+        cursor_x: cur_track.x,
+        cursor_y: cur_track.y,
+        cursor_type: req.cursor_type,
+        text_left: text_left,
+        text_top: text_top,
+        text_w: text_w,
+        text_h: text_rows,
+        has_hl: has_hl,
+        has_ml: has_ml,
     }
 }

@@ -2614,31 +2614,60 @@ priv fn subr_kill_buffer(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> 
     let killed = vm.host[0].buffers.kill_buffer(bid)
     if killed {
         let next_cur = ensure_live_current_buf(mut vm)
-        // 1:1 GNU Emacs `buffer.c:Fkill_buffer` (`replace-buffer-in-windows`):
-        // never leave a dead `buf_id` attached to any live window!
-        let repl_bid = next_cur
-        let repl_is_mb = if vm.host[0].buffers.buffer_name(repl_bid) is .Some(rn) {
-            rn.len() >= 10 && rn[0..10] == " *Minibuf-"
-        } else { false }
-        if repl_is_mb {
-            let nbufs_w = vm.host[0].buffers.bufs.len()
-            for bi_w in 0..nbufs_w {
-                if vm.host[0].buffers.bufs[bi_w].alive {
-                    let bn_w = vm.host[0].buffers.bufs[bi_w].name
-                    if !(bn_w.len() >= 10 && bn_w[0..10] == " *Minibuf-") {
-                        repl_bid = bi_w.to_u32()
-                        break
+        // 1:1 GNU Emacs `window.c:3246` (`REPLACE_BUFFER_IN_WINDOWS_SAFELY`) + `buffer.c:1821`
+        // (`other_buffer_safely`): if `replace-buffer-in-windows` left any live non-minibuffer
+        // window showing `bid`, replace it with the first live non-hidden buffer in MRU order.
+        let repl_bid = editor.buffer.BUF_NONE
+        let nmru_w = vm.host[0].buffers.mru_order.len()
+        let sp_b: u8 = ' '
+        for mi_w in 0..nmru_w {
+            let cid_w = vm.host[0].buffers.mru_order[mi_w]
+            let ci_w = cid_w.to_u64()
+            if ci_w < vm.host[0].buffers.bufs.len() && vm.host[0].buffers.bufs[ci_w].alive {
+                let bn_bytes: [u8] = vm.host[0].buffers.bufs[ci_w].name
+                if bn_bytes.len() == 0 || bn_bytes[0] != sp_b {
+                    repl_bid = cid_w
+                    break
+                }
+            }
+        }
+        if repl_bid == editor.buffer.BUF_NONE {
+            repl_bid = next_cur
+            let repl_is_mb = if vm.host[0].buffers.buffer_name(repl_bid) is .Some(rn) {
+                rn.len() >= 10 && rn[0..10] == " *Minibuf-"
+            } else { false }
+            if repl_is_mb {
+                let nbufs_w = vm.host[0].buffers.bufs.len()
+                for bi_w in 0..nbufs_w {
+                    if vm.host[0].buffers.bufs[bi_w].alive {
+                        let bn_w = vm.host[0].buffers.bufs[bi_w].name
+                        if !(bn_w.len() >= 10 && bn_w[0..10] == " *Minibuf-") {
+                            repl_bid = bi_w.to_u32()
+                            break
+                        }
                     }
                 }
             }
         }
         let nwins = vm.host[0].frame.windows.windows.len()
+        let sel_wid = vm.host[0].frame.windows.selected_window
+        let repl_idx = repl_bid.to_u64()
+        let repl_pt: u64 = if repl_idx < vm.host[0].buffers.bufs.len() && vm.host[0].buffers.bufs[repl_idx].alive {
+            let bpt = vm.host[0].buffers.bufs[repl_idx].pt_char
+            if bpt > 0 { bpt - 1 } else { 0 }
+        } else { 0 }
         for wi in 0..nwins {
             if vm.host[0].frame.windows.windows[wi].alive
                 && !vm.host[0].frame.windows.windows[wi].is_minibuf
                 && vm.host[0].frame.windows.windows[wi].buf_id == bid
             {
                 vm.host[0].frame.windows.windows[wi].buf_id = repl_bid
+                vm.host[0].frame.windows.windows[wi].window_point = repl_pt
+                vm.host[0].frame.windows.windows[wi].window_start = 0
+                if vm.host[0].frame.windows.windows[wi].id == sel_wid && was_cur {
+                    next_cur = repl_bid
+                    let _ = vm.host[0].buffers.set_buffer(repl_bid)
+                }
             }
         }
         if was_cur {

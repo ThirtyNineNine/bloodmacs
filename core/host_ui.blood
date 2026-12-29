@@ -3758,47 +3758,200 @@ priv fn pop_unread_command_event(mut vm: runtime.gc.Vm) -> Option<u64> {
     .Some(ev)
 }
 
-pub fn run_due_lisp_timers(mut vm: runtime.gc.Vm) -> Result<u64, runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
-    let .Some(tl_sym) = runtime.obarray.intern_soft_str(vm, "timer-list") else { return .Ok(0) }
-    let .Some(teh_sym) = runtime.obarray.intern_soft_str(vm, "timer-event-handler") else { return .Ok(0) }
-    let fired: u64 = 0
-    while fired < 64 {
-        let tl = match runtime.obarray.symbol_value(vm, tl_sym) {
-            .Ok(v) => v,
-            .Err(_) => break,
-        }
-        if !runtime.value.is_cons(tl) { break }
-        let tmr = vm.car_fast(tl)
-        if !runtime.value.is_veclike(tmr) { break }
-        let tvi = runtime.value.as_idx(tmr)
-        if tvi >= vm.veclikes.len() { break }
-        let due_opt: Option<f64> = match vm.veclikes[tvi] {
-            .Vector(elems) => {
-                if elems.len() >= 9 && elems[0] == runtime.value.V_NIL
-                    && runtime.value.is_fix(elems[1]) && runtime.value.is_fix(elems[2]) && runtime.value.is_fix(elems[3])
-                {
-                    let hi = runtime.value.as_fix(elems[1]).to_f64()
-                    let lo = runtime.value.as_fix(elems[2]).to_f64()
-                    let us = runtime.value.as_fix(elems[3]).to_f64()
-                    let ps = if runtime.value.is_fix(elems[8]) { runtime.value.as_fix(elems[8]).to_f64() } else { 0.0 }
-                    .Some(hi * 65536.0 + lo + us * 1e-6 + ps * 1e-12)
-                } else {
-                    .None
+/// Marks the start of an idle wait period and clears `timer--triggered` (`elems[0] = nil`)
+/// on every timer in `timer-idle-list` (1:1 `keyboard.c:timer_start_idle` + `timer.el:583`).
+pub fn mark_idle_start(mut vm: runtime.gc.Vm) {
+    core.host.ensure_host(mut vm)
+    if vm.host[0].live_disp.idle_start_ns != 0 { return }
+    let now = os_layer.timers.now_ns()
+    vm.host[0].live_disp.idle_start_ns = now
+    if vm.host[0].live_disp.last_input_ns == 0 {
+        vm.host[0].live_disp.last_input_ns = now
+    }
+    if runtime.obarray.intern_soft_str(vm, "timer-idle-list") is .Some(til_sym) {
+        if runtime.obarray.symbol_value(vm, til_sym) is .Ok(til) {
+            let cur = til
+            let guard: u32 = 0
+            while runtime.value.is_cons(cur) && guard < 256 {
+                let tmr = vm.car_fast(cur)
+                if runtime.value.is_veclike(tmr) {
+                    let tvi = runtime.value.as_idx(tmr)
+                    if tvi < vm.veclikes.len() {
+                        if vm.veclikes[tvi] is .Vector(_) {
+                            let old_vl = std.Vec.replace(mut vm.veclikes, tvi, runtime.pool.VecLikeData.Free) ?? runtime.pool.VecLikeData.Free
+                            match old_vl {
+                                .Vector(elems) => {
+                                    if !elems.is_empty() {
+                                        elems[0] = runtime.value.V_NIL
+                                    }
+                                    let _ = std.Vec.replace(mut vm.veclikes, tvi, move runtime.pool.VecLikeData.Vector(elems)) ?? runtime.pool.VecLikeData.Free
+                                    vm.note_veclike_mut(tvi)
+                                },
+                                other => {
+                                    let _ = std.Vec.replace(mut vm.veclikes, tvi, move other) ?? runtime.pool.VecLikeData.Free
+                                },
+                            }
+                        }
+                    }
                 }
-            },
-            _ => .None,
-        }
-        let .Some(t_sec) = due_opt else { break }
-        if core.host_os.now_wall_secs_f64() < t_sec {
-            break
-        }
-        let args1: [u64; 1] = [tmr]
-        match runtime.eval.funcall(mut vm, teh_sym, args1) {
-            .Ok(_) => { fired += 1 },
-            other => return .Err(other),
+                cur = vm.cdr_fast(cur)
+                guard += 1
+            }
         }
     }
+}
+
+/// Records real user input activity and clears the current idle period.
+pub fn clear_idle_state(mut vm: runtime.gc.Vm) {
+    if !vm.host.is_empty() {
+        vm.host[0].live_disp.idle_start_ns = 0
+        vm.host[0].live_disp.last_input_ns = os_layer.timers.now_ns()
+    }
+}
+
+priv fn timer_vec_time_secs(vm: runtime.gc.Vm, tmr: u64) -> Option<(bool, f64)> {
+    if !runtime.value.is_veclike(tmr) { return .None }
+    let tvi = runtime.value.as_idx(tmr)
+    if tvi >= vm.veclikes.len() { return .None }
+    match vm.veclikes[tvi] {
+        .Vector(elems) => {
+            if elems.len() >= 9
+                && runtime.value.is_fix(elems[1])
+                && runtime.value.is_fix(elems[2])
+                && runtime.value.is_fix(elems[3])
+            {
+                let triggered = elems[0] != runtime.value.V_NIL
+                let hi = runtime.value.as_fix(elems[1]).to_f64()
+                let lo = runtime.value.as_fix(elems[2]).to_f64()
+                let us = runtime.value.as_fix(elems[3]).to_f64()
+                let ps = if runtime.value.is_fix(elems[8]) { runtime.value.as_fix(elems[8]).to_f64() } else { 0.0 }
+                .Some((triggered, hi * 65536.0 + lo + us * 1e-6 + ps * 1e-12))
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn mark_timer_triggered(mut vm: runtime.gc.Vm, tmr: u64) {
+    if !runtime.value.is_veclike(tmr) { return }
+    let tvi = runtime.value.as_idx(tmr)
+    if tvi < vm.veclikes.len() {
+        if vm.veclikes[tvi] is .Vector(_) {
+            let old_vl = std.Vec.replace(mut vm.veclikes, tvi, runtime.pool.VecLikeData.Free) ?? runtime.pool.VecLikeData.Free
+            match old_vl {
+                .Vector(elems) => {
+                    if !elems.is_empty() {
+                        elems[0] = runtime.value.V_T
+                    }
+                    let _ = std.Vec.replace(mut vm.veclikes, tvi, move runtime.pool.VecLikeData.Vector(elems)) ?? runtime.pool.VecLikeData.Free
+                    vm.note_veclike_mut(tvi)
+                },
+                other => {
+                    let _ = std.Vec.replace(mut vm.veclikes, tvi, move other) ?? runtime.pool.VecLikeData.Free
+                },
+            }
+        }
+    }
+}
+
+priv fn run_due_lisp_timers_opt(
+    mut vm: runtime.gc.Vm,
+    flush_disp: bool,
+) -> Result<u64, runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let .Some(teh_sym) = runtime.obarray.intern_soft_str(vm, "timer-event-handler") else { return .Ok(0) }
+    let fired: u64 = 0
+
+    // 1. Wall-clock timers on `timer-list`
+    if runtime.obarray.intern_soft_str(vm, "timer-list") is .Some(tl_sym) {
+        while fired < 64 {
+            let tl = match runtime.obarray.symbol_value(vm, tl_sym) {
+                .Ok(v) => v,
+                .Err(_) => break,
+            }
+            let now_wall = core.host_os.now_wall_secs_f64()
+            let due_tmr: Option<u64> = .None
+            let cur = tl
+            let guard: u32 = 0
+            while runtime.value.is_cons(cur) && guard < 256 {
+                let tmr = vm.car_fast(cur)
+                if timer_vec_time_secs(vm, tmr) is .Some(info) {
+                    if info.0 {
+                        cur = vm.cdr_fast(cur)
+                        guard += 1
+                        continue
+                    }
+                    if now_wall >= info.1 {
+                        due_tmr = .Some(tmr)
+                    }
+                    break
+                }
+                cur = vm.cdr_fast(cur)
+                guard += 1
+            }
+            let .Some(tmr) = due_tmr else { break }
+            mark_timer_triggered(mut vm, tmr)
+            let args1: [u64; 1] = [tmr]
+            match runtime.eval.funcall(mut vm, teh_sym, args1) {
+                .Ok(_) => { fired += 1 },
+                other => return .Err(other),
+            }
+        }
+    }
+
+    // 2. Idle timers on `timer-idle-list` (respecting `idle_start_ns` idle duration)
+    if !vm.host.is_empty() && vm.host[0].live_disp.idle_start_ns > 0 {
+        if runtime.obarray.intern_soft_str(vm, "timer-idle-list") is .Some(til_sym) {
+            while fired < 64 {
+                if vm.host.is_empty() || vm.host[0].live_disp.idle_start_ns == 0 { break }
+                let til = match runtime.obarray.symbol_value(vm, til_sym) {
+                    .Ok(v) => v,
+                    .Err(_) => break,
+                }
+                let now_ns = os_layer.timers.now_ns()
+                let start_ns = vm.host[0].live_disp.idle_start_ns
+                let idle_secs: f64 = if now_ns >= start_ns { (now_ns - start_ns).to_f64() * 1e-9 } else { 0.0 }
+                let due_idle: Option<u64> = .None
+                let cur = til
+                let guard: u32 = 0
+                while runtime.value.is_cons(cur) && guard < 256 {
+                    let tmr = vm.car_fast(cur)
+                    if timer_vec_time_secs(vm, tmr) is .Some(info) {
+                        if info.0 {
+                            cur = vm.cdr_fast(cur)
+                            guard += 1
+                            continue
+                        }
+                        if idle_secs >= info.1 {
+                            due_idle = .Some(tmr)
+                            break
+                        }
+                        // `timer-idle-list` is sorted ascending by idle delay
+                        break
+                    }
+                    cur = vm.cdr_fast(cur)
+                    guard += 1
+                }
+                let .Some(tmr) = due_idle else { break }
+                mark_timer_triggered(mut vm, tmr)
+                let args1: [u64; 1] = [tmr]
+                match runtime.eval.funcall(mut vm, teh_sym, args1) {
+                    .Ok(_) => { fired += 1 },
+                    other => return .Err(other),
+                }
+            }
+        }
+    }
+
+    if fired > 0 && flush_disp && core.host_redisplay.is_live_active(vm) {
+        let _ = core.host_redisplay.flush_live_frame(mut vm, false)
+    }
     .Ok(fired)
+}
+
+pub fn run_due_lisp_timers(mut vm: runtime.gc.Vm) -> Result<u64, runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    run_due_lisp_timers_opt(mut vm, true)
 }
 
 /// Converts a decoded `ui.tty` keycode into a canonical GNU Emacs Lisp event
@@ -4084,6 +4237,8 @@ priv fn subr_read_event(
                 vm.host[0].frame.echo_area = ps
             }
         }
+        let _ = core.host_redisplay.flush_live_frame(mut vm, false)
+        mark_idle_start(mut vm)
         let deadline_ns = os_layer.timers.now_ns() + (total_ms.to_u64() * 1_000_000)
         while true {
             let dm1 = core.host_libs_ext.drain_main_thread_events(mut vm)
@@ -4093,6 +4248,7 @@ priv fn subr_read_event(
                 .Err(ctrl) => return ctrl,
             }
             if pop_unread_command_event(mut vm) is .Some(ev) {
+                clear_idle_state(mut vm)
                 return .Ok(ev)
             }
             let slice_ms: i32 = if has_timeout {
@@ -4105,6 +4261,7 @@ priv fn subr_read_event(
                 20i32
             }
             if poll_pgtk_event_to_lisp(mut vm, slice_ms) is .Some(ev) {
+                clear_idle_state(mut vm)
                 if runtime.obarray.intern_soft_str(vm, "last-input-event") is .Some(lie) {
                     let _ = runtime.obarray.set_sym(mut vm, lie, ev)
                 }
@@ -4125,10 +4282,20 @@ priv fn subr_read_event(
         && (get_sym_val_opt(vm, "bloodmacs--nw-tty-active") ?? runtime.value.V_NIL) != runtime.value.V_NIL
         && (get_sym_val_opt(vm, "executing-kbd-macro") ?? runtime.value.V_NIL) == runtime.value.V_NIL
     if nw_active {
-        if arg_len >= 1 && runtime.value.is_str(vm.arg_stack[arg_base]) {
+        let has_prompt_str = arg_len >= 1 && runtime.value.is_str(vm.arg_stack[arg_base])
+        if core.host_redisplay.is_live_active(vm) && vm.host[0].minibuf.depth == 0 {
+            if has_prompt_str {
+                if core.host.extract_str(vm, vm.arg_stack[arg_base]) is .Some(ps) {
+                    core.host.ensure_host(mut vm)
+                    vm.host[0].frame.echo_area = ps
+                }
+            }
+            let _ = core.host_redisplay.flush_live_frame(mut vm, false)
+        } else if has_prompt_str {
             tty_write_echo_prompt(vm, vm.arg_stack[arg_base])
             set_internal_sym(mut vm, "bloodmacs--nw-tty-dirty", runtime.value.V_T)
         }
+        mark_idle_start(mut vm)
         let deadline_ns = os_layer.timers.now_ns() + (total_ms.to_u64() * 1_000_000)
         let rbuf: [u8; 256] = [0; 256]
         let tty_evs: Vec<u32> = Vec.with_capacity(64)
@@ -4140,6 +4307,7 @@ priv fn subr_read_event(
                 .Err(ctrl) => return ctrl,
             }
             if pop_unread_command_event(mut vm) is .Some(ev) {
+                clear_idle_state(mut vm)
                 return .Ok(ev)
             }
             let slice_ms: i32 = if has_timeout {
@@ -4160,6 +4328,7 @@ priv fn subr_read_event(
                 tty_evs.clear()
                 let _ = ui.tty.decode_tty_bytes_raw(rbuf[0..nr_u], mut tty_evs)
                 if !tty_evs.is_empty() {
+                    clear_idle_state(mut vm)
                     let lisp_evs: Vec<u64> = Vec.with_capacity(tty_evs.len())
                     for k in 0..tty_evs.len() {
                         lisp_evs.push(tty_code_to_lisp_event(mut vm, tty_evs[k]))
@@ -6216,22 +6385,28 @@ pub fn dispatch(
             } else {
                 return core.host.wrong_type(sv)
             }
+            let nodisp = arg_len >= 2 && vm.arg_stack[arg_base + 1] != runtime.value.V_NIL
             if (get_sym_val_opt(vm, "quit-flag") ?? runtime.value.V_NIL) != runtime.value.V_NIL {
                 set_internal_sym(mut vm, "quit-flag", runtime.value.V_NIL)
                 return .Quit
             }
-            if run_due_lisp_timers(mut vm) is .Err(sig) { return sig }
+            if run_due_lisp_timers_opt(mut vm, !nodisp) is .Err(sig) { return sig }
             let ms: i32 = if secs <= 0.0 { 0 } else if secs > 60.0 { 60000 } else { (secs * 1000.0).to_i32() }
             let uce0 = get_sym_val_opt(vm, "unread-command-events") ?? runtime.value.V_NIL
             if runtime.value.is_cons(uce0) {
                 return .Ok(runtime.value.V_NIL)
             }
+            if !nodisp {
+                let _ = core.host_redisplay.flush_live_frame(mut vm, false)
+            }
             let pgtk_active = (get_sym_val_opt(vm, "internal--pgtk-active") ?? runtime.value.V_NIL) != runtime.value.V_NIL
             if pgtk_active {
+                if ms > 0 { mark_idle_start(mut vm) }
                 let rem = ms
                 while rem > 0 {
                     let sl = if rem > 16 { 16i32 } else { rem }
                     if poll_pgtk_event_to_lisp(mut vm, sl) is .Some(ev) {
+                        clear_idle_state(mut vm)
                         if ev == runtime.value.mk_fix(7) {
                             return .Quit
                         }
@@ -6239,7 +6414,7 @@ pub fn dispatch(
                         push_unread_events_front(mut vm, one, 0)
                         return .Ok(runtime.value.V_NIL)
                     }
-                    if run_due_lisp_timers(mut vm) is .Err(sig) { return sig }
+                    if run_due_lisp_timers_opt(mut vm, !nodisp) is .Err(sig) { return sig }
                     if core.host_os.poll_processes_for_ms(mut vm, 0i32) is .Err(sig) { return sig }
                     rem -= sl
                 }
@@ -6249,6 +6424,7 @@ pub fn dispatch(
                 && (get_sym_val_opt(vm, "bloodmacs--nw-tty-active") ?? runtime.value.V_NIL) != runtime.value.V_NIL
                 && (get_sym_val_opt(vm, "executing-kbd-macro") ?? runtime.value.V_NIL) == runtime.value.V_NIL
             if nw_active {
+                if ms > 0 { mark_idle_start(mut vm) }
                 let rbuf: [u8; 256] = [0; 256]
                 let tty_evs: Vec<u32> = Vec.new()
                 let rem = ms
@@ -6261,6 +6437,7 @@ pub fn dispatch(
                         tty_evs.clear()
                         let _ = ui.tty.decode_tty_bytes_raw(rbuf[0..nr_u], mut tty_evs)
                         if !tty_evs.is_empty() {
+                            clear_idle_state(mut vm)
                             let lisp_evs: Vec<u64> = Vec.with_capacity(tty_evs.len())
                             for k in 0..tty_evs.len() {
                                 lisp_evs.push(tty_code_to_lisp_event(mut vm, tty_evs[k]))
@@ -6273,7 +6450,7 @@ pub fn dispatch(
                         set_internal_sym(mut vm, "bloodmacs--nw-tty-eof", runtime.value.V_T)
                         return .Ok(runtime.value.V_NIL)
                     }
-                    if run_due_lisp_timers(mut vm) is .Err(sig) { return sig }
+                    if run_due_lisp_timers_opt(mut vm, !nodisp) is .Err(sig) { return sig }
                     if core.host_os.poll_processes_for_ms(mut vm, 0i32) is .Err(sig) { return sig }
                     if rem <= sl { break }
                     rem -= sl
@@ -6282,7 +6459,7 @@ pub fn dispatch(
             }
             if ms > 0 {
                 if core.host_os.sleep_processes_for_ms(mut vm, ms) is .Err(sig) { return sig }
-                if run_due_lisp_timers(mut vm) is .Err(sig) { return sig }
+                if run_due_lisp_timers_opt(mut vm, !nodisp) is .Err(sig) { return sig }
             }
             .Ok(runtime.value.V_T)
         },
@@ -6376,6 +6553,7 @@ pub fn dispatch(
         1082 => {
             if arg_len > 1 { return core.host.wrong_arity() }
             set_internal_sym(mut vm, "bloodmacs--nw-tty-dirty", runtime.value.V_T)
+            core.host_redisplay.mark_display_dirty(mut vm)
             safe_run_hook_by_name(mut vm, "menu-bar-update-hook")
             safe_run_hook_by_name(mut vm, "activate-menubar-hook")
             .Ok(runtime.value.V_T)
@@ -7545,6 +7723,8 @@ pub fn dispatch(
             // (redraw-frame &optional FRAME)
             if arg_len > 1 { return core.host.wrong_arity() }
             set_internal_sym(mut vm, "bloodmacs--nw-tty-dirty", runtime.value.V_T)
+            core.host_redisplay.mark_display_dirty(mut vm)
+            let _ = core.host_redisplay.flush_live_frame(mut vm, true)
             .Ok(runtime.value.V_NIL)
         },
 

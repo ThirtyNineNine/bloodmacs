@@ -120,7 +120,7 @@ pub fn dispatch(
         1740 => subr_abort_recursive_edit(mut vm, arg_len),
         1741 => subr_clear_this_command_keys(mut vm, arg_base, arg_len),
         1742 => subr_command_error_default_function(mut vm, arg_base, arg_len),
-        1743 => subr_current_idle_time(arg_len),
+        1743 => subr_current_idle_time(mut vm, arg_len),
         1744 => subr_event_convert_list(mut vm, arg_base, arg_len),
         1745 => subr_exit_recursive_edit(mut vm, arg_len),
         1746 => subr_insert_special_event(mut vm, arg_base, arg_len),
@@ -1277,9 +1277,36 @@ priv fn subr_command_error_default_function(
 }
 
 // 1743: (current-idle-time)
-priv fn subr_current_idle_time(arg_len: u64) -> runtime.control.Control {
+priv fn subr_current_idle_time(mut vm: runtime.gc.Vm, arg_len: u64) -> runtime.control.Control {
     if arg_len != 0 { return core.host.wrong_arity() }
-    .Ok(runtime.value.V_NIL)
+    if vm.host.is_empty() || vm.host[0].live_disp.idle_start_ns == 0 {
+        return .Ok(runtime.value.V_NIL)
+    }
+    let now = os_layer.timers.now_ns()
+    let start = vm.host[0].live_disp.idle_start_ns
+    let elapsed_ns: u64 = if now >= start { now - start } else { 0 }
+    let total_secs = elapsed_ns / 1_000_000_000u64
+    let rem_ns = elapsed_ns % 1_000_000_000u64
+    let hi = (total_secs >> 16).to_i64()
+    let lo = (total_secs & 65535u64).to_i64()
+    let us = (rem_ns / 1000u64).to_i64()
+    let ps = ((rem_ns % 1000u64) * 1000u64).to_i64()
+    let c4 = match vm.alloc_cons(runtime.value.mk_fix(ps), runtime.value.V_NIL) {
+        .Ok(c) => c,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let c3 = match vm.alloc_cons(runtime.value.mk_fix(us), c4) {
+        .Ok(c) => c,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let c2 = match vm.alloc_cons(runtime.value.mk_fix(lo), c3) {
+        .Ok(c) => c,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    match vm.alloc_cons(runtime.value.mk_fix(hi), c2) {
+        .Ok(c) => .Ok(c),
+        .Err(he) => runtime.control.sig_of_heap_err(he),
+    }
 }
 
 // 1746: (insert-special-event EVENT)
@@ -2829,8 +2856,72 @@ priv fn read_key_sequence_core(
                     } else if pop_kbd_macro_event(mut vm) is .Some(me) {
                         .Some(me)
                     } else {
+                        // Sync `this-command-keys` & `echo-keystrokes` BEFORE blocking for subsequent keys
+                        // in a prefix sequence (so `which-key--update` sees `[32]` and `"SPC-"` echoes live!).
+                        if t > 0 {
+                            let ck_mid: Vec<u64> = Vec.with_capacity(cmd_keys.len())
+                            for ci in 0..cmd_keys.len() {
+                                ck_mid.push(cmd_keys[ci])
+                            }
+                            if set_cmd_keys_vec(mut vm, move ck_mid) is .Err(sig) {
+                                if saved_buf != editor.buffer.BUF_NONE && vm.host[0].buffers.is_alive(saved_buf) {
+                                    let now_b = vm.host[0].buffers.current_buf
+                                    if now_b != saved_buf {
+                                        core.host_editor.switch_buffer_locals(mut vm, now_b, saved_buf)
+                                        let _ = vm.host[0].buffers.set_buffer(saved_buf)
+                                    }
+                                }
+                                return .Err(sig)
+                            }
+                            let single_st = cmd_keys.len().to_i64() - t
+                            set_sym_val(mut vm, SYM_SINGLE_START, runtime.value.mk_fix(if single_st < 0 { 0 } else { single_st }))
+                            let ek_v = get_sym_or_nil(vm, "echo-keystrokes")
+                            let ek_pos = if runtime.value.is_fix(ek_v) {
+                                runtime.value.as_fix(ek_v) > 0
+                            } else if runtime.value.is_float(ek_v) {
+                                let efi = runtime.value.as_idx(ek_v)
+                                efi < vm.floats.len() && vm.floats[efi] > 0.0
+                            } else {
+                                false
+                            }
+                            if ek_pos && core.host_redisplay.is_live_active(vm) {
+                                let pfx_elems: Vec<u64> = Vec.with_capacity(t.to_u64())
+                                for pi in 0..t.to_u64() {
+                                    pfx_elems.push(keybuf[pi])
+                                }
+                                if vm.alloc_vector(move pfx_elems) is .Ok(pfx_vec) {
+                                    let ab_kd = vm.arg_stack.len()
+                                    vm.arg_stack.push(pfx_vec)
+                                    let kd_ctrl = core.host_tui_keymap.dispatch(mut vm, 1713, ab_kd, 1)
+                                    vm.arg_stack.truncate(ab_kd)
+                                    if kd_ctrl is .Ok(kd_v) {
+                                        if core.host.extract_str(vm, kd_v) is .Some(kd_s) {
+                                            if !kd_s.is_empty() {
+                                                let pfx_echo = if prompt != runtime.value.V_NIL {
+                                                    match core.host.extract_str(vm, prompt) {
+                                                        .Some(ps) => "${ps}${kd_s}-",
+                                                        .None => "${kd_s}-",
+                                                    }
+                                                } else {
+                                                    "${kd_s}-"
+                                                }
+                                                vm.host[0].frame.echo_area = pfx_echo
+                                                let _ = core.host_redisplay.flush_live_frame(mut vm, false)
+                                            }
+                                        }
+                                    } else {
+                                        runtime.eval.clear_signal_state(mut vm)
+                                    }
+                                }
+                            }
+                        } else if prompt != runtime.value.V_NIL && core.host_redisplay.is_live_active(vm) {
+                            if core.host.extract_str(vm, prompt) is .Some(ps) {
+                                vm.host[0].frame.echo_area = ps
+                            }
+                        }
                         match core.host_ui.dispatch_ext(mut vm, 1683, 0, 0) {
                             .Ok(v) => if v != runtime.value.V_NIL {
+                                core.host_ui.clear_idle_state(mut vm)
                                 record_lossage_event(mut vm, v)
                                 .Some(v)
                             } else { .None },

@@ -103,12 +103,14 @@ pub fn key_ctrl_meta(ch: u32) -> u32 {
 pub struct TtySession {
     pub eng: ui.redisplay.DisplayEngine
     pub raw_active: bool
+    pub last_cursor_style: u8 = 255
 }
 
 pub fn TtySession.new(cols: u16, rows: u16) -> TtySession {
     TtySession {
         eng: ui.redisplay.DisplayEngine.new(cols, rows),
         raw_active: false,
+        last_cursor_style: 255,
     }
 }
 
@@ -150,18 +152,37 @@ pub fn TtySession.leave_alt_screen_quiet(mut sess: TtySession) needs { std.sys.S
     let _ = sess.leave_alt_screen()
 }
 
-/// Computes the minimal ANSI diff and emits the ENTIRE frame in ONE SINGLE `write_out` call.
-/// Performs 0 writes and returns `.Ok(0)` when the frame is completely unchanged.
-pub fn flush_frame(mut sess: TtySession, cx: u16, cy: u16) -> Result<u64, std.sys.IoError> needs { std.sys.Stdio } {
+/// Computes minimal ANSI diff + DECSCUSR cursor-shape delta and emits the ENTIRE frame in one
+/// `AbiBridge.write_stdout_raw` call (usable directly from `core` subrs without `std.sys.Stdio`).
+pub fn flush_frame_abi(
+    mut sess: TtySession,
+    cx: u16,
+    cy: u16,
+    cursor_style: u8,
+) -> bool needs { abi.bridge.AbiBridge } {
     ui.redisplay.diff_to_ansi(mut sess.eng, cx, cy)
+    if sess.last_cursor_style != cursor_style {
+        if cursor_style == ui.redisplay.CURSOR_NONE {
+            sess.eng.out_buf.push_bytes(b"\x1b[?25l")
+        } else {
+            if sess.last_cursor_style == ui.redisplay.CURSOR_NONE || sess.last_cursor_style == 255u8 {
+                sess.eng.out_buf.push_bytes(b"\x1b[?25h")
+            }
+            if cursor_style == ui.redisplay.CURSOR_BAR {
+                sess.eng.out_buf.push_bytes(b"\x1b[6 q")
+            } else if cursor_style == ui.redisplay.CURSOR_HBAR {
+                sess.eng.out_buf.push_bytes(b"\x1b[4 q")
+            } else {
+                sess.eng.out_buf.push_bytes(b"\x1b[2 q")
+            }
+        }
+        sess.last_cursor_style = cursor_style
+    }
     let n = sess.eng.out_buf.len()
     if n == 0 {
-        return .Ok(0)
+        return true
     }
-    try {
-        std.sys.Stdio.write_out(sess.eng.out_buf.view_of())?
-        n
-    }
+    abi.bridge.AbiBridge.write_stdout_raw(sess.eng.out_buf.view_of()) >= 0
 }
 
 @derive(Copy)

@@ -2221,14 +2221,19 @@ priv fn emit_ml_string(
     let si = runtime.value.as_idx(str_v)
     let raw_bs = vm.strings[si].bytes.clone()
     let mb = vm.strings[si].multibyte
-    let src_props: u64 = if !risky {
+    let src_runs: Vec<runtime.pool.StrPropRun> = if !risky {
         match vm.str_props.get_view(si.to_u32()) {
-            .Some(runs) => if !runs.is_empty() { runs[0].plist } else { runtime.value.V_NIL },
-            .None => runtime.value.V_NIL,
+            .Some(rs) => {
+                let c: Vec<runtime.pool.StrPropRun> = Vec.with_capacity(rs.len())
+                for ri in 0..rs.len() { c.push(rs[ri]) }
+                c
+            },
+            .None => Vec.new(),
         }
     } else {
-        runtime.value.V_NIL
+        Vec.new()
     }
+    let src_props: u64 = if !src_runs.is_empty() { src_runs[0].plist } else { runtime.value.V_NIL }
 
     let out: Vec<u8> = Vec.with_capacity(raw_bs.len() + 16)
     let n = raw_bs.len()
@@ -2236,6 +2241,7 @@ priv fn emit_ml_string(
     let pct_b: u8 = '%'
     let minus_b: u8 = '-'
     let sp_b: u8 = ' '
+    let has_pct = false
 
     while i < n {
         let b = raw_bs[i]
@@ -2244,6 +2250,7 @@ priv fn emit_ml_string(
             i += 1
             continue
         }
+        has_pct = true
         i += 1
         let left_align = false
         if i < n && raw_bs[i] == minus_b {
@@ -2285,44 +2292,81 @@ priv fn emit_ml_string(
         return .Ok(())
     }
     let out_mb = mb || !text.unicode_props.is_all_ascii(out.view_of())
+    let rmark0 = vm.roots_stack.len()
+    vm.roots_stack.push(props)
+    vm.roots_stack.push(src_props)
+    let run_base = vm.roots_stack.len()
+    for ri in 0..src_runs.len() {
+        vm.roots_stack.push(src_runs[ri].plist)
+    }
     let sv = match vm.alloc_bytes(out.view_of(), out_mb) {
         .Ok(v) => v,
-        .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
+        .Err(he) => {
+            vm.roots_stack.truncate(rmark0)
+            return .Err(runtime.control.sig_of_heap_err(he))
+        },
     }
+    vm.roots_stack.push(sv)
+    let live_props = vm.roots_stack[rmark0]
+    let live_src_props = vm.roots_stack[rmark0 + 1]
 
     if !ctx.no_props {
-        let has_explicit_props = props != runtime.value.V_NIL || src_props != runtime.value.V_NIL
-        let eff_plist: u64 = if has_explicit_props {
-            let rmark = vm.roots_stack.len()
-            vm.roots_stack.push(sv)
-            let mr = merge_ml_plist(mut vm, src_props, props, ctx.default_face, ctx.q_face, ctx.q_elt_no, ctx.elt_no, true)
-            vm.roots_stack.truncate(rmark)
-            match mr {
-                .Ok(pl) => pl,
-                .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
+        if !has_pct && src_runs.len() >= 1 {
+            let out_si = runtime.value.as_idx(sv)
+            let merged_runs: Vec<runtime.pool.StrPropRun> = Vec.with_capacity(src_runs.len())
+            for ri in 0..src_runs.len() {
+                let r = src_runs[ri]
+                let r_pl = vm.roots_stack[run_base + ri]
+                let mr = merge_ml_plist(mut vm, r_pl, live_props, ctx.default_face, ctx.q_face, ctx.q_elt_no, ctx.elt_no, true)
+                match mr {
+                    .Ok(pl) => {
+                        if r.end > r.beg && pl != runtime.value.V_NIL {
+                            merged_runs.push(runtime.pool.StrPropRun { beg: r.beg, end: r.end, plist: pl })
+                        }
+                    },
+                    .Err(he) => {
+                        vm.roots_stack.truncate(rmark0)
+                        return .Err(runtime.control.sig_of_heap_err(he))
+                    },
+                }
             }
-        } else if ctx.default_face != runtime.value.V_NIL {
-            let rmark = vm.roots_stack.len()
-            vm.roots_stack.push(sv)
-            let fr = build_face_plist(mut vm, ctx.q_face, ctx.default_face)
-            vm.roots_stack.truncate(rmark)
-            match fr {
-                .Ok(pl) => pl,
-                .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
+            vm.roots_stack.truncate(rmark0)
+            if !merged_runs.is_empty() {
+                vm.set_str_props(out_si.to_u32(), move merged_runs)
             }
         } else {
-            runtime.value.V_NIL
-        }
+            let has_explicit_props = live_props != runtime.value.V_NIL || live_src_props != runtime.value.V_NIL
+            let eff_plist: u64 = if has_explicit_props {
+                let mr = merge_ml_plist(mut vm, live_src_props, live_props, ctx.default_face, ctx.q_face, ctx.q_elt_no, ctx.elt_no, true)
+                vm.roots_stack.truncate(rmark0)
+                match mr {
+                    .Ok(pl) => pl,
+                    .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
+                }
+            } else if ctx.default_face != runtime.value.V_NIL {
+                let fr = build_face_plist(mut vm, ctx.q_face, ctx.default_face)
+                vm.roots_stack.truncate(rmark0)
+                match fr {
+                    .Ok(pl) => pl,
+                    .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
+                }
+            } else {
+                vm.roots_stack.truncate(rmark0)
+                runtime.value.V_NIL
+            }
 
-        if eff_plist != runtime.value.V_NIL {
-            let out_si = runtime.value.as_idx(sv)
-            let clen = core.host_editor.str_char_len(vm.strings[out_si].bytes.view_of(), out_mb)
-            if clen > 0 {
-                let runs: Vec<runtime.pool.StrPropRun> = Vec.with_capacity(1)
-                runs.push(runtime.pool.StrPropRun { beg: 0, end: clen, plist: eff_plist })
-                vm.set_str_props(out_si.to_u32(), move runs)
+            if eff_plist != runtime.value.V_NIL {
+                let out_si = runtime.value.as_idx(sv)
+                let clen = core.host_editor.str_char_len(vm.strings[out_si].bytes.view_of(), out_mb)
+                if clen > 0 {
+                    let runs: Vec<runtime.pool.StrPropRun> = Vec.with_capacity(1)
+                    runs.push(runtime.pool.StrPropRun { beg: 0, end: clen, plist: eff_plist })
+                    vm.set_str_props(out_si.to_u32(), move runs)
+                }
             }
         }
+    } else {
+        vm.roots_stack.truncate(rmark0)
     }
 
     vm.roots_stack.push(sv)
@@ -2376,6 +2420,7 @@ priv fn display_mode_element(
                 if ev_res is .Ok(v) {
                     return display_mode_element(mut vm, mut ctx, depth + 1, v, live_props, risky)
                 }
+                runtime.eval.clear_signal_state(mut vm)
             }
             return .Ok(())
         }
@@ -2547,9 +2592,17 @@ priv fn subr_format_mode_line(
     let q_eval = intern_or_nil(mut vm, ":eval")
     let q_propertize = intern_or_nil(mut vm, ":propertize")
 
+    // 1:1 GNU Emacs `xdisp.c:Fformat_mode_line` (`29190-29200`): temporarily select `w`
+    // (preserving `old-selected-window` for `mode-line-window-selected-p`) AND switch
+    // buffer-locals to `bid` so `:eval` / symbol lookup reflects `w` and `bid` accurately.
     let old_buf = vm.host[0].buffers.current_buf
-    let switched = old_buf != bid
-    if switched {
+    let old_sel_win = vm.host[0].frame.windows.selected_window
+    let old_osw_val = get_sym_val_opt(vm, "internal--old-selected-window-id") ?? runtime.value.V_NIL
+    if old_sel_win != w.id {
+        set_internal_sym(mut vm, "internal--old-selected-window-id", runtime.value.mk_fix(old_sel_win.to_i64()))
+        vm.host[0].frame.windows.selected_window = w.id
+    }
+    if old_buf != bid {
         core.host_editor.switch_buffer_locals(mut vm, old_buf, bid)
         let _ = vm.host[0].buffers.set_buffer(bid)
     }
@@ -2557,6 +2610,7 @@ priv fn subr_format_mode_line(
     let rmark = vm.roots_stack.len()
     vm.roots_stack.push(fmt_v)
     vm.roots_stack.push(eff_face)
+    vm.roots_stack.push(old_osw_val)
 
     let ctx = ModeLineCtx {
         win: w,
@@ -2573,8 +2627,13 @@ priv fn subr_format_mode_line(
 
     let fmt_res = display_mode_element(mut vm, mut ctx, 0, fmt_v, runtime.value.V_NIL, false)
 
-    if switched && old_buf != editor.buffer.BUF_NONE && vm.host[0].buffers.is_alive(old_buf) {
-        let cur_now = vm.host[0].buffers.current_buf
+    let live_old_osw = vm.roots_stack[rmark + 2]
+    if old_sel_win != w.id {
+        vm.host[0].frame.windows.selected_window = old_sel_win
+        set_internal_sym(mut vm, "internal--old-selected-window-id", live_old_osw)
+    }
+    let cur_now = vm.host[0].buffers.current_buf
+    if cur_now != old_buf && old_buf != editor.buffer.BUF_NONE && vm.host[0].buffers.is_alive(old_buf) {
         core.host_editor.switch_buffer_locals(mut vm, cur_now, old_buf)
         let _ = vm.host[0].buffers.set_buffer(old_buf)
     }
@@ -2960,9 +3019,14 @@ priv fn subr_open_termscript(
 }
 
 // 2005: (redraw-display)
-priv fn subr_redraw_display(mut vm: runtime.gc.Vm, arg_len: u64) -> runtime.control.Control {
+priv fn subr_redraw_display(
+    mut vm: runtime.gc.Vm,
+    arg_len: u64,
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len != 0 { return core.host.wrong_arity() }
     redisplay_update_windows(mut vm)
+    core.host_redisplay.mark_display_dirty(mut vm)
+    let _ = core.host_redisplay.flush_live_frame(mut vm, true)
     .Ok(runtime.value.V_NIL)
 }
 
@@ -3169,10 +3233,15 @@ priv fn redisplay_update_windows(mut vm: runtime.gc.Vm) {
 }
 
 // 2012: (redisplay &optional FORCE)
-priv fn subr_redisplay(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+priv fn subr_redisplay(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len > 1 { return core.host.wrong_arity() }
-    let _ = arg_base
+    let force = arg_len == 1 && vm.arg_stack[arg_base] != runtime.value.V_NIL
     redisplay_update_windows(mut vm)
+    let _ = core.host_redisplay.flush_live_frame(mut vm, force)
     .Ok(runtime.value.V_T)
 }
 
@@ -3228,12 +3297,12 @@ priv fn subr_message(
                 let cmf_sm = vm.specpdl.len().to_u32()
                 if runtime.obarray.intern_str(mut vm, "--bloodmacs-in-clear-msg--") is .Ok(gs) {
                     if runtime.symbol.sym_id_of(gs) is .Some(gsid) {
-                        runtime.specpdl.specpdl_bind(mut vm, gsid, runtime.value.V_T)
+                        runtime.eval.spec_bind_dyn(mut vm, gsid, runtime.value.V_T)
                     }
                 }
                 let empty: [u64; 0] = []
                 let cmf_res = runtime.eval.funcall(mut vm, cmf, empty)
-                runtime.specpdl.specpdl_unwind_to(mut vm, cmf_sm)
+                runtime.eval.spec_unwind_to(mut vm, cmf_sm)
                 match cmf_res {
                     .Ok(v) => {
                         if is_sym_named(vm, v, "dont-clear-message") {
@@ -3266,8 +3335,11 @@ priv fn subr_message(
         return .Ok(sv)
     }
 
-    // 1:1 GNU Emacs `xdisp.c:13601-13614`: invoke `set-message-function` if callable.
-    // Zero-overhead fast path when bound to nil.
+    // 1:1 GNU Emacs `xdisp.c:13601-13625`: invoke `set-message-function` if callable.
+    // - Returns a string: replace displayed message with it.
+    // - Returns nil: display original formatted string `sv` unchanged.
+    // - Returns any other non-nil value (e.g. `t` / `'inhibit-message`): suppress echo display only.
+    let suppress_echo = false
     let smf = match get_sym_val_opt(vm, "set-message-function") {
         .Some(v) => v,
         .None => runtime.value.V_NIL,
@@ -3284,19 +3356,20 @@ priv fn subr_message(
             let smf_sm = vm.specpdl.len().to_u32()
             if runtime.obarray.intern_str(mut vm, "--bloodmacs-in-set-msg--") is .Ok(gs) {
                 if runtime.symbol.sym_id_of(gs) is .Some(gsid) {
-                    runtime.specpdl.specpdl_bind(mut vm, gsid, runtime.value.V_T)
+                    runtime.eval.spec_bind_dyn(mut vm, gsid, runtime.value.V_T)
                 }
             }
             let sargs: [u64; 1] = [vm.roots_stack[smf_rmark]]
             let smf_res = runtime.eval.funcall(mut vm, vm.roots_stack[smf_rmark + 1], sargs)
-            runtime.specpdl.specpdl_unwind_to(mut vm, smf_sm)
+            runtime.eval.spec_unwind_to(mut vm, smf_sm)
+            sv = vm.roots_stack[smf_rmark]
             vm.roots_stack.truncate(smf_rmark)
             match smf_res {
                 .Ok(mv) => {
                     if is_live_str(vm, mv) {
                         sv = mv
-                    } else if mv == runtime.value.V_NIL {
-                        return .Ok(runtime.value.V_NIL)
+                    } else if mv != runtime.value.V_NIL {
+                        suppress_echo = true
                     }
                 },
                 .Exit(code) => return .Exit(code),
@@ -3308,7 +3381,7 @@ priv fn subr_message(
     let si = runtime.value.as_idx(sv)
     let msg_bs = vm.strings[si].bytes.clone()
     let nl_b: u8 = '\n'
-    let inhibit_msg = match get_sym_val_opt(vm, "inhibit-message") {
+    let inhibit_msg = suppress_echo || match get_sym_val_opt(vm, "inhibit-message") {
         .Some(v) => v != runtime.value.V_NIL,
         .None => false,
     }

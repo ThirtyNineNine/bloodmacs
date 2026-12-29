@@ -310,14 +310,14 @@ priv fn set_var_val(mut vm: runtime.gc.Vm, name: str, val: u64) {
 
 priv fn specbind_named(mut vm: runtime.gc.Vm, name: str, val: u64) {
     if get_sym_id(vm, name) is .Some(sid) {
-        runtime.specpdl.specpdl_bind(mut vm, sid, val)
+        runtime.eval.spec_bind_dyn(mut vm, sid, val)
         return
     }
     if runtime.obarray.intern_str(mut vm, name) is .Ok(sv) {
         if runtime.symbol.sym_id_of(sv) is .Some(sid) {
             let i = sid.to_u64()
             vm.syms[i].flags = vm.syms[i].flags | runtime.symbol.SYM_SPECIAL
-            runtime.specpdl.specpdl_bind(mut vm, sid, val)
+            runtime.eval.spec_bind_dyn(mut vm, sid, val)
         }
     }
 }
@@ -874,7 +874,7 @@ priv fn detect_local_shorthands(mut vm: runtime.gc.Vm, src: [u8]) -> u64 {
         .Ok(pair) => pair.0,
         .Err(_) => runtime.value.V_NIL,
     }
-    runtime.specpdl.specpdl_unwind_to(mut vm, sm)
+    runtime.eval.spec_unwind_to(mut vm, sm)
     if runtime.value.is_cons(parsed) { parsed } else { runtime.value.V_NIL }
 }
 
@@ -1547,7 +1547,7 @@ priv fn warn_unescaped_char_literals_if_any(
     specbind_named(mut vm, "lread--unescaped-character-literals", lst)
     let no_args: Vec<u64> = []
     let wres = runtime.eval.funcall(mut vm, warn_fn, no_args.view_of())
-    runtime.specpdl.specpdl_unwind_to(mut vm, smark)
+    runtime.eval.spec_unwind_to(mut vm, smark)
     if wres is .Ok(wstr) {
         if runtime.value.is_str(wstr) {
             if runtime.obarray.intern_soft_str(vm, "message") is .Some(msg_fn) {
@@ -1771,7 +1771,7 @@ priv fn load_internal(
                 .Ok(v) => v,
                 .Err(he) => {
                     vm.roots_stack.truncate(lsff_rmark)
-                    runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
+                    runtime.eval.spec_unwind_to(mut vm, spec_mark)
                     let _ = vm.root_pop(.Stack)
                     let _ = vm.root_pop(.Stack)
                     return runtime.control.sig_of_heap_err(he)
@@ -1789,7 +1789,7 @@ priv fn load_internal(
                 warn_unescaped_char_literals_if_any(mut vm, src, live_path_after)
             }
             vm.roots_stack.truncate(lsff_rmark)
-            runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
+            runtime.eval.spec_unwind_to(mut vm, spec_mark)
             let _ = vm.root_pop(.Stack)
             let _ = vm.root_pop(.Stack)
             return lsff_res
@@ -1813,7 +1813,7 @@ priv fn load_internal(
                 },
                 other => {
                     vm.roots_stack.truncate(lrmark)
-                    runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
+                    runtime.eval.spec_unwind_to(mut vm, spec_mark)
                     let _ = vm.root_pop(.Stack)
                     let _ = vm.root_pop(.Stack)
                     return other
@@ -1963,12 +1963,12 @@ priv fn load_internal(
                     set_var_val(mut vm, "load-history", nh_ex)
                 }
             }
-            runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
+            runtime.eval.spec_unwind_to(mut vm, spec_mark)
             let _ = vm.root_pop(.Stack)
             let _ = vm.root_pop(.Stack)
             return err_ctrl
         }
-        runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
+        runtime.eval.spec_unwind_to(mut vm, spec_mark)
         set_var_val(mut vm, "features", old_features)
         set_var_val(mut vm, "load-history", old_load_history)
         let _ = vm.root_pop(.Stack)
@@ -1989,7 +1989,7 @@ priv fn load_internal(
     let entry = match entry_res {
         .Ok(e) => e,
         .Err(he) => {
-            runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
+            runtime.eval.spec_unwind_to(mut vm, spec_mark)
             let _ = vm.root_pop(.Stack)
             let _ = vm.root_pop(.Stack)
             return runtime.control.sig_of_heap_err(he)
@@ -2004,7 +2004,7 @@ priv fn load_internal(
         warn_unescaped_char_literals_if_any(mut vm, src, path_v)
     }
 
-    runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
+    runtime.eval.spec_unwind_to(mut vm, spec_mark)
     let live_entry = vm.roots_stack[entry_rmark]
     vm.roots_stack.truncate(entry_rmark)
     let _ = vm.root_pop(.Stack)
@@ -2275,7 +2275,7 @@ priv fn subr_require(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runt
     specbind_named(mut vm, VAR_REQUIRING_FEATURES, new_reqs)
 
     let load_res = load_internal(mut vm, file_str, noerror, false, false, must_suffix, false)
-    runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
+    runtime.eval.spec_unwind_to(mut vm, spec_mark)
 
     match load_res {
         .Ok(v) => {
@@ -3069,6 +3069,67 @@ priv fn resolve_file_dest(src_abs: str, dst_abs: str) -> str needs { std.sys.Fs,
     dst_abs.clone()
 }
 
+/// 1:1 GNU Emacs `fileio.c:Frename_file` cross-device (`EXDEV`) fallback:
+/// - Symlink: recreate symlink at `e2` and unlink `e1`
+/// - Regular file: copy raw bytes to `e2`, preserve permission bits via `chmod_path`, and unlink `e1`
+priv fn rename_cross_device_fallback(e1: str, e2: str, ok_exists: bool) -> bool needs { std.sys.Fs, abi.bridge.AbiBridge } {
+    let .Ok(lst1) = os_layer.fileio.file_lstat(e1) else {
+        return false
+    }
+    if lst1.kind is .Symlink {
+        if (try std.sys.Fs.read_link(e1)) is .Ok(target) {
+            if ok_exists {
+                let _ = try std.sys.Fs.remove(e2)
+            }
+            if (try std.sys.Fs.symlink(target, e2)) is .Ok(_) {
+                if (try std.sys.Fs.remove(e1)) is .Ok(_) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+    if lst1.kind is .Dir {
+        return false
+    }
+    if os_layer.fileio.file_lstat(e2) is .Ok(lst2) {
+        if lst2.kind is .Dir {
+            return false
+        }
+        if lst1.inode != 0 && lst1.dev == lst2.dev && lst1.inode == lst2.inode {
+            return false
+        }
+    }
+    let .Ok(raw) = (try std.sys.Fs.read(e1)) else {
+        return false
+    }
+    let wrote = match os_layer.fileio.write_file_direct(e2, raw.view_of()) {
+        .Ok(_) => true,
+        .Err(_) => {
+            if ok_exists {
+                let _ = try std.sys.Fs.remove(e2)
+                match os_layer.fileio.write_file_direct(e2, raw.view_of()) {
+                    .Ok(_) => true,
+                    .Err(_) => false,
+                }
+            } else {
+                false
+            }
+        },
+    }
+    if !wrote {
+        return false
+    }
+    if lst1.mode != 0u16 {
+        let e2_bs: [u8] = e2
+        let _ = abi.bridge.AbiBridge.chmod_path(e2_bs, (lst1.mode.to_u32() & 4095u32))
+    }
+    if (try std.sys.Fs.remove(e1)) is .Ok(_) {
+        return true
+    }
+    false
+}
+
 // 556: (rename-file FILE NEWNAME &optional OK-IF-ALREADY-EXISTS)
 priv fn subr_rename_file(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len < 2 || arg_len > 3 { return sig_arity() }
@@ -3084,7 +3145,15 @@ priv fn subr_rename_file(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> 
     }
     match try std.sys.Fs.rename(e1, e2) {
         .Ok(_) => .Ok(runtime.value.V_NIL),
-        .Err(_) => {
+        .Err(ren_err) => {
+            if ren_err.kind is .NotFound {
+                if (try std.sys.Fs.lstat(e1)) is .Err(_) {
+                    return sig_file_missing(mut vm, "Renaming", e1)
+                }
+            }
+            if rename_cross_device_fallback(e1, e2, ok_exists) {
+                return .Ok(runtime.value.V_NIL)
+            }
             let dv = match alloc_lisp_str(mut vm, e1) { .Ok(s) => s, .Err(he) => return runtime.control.sig_of_heap_err(he) }
             let c1 = match vm.alloc_cons(dv, runtime.value.V_NIL) { .Ok(c) => c, .Err(he) => return runtime.control.sig_of_heap_err(he) }
             .Signal { sym: runtime.symbol.SYM_FILE_ERROR, data: c1 }

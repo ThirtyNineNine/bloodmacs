@@ -523,3 +523,28 @@ Replacing all hand-written readiness estimates, `scripts/engine_parity_audit.py`
   - **Track A (`Task 90` -> `110` -> `91` -> `92` -> `111`):** Implement Architect B's unified `xdisp` (`display` + `line-prefix` -> `dashboard_centered` PASS) and live re-entrant `(redisplay)`/`which-key` -> `doom_leader_spc` PASS, lifting `xdisp_props_nw/gui` from `10.7% -> >= 71.4%` and Doom `-nw` to `19/19 PASS`.
   - **Track B (`Task 113` / `96` -> `114` -> `115` / `50`):** Implement Architect A's full-coverage x86-64 AOT codegen (bump-slab, 256B `BmJitCtx` + `BmJitFiber`, native `QOP_VARBIND/UNBIND`, `QOP_SWITCH`, Tier-1 C-subrs) + persistent `.beln`/`.bdmp` Segment 8 + real `native_comp.blood` replacing fake LIMPLE (`NATIVE_COMP 20/20`, `el-bytecomp < 0.75x`).
 
+
+
+---
+
+## 17. Task 101 — `RETRO-N1A` Unified `xdisp` (`display`, `line-prefix`, Live Re-entrant `(redisplay)`) & Doom `-nw` 17/19 Audit (`BP-08`)
+
+### 17.1 Machine-Extracted Parity Trajectory (`python3 scripts/engine_parity_audit.py`)
+
+| Parity Layer | `RETRO-P5` (`d7fe4ed`) | Post-Tasks `90` & `110` | Delta (`P5 -> N1A`) |
+|---|---:|---:|---:|
+| `xdisp_props_nw` (`xdisp.c` render props in `-nw`) | `3/28 (10.7%)` | **`13/28 (46.4%)`** | **`+35.7%`** (`+10` props) |
+| `xdisp_props_gui` (`xdisp.c` render props in GUI) | `3/28 (10.7%)` | **`12/28 (42.9%)`** | **`+32.2%`** (`+9` props) |
+| `loop_hooks_nw` (Interactive loop hooks in `-nw`) | `14/14 (100.0%)` | **`14/14 (100.0%)`** | `0.0%` (100% held) |
+| **TOTAL COMPOSITE PARITY (13 layers)** | **`81.5%`** | **`86.7%`** | **`+5.2%`** |
+
+### 17.2 Live Oracle & `bench_gate` Verification (`BP-10`)
+- **Vanilla `-Q -nw` strict smoke (`tui-smoke-suite.py --mode vanilla --strict --table`):** **`9/9 PASS`** (`boot_ms=207.13 ms`, `rich_sgr=8`, `unique_sgr=6`).
+- **Doom `-nw` live smoke (`tui-smoke-suite.py --mode doom --table --wait-doom 15`):** jumped from `5/19` to **`17/19 PASS`**:
+  - Newly passing: `boot_doom_first_frame` (`1749 ms`), `dashboard_centered` (`banner_leading_cols=21`), `dashboard_buttons_and_hints` (`SPC f r` / `SPC q l` / `SPC o A`), `ansi_faces_and_colors` (`rich_sgr=70`, `unique_sgr=10`), `mode_line_real` (`*doom*`), `dashboard_navigation`, `doom_leader_spc` (`echo='SPC-'`, `leader_popup=True`), `minibuffer_mx`, `dashboard_ret_button`, `doom_window_splits`, `doom_treesit_rust` (`ts_rust='t'`), `doom_dired_open`.
+  - Only 2 remaining Doom failures: `doom_org_fold` (needs `invisible` rendering in Task `92`) and `doom_magit_status` (stale pre-fix `magit-section.elc` on disk compiled before `load.blood` `read-symbol-shorthands` fix; fresh `byte-compile-file` on `magit-section.el` produces zero free `$` / `and$`).
+- **Honest `bench_gate`:** **`GATE: PASS`** (`strict_lt_1x = 62/66`, `geomean = 51% <= 80%`, `RSS = 91,028 / 124,056 KiB`; `tty_frame_200x60 = 38%`, `tty_longline_500k = 40%`, `tty_scroll_10k = 33%` — zero regression!).
+- **Zero-Trust Cleanup:** Deleted orphaned `apply_window_faces_nw` (348 lines), orphaned `flush_frame`, and unused `LiveDisplay` GUI scaffold fields (`LIVE_DISP_GUI`, `gui_*`) ahead of Task `92`.
+- **Course Confirmation (Next Parallel Batch):**
+  1. **Tasks `91` + `92`** (`core/ui/redisplay.blood`, `cli/gui_loop.blood`, `core/host_redisplay.blood`): overlays (`before-string`, `after-string`, `priority`, `window`, `cursor`), `invisible` + `buffer-invisibility-spec` + ellipsis (unlocks `doom_org_fold`), `window-margins`, `cursor-type`, and unify `cli/gui_loop.blood` onto `layout_window_xdisp` (`xdisp_props_nw/gui >= 20/28`, composite parity `> 90%`).
+  2. **Task `96/113` Optimization** (`scratch/track_b_jit.patch`): apply `META_FLAG_JIT_USES_SPECPDL`, cost-benefit admission (eliminating the `tty_scroll_10k` / `bc_closure_100k` / `abi_ffi_100k` fiber-yield overhead), and IC limit `<= 2048` so `bench_gate` stays `GATE: PASS` (`<= 51%`) while `el-bytecomp < 0.85x`.

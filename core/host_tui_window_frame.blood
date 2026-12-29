@@ -1510,6 +1510,22 @@ priv fn subr_set_window_buffer(
     let .Some(bid) = core.host.resolve_buf_id(mut vm, buf_arg) else {
         return core.host.wrong_type(buf_arg)
     }
+    // 1:1 GNU Emacs `window.c:4465-4477` (`Fset_window_buffer`): when switching a window
+    // to a different buffer, record its previous buffer in `window-prev-buffers` via
+    // `record-window-buffer` so `switch-to-prev-buffer` / `kill-buffer` restores it cleanly!
+    if w.buf_id != bid && w.buf_id != editor.buffer.BUF_NONE && vm.host[0].buffers.is_alive(w.buf_id) {
+        if runtime.obarray.intern_soft_str(vm, "record-window-buffer") is .Some(rwb_sym) {
+            if runtime.symbol.sym_id_of(rwb_sym) is .Some(rsid) {
+                let rsi = rsid.to_u64()
+                if rsi < vm.syms.len() && (vm.syms[rsi].flags & runtime.symbol.SYM_FBOUND) != 0 {
+                    if get_or_alloc_window_handle(mut vm, w.id) is .Ok(wh_rec) {
+                        let rargs: [u64; 1] = [wh_rec]
+                        let _ = runtime.eval.funcall(mut vm, rwb_sym, rargs)
+                    }
+                }
+            }
+        }
+    }
     if ensure_win_meta(mut vm, w.id) is .Ok(wm) {
         if core.host.get_or_alloc_buf_handle(mut vm, w.buf_id) is .Ok(old_bh) {
             vec_set(mut vm, wm, WM_OLD_BUFFER, old_bh)

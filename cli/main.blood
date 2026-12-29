@@ -427,6 +427,36 @@ priv fn skip_top_ws(src: [u8], start: u64) -> u64 {
 
 /// Evaluates exactly ONE Emacs Lisp form for `--eval` (1:1 with GNU Emacs 32 `(eval (car (read-from-string expr)) t)`).
 /// Empty or whitespace-only expressions signal `End of file during parsing` (exit 255).
+/// 1:1 GNU Emacs `startup.el:command-line`: invoke `(command-line-1 nil)` in interactive mode
+/// with user init enabled so `:after`/`:around` advices on `command-line-1` (e.g. Doom Emacs
+/// `doom-finalize` -> `doom-after-init-hook` -> `doom-init-leader-keys-h`) run natively.
+/// Binds xterm query timeouts to 0 in case `command-line-1` runs `window-setup-hook`.
+priv fn run_command_line_1_nw(mut vm: runtime.gc.Vm) -> Option<u8> needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } fails { std.sys.IoError } {
+    let .Some(cl1_sym) = runtime.obarray.intern_soft_str(vm, "command-line-1") else {
+        return .None
+    }
+    let smark_cl1 = vm.specpdl.len().to_u32()
+    defer runtime.eval.spec_unwind_to(mut vm, smark_cl1)
+    if runtime.obarray.intern_soft_str(vm, "xterm-extra-capabilities") is .Some(xec_s) {
+        if runtime.symbol.sym_id_of(xec_s) is .Some(xec_id) {
+            runtime.eval.spec_bind_dyn(mut vm, xec_id, runtime.value.V_NIL)
+        }
+    }
+    if runtime.obarray.intern_soft_str(vm, "xterm-query-timeout") is .Some(xqt_s) {
+        if runtime.symbol.sym_id_of(xqt_s) is .Some(xqt_id) {
+            runtime.eval.spec_bind_dyn(mut vm, xqt_id, runtime.value.mk_fix(0))
+        }
+    }
+    if runtime.obarray.intern_soft_str(vm, "xterm-query-redisplay-timeout") is .Some(xqrt_s) {
+        if runtime.symbol.sym_id_of(xqrt_s) is .Some(xqrt_id) {
+            runtime.eval.spec_bind_dyn(mut vm, xqrt_id, runtime.value.mk_fix(0))
+        }
+    }
+    let cl1_args: [u64; 1] = [runtime.value.V_NIL]
+    let cl1_ctrl = runtime.eval.funcall(mut vm, cl1_sym, cl1_args)
+    handle_control(mut vm, cl1_ctrl)?
+}
+
 priv fn run_window_setup_hook_nw(mut vm: runtime.gc.Vm, rh_sym: u64) -> Option<u8> needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } fails { std.sys.IoError } {
     // Bind xterm query timeouts to 0 around `window-setup-hook` so deferred
     // `tty-run-terminal-initialization` (e.g. Doom `early-init.el`) never blocks 2s
@@ -1549,15 +1579,28 @@ priv fn run_cli_main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std
             if !tty_term_inited {
                 init_tty_input_and_terminal(mut vm)?
             }
-            if runtime.obarray.intern_soft_str(vm, "run-hooks") is .Some(rh_sym) {
-                if runtime.obarray.intern_str(mut vm, "emacs-startup-hook") is .Ok(esh_sym) {
-                    let hargs1: [u64; 1] = [esh_sym]
-                    let hctrl1 = runtime.eval.funcall(mut vm, rh_sym, hargs1)
-                    if handle_control(mut vm, hctrl1)? is .Some(code) { return code }
+            if !opts.no_init {
+                if run_command_line_1_nw(mut vm)? is .Some(code) { return code }
+                flush_stdio(mut vm)?
+            }
+            let inhibit_sh = match runtime.obarray.intern_soft_str(vm, "inhibit-startup-hooks") {
+                .Some(ish_s) => match runtime.obarray.symbol_value(vm, ish_s) {
+                    .Ok(v) => v != runtime.value.V_NIL,
+                    .Err(_) => false,
+                },
+                .None => false,
+            }
+            if !inhibit_sh {
+                if runtime.obarray.intern_soft_str(vm, "run-hooks") is .Some(rh_sym) {
+                    if runtime.obarray.intern_str(mut vm, "emacs-startup-hook") is .Ok(esh_sym) {
+                        let hargs1: [u64; 1] = [esh_sym]
+                        let hctrl1 = runtime.eval.funcall(mut vm, rh_sym, hargs1)
+                        if handle_control(mut vm, hctrl1)? is .Some(code) { return code }
+                        flush_stdio(mut vm)?
+                    }
+                    if run_window_setup_hook_nw(mut vm, rh_sym)? is .Some(code) { return code }
                     flush_stdio(mut vm)?
                 }
-                if run_window_setup_hook_nw(mut vm, rh_sym)? is .Some(code) { return code }
-                flush_stdio(mut vm)?
             }
         }
         return cli.nw_loop.run_nw(mut vm, opts, raw_args, init_warn_for_tty)
