@@ -34,7 +34,8 @@ docs/design/
 | **Mutator** | Dangerous write sidecar bound to a specific Inspector connection: `dry-run` blast-radius preview, ordered per-connection history, chained rollback, honest 3-tier reversibility | Inspector-specific |
 | **Generator** | Streaming, `seed`-deterministic synthetic data generation from Inspector schemas + sanitized `meta.stats` plus domain constraints | Domain- and format-aware |
 | **Lens** | Streaming data renderer and transformer with Clojure-style persistent forks in RAM, lineage trees, and explicit apply via Mutator when compatible | **The only standalone, broadly reusable abstraction (`lenses.yaml`)** |
-| **AI-Native** *(Wave 2)* | 90% deterministic automation / 10% AI co-authoring over Vectors 1–4: outcome-first forks, visual overlay diffs, source mapping, visible cursor, background action timelapse | Cross-cutting co-author layer |
+| **AI-Native** *(Wave 2)* | 90% deterministic automation / 10% AI co-authoring over Vectors 1–4 and 6: outcome-first forks, visual overlay diffs, source mapping, visible cursor, background action timelapse | Cross-cutting co-author layer |
+| **Language Pack** | First-class programming-language citizen over the Editor-DBMS: cheap static indexing & Project X-Ray, lazy semantic refinement with honest unresolved reporting, cross-domain links, transactional refactors + FIM, policy-gated build/test/REPL, ephemeral playground, non-STW live process X-Ray, and deterministic synthesis | Language-specific (`base_language-pack.yaml`, `qol_language-pack.yaml`) |
 
 ---
 
@@ -47,6 +48,7 @@ docs/design/
 | 3 | `generator` | Wave 1 | **Active** | [`vectors/generator/CONTRACT.md`](vectors/generator/CONTRACT.md) |
 | 4 | `lens` | Wave 1 | **Active** | [`vectors/lens/CONTRACT.md`](vectors/lens/CONTRACT.md) |
 | 5 | `ai-native` | Wave 2 | **Preview** | [`vectors/ai-native/CONTRACT.md`](vectors/ai-native/CONTRACT.md) |
+| 6 | `language-pack` | Wave 1 | **Active** | [`vectors/language-pack/CONTRACT.md`](vectors/language-pack/CONTRACT.md) |
 
 ---
 

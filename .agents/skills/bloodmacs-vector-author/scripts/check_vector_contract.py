@@ -185,8 +185,8 @@ def validate_contract(path: Path, repo_root: Path | None = None) -> dict:
     if bounty_rows < MIN_BOUNTIES:
         findings.append(Finding("BOUNTIES_LOW", fname, f"Found {bounty_rows} domain bounty row(s); minimum is {MIN_BOUNTIES}."))
 
-    # Verify backlog/domains slug sync for active technology-bound vectors (inspector, mutator)
-    if repo_root is not None and meta["status"] == "active" and meta["vector"] in ("inspector", "mutator"):
+    # Verify backlog/domains slug sync for active technology-bound vectors (inspector, mutator, language-pack)
+    if repo_root is not None and meta["status"] == "active" and meta["vector"] in ("inspector", "mutator", "language-pack"):
         backlog_root = repo_root / "docs" / "design" / "backlog"
         domains_root = repo_root / "docs" / "design" / "domains"
         if backlog_root.is_dir():

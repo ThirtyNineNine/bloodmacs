@@ -30,7 +30,7 @@ import yaml
 
 
 REQUIRED_MD_FILES = ("use-cases.md", "competitors.md", "scenarios.feature")
-VALID_VECTORS = {"inspector", "mutator", "generator", "lens", "ai-native"}
+VALID_VECTORS = {"inspector", "mutator", "generator", "lens", "ai-native", "language-pack"}
 
 MIN_BASE_CAPS = 10
 MIN_QOL_CAPS = 5
@@ -359,6 +359,20 @@ def check_lens_bindings(
                             f"Capability '{cid}' graph '{k}' must resolve to a list.",
                         )
                     )
+        elif lname == "flamegraph" and "frames_path" in resolved:
+            tgt = resolved["frames_path"]
+            wf = str(bmap.get("weight_field") or schema.get("default_weight_field") or "weight_numeric")
+            if not isinstance(tgt, list) or not tgt or not all(
+                isinstance(r, dict) and "name" in r and isinstance(r.get(wf), (int, float)) and not isinstance(r.get(wf), bool) and r.get(wf) >= 0
+                for r in tgt
+            ):
+                findings.append(
+                    Finding(
+                        "LENS_BINDING_CONTRACT_INVALID",
+                        yname,
+                        f"Capability '{cid}' flamegraph frames at '{bmap.get('frames_path')}' must be a list of {{name, {wf} >= 0}}.",
+                    )
+                )
 
 
 def load_generic_failure_tags(repo_root: Path) -> set[str]:
@@ -1091,10 +1105,10 @@ def validate_yaml_specs(
                 for l in lenses:
                     if l not in valid_lenses:
                         findings.append(Finding("UNKNOWN_LENS", yname, f"Capability '{cid}' references unknown lens '{l}' (not in docs/design/lenses.yaml)."))
-                if vector == "inspector" and cap.get("data_kind") not in ("binary", "raw_stream"):
+                if vector in ("inspector", "language-pack") and cap.get("data_kind") not in ("binary", "raw_stream"):
                     for req_lens in mandatory_base:
                         if req_lens not in lenses:
-                            findings.append(Finding("MISSING_MANDATORY_LENS", yname, f"Structured Inspector capability '{cid}' must include mandatory base lens '{req_lens}'."))
+                            findings.append(Finding("MISSING_MANDATORY_LENS", yname, f"Structured {vector} capability '{cid}' must include mandatory base lens '{req_lens}'."))
                 check_lens_bindings(
                     yname,
                     cid,
@@ -1103,7 +1117,7 @@ def validate_yaml_specs(
                     mandatory_bindings,
                     binding_schemas,
                     findings,
-                    enforce_mandatory=(vector == "inspector"),
+                    enforce_mandatory=(vector in ("inspector", "language-pack")),
                 )
 
             refs = cap.get("gherkin_refs") or []
