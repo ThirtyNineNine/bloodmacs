@@ -1,0 +1,531 @@
+# Clojure Base Language Pack Specification (100% Native Coverage, Atomic Operations)
+version: 1
+technology: clojure
+vector: language-pack
+kind: base_language-pack
+extends: common/general_language-pack_base.yaml
+contract_ref: docs/design/vectors/language-pack/CONTRACT.md
+
+capabilities:
+  # --- 1. Discovery, Dialects & Workspace Trust ---
+  - id: "1.1"
+    group: "1. Discovery, Dialects & Workspace Trust"
+    title: "Discover Clojure project manifests (deps.edn, project.clj, shadow-cljs.edn, bb.edn) under fail-closed Workspace Trust"
+    roles: [developer, architect, sre, ai_agent]
+    contract_cap: CAP-01
+    lenses: [json, yaml, edn, card, tree]
+    native_example:
+      protocol: clj-static-discover
+      call: "discover_clojure_workspace(root='fs://local/orders-svc', trust_state='untrusted')"
+    output_example:
+      root: "fs://local/orders-svc"
+      trust_state: "untrusted"
+      jvm_processes_started: 0
+      manifests:
+        - { file: "deps.edn", tool: "clojure-cli", aliases: [":dev", ":test", ":prod"] }
+        - { file: "shadow-cljs.edn", tool: "shadow-cljs", builds: [":app"] }
+      dialects_detected: [":clj", ":cljs", ":cljc"]
+      nodes:
+        - { id: "root", label: "orders-svc", has_children: true }
+        - { id: "m1", parent_id: "root", label: "deps.edn", has_children: false }
+      meta:
+        uri: "clj://orders-svc/"
+        mode: "static_ro_only"
+        read_only: true
+    safety_limits:
+      - "Untrusted repositories execute 0 JVM startups, 0 Maven/gitlib downloads, and 0 macro evaluations."
+    gherkin_refs:
+      - "common/general_language-pack_base.yaml#LPB1.1"
+      - "common/generic-failures.feature#GEN-FS-01"
+      - "scenarios.feature#CLJ-TRUST-01"
+
+  - id: "1.2"
+    group: "1. Discovery, Dialects & Workspace Trust"
+    title: "Switch active reader-conditional dialect (:clj, :cljs, :bb) over .cljc sources without losing cached facts"
+    roles: [developer, architect, ai_agent]
+    contract_cap: CAP-01
+    lenses: [json, yaml, edn, table]
+    native_example:
+      protocol: clj-dialect
+      call: "set_active_dialect(root='fs://local/orders-svc', file='src/orders/schema.cljc', dialect=':cljs')"
+    output_example:
+      file: "src/orders/schema.cljc"
+      active_dialect: ":cljs"
+      cached_dialects: [":clj", ":cljs", ":bb"]
+      active_symbols:
+        - { fqname: "orders.schema/Order", branch: ":cljs", line: 12 }
+      excluded_branches: [":clj", ":bb"]
+      meta:
+        uri: "clj://orders-svc/src/orders/schema.cljc?dialect=cljs"
+        confidence: "exact"
+    safety_limits:
+      - "Keeps per-dialect fact layers isolated so Java-only imports in #?(:clj ...) never pollute :cljs diagnostics."
+    gherkin_refs:
+      - "self#1.1"
+      - "scenarios.feature#CLJ-DIALECT-01"
+
+  # --- 2. Cheap Static Indexing & Project X-Ray ---
+  - id: "2.1"
+    group: "2. Cheap Static Indexing & Project X-Ray"
+    title: "Index Clojure namespaces, vars, protocols, multimethods, and namespaced keywords across disk and ram:// forks"
+    roles: [developer, analyst, architect, ai_agent]
+    contract_cap: CAP-02
+    lenses: [json, yaml, edn, table]
+    native_example:
+      protocol: clj-static-index
+      call: "index_clojure_symbols(root='fs://local/orders-svc', dialect=':clj', include_ram_forks=true)"
+    output_example:
+      ns_count: 42
+      symbols_indexed: 1420
+      ram_forks_indexed: ["ram://lens-fork/src/orders/core.clj"]
+      rows:
+        - { fqname: "orders.core/place-order", kind: "defn", arglists: "([sys order])", uri: "clj://orders-svc/orders.core/place-order#L7", confidence: "exact" }
+        - { fqname: ":orders.domain/total", kind: "namespaced_keyword", refs_count: 9, uri: "clj://orders-svc/orders.schema#L14", confidence: "exact" }
+      meta:
+        ram_bytes_used: 24576000
+        dbms_tables_published: ["clj.symbols", "clj.refs", "clj.ns_deps"]
+        unresolved_count: 0
+    safety_limits:
+      - "Indexes declarations incrementally within <= 128 MiB static RAM floor for 500k LOC without launching a JVM."
+    gherkin_refs:
+      - "common/general_language-pack_base.yaml#LPB2.1"
+      - "common/generic-failures.feature#GEN-SCALE-01"
+      - "scenarios.feature#CLJ-XRAY-01"
+      - "scenarios.feature#CLJ-SCALE-01"
+
+  - id: "2.2"
+    group: "2. Cheap Static Indexing & Project X-Ray"
+    title: "Extract static namespace dependency graph, circular dependency audit, and unreachable symbol candidates"
+    roles: [developer, architect, ai_agent]
+    contract_cap: CAP-02
+    lenses: [json, yaml, edn, graph, table]
+    native_example:
+      protocol: clj-ns-graph
+      call: "inspect_ns_graph(root='fs://local/orders-svc', detect_cycles=true, detect_dead_vars=true)"
+    output_example:
+      nodes:
+        - { id: "ns:orders.http", label: "orders.http", role: "entrypoint" }
+        - { id: "ns:orders.core", label: "orders.core", role: "domain" }
+        - { id: "ns:orders.money", label: "orders.money", role: "library" }
+      edges:
+        - { from: "ns:orders.http", to: "ns:orders.core", kind: "require" }
+        - { from: "ns:orders.core", to: "ns:orders.money", kind: "require" }
+      ns_cycles: []
+      dead_var_candidates:
+        - { fqname: "orders.legacy/calc-v1", confidence: "exact", blocked_by_unresolved: false }
+      meta:
+        unresolved_count: 0
+        lens_bindings:
+          graph: { nodes_path: "nodes", edges_path: "edges" }
+    safety_limits:
+      - "Refuses to label symbols as confirmed dead code when unresolved macros or dynamic invoke sites exist in scope."
+    gherkin_refs:
+      - "self#2.1"
+      - "scenarios.feature#CLJ-XRAY-01"
+      - "scenarios.feature#CLJ-UNRES-01"
+
+  # --- 3. Lazy Semantics, Macros & Honest Uncertainty ---
+  - id: "3.1"
+    group: "3. Lazy Semantics, Macros & Honest Uncertainty"
+    title: "Report unexpanded macros, syntax-broken forms, and dynamic references explicitly with impact metadata"
+    roles: [developer, architect, ai_agent]
+    contract_cap: CAP-03
+    lenses: [json, yaml, edn, table]
+    native_example:
+      protocol: clj-uncertainty
+      call: "query_clojure_unresolved(root='fs://local/orders-svc', include_ram_forks=true)"
+    output_example:
+      unresolved_items:
+        - { uri: "clj://orders-svc/src/orders/macros.clj#L14", kind: "unexpanded_macro", symbol: "orders.macros/defworkflow", impact: "generated_symbols_unknown_until_trusted_eval" }
+        - { uri: "clj://orders-svc/src/orders/repo.clj#L52", kind: "dynamic_sql_table", raw_expr: "(keyword table-arg)", impact: "external_table_name_runtime_only" }
+      meta:
+        unresolved_count: 2
+        confidence: "structural"
+        silent_false_zero_prevented: true
+    safety_limits:
+      - "Every query against clj.* tables attaches unresolved_count in meta so AI and humans never act on false zeroes."
+    gherkin_refs:
+      - "common/general_language-pack_base.yaml#LPB3.1"
+      - "common/generic-failures.feature#GEN-PARSE-01"
+      - "scenarios.feature#CLJ-UNRES-01"
+
+  - id: "3.2"
+    group: "3. Lazy Semantics, Macros & Honest Uncertainty"
+    title: "Lazily macroexpand Clojure forms (macroexpand-1 / macroexpand-all) and decompile Java interop .class targets"
+    roles: [developer, architect]
+    contract_cap: CAP-03
+    lenses: [json, yaml, edn, code, diff]
+    native_example:
+      protocol: clj-lazy-semantic
+      call: "macroexpand_trusted(session='nrepl://local:7888', form='(defworkflow order-pay [x] ...)', mode='macroexpand-1') | inspect_java_interop('java.math.BigDecimal#divide')"
+    output_example:
+      mode: "macroexpand-1"
+      hunks:
+        - { file: "src/orders/pay.clj", before: "(defworkflow order-pay [x] ...)", after: "(defn order-pay [x] (with-audit ...))" }
+      java_interop_target: { class: "java.math.BigDecimal", method: "divide", source_origin: "jdk_src_or_decompiled_ro" }
+      meta:
+        confidence: "runtime_observed"
+        trust_required: true
+        lens_bindings:
+          diff: { hunks_path: "hunks" }
+    safety_limits:
+      - "Runs strictly lazily on trusted workspaces with bounded expansion depth and timeout cancellation."
+    gherkin_refs:
+      - "common/generic-failures.feature#GEN-TIMEOUT-01"
+      - "common/generic-failures.feature#GEN-CANCEL-01"
+      - "scenarios.feature#CLJ-TRUST-01"
+      - "scenarios.feature#CLJ-UNRES-01"
+
+  # --- 4. Cross-Domain External Reference Hints ---
+  - id: "4.1"
+    group: "4. Cross-Domain External Reference Hints"
+    title: "Extract typed external hints for next.jdbc/HoneySQL tables, Jackdaw/Kafka topics, Reitit routes, and Integrant config"
+    roles: [developer, analyst, architect, ai_agent]
+    contract_cap: CAP-04
+    lenses: [json, yaml, edn, table, graph]
+    native_example:
+      protocol: clj-cross-hints
+      call: "extract_clojure_io_hints(root='fs://local/orders-svc', profile='dev')"
+    output_example:
+      nodes:
+        - { id: "fn:orders.core/place-order", label: "orders.core/place-order", role: "clojure_fn" }
+        - { id: "ext:pg/orders", label: "pg://dev/public/orders", role: "external_db" }
+        - { id: "ext:kafka/orders.created", label: "kafka://dev/orders.created", role: "external_broker" }
+      edges:
+        - { from: "fn:orders.core/place-order", to: "ext:pg/orders", kind: "sql_insert", resolution_status: "exact" }
+        - { from: "fn:orders.core/place-order", to: "ext:kafka/orders.created", kind: "produce", resolution_status: "exact" }
+      io_ops:
+        - { source_uri: "clj://orders-svc/orders.core/place-order#L11", raw_expr: "{:insert-into [:orders] :values [row]}", target_hint: "pg://dev/public/orders", resolution_status: "exact" }
+        - { source_uri: "clj://orders-svc/orders.core/place-order#L14", raw_expr: "\"orders.created\"", target_hint: "kafka://dev/orders.created", resolution_status: "exact" }
+      meta:
+        direct_inspector_coupling: false
+        unresolved_count: 0
+        lens_bindings:
+          graph: { nodes_path: "nodes", edges_path: "edges" }
+    safety_limits:
+      - "Zero direct database or broker connections; emits pure Supervisor-joinable hints with resolution_status."
+    gherkin_refs:
+      - "common/general_language-pack_base.yaml#LPB4.1"
+      - "scenarios.feature#CLJ-XRAY-01"
+      - "scenarios.feature#CLJ-QL-01"
+
+  # --- 5. Transactional Structural Refactoring & Scoped FIM ---
+  - id: "5.1"
+    group: "5. Transactional Structural Refactoring & Scoped FIM"
+    title: "Dry-run and atomically commit multi-file var, namespaced-keyword (::o/keys), and .cljc refactors merging dirty RAM forks"
+    roles: [developer, architect, ai_agent]
+    contract_cap: CAP-05
+    lenses: [json, yaml, edn, diff, table]
+    native_example:
+      protocol: clj-refactor-mutator
+      call: "dry_run_refactor(op='rename_keyword', from=':orders.domain/total', to=':orders.domain/gross', include_ram_forks=true, format_with='cljfmt')"
+    output_example:
+      plan_id: "plan-clj-44"
+      reversibility_tier: "compensatable"
+      disk_bytes_written: 0
+      files_affected: 9
+      dirty_ram_forks_merged: ["ram://lens-fork/src/orders/core.clj"]
+      hunks:
+        - { file: "src/orders/core.clj", before: "[{:orders.domain/keys [id total]}]", after: "[{:orders.domain/keys [id gross]}]" }
+        - { file: "src/orders/schema.cljc", before: "[:orders.domain/total decimal?]", after: "[:orders.domain/gross decimal?]" }
+        - { file: "resources/malli-rules.edn", before: ":orders.domain/total", after: ":orders.domain/gross" }
+      meta:
+        optimistic_hash_checked: true
+        unresolved_blocking_count: 0
+        lens_bindings:
+          diff: { hunks_path: "hunks" }
+    safety_limits:
+      - "Writes 0 bytes to disk during dry_run or on SHA-256 conflict; blocks auto safe_delete if unresolved dynamic refs exist."
+    gherkin_refs:
+      - "common/general_language-pack_base.yaml#LPB5.1"
+      - "scenarios.feature#CLJ-REFACTOR-01"
+      - "scenarios.feature#CLJ-CONFLICT-01"
+      - "scenarios.feature#CLJ-REFACTOR-UNRES-01"
+
+  - id: "5.2"
+    group: "5. Transactional Structural Refactoring & Scoped FIM"
+    title: "Apply scoped FIM body fill or create a new Clojure namespace/module inside a verified RAM fork"
+    roles: [developer, ai_agent]
+    contract_cap: CAP-05
+    lenses: [json, yaml, edn, code, diff]
+    native_example:
+      protocol: clj-fim-mutator
+      call: "apply_fim_in_fork(fork='ram://fork:tdd-discount', hole_id='hole:orders.core/apply-discount', body='(if (nil? order) (throw (ex-info \"nil\" {:type :invalid-order})) (update order :total #(max 0.0M (- % 10.0M))))')"
+    output_example:
+      fork: "ram://fork:tdd-discount"
+      disk_bytes_written: 0
+      parse_valid: true
+      arity_errors: 0
+      hunks:
+        - { file: "src/orders/core.clj", before: "(throw (ex-info \"@hole:orders.core/apply-discount\" {}))", after: "(if (nil? order) ...)" }
+      meta:
+        rollback_available: true
+        lens_bindings:
+          diff: { hunks_path: "hunks" }
+    safety_limits:
+      - "Validates balanced S-expressions, arity, and ns cycles inside the RAM fork before allowing disk commit."
+    gherkin_refs:
+      - "self#5.1"
+      - "scenarios.feature#CLJ-FIM-01"
+
+  # --- 6. Policy-Gated REPL, Safe Lazy Inspection & Tests ---
+  - id: "6.1"
+    group: "6. Policy-Gated REPL, Safe Lazy Inspection & Tests"
+    title: "Inspect live Clojure values lazily in O(window) preserving exact EDN scalars, ratios, sets, (meta x), and cycles"
+    roles: [developer, analyst, ai_agent]
+    contract_cap: CAP-06
+    lenses: [json, yaml, edn, table, tree]
+    native_example:
+      protocol: clj-nrepl-ro-inspect
+      call: "inspect_live_value(session='nrepl://local:7888', ref='eval#13', sample_size=50, max_depth=4)"
+    output_example:
+      jvm_class: "clojure.lang.LazySeq"
+      realized_count: 50
+      unrealized_tail: true
+      cycle_detected: false
+      value_meta: { ":source": ":playground", ":eval-id": 13 }
+      items:
+        - { id: "a1b2c3d4-0000-4000-8000-000000000001", total_decimal: "-12.50", fee_ratio: "1/3", tags: [":vip", ":retry"] }
+      next_chunk_handle: "lazy://nrepl-local/eval#13/offset=50"
+      meta:
+        middleware_mode: "nrepl_full"
+        memory_bound: "O(window)"
+    safety_limits:
+      - "Never auto-realizes infinite LazySeq tails past sample_size; degrades cleanly on plain Socket REPL without middleware."
+    gherkin_refs:
+      - "common/generic-failures.feature#GEN-SCALE-01"
+      - "scenarios.feature#CLJ-LAZY-01"
+      - "scenarios.feature#CLJ-CYCLE-01"
+      - "scenarios.feature#CLJ-EDN-01"
+      - "scenarios.feature#CLJ-EDN-POISON-01"
+      - "scenarios.feature#CLJ-SOCKREPL-01"
+
+  - id: "6.2"
+    group: "6. Policy-Gated REPL, Safe Lazy Inspection & Tests"
+    title: "Evaluate Clojure forms in nREPL or Socket REPL under environment policy with ordered per-session journal"
+    roles: [developer, analyst, ai_agent]
+    contract_cap: CAP-06
+    lenses: [json, yaml, edn, stream]
+    native_example:
+      protocol: clj-nrepl-exec
+      call: "eval_clojure(session='nrepl://local:7888', env='local/dev', ns='orders.core', form='(place-order dev-sys sample-order)', timeout_ms=5000)"
+    output_example:
+      policy_mode: "fast_local_dev"
+      history_step_id: "repl-step-014"
+      duration_ms: 3.4
+      records:
+        - { seq: 1, channel: "stdout", line: "=> {:orders.domain/id #uuid \"7f9a..\", :orders.domain/total 149.90M}" }
+      result_ref: "eval#14"
+      meta: { prod_eval_blocked: true, cancelable: true }
+    safety_limits:
+      - "Executes with zero modal friction in local/dev under hard timeout/cancel; fails closed on staging/prod REPL sessions."
+    gherkin_refs:
+      - "common/general_language-pack_base.yaml#LPB6.1"
+      - "scenarios.feature#CLJ-PLAY-TIMEOUT-01"
+      - "scenarios.feature#CLJ-PROD-BLOCK-01"
+
+  - id: "6.3"
+    group: "6. Policy-Gated REPL, Safe Lazy Inspection & Tests"
+    title: "Run targeted or full clojure.test / Kaocha suites and interactive form debugging over RAM forks"
+    roles: [developer, sre, ai_agent]
+    contract_cap: CAP-06
+    lenses: [json, yaml, edn, table, stream]
+    native_example:
+      protocol: clj-kaocha-exec
+      call: "run_kaocha(fork='ram://fork:pricing-v2', focus='orders.pricing-test/zero-subtotal-promo', capture_locals=true)"
+    output_example:
+      runner: "kaocha"
+      total: 15
+      passed: 15
+      failed: 0
+      duration_ms: 420
+      records:
+        - { seq: 1, channel: "stdout", line: "15 tests, 42 assertions, 0 failures." }
+      meta: { disk_bytes_written: 0, repl_drift_count: 0 }
+    safety_limits:
+      - "Supports immediate abort and isolates RAM fork execution from the repository working tree."
+    gherkin_refs:
+      - "common/generic-failures.feature#GEN-CANCEL-01"
+      - "scenarios.feature#CLJ-SPEC-01"
+
+  # --- 7. Ephemeral In-Project Playground ---
+  - id: "7.1"
+    group: "7. Ephemeral In-Project Playground"
+    title: "Run zero-git-dirt RAM playground experiments bound to project namespaces and Supervisor $var samples"
+    roles: [developer, analyst, ai_agent]
+    contract_cap: CAP-07
+    lenses: [json, yaml, edn, code, table]
+    native_example:
+      protocol: clj-playground
+      call: "eval_playground(session='nrepl://local:7888', bindings={'$pg_orders': 'ram://supervisor/$pg_orders'}, requires=['orders.money'], expr='(filter #(neg? (:total %)) $pg_orders)')"
+    output_example:
+      disk_bytes_written: 0
+      git_dirty: false
+      duration_ms: 2.1
+      result_ref: "eval#13"
+      promote_actions: ["promote_to_deftest", "promote_to_defn", "discard"]
+      meta: { execution_mode: "instant_eval", session_journal_id: "repl-step-013" }
+    safety_limits:
+      - "Writes 0 bytes to disk and creates 0 throwaway (comment ...) edits in git unless explicitly promoted."
+    gherkin_refs:
+      - "common/general_language-pack_qol.yaml#LPQ1.1"
+      - "scenarios.feature#CLJ-PLAY-01"
+      - "scenarios.feature#CLJ-PLAY-TIMEOUT-01"
+
+  # --- 8. Live Process X-Ray & Safe Production Intrusion ---
+  - id: "8.1"
+    group: "8. Live Process X-Ray & Safe Production Intrusion"
+    title: "Attach read-only to a running JVM Clojure process with commit/bytecode verification and non-STW flamegraph"
+    roles: [sre, developer, architect]
+    contract_cap: CAP-08
+    lenses: [json, yaml, edn, flamegraph, table]
+    native_example:
+      protocol: clj-live-attach-tls
+      call: "attach_jvm_ro(target='k8s://prod/orders-pod-7f9c', profiler='clj-async-profiler', event='cpu', duration_sec=10)"
+    output_example:
+      binary_identity: { runtime_commit: "a91c3f0", workspace_commit: "a91c3f0", source_match: "exact" }
+      policy_enforced: { env: "prod", stw_blocked: true, eval_blocked: true, hotswap_blocked: true }
+      frames:
+        - { id: "f1", name: "orders.http/create!", weight_numeric: 100.0, unit: "pct_cpu" }
+        - { id: "f2", parent_id: "f1", name: "orders.core/place-order", weight_numeric: 84.0, unit: "pct_cpu" }
+        - { id: "f3", parent_id: "f2", name: "next.jdbc/execute!", weight_numeric: 48.0, unit: "pct_cpu" }
+      meta:
+        unit_purity: "pct_cpu"
+        lens_bindings:
+          flamegraph: { frames_path: "frames", weight_field: "weight_numeric" }
+    safety_limits:
+      - "Verifies commit/bytecode hash before mapping source lines; never mixes CPU and allocation units in one flamegraph."
+    gherkin_refs:
+      - "common/general_language-pack_base.yaml#LPB7.1"
+      - "scenarios.feature#CLJ-PROD-BLOCK-01"
+      - "scenarios.feature#CLJ-COMMIT-MISMATCH-01"
+
+  - id: "8.2"
+    group: "8. Live Process X-Ray & Safe Production Intrusion"
+    title: "Capture rate-limited, auto-TTL non-breaking tracepoints with full 64-hex secret redaction on live traffic"
+    roles: [sre, developer]
+    contract_cap: CAP-08
+    lenses: [json, yaml, edn, table, timeline]
+    native_example:
+      protocol: clj-live-attach-tls
+      call: "attach_tracepoint(target='k8s://prod/orders-pod-7f9c', fn='orders.core/place-order', when='(> (:orders.domain/total arg1) 10000M)', max_hits=10, max_bytes=65536, ttl_sec=30)"
+    output_example:
+      ttl_remaining_sec: 19
+      hits_captured: 3
+      auto_cleanup_guaranteed: true
+      hits:
+        - hit_id: 3
+          ts: "2026-12-29T22:52:01.412Z"
+          duration_ms: 38.4
+          args:
+            - { ":orders.domain/total": "11500.00" }
+            - { ":auth": { redacted: true, byte_length: 64, fingerprint_alg: "sha256", fingerprint: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08" } }
+      meta: { stw_blocked: true, reusable_as_supervisor_var: "$prod_hit_3" }
+    safety_limits:
+      - "Enforces max_hits, <= 64 KiB cap, auto-TTL removal on expiry or tunnel drop, and 64-char hex SHA-256 secret redaction."
+    gherkin_refs:
+      - "common/generic-failures.feature#GEN-NET-02"
+      - "scenarios.feature#CLJ-TRACE-01"
+      - "scenarios.feature#CLJ-SECRET-SEC-01"
+      - "scenarios.feature#CLJ-PROD-BLOCK-01"
+
+  # --- 9. Deterministic Synthesis (Malli/Spec & TDD) ---
+  - id: "9.1"
+    group: "9. Deterministic Synthesis (Malli/Spec & TDD)"
+    title: "Synthesize seed-deterministic valid and adversarial boundary EDN fixtures from Malli or clojure.spec"
+    roles: [developer, analyst, ai_agent]
+    contract_cap: CAP-09
+    lenses: [json, yaml, edn, table]
+    native_example:
+      protocol: clj-generator-malli
+      call: "generate_malli_fixtures(schema='orders.schema/Order', mode='adversarial_boundary', count=10, seed=42)"
+    output_example:
+      seed: 42
+      synthetic: true
+      fixtures:
+        - { case: "negative_total", value: { ":orders.domain/total": "-0.01M" }, expect_valid: false }
+        - { case: "zero_total", value: { ":orders.domain/total": "0.00M" }, expect_valid: true }
+        - { case: "nil_id", value: { ":orders.domain/id": null }, expect_valid: false }
+      meta: { zero_llm_required: true, deterministic: true }
+    safety_limits:
+      - "Validates schema feasibility upfront; fails fast on contradictory bounds before emitting fixture 1."
+    gherkin_refs:
+      - "common/general_generator_base.yaml#GENB1.1"
+      - "scenarios.feature#CLJ-GEN-UNSAT-01"
+      - "scenarios.feature#CLJ-GEN-01"
+
+  - id: "9.2"
+    group: "9. Deterministic Synthesis (Malli/Spec & TDD)"
+    title: "Generate runnable clojure.test / Kaocha TDD suites with reused helpers and constrained Typed Holes"
+    roles: [developer, ai_agent]
+    contract_cap: CAP-09
+    lenses: [json, yaml, edn, diff, code]
+    native_example:
+      protocol: clj-generator-tdd
+      call: "generate_tdd_hole(fork='ram://fork:tdd-discount', fn='orders.core/apply-discount', schema='[:=> [:cat Order] Order]', reuse_helpers=['orders.test-helpers/make-order'], auto_boundary=true, seed=7)"
+    output_example:
+      seed: 7
+      synthetic: true
+      disk_bytes_written: 0
+      typed_hole:
+        hole_id: "hole:orders.core/apply-discount"
+        malli_contract: "[:=> [:cat Order] Order]"
+        bound_failing_tests: ["orders.core-test/nil-order", "orders.core-test/clamp-zero", "orders.core-test/vip-10pct"]
+      hunks:
+        - { file: "test/orders/core_test.clj", before: "", after: "(deftest nil-order ...)" }
+      meta:
+        zero_llm_required: true
+        lens_bindings:
+          diff: { hunks_path: "hunks" }
+    safety_limits:
+      - "Stages all generated test and hole files in a RAM fork with 0 disk writes and verifies initial tests are red."
+    gherkin_refs:
+      - "common/general_language-pack_qol.yaml#LPQ3.1"
+      - "scenarios.feature#CLJ-GEN-01"
+
+  # --- 10. Unified DBMS Catalog & Live Invariant Pins ---
+  - id: "10.1"
+    group: "10. Unified DBMS Catalog & Live Invariant Pins"
+    title: "Publish Clojure tables and typed Mutator procedures into the Supervisor DBMS catalog for QL queries"
+    roles: [developer, analyst, architect, ai_agent]
+    contract_cap: CAP-10
+    lenses: [json, yaml, edn, table]
+    native_example:
+      protocol: clj-dbms-catalog
+      call: "query_catalog(domain='clj', include_procedures=true)"
+    output_example:
+      tables: ["clj.symbols", "clj.refs", "clj.entrypoints", "clj.flows", "clj.io_ops", "clj.unresolved", "clj.repl_drift"]
+      procedures: ["clj.rename_keyword", "clj.apply_fim", "clj.eval_playground", "clj.run_kaocha", "clj.gen_tdd_hole"]
+      meta: { visual_lenses_required_for_ai: false, unresolved_count: 0 }
+    safety_limits:
+      - "Exposes structured schema metadata so AI agents query via QL without needing visual Lenses or raw file dumps."
+    gherkin_refs:
+      - "common/general_language-pack_qol.yaml#LPQ4.1"
+      - "scenarios.feature#CLJ-QL-01"
+
+  - id: "10.2"
+    group: "10. Unified DBMS Catalog & Live Invariant Pins"
+    title: "Evaluate continuous debounced Live Invariant Pins (Kaocha tests, ns cycles, allocs, REPL drift)"
+    roles: [developer, architect, sre]
+    contract_cap: CAP-10
+    lenses: [json, yaml, edn, table, chart]
+    native_example:
+      protocol: clj-invariant-pins
+      call: "configure_invariant_pins(root='fs://local/orders-svc', debounce_ms=400, pins=['kaocha:affected == green', 'ns_cycles == 0', 'repl_drift == 0'])"
+    output_example:
+      pins:
+        - { name: "kaocha:affected == green", status: "pass", observed: "15/15" }
+        - { name: "ns_cycles == 0", status: "pass", observed: 0 }
+        - { name: "repl_drift == 0", status: "pass", observed: 0 }
+      series:
+        - { name: "kaocha_duration_ms", points: [{ x: "run-1", y: 440 }, { x: "run-2", y: 410 }] }
+      meta:
+        unit_purity: "ms"
+        stale_runs_canceled: 2
+        lens_bindings:
+          chart: { series_path: "series" }
+    safety_limits:
+      - "Debounces edits and cancels stale background runs automatically; respects local/dev policy and CPU/RAM caps."
+    gherkin_refs:
+      - "common/generic-failures.feature#GEN-CANCEL-01"
+      - "scenarios.feature#CLJ-SPEC-01"

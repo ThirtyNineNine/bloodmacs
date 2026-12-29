@@ -75,5 +75,5 @@ Every capability in `base_*.yaml` and `qol_*.yaml` links directly to reusable re
     docs/design/domains/<technology>
   ```
 - **Open Backlog:** [`backlog/README.md`](backlog/README.md) (`find docs/design/backlog -type f -empty | sort`)
-- **Golden Reference Bundle:** [`domains/postgresql/`](domains/postgresql/)
+- **Golden Reference Bundles:** [`domains/postgresql/`](domains/postgresql/) (`inspector`) and [`domains/clojure/`](domains/clojure/) (`language-pack`)
 - **Maintainer Triage Rules:** [`TRIAGE_RUBRIC.md`](TRIAGE_RUBRIC.md)
