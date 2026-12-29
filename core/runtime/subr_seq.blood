@@ -836,12 +836,12 @@ priv fn subr_copy_sequence(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -
             .Ok(v) => v,
             .Err(he) => return runtime.control.sig_of_heap_err(he),
         }
-        if !vm.str_props.is_empty() {
+        if vm.strings[si].has_props {
             if vm.str_props.get_view(si.to_u32()) is .Some(runs) {
                 if !runs.is_empty() {
                     let rcp: Vec<runtime.pool.StrPropRun> = Vec.with_capacity(runs.len())
                     for k in 0..runs.len() { rcp.push(runs[k]) }
-                    vm.str_props.insert(runtime.value.as_idx(new_s).to_u32(), move rcp)
+                    vm.set_str_props(runtime.value.as_idx(new_s).to_u32(), move rcp)
                 }
             }
         }
@@ -1352,17 +1352,14 @@ priv fn concat_plists_eq(vm: runtime.gc.Vm, p1: u64, p2: u64) -> bool {
 }
 
 priv fn attach_concat_str_props(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64, res_val: u64) {
-    if vm.str_props.is_empty() { return }
     let any_props = false
     for i in 0..arg_len {
         let a = vm.arg_stack[arg_base + i]
         if runtime.value.is_str(a) {
-            let si = runtime.value.as_idx(a).to_u32()
-            if vm.str_props.get_view(si) is .Some(rs) {
-                if !rs.is_empty() {
-                    any_props = true
-                    break
-                }
+            let si = runtime.value.as_idx(a)
+            if si < vm.strings.len() && vm.strings[si].has_props {
+                any_props = true
+                break
             }
         }
     }
@@ -1375,17 +1372,14 @@ priv fn attach_concat_str_props(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u
 }
 
 pub fn attach_concat_slice_props(mut vm: runtime.gc.Vm, pieces: [u64], res_val: u64) {
-    if vm.str_props.is_empty() { return }
     let any_props = false
     for i in 0..pieces.len() {
         let a = pieces[i]
         if runtime.value.is_str(a) {
-            let si = runtime.value.as_idx(a).to_u32()
-            if vm.str_props.get_view(si) is .Some(rs) {
-                if !rs.is_empty() {
-                    any_props = true
-                    break
-                }
+            let si = runtime.value.as_idx(a)
+            if si < vm.strings.len() && vm.strings[si].has_props {
+                any_props = true
+                break
             }
         }
     }
@@ -1433,7 +1427,7 @@ pub fn attach_concat_slice_props(mut vm: runtime.gc.Vm, pieces: [u64], res_val: 
         }
     }
     if !merged.is_empty() {
-        vm.str_props.insert(runtime.value.as_idx(res_val).to_u32(), move merged)
+        vm.set_str_props(runtime.value.as_idx(res_val).to_u32(), move merged)
     }
 }
 
@@ -1625,6 +1619,30 @@ priv fn subr_concat(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runti
     .Ok(res_v)
 }
 
+priv fn attach_substring_str_props(mut vm: runtime.gc.Vm, src_si: u32, char_from: u64, char_to: u64, res_val: u64) {
+    let sidx = src_si.to_u64()
+    if sidx >= vm.strings.len() || !vm.strings[sidx].has_props || char_from >= char_to { return }
+    let sliced: Vec<runtime.pool.StrPropRun> = Vec.new()
+    if vm.str_props.get_view(src_si) is .Some(runs) {
+        if runs.is_empty() { return }
+        sliced.reserve(runs.len())
+        for j in 0..runs.len() {
+            let r = runs[j]
+            if r.end <= char_from { continue }
+            if r.beg >= char_to { break }
+            if r.plist == runtime.value.V_NIL { continue }
+            let sb = if r.beg > char_from { r.beg - char_from } else { 0u64 }
+            let se = if r.end < char_to { r.end - char_from } else { char_to - char_from }
+            if sb < se {
+                sliced.push(runtime.pool.StrPropRun { beg: sb, end: se, plist: r.plist })
+            }
+        }
+    }
+    if !sliced.is_empty() {
+        vm.set_str_props(runtime.value.as_idx(res_val).to_u32(), move sliced)
+    }
+}
+
 priv fn subr_substring(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64, allow_vector: bool) -> runtime.control.Control {
     if arg_len < 1 || arg_len > 3 { return sig_wna() }
     let seq = vm.arg_stack[arg_base]
@@ -1648,10 +1666,20 @@ priv fn subr_substring(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64, allow
         // Fast path: full copy when both from and to are nil
         if from_v == runtime.value.V_NIL && to_v == runtime.value.V_NIL {
             let cp = vm.strings[si].bytes.clone()
-            return match vm.alloc_vec_bytes(move cp, mb) {
-                .Ok(v) => .Ok(v),
-                .Err(he) => runtime.control.sig_of_heap_err(he),
+            let res_v = match vm.alloc_vec_bytes(move cp, mb) {
+                .Ok(v) => v,
+                .Err(he) => return runtime.control.sig_of_heap_err(he),
             }
+            if allow_vector && vm.strings[si].has_props {
+                if vm.str_props.get_view(si.to_u32()) is .Some(runs) {
+                    if !runs.is_empty() {
+                        let rcp: Vec<runtime.pool.StrPropRun> = Vec.with_capacity(runs.len())
+                        for j in 0..runs.len() { rcp.push(runs[j]) }
+                        vm.set_str_props(runtime.value.as_idx(res_v).to_u32(), move rcp)
+                    }
+                }
+            }
+            return .Ok(res_v)
         }
 
         let has_to = to_v != runtime.value.V_NIL
@@ -1666,20 +1694,30 @@ priv fn subr_substring(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64, allow
             if f < 0 || t < f || t > len_i { return sig_oob(seq) }
             let bf = f.to_u64()
             let bt = t.to_u64()
-            return match vm.alloc_str_substr(si, bf, bt, false) {
-                .Ok(v) => .Ok(v),
-                .Err(he) => runtime.control.sig_of_heap_err(he),
+            let res_v = match vm.alloc_str_substr(si, bf, bt, false) {
+                .Ok(v) => v,
+                .Err(he) => return runtime.control.sig_of_heap_err(he),
             }
+            if allow_vector {
+                attach_substring_str_props(mut vm, si.to_u32(), bf, bt, res_v)
+            }
+            return .Ok(res_v)
         }
 
         // Multibyte fast path when indices are non-negative (avoids scanning past `to`!)
         let bf: u64 = 0
         let bt: u64 = blen
+        let cf: u64 = 0
+        let ct: u64 = 0
+        let have_ct = false
         if f_raw >= 0 && (!has_to || t_raw >= 0) {
             let fu = f_raw.to_u64()
+            cf = fu
             let bs = vm.strings[si].bytes.view_of()
             if has_to {
                 let tu = t_raw.to_u64()
+                ct = tu
+                have_ct = true
                 if fu > tu || tu > blen { return sig_oob(seq) }
                 let .Some(p1) = mb_advance_chars(bs, 0, fu) else { return sig_oob(seq) }
                 let .Some(p2) = mb_advance_chars(bs, p1, tu - fu) else { return sig_oob(seq) }
@@ -1700,6 +1738,9 @@ priv fn subr_substring(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64, allow
                 if f < 0 || t < f || t > len_i { return sig_oob(seq) }
                 bf = f.to_u64()
                 bt = t.to_u64()
+                cf = bf
+                ct = bt
+                have_ct = true
             } else {
                 let clen = mb_char_len(bs)
                 let len_i = clen.to_i64()
@@ -1708,6 +1749,9 @@ priv fn subr_substring(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64, allow
                 if f < 0 || t < f || t > len_i { return sig_oob(seq) }
                 let fu = f.to_u64()
                 let tu = t.to_u64()
+                cf = fu
+                ct = tu
+                have_ct = true
                 let .Some(p1) = mb_advance_chars(bs, 0, fu) else { return sig_oob(seq) }
                 let .Some(p2) = mb_advance_chars(bs, p1, tu - fu) else { return sig_oob(seq) }
                 bf = p1
@@ -1715,10 +1759,16 @@ priv fn subr_substring(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64, allow
             }
         }
 
-        return match vm.alloc_str_substr(si, bf, bt, true) {
-            .Ok(v) => .Ok(v),
-            .Err(he) => runtime.control.sig_of_heap_err(he),
+        let res_v = match vm.alloc_str_substr(si, bf, bt, true) {
+            .Ok(v) => v,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
         }
+        if allow_vector && vm.strings[si].has_props {
+            let src_si = si.to_u32()
+            let eff_ct = if have_ct { ct } else { mb_char_len(vm.strings[si].bytes.view_of()) }
+            attach_substring_str_props(mut vm, src_si, cf, eff_ct, res_v)
+        }
+        return .Ok(res_v)
     }
 
     if allow_vector && runtime.value.is_veclike(seq) {
@@ -1871,18 +1921,18 @@ priv fn subr_string_equal(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> run
         let ia = runtime.value.as_idx(a)
         let .Some(sb) = b_sym else { return sig_wta(b) }
         if sb.to_u64() >= vm.syms.len() { return sig_wta(b) }
-        bytes_equal_with_mb(vm.strings[ia].bytes.view_of(), vm.strings[ia].multibyte, vm.syms[sb.to_u64()].name, true)
+        bytes_equal_with_mb(vm.strings[ia].bytes.view_of(), vm.strings[ia].multibyte, vm.sym_names[sb.to_u64()], true)
     } else if b_is_str {
         let .Some(sa) = a_sym else { return sig_wta(a) }
         if sa.to_u64() >= vm.syms.len() { return sig_wta(a) }
         let ib = runtime.value.as_idx(b)
-        bytes_equal_with_mb(vm.syms[sa.to_u64()].name, true, vm.strings[ib].bytes.view_of(), vm.strings[ib].multibyte)
+        bytes_equal_with_mb(vm.sym_names[sa.to_u64()], true, vm.strings[ib].bytes.view_of(), vm.strings[ib].multibyte)
     } else {
         let .Some(sa) = a_sym else { return sig_wta(a) }
         let .Some(sb) = b_sym else { return sig_wta(b) }
         if sa.to_u64() >= vm.syms.len() { return sig_wta(a) }
         if sb.to_u64() >= vm.syms.len() { return sig_wta(b) }
-        if sa == sb { true } else { vm.syms[sa.to_u64()].name == vm.syms[sb.to_u64()].name }
+        if sa == sb { true } else { vm.sym_names[sa.to_u64()] == vm.sym_names[sb.to_u64()] }
     }
     .Ok(if eq { runtime.value.V_T } else { runtime.value.V_NIL })
 }
@@ -1956,18 +2006,18 @@ priv fn subr_string_lessp(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> run
         let ia = runtime.value.as_idx(a)
         let .Some(sb) = b_sym else { return sig_wta(b) }
         if sb.to_u64() >= vm.syms.len() { return sig_wta(b) }
-        bytes_lessp(vm.strings[ia].bytes.view_of(), vm.strings[ia].multibyte, vm.syms[sb.to_u64()].name, true)
+        bytes_lessp(vm.strings[ia].bytes.view_of(), vm.strings[ia].multibyte, vm.sym_names[sb.to_u64()], true)
     } else if b_is_str {
         let .Some(sa) = a_sym else { return sig_wta(a) }
         if sa.to_u64() >= vm.syms.len() { return sig_wta(a) }
         let ib = runtime.value.as_idx(b)
-        bytes_lessp(vm.syms[sa.to_u64()].name, true, vm.strings[ib].bytes.view_of(), vm.strings[ib].multibyte)
+        bytes_lessp(vm.sym_names[sa.to_u64()], true, vm.strings[ib].bytes.view_of(), vm.strings[ib].multibyte)
     } else {
         let .Some(sa) = a_sym else { return sig_wta(a) }
         let .Some(sb) = b_sym else { return sig_wta(b) }
         if sa.to_u64() >= vm.syms.len() { return sig_wta(a) }
         if sb.to_u64() >= vm.syms.len() { return sig_wta(b) }
-        bytes_lessp(vm.syms[sa.to_u64()].name, true, vm.syms[sb.to_u64()].name, true)
+        bytes_lessp(vm.sym_names[sa.to_u64()], true, vm.sym_names[sb.to_u64()], true)
     }
     .Ok(if lt { runtime.value.V_T } else { runtime.value.V_NIL })
 }
@@ -2192,6 +2242,28 @@ priv fn parse_float_slice_ro(tok: [u8], neg: bool) -> f64 {
     } else {
         mk_inf_f64(neg)
     }
+}
+
+pub fn fast_string_to_number(mut vm: runtime.gc.Vm, s_v: u64, base_v: u64) -> Option<u64> {
+    if !is_live_str(vm, s_v) { return .None }
+    let base: u64 = if base_v == runtime.value.V_NIL {
+        10
+    } else if runtime.value.is_fix(base_v) {
+        let bi = runtime.value.as_fix(base_v)
+        if bi < 2 || bi > 16 { return .None }
+        bi.to_u64()
+    } else {
+        return .None
+    }
+    let si = runtime.value.as_idx(s_v)
+    let tok = scan_number_token(vm.strings[si].bytes.view_of(), base)
+    if tok.kind == NUM_ZERO { return .Some(runtime.value.mk_fix(0)) }
+    if tok.kind == NUM_INT {
+        if parse_fixnum_digits_ro(vm.strings[si].bytes.view_of()[tok.start..tok.end], tok.neg, base) is .Some(fv) {
+            return .Some(runtime.value.mk_fix(fv))
+        }
+    }
+    .None
 }
 
 priv fn subr_string_to_number(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
@@ -2543,6 +2615,70 @@ priv fn resolve_str_byte_span_ex(
 }
 
 @overflow(wrap)
+pub fn fast_compare_strings_7(
+    vm: runtime.gc.Vm,
+    s1: u64,
+    start1_v: u64,
+    end1_v: u64,
+    s2: u64,
+    start2_v: u64,
+    end2_v: u64,
+    ignore_case: bool,
+) -> Option<u64> {
+    if !is_live_str(vm, s1) || !is_live_str(vm, s2) { return .None }
+    let i1 = runtime.value.as_idx(s1)
+    let i2 = runtime.value.as_idx(s2)
+    let bs1_all = vm.strings[i1].bytes.view_of()
+    let bs2_all = vm.strings[i2].bytes.view_of()
+    if (vm.strings[i1].multibyte && !text.unicode_props.is_all_ascii(bs1_all))
+        || (vm.strings[i2].multibyte && !text.unicode_props.is_all_ascii(bs2_all))
+    {
+        return .None
+    }
+    let len1 = bs1_all.len().to_i64()
+    let len2 = bs2_all.len().to_i64()
+    let st1: i64 = if start1_v == runtime.value.V_NIL { 0 } else if runtime.value.is_fix(start1_v) {
+        let v = runtime.value.as_fix(start1_v)
+        if v < 0 { len1 + v } else { v }
+    } else { return .None }
+    let en1: i64 = if end1_v == runtime.value.V_NIL { len1 } else if runtime.value.is_fix(end1_v) {
+        let v = runtime.value.as_fix(end1_v)
+        let adj = if v < 0 { len1 + v } else { v }
+        if adj > len1 { len1 } else { adj }
+    } else { return .None }
+    let st2: i64 = if start2_v == runtime.value.V_NIL { 0 } else if runtime.value.is_fix(start2_v) {
+        let v = runtime.value.as_fix(start2_v)
+        if v < 0 { len2 + v } else { v }
+    } else { return .None }
+    let en2: i64 = if end2_v == runtime.value.V_NIL { len2 } else if runtime.value.is_fix(end2_v) {
+        let v = runtime.value.as_fix(end2_v)
+        let adj = if v < 0 { len2 + v } else { v }
+        if adj > len2 { len2 } else { adj }
+    } else { return .None }
+    if st1 < 0 || en1 < st1 || st2 < 0 || en2 < st2 { return .None }
+    let bs1 = bs1_all[st1.to_u64()..en1.to_u64()]
+    let bs2 = bs2_all[st2.to_u64()..en2.to_u64()]
+    let n1 = bs1.len()
+    let n2 = bs2.len()
+    let nmin = if n1 < n2 { n1 } else { n2 }
+    for p in 0..nmin {
+        let a = bs1[p]
+        let b = bs2[p]
+        if a != b {
+            let ca = if ignore_case && a >= 'A' && a <= 'Z' { a + 32 } else { a }
+            let cb = if ignore_case && b >= 'A' && b <= 'Z' { b + 32 } else { b }
+            if ca != cb {
+                let d = (p + 1).to_i64()
+                return .Some(runtime.value.mk_fix(if ca < cb { -d } else { d }))
+            }
+        }
+    }
+    if n1 == n2 { return .Some(runtime.value.V_T) }
+    let d = (nmin + 1).to_i64()
+    .Some(runtime.value.mk_fix(if n1 < n2 { -d } else { d }))
+}
+
+@overflow(wrap)
 priv fn subr_compare_strings(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
     if arg_len < 6 || arg_len > 7 { return sig_wna() }
     let s1 = vm.arg_stack[arg_base]
@@ -2599,8 +2735,9 @@ priv fn subr_compare_strings(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> 
             if any_mb && b >= 128 { 4194048u32 | b } else { b }
         }
         if ignore_case {
-            if c1 >= 65 && c1 <= 90 { c1 += 32 }
-            if c2 >= 65 && c2 <= 90 { c2 += 32 }
+            let ctbl = if !vm.host.is_empty() { vm.host[0].standard_case_table } else { runtime.value.V_NIL }
+            c1 = editor.casefiddle.case_fold_char(editor.casefiddle.case_table_downcase(vm, ctbl, c1))
+            c2 = editor.casefiddle.case_fold_char(editor.casefiddle.case_table_downcase(vm, ctbl, c2))
         }
         if c1 < c2 {
             return .Ok(runtime.value.mk_fix(-((pos + 1).to_i64())))

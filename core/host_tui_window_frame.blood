@@ -293,15 +293,15 @@ pub fn dispatch(
         1897 => subr_frame_after_make_frame(mut vm, arg_base, arg_len),
         1898 => subr_frame_ancestor_p(mut vm, arg_base, arg_len),
         1899 => subr_frame_const_int(mut vm, arg_base, arg_len, 0),
-        1900 => subr_frame_const_int(mut vm, arg_base, arg_len, 1),
-        1901 => subr_frame_const_int(mut vm, arg_base, arg_len, 1),
+        1900 => subr_frame_char_dim(mut vm, arg_base, arg_len, false),
+        1901 => subr_frame_char_dim(mut vm, arg_base, arg_len, true),
         1902 => subr_frame_const_int(mut vm, arg_base, arg_len, 0),
         1903 => subr_frame_slot_getter(mut vm, arg_base, arg_len, FM_FOCUS),
         1904 => subr_frame_const_int(mut vm, arg_base, arg_len, 0),
         1905 => subr_frame_id(mut vm, arg_base, arg_len),
         1906 => subr_frame_const_int(mut vm, arg_base, arg_len, 0),
-        1907 => subr_frame_dim(mut vm, arg_base, arg_len, false),
-        1908 => subr_frame_dim(mut vm, arg_base, arg_len, true),
+        1907 => subr_frame_pixel_dim(mut vm, arg_base, arg_len, false),
+        1908 => subr_frame_pixel_dim(mut vm, arg_base, arg_len, true),
         1909 => subr_frame_slot_getter(mut vm, arg_base, arg_len, FM_PARENT),
         1910 => subr_frame_slot_getter(mut vm, arg_base, arg_len, FM_PTR_VISIBLE),
         1911 => subr_frame_position(mut vm, arg_base, arg_len),
@@ -311,9 +311,9 @@ pub fn dispatch(
         1915 => subr_frame_const_int(mut vm, arg_base, arg_len, 0),
         1916 => subr_frame_const_int(mut vm, arg_base, arg_len, 0),
         1917 => subr_frame_dim(mut vm, arg_base, arg_len, true),
-        1918 => subr_frame_dim(mut vm, arg_base, arg_len, false),
+        1918 => subr_frame_pixel_dim(mut vm, arg_base, arg_len, false),
         1919 => subr_frame_dim(mut vm, arg_base, arg_len, false),
-        1920 => subr_frame_dim(mut vm, arg_base, arg_len, true),
+        1920 => subr_frame_pixel_dim(mut vm, arg_base, arg_len, true),
         1921 => subr_frame_dim(mut vm, arg_base, arg_len, true),
         1922 => subr_frame_dim(mut vm, arg_base, arg_len, false),
         1923 => subr_frame_slot_getter(mut vm, arg_base, arg_len, FM_VISIBLE),
@@ -460,7 +460,7 @@ priv fn set_internal_sym(mut vm: runtime.gc.Vm, name: str, val: u64) {
 priv fn is_sym_named(vm: runtime.gc.Vm, v: u64, target: str) -> bool {
     if runtime.symbol.sym_id_of(v) is .Some(sid) {
         let si = sid.to_u64()
-        return si < vm.syms.len() && vm.syms[si].name == target
+        return si < vm.syms.len() && vm.sym_names[si] == target
     }
     false
 }
@@ -625,6 +625,9 @@ priv fn make_default_frame_params(mut vm: runtime.gc.Vm, fid: u32, cols: i64, ro
     let stbl = intern_sym(mut vm, "tab-bar-lines")?
     let stool = intern_sym(mut vm, "tool-bar-lines")?
     let smenu = intern_sym(mut vm, "menu-bar-lines")?
+    let sfg = intern_sym(mut vm, "foreground-color")?
+    let sbg = intern_sym(mut vm, "background-color")?
+    let sfont = intern_sym(mut vm, "font")?
     let fname_s = "F${(fid + 1).to_i64()}"
     let fname_bs: [u8] = fname_s
     let fname = match vm.alloc_bytes(fname_bs, true) {
@@ -635,7 +638,22 @@ priv fn make_default_frame_params(mut vm: runtime.gc.Vm, fid: u32, cols: i64, ro
         .Ok(v) => v,
         .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
     }
+    let unspec_fg = match vm.alloc_bytes(b"unspecified-fg", true) {
+        .Ok(v) => v,
+        .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
+    }
+    let unspec_bg = match vm.alloc_bytes(b"unspecified-bg", true) {
+        .Ok(v) => v,
+        .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
+    }
+    let tty_font = match vm.alloc_bytes(b"tty", true) {
+        .Ok(v) => v,
+        .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
+    }
     let alist = runtime.value.V_NIL
+    alist = alist_set_eq(mut vm, alist, sbg, unspec_bg)?
+    alist = alist_set_eq(mut vm, alist, sfont, tty_font)?
+    alist = alist_set_eq(mut vm, alist, sfg, unspec_fg)?
     alist = alist_set_eq(mut vm, alist, smenu, runtime.value.mk_fix(1))?
     alist = alist_set_eq(mut vm, alist, stool, runtime.value.mk_fix(0))?
     alist = alist_set_eq(mut vm, alist, stbl, runtime.value.mk_fix(0))?
@@ -699,7 +717,7 @@ priv fn ensure_primary_frame(mut vm: runtime.gc.Vm) -> Result<(), runtime.contro
     .Ok(())
 }
 
-priv fn frame_is_live(mut vm: runtime.gc.Vm, fid: u32) -> bool {
+pub fn frame_is_live(mut vm: runtime.gc.Vm, fid: u32) -> bool {
     if fid == 0 {
         if ensure_frame_entry(mut vm, 0) is .Ok(fv) {
             return vec_get(vm, fv, FM_LIVE) != runtime.value.V_NIL
@@ -856,6 +874,10 @@ priv fn ensure_win_meta(mut vm: runtime.gc.Vm, wid: u32) -> Result<u64, runtime.
     let updated = alist_set_eq(mut vm, table, key, wv)?
     set_internal_sym(mut vm, "internal--tui-win-meta", updated)
     .Ok(wv)
+}
+
+pub fn bump_window_use_clock_pub(mut vm: runtime.gc.Vm, wid: u32) {
+    let _ = bump_window_use_clock(mut vm, wid)
 }
 
 priv fn bump_window_use_clock(mut vm: runtime.gc.Vm, wid: u32) -> Result<i64, runtime.control.Control> {
@@ -1177,10 +1199,24 @@ priv fn subr_select_window(
         .Err(sig) => return sig,
     }
     let prev_sel = vm.host[0].frame.windows.selected_window
-    if w.is_minibuf {
-        if vm.host[0].minibuf.depth > 0 {
-            vm.host[0].frame.windows.selected_window = w.id
+    // 1:1 GNU Emacs `window.c:Fselect_window`: save old window's buffer point before switching.
+    if prev_sel != w.id {
+        if vm.host[0].frame.windows.get_window(prev_sel) is .Some(pw) {
+            if pw.buf_id == vm.host[0].buffers.current_buf {
+                let cur_pt = vm.host[0].buffers.point()
+                vm.host[0].frame.windows.set_window_point(prev_sel, if cur_pt > 0 { cur_pt - 1 } else { 0 })
+            }
         }
+    }
+    if w.is_minibuf {
+        if prev_sel != w.id {
+            if vm.host[0].frame.windows.get_window(prev_sel) is .Some(pw) {
+                if !pw.is_minibuf {
+                    vm.host[0].minibuf_selected_win = prev_sel
+                }
+            }
+        }
+        vm.host[0].frame.windows.selected_window = w.id
     } else {
         if !vm.host[0].frame.windows.select_window(w.id) {
             return signal_error_msg(mut vm, "Cannot select window")
@@ -1201,10 +1237,41 @@ priv fn subr_select_window(
         let _ = bump_window_use_clock(mut vm, w.id)
     }
     sync_current_buf_to(mut vm, w.buf_id)
+    // 1:1 GNU Emacs `window.c:Fselect_window`: restore new window's point into current buffer.
+    if prev_sel != w.id {
+        let pmin = vm.host[0].buffers.point_min()
+        let pmax = vm.host[0].buffers.point_max()
+        let want = w.window_point + 1
+        let clamped = if want < pmin { pmin } else if want > pmax { pmax } else { want }
+        let _ = vm.host[0].buffers.goto_char(clamped)
+    }
     match get_or_alloc_window_handle(mut vm, w.id) {
         .Ok(h) => .Ok(h),
         .Err(sig) => sig,
     }
+}
+
+// 1675: (minibuffer-selected-window)
+pub fn subr_minibuffer_selected_window(
+    mut vm: runtime.gc.Vm,
+    arg_len: u64,
+) -> runtime.control.Control {
+    if arg_len != 0 { return core.host.wrong_arity() }
+    core.host.ensure_host(mut vm)
+    // 1:1 GNU Emacs `window.c:Fminibuffer_selected_window`: only returns a window
+    // when an active minibuffer level is running (`minibuf_level > 0`), NEVER merely
+    // because `(with-selected-window (minibuffer-window) ...)` selected it at depth 0.
+    if vm.host[0].minibuf.depth == 0 {
+        return .Ok(runtime.value.V_NIL)
+    }
+    let msw = vm.host[0].minibuf_selected_win
+    if msw != 0xFFFFFFFFu32 && vm.host[0].frame.windows.get_window(msw) is .Some(_) {
+        return match get_or_alloc_window_handle(mut vm, msw) {
+            .Ok(h) => .Ok(h),
+            .Err(sig) => sig,
+        }
+    }
+    .Ok(runtime.value.V_NIL)
 }
 
 // 1968: (frame-old-selected-window &optional FRAME)
@@ -1254,8 +1321,31 @@ priv fn subr_delete_window_internal(
         vec_set(mut vm, wm, WM_OLD_POINT, runtime.value.mk_fix((w.window_point + 1).to_i64()))
     }
     let was_sel = w.id == vm.host[0].frame.windows.selected_window
+    let old_sel_id: Option<u32> = if was_sel {
+        let sf = selected_frame_id(vm)
+        match ensure_frame_entry(mut vm, sf) {
+            .Ok(fv) => {
+                let ow = vec_get(vm, fv, FM_OLD_SEL_WIN)
+                match resolve_win_id(mut vm, ow) {
+                    .Some(owid) => if owid != w.id {
+                        match vm.host[0].frame.windows.get_window(owid) {
+                            .Some(owin) => if owin.alive { .Some(owid) } else { .None },
+                            .None => .None,
+                        }
+                    } else { .None },
+                    .None => .None,
+                }
+            },
+            .Err(_) => .None,
+        }
+    } else {
+        .None
+    }
     if !vm.host[0].frame.windows.delete_window(w.id) {
         return signal_error_msg(mut vm, "Attempt to delete minibuffer or sole ordinary window")
+    }
+    if old_sel_id is .Some(owid) {
+        vm.host[0].frame.windows.selected_window = owid
     }
     let new_sel = vm.host[0].frame.windows.selected_window
     if was_sel {
@@ -1300,8 +1390,14 @@ priv fn subr_set_window_buffer(
         vec_set(mut vm, wm, WM_OLD_POINT, runtime.value.mk_fix((w.window_point + 1).to_i64()))
     }
     vm.host[0].frame.windows.set_window_buffer(w.id, bid)
+    // 1:1 GNU Emacs `window.c:set_window_buffer`: initialize window-point from target buffer's point.
+    let b_idx = bid.to_u64()
+    if b_idx < vm.host[0].buffers.bufs.len() && vm.host[0].buffers.bufs[b_idx].alive {
+        let bpt = vm.host[0].buffers.bufs[b_idx].pt_char
+        vm.host[0].frame.windows.set_window_point(w.id, if bpt > 0 { bpt - 1 } else { 0 })
+    }
     if w.id == vm.host[0].frame.windows.selected_window {
-        sync_current_buf_to(mut vm, bid)
+        vm.host[0].buffers.record_buffer(bid)
     }
     .Ok(runtime.value.V_NIL)
 }
@@ -1995,28 +2091,48 @@ priv fn subr_scroll_vert(
     let pmax = vm.host[0].buffers.point_max()
     let cur_start = w.window_start + 1
     let saved_pt = vm.host[0].buffers.point()
+    let preserve_v = get_sym_val_opt(vm, "scroll-preserve-screen-position") ?? runtime.value.V_NIL
+    let preserve_always = preserve_v != runtime.value.V_NIL && preserve_v != runtime.value.V_T
     if dir_up {
-        if cur_start >= pmax && saved_pt >= pmax {
+        if cur_start >= pmax {
             return signal_named(mut vm, "end-of-buffer", "")
         }
         let _ = vm.host[0].buffers.goto_char(cur_start)
-        let _ = vm.host[0].buffers.forward_line(lines)
+        let rem_up = vm.host[0].buffers.forward_line(lines)
         let new_start = vm.host[0].buffers.point()
+        if new_start >= pmax && rem_up > 0 {
+            let _ = vm.host[0].buffers.goto_char(saved_pt)
+            return signal_named(mut vm, "end-of-buffer", "")
+        }
+        let scrolled_lines = lines - rem_up
         vm.host[0].frame.windows.set_window_start(sel_id, if new_start > 0 { new_start - 1 } else { 0 })
-        if saved_pt < new_start {
+        if preserve_always && scrolled_lines > 0 {
+            let _ = vm.host[0].buffers.goto_char(saved_pt)
+            let _ = vm.host[0].buffers.forward_line(scrolled_lines)
+            let npt = vm.host[0].buffers.point()
+            vm.host[0].frame.windows.set_window_point(sel_id, if npt > 0 { npt - 1 } else { 0 })
+        } else if saved_pt < new_start {
             vm.host[0].frame.windows.set_window_point(sel_id, if new_start > 0 { new_start - 1 } else { 0 })
         } else {
             let _ = vm.host[0].buffers.goto_char(saved_pt)
         }
     } else {
-        if cur_start <= pmin && saved_pt <= pmin {
+        if cur_start <= pmin {
             return signal_named(mut vm, "beginning-of-buffer", "")
         }
         let _ = vm.host[0].buffers.goto_char(cur_start)
-        let _ = vm.host[0].buffers.forward_line(-lines)
+        let rem_dn = vm.host[0].buffers.forward_line(-lines)
         let new_start = vm.host[0].buffers.point()
+        let scrolled_lines = lines + rem_dn
         vm.host[0].frame.windows.set_window_start(sel_id, if new_start > 0 { new_start - 1 } else { 0 })
-        let _ = vm.host[0].buffers.goto_char(saved_pt)
+        if preserve_always && scrolled_lines > 0 {
+            let _ = vm.host[0].buffers.goto_char(saved_pt)
+            let _ = vm.host[0].buffers.forward_line(-scrolled_lines)
+            let npt = vm.host[0].buffers.point()
+            vm.host[0].frame.windows.set_window_point(sel_id, if npt > 0 { npt - 1 } else { 0 })
+        } else {
+            let _ = vm.host[0].buffers.goto_char(saved_pt)
+        }
     }
     .Ok(runtime.value.V_NIL)
 }
@@ -2593,14 +2709,41 @@ priv fn subr_window_meta_slot_live(mut vm: runtime.gc.Vm, arg_base: u64, arg_len
     .Ok(vec_get(vm, wm, slot))
 }
 
-priv fn subr_window_pixel_edge(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64, left: bool) -> runtime.control.Control {
+priv fn subr_window_pixel_edge(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+    left: bool,
+) -> runtime.control.Control needs { abi.bridge.AbiBridge } {
     if arg_len > 1 { return core.host.wrong_arity() }
     let w_arg = if arg_len == 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
     let w = match resolve_valid_win(mut vm, w_arg) {
         .Ok(win) => win,
         .Err(sig) => return sig,
     }
-    .Ok(runtime.value.mk_fix(if left { w.left.to_i64() } else { w.top.to_i64() }))
+    let mult: i64 = 1
+    let pgtk_active = (get_sym_val_opt(vm, "internal--pgtk-active") ?? runtime.value.V_NIL) != runtime.value.V_NIL
+    if pgtk_active {
+        let fid: u32 = match get_sym_val_opt(vm, "internal--selected-frame-id") {
+            .Some(fv) => if runtime.value.is_fix(fv) && runtime.value.as_fix(fv) >= 0 {
+                runtime.value.as_fix(fv).to_u32()
+            } else { 0u32 },
+            .None => 0u32,
+        }
+        let os_wid = pgtk_win_id_of(vm, fid)
+        if os_wid > 0 {
+            let w_px: i32 = 0
+            let h_px: i32 = 0
+            let cw: i32 = 0
+            let ch: i32 = 0
+            let sc: i32 = 1
+            let foc: i32 = 0
+            if abi.bridge.AbiBridge.pgtk_get_geometry(os_wid, mut w_px, mut h_px, mut cw, mut ch, mut sc, mut foc) == 0 {
+                mult = if left { if cw > 0 { cw.to_i64() } else { 9 } } else { if ch > 0 { ch.to_i64() } else { 18 } }
+            }
+        }
+    }
+    .Ok(runtime.value.mk_fix((if left { w.left.to_i64() } else { w.top.to_i64() }) * mult))
 }
 
 priv fn subr_window_zero_valid(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
@@ -2705,7 +2848,7 @@ priv fn subr_visible_frame_list(mut vm: runtime.gc.Vm, arg_len: u64) -> runtime.
 }
 
 // 1929: (make-terminal-frame PARMS)
-priv fn subr_make_terminal_frame(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+priv fn subr_make_terminal_frame(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { abi.bridge.AbiBridge } {
     if arg_len != 1 { return core.host.wrong_arity() }
     if ensure_primary_frame(mut vm) is .Err(sig) { return sig }
     let next_fid: u32 = match get_sym_val_opt(vm, "internal--next-frame-id") {
@@ -2725,9 +2868,50 @@ priv fn subr_make_terminal_frame(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: 
         .Ok(h) => h,
         .Err(sig) => return sig,
     }
+    // Give each new frame its own distinct minibuffer window mapped to `next_fid` so
+    // `(window-frame (minibuffer-window other))` does not collide with the selected frame
+    // inside `frame-deletable-p`!
+    let mb_wid = vm.host[0].frame.windows.windows.len().to_u32()
+    let mb_buf_id = if vm.host[0].frame.windows.get_window(vm.host[0].frame.windows.minibuf_id) is .Some(mb0) {
+        mb0.buf_id
+    } else {
+        0u32
+    }
+    vm.host[0].frame.windows.windows.push(ui.window.Window {
+        id: mb_wid,
+        buf_id: mb_buf_id,
+        left: 0,
+        top: if vm.host[0].frame.rows > 0 { vm.host[0].frame.rows - 1 } else { 0 },
+        width: vm.host[0].frame.cols,
+        height: 1,
+        window_start: 0,
+        window_point: 0,
+        hscroll: 0,
+        alive: true,
+        is_minibuf: true,
+        kind: .Leaf,
+        parent: ui.window.NO_NODE,
+        first_child: ui.window.NO_NODE,
+        second_child: ui.window.NO_NODE,
+    })
+    let fm_map = get_sym_val_opt(vm, "internal--frame-minibuf-map") ?? runtime.value.V_NIL
+    if alist_set_eq(mut vm, fm_map, runtime.value.mk_fix(next_fid.to_i64()), runtime.value.mk_fix(mb_wid.to_i64())) is .Ok(nfm) {
+        set_internal_sym(mut vm, "internal--frame-minibuf-map", nfm)
+    }
+    let wf_map = get_sym_val_opt(vm, "internal--win-frame-map") ?? runtime.value.V_NIL
+    if alist_set_eq(mut vm, wf_map, runtime.value.mk_fix(mb_wid.to_i64()), runtime.value.mk_fix(next_fid.to_i64())) is .Ok(nwf) {
+        set_internal_sym(mut vm, "internal--win-frame-map", nwf)
+    }
     // Apply any caller-supplied frame parameter alist entries.
     let parms = vm.arg_stack[arg_base]
     let p_alist = vec_get(vm, fv, FM_PARAMS)
+    let explicit_tty = false
+    let undecorated: i32 = 0
+    let no_focus: i32 = 0
+    let parent_win: i32 = 0
+    let req_cols: i64 = 80
+    let req_rows: i64 = 32
+    let req_title: str = "bloodmacs"
     let cur = parms
     let steps: u32 = 0
     while runtime.value.is_cons(cur) && steps < 512 {
@@ -2739,18 +2923,35 @@ priv fn subr_make_terminal_frame(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: 
                 .Ok(a) => a,
                 .Err(sig) => return sig,
             }
-            if is_sym_named(vm, k, "width") && runtime.value.is_fix(v) {
+            if is_sym_named(vm, k, "window-system") && v == runtime.value.V_NIL {
+                explicit_tty = true
+            } else if is_sym_named(vm, k, "undecorated") && v != runtime.value.V_NIL {
+                undecorated = 1
+            } else if is_sym_named(vm, k, "no-accept-focus") && v != runtime.value.V_NIL {
+                no_focus = 1
+            } else if is_sym_named(vm, k, "title") || is_sym_named(vm, k, "name") {
+                if core.host.extract_str(vm, v) is .Some(ts) {
+                    req_title = ts
+                }
+            } else if is_sym_named(vm, k, "width") && runtime.value.is_fix(v) {
                 let nv = runtime.value.as_fix(v)
                 if nv > 0 && nv < 32768 {
+                    req_cols = nv
                     vec_set(mut vm, fv, FM_COLS, runtime.value.mk_fix(nv))
                 }
             } else if is_sym_named(vm, k, "height") && runtime.value.is_fix(v) {
                 let nv = runtime.value.as_fix(v)
                 if nv > 0 && nv < 32768 {
+                    req_rows = nv
                     vec_set(mut vm, fv, FM_ROWS, runtime.value.mk_fix(nv))
                 }
             } else if is_sym_named(vm, k, "parent-frame") {
                 vec_set(mut vm, fv, FM_PARENT, v)
+                if v != runtime.value.V_NIL {
+                    if resolve_live_frame_id(mut vm, v) is .Ok(pfid) {
+                        parent_win = pgtk_win_id_of(vm, pfid)
+                    }
+                }
             } else if is_sym_named(vm, k, "visibility") {
                 vec_set(mut vm, fv, FM_VISIBLE, v)
             } else if is_sym_named(vm, k, "left") && runtime.value.is_fix(v) {
@@ -2762,12 +2963,57 @@ priv fn subr_make_terminal_frame(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: 
         cur = vm.cdr_fast(cur)
         steps += 1
     }
+    // If native Linux PGTK GUI is active and caller did not ask for a TTY frame, open a real GTK3 OS window!
+    let pgtk_active = (get_sym_val_opt(vm, "internal--pgtk-active") ?? runtime.value.V_NIL) != runtime.value.V_NIL
+    if pgtk_active && !explicit_tty {
+        let title_bs: [u8] = req_title
+        let cw0: i64 = 9
+        let ch0: i64 = 18
+        let pwid = pgtk_win_id_of(vm, 0u32)
+        if pwid > 0 {
+            let wp: i32 = 0
+            let hp: i32 = 0
+            let cw_i: i32 = 0
+            let ch_i: i32 = 0
+            let sc_i: i32 = 1
+            let foc_i: i32 = 0
+            if abi.bridge.AbiBridge.pgtk_get_geometry(pwid, mut wp, mut hp, mut cw_i, mut ch_i, mut sc_i, mut foc_i) == 0 {
+                if cw_i > 0 { cw0 = cw_i.to_i64() }
+                if ch_i > 0 { ch0 = ch_i.to_i64() }
+            }
+        }
+        let w_px: i32 = (req_cols * cw0).to_i32()
+        let h_px: i32 = (req_rows * ch0).to_i32()
+        let wid_os = abi.bridge.AbiBridge.pgtk_create_frame(parent_win, w_px, h_px, title_bs, undecorated, no_focus)
+        if wid_os > 0 {
+            register_pgtk_frame(mut vm, next_fid, wid_os)
+            let lv = vec_get(vm, fv, FM_LEFT)
+            let tv = vec_get(vm, fv, FM_TOP)
+            if runtime.value.is_fix(lv) || runtime.value.is_fix(tv) {
+                let lx0 = if runtime.value.is_fix(lv) { runtime.value.as_fix(lv) } else { 0 }
+                let ty0 = if runtime.value.is_fix(tv) { runtime.value.as_fix(tv) } else { 0 }
+                let lx = if lx0 < -4096 { -4096 } else if lx0 > 8192 { 8192 } else { lx0 }
+                let ty = if ty0 < -4096 { -4096 } else if ty0 > 8192 { 8192 } else { ty0 }
+                let _ = abi.bridge.AbiBridge.pgtk_move_frame(wid_os, lx.to_i32(), ty.to_i32())
+            }
+            if vec_get(vm, fv, FM_VISIBLE) == runtime.value.V_NIL {
+                let _ = abi.bridge.AbiBridge.pgtk_set_visible(wid_os, 0i32)
+            }
+            if intern_sym(mut vm, "window-system") is .Ok(sws) {
+                if intern_sym(mut vm, "pgtk") is .Ok(spgtk) {
+                    if alist_set_eq(mut vm, p_alist, sws, spgtk) is .Ok(na) {
+                        p_alist = na
+                    }
+                }
+            }
+        }
+    }
     vec_set(mut vm, fv, FM_PARAMS, p_alist)
     .Ok(fh)
 }
 
 // 1895: (delete-frame &optional FRAME FORCE)
-priv fn subr_delete_frame(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+priv fn subr_delete_frame(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { abi.bridge.AbiBridge } {
     if arg_len > 2 { return core.host.wrong_arity() }
     let f_arg = if arg_len >= 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
     let force = arg_len >= 2 && vm.arg_stack[arg_base + 1] != runtime.value.V_NIL
@@ -2795,6 +3041,11 @@ priv fn subr_delete_frame(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) ->
     }
     if other_vis_count == 0 && !force {
         return signal_error_msg(mut vm, "Attempt to delete the sole visible or iconified frame")
+    }
+    let os_wid = pgtk_win_id_of(vm, fid)
+    if os_wid > 0 {
+        let _ = abi.bridge.AbiBridge.pgtk_destroy_frame(os_wid)
+        register_pgtk_frame(mut vm, fid, 0i32)
     }
     if other_live is .Some(next_fid) {
         if ensure_frame_entry(mut vm, fid) is .Ok(fv) {
@@ -2927,15 +3178,66 @@ priv fn subr_frame_root_frame(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64
     }
 }
 
-// 1914: (frame-scale-factor &optional FRAME) -> 1.0
-priv fn subr_frame_scale_factor(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+// 1914: (frame-scale-factor &optional FRAME)
+priv fn subr_frame_scale_factor(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { abi.bridge.AbiBridge } {
     if arg_len > 1 { return core.host.wrong_arity() }
     let f_arg = if arg_len == 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
-    if resolve_live_frame_id(mut vm, f_arg) is .Err(sig) { return sig }
-    match vm.alloc_float(1.0) {
+    let fid = match resolve_live_frame_id(mut vm, f_arg) {
+        .Ok(id) => id,
+        .Err(sig) => return sig,
+    }
+    let scale_f: f64 = 1.0
+    let os_wid = pgtk_win_id_of(vm, fid)
+    if os_wid > 0 {
+        let wp: i32 = 0
+        let hp: i32 = 0
+        let cw: i32 = 0
+        let ch: i32 = 0
+        let sc: i32 = 1
+        let foc: i32 = 0
+        if abi.bridge.AbiBridge.pgtk_get_geometry(os_wid, mut wp, mut hp, mut cw, mut ch, mut sc, mut foc) == 0 && sc > 0 {
+            scale_f = sc.to_f64()
+        }
+    }
+    match vm.alloc_float(scale_f) {
         .Ok(v) => .Ok(v),
         .Err(he) => runtime.control.sig_of_heap_err(he),
     }
+}
+
+pub fn frame_selected_window_id(vm: runtime.gc.Vm, fid: u32) -> Option<u32> {
+    let table = get_sym_val_opt(vm, "internal--tui-frames") ?? runtime.value.V_NIL
+    if alist_get_eq(vm, table, runtime.value.mk_fix(fid.to_i64())) is .Some(fv) {
+        let sw = vec_get(vm, fv, FM_SEL_WIN)
+        if runtime.value.is_veclike(sw) {
+            let vi = runtime.value.as_idx(sw)
+            if vi < vm.veclikes.len() {
+                if vm.veclikes[vi] is .Window(wid) { return .Some(wid) }
+            }
+        }
+    }
+    .None
+}
+
+pub fn pgtk_fid_for_win_id(vm: runtime.gc.Vm, win_id: i32) -> Option<u32> {
+    let mp = get_sym_val_opt(vm, "internal--pgtk-win-map") ?? runtime.value.V_NIL
+    let cur = mp
+    let steps: u32 = 0
+    while runtime.value.is_cons(cur) && steps < 128 {
+        let pair = vm.car_fast(cur)
+        if runtime.value.is_cons(pair) {
+            let k = vm.car_fast(pair)
+            let v = vm.cdr_fast(pair)
+            if runtime.value.is_fix(k) && runtime.value.is_fix(v) {
+                if runtime.value.as_fix(v) == win_id.to_i64() && runtime.value.as_fix(k) >= 0 {
+                    return .Some(runtime.value.as_fix(k).to_u32())
+                }
+            }
+        }
+        cur = vm.cdr_fast(cur)
+        steps += 1
+    }
+    .None
 }
 
 // Shared frame constant / dim / slot helpers
@@ -2944,6 +3246,78 @@ priv fn subr_frame_const_int(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64,
     let f_arg = if arg_len == 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
     if resolve_live_frame_id(mut vm, f_arg) is .Err(sig) { return sig }
     .Ok(runtime.value.mk_fix(val))
+}
+
+pub fn register_pgtk_frame(mut vm: runtime.gc.Vm, fid: u32, win_id: i32) {
+    let mp = get_sym_val_opt(vm, "internal--pgtk-win-map") ?? runtime.value.V_NIL
+    if alist_set_eq(mut vm, mp, runtime.value.mk_fix(fid.to_i64()), runtime.value.mk_fix(win_id.to_i64())) is .Ok(nmp) {
+        set_internal_sym(mut vm, "internal--pgtk-win-map", nmp)
+    }
+}
+
+pub fn pgtk_win_id_of(vm: runtime.gc.Vm, fid: u32) -> i32 {
+    let mp = get_sym_val_opt(vm, "internal--pgtk-win-map") ?? runtime.value.V_NIL
+    if alist_get_eq(vm, mp, runtime.value.mk_fix(fid.to_i64())) is .Some(v) {
+        if runtime.value.is_fix(v) {
+            let id = runtime.value.as_fix(v)
+            if id > 0 && id < 2147483647 {
+                return id.to_i32()
+            }
+        }
+    }
+    0
+}
+
+priv fn subr_frame_char_dim(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64, width: bool) -> runtime.control.Control needs { abi.bridge.AbiBridge } {
+    if arg_len > 1 { return core.host.wrong_arity() }
+    let f_arg = if arg_len == 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
+    let fid = match resolve_live_frame_id(mut vm, f_arg) {
+        .Ok(id) => id,
+        .Err(sig) => return sig,
+    }
+    let os_wid = pgtk_win_id_of(vm, fid)
+    if os_wid > 0 {
+        let w_px: i32 = 0
+        let h_px: i32 = 0
+        let cw: i32 = 0
+        let ch: i32 = 0
+        let sc: i32 = 1
+        let foc: i32 = 0
+        if abi.bridge.AbiBridge.pgtk_get_geometry(os_wid, mut w_px, mut h_px, mut cw, mut ch, mut sc, mut foc) == 0 {
+            let res = if width { if cw > 0 { cw } else { 9 } } else { if ch > 0 { ch } else { 18 } }
+            return .Ok(runtime.value.mk_fix(res.to_i64()))
+        }
+    }
+    .Ok(runtime.value.mk_fix(1))
+}
+
+priv fn subr_frame_pixel_dim(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64, width: bool) -> runtime.control.Control needs { abi.bridge.AbiBridge } {
+    if arg_len > 1 { return core.host.wrong_arity() }
+    let f_arg = if arg_len == 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
+    let fid = match resolve_live_frame_id(mut vm, f_arg) {
+        .Ok(id) => id,
+        .Err(sig) => return sig,
+    }
+    let os_wid = pgtk_win_id_of(vm, fid)
+    if os_wid > 0 {
+        let w_px: i32 = 0
+        let h_px: i32 = 0
+        let cw: i32 = 0
+        let ch: i32 = 0
+        let sc: i32 = 1
+        let foc: i32 = 0
+        if abi.bridge.AbiBridge.pgtk_get_geometry(os_wid, mut w_px, mut h_px, mut cw, mut ch, mut sc, mut foc) == 0 {
+            let res = if width { w_px } else { h_px }
+            if res > 0 {
+                return .Ok(runtime.value.mk_fix(res.to_i64()))
+            }
+        }
+    }
+    let fv = match ensure_frame_entry(mut vm, fid) {
+        .Ok(v) => v,
+        .Err(sig) => return sig,
+    }
+    .Ok(vec_get(vm, fv, if width { FM_COLS } else { FM_ROWS }))
 }
 
 priv fn subr_frame_dim(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64, width: bool) -> runtime.control.Control {
@@ -3011,7 +3385,7 @@ priv fn subr_lower_frame(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> 
 }
 
 // 1928: (make-frame-invisible &optional FRAME FORCE)
-priv fn subr_make_frame_invisible(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+priv fn subr_make_frame_invisible(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { abi.bridge.AbiBridge } {
     if arg_len > 2 { return core.host.wrong_arity() }
     let f_arg = if arg_len >= 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
     let force = arg_len >= 2 && vm.arg_stack[arg_base + 1] != runtime.value.V_NIL
@@ -3039,6 +3413,10 @@ priv fn subr_make_frame_invisible(mut vm: runtime.gc.Vm, arg_base: u64, arg_len:
     }
     if ensure_frame_entry(mut vm, fid) is .Ok(fv) {
         vec_set(mut vm, fv, FM_VISIBLE, runtime.value.V_NIL)
+    }
+    let os_wid = pgtk_win_id_of(vm, fid)
+    if os_wid > 0 {
+        let _ = abi.bridge.AbiBridge.pgtk_set_visible(os_wid, 0i32)
     }
     .Ok(runtime.value.V_NIL)
 }
@@ -3213,7 +3591,7 @@ priv fn subr_select_frame(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) ->
 }
 
 // 1939 / 1943: (set-frame-height FRAME H &optional PRETEND PIXELWISE) / (set-frame-width ...)
-priv fn subr_set_frame_single_dim(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64, is_width: bool) -> runtime.control.Control {
+priv fn subr_set_frame_single_dim(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64, is_width: bool) -> runtime.control.Control needs { abi.bridge.AbiBridge } {
     if arg_len < 2 || arg_len > 4 { return core.host.wrong_arity() }
     let fid = match resolve_live_frame_id(mut vm, vm.arg_stack[arg_base]) {
         .Ok(id) => id,
@@ -3223,20 +3601,40 @@ priv fn subr_set_frame_single_dim(mut vm: runtime.gc.Vm, arg_base: u64, arg_len:
     if !runtime.value.is_fix(dv) { return core.host.wrong_type(dv) }
     let n = runtime.value.as_fix(dv)
     if n <= 0 { return .Ok(runtime.value.V_NIL) }
+    let pixelwise = arg_len >= 4 && vm.arg_stack[arg_base + 3] != runtime.value.V_NIL
     let fv = match ensure_frame_entry(mut vm, fid) {
         .Ok(v) => v,
         .Err(sig) => return sig,
     }
     let cur_c = runtime.value.as_fix(vec_get(vm, fv, FM_COLS))
     let cur_r = runtime.value.as_fix(vec_get(vm, fv, FM_ROWS))
-    let new_c = if is_width { n } else { cur_c }
-    let new_r = if is_width { cur_r } else { n }
-    if resize_frame_dims(mut vm, fid, new_c, new_r) is .Err(sig) { return sig }
+    let os_wid = pgtk_win_id_of(vm, fid)
+    if os_wid > 0 {
+        let wp: i32 = 0
+        let hp: i32 = 0
+        let cw: i32 = 9
+        let ch: i32 = 18
+        let sc: i32 = 1
+        let foc: i32 = 0
+        let _ = abi.bridge.AbiBridge.pgtk_get_geometry(os_wid, mut wp, mut hp, mut cw, mut ch, mut sc, mut foc)
+        if cw < 4 { cw = 9 }
+        if ch < 8 { ch = 18 }
+        let target_w = if is_width { if pixelwise { n.to_i32() } else { (n * cw.to_i64()).to_i32() } } else { if wp > 0 { wp } else { (cur_c * cw.to_i64()).to_i32() } }
+        let target_h = if !is_width { if pixelwise { n.to_i32() } else { (n * ch.to_i64()).to_i32() } } else { if hp > 0 { hp } else { (cur_r * ch.to_i64()).to_i32() } }
+        let _ = abi.bridge.AbiBridge.pgtk_resize_frame(os_wid, target_w, target_h)
+        let new_c = if is_width { if pixelwise { if n / cw.to_i64() > 0 { n / cw.to_i64() } else { 1 } } else { n } } else { cur_c }
+        let new_r = if !is_width { if pixelwise { if n / ch.to_i64() > 0 { n / ch.to_i64() } else { 1 } } else { n } } else { cur_r }
+        if resize_frame_dims(mut vm, fid, new_c, new_r) is .Err(sig) { return sig }
+    } else {
+        let new_c = if is_width { n } else { cur_c }
+        let new_r = if is_width { cur_r } else { n }
+        if resize_frame_dims(mut vm, fid, new_c, new_r) is .Err(sig) { return sig }
+    }
     .Ok(runtime.value.V_NIL)
 }
 
 // 1940: (set-frame-position FRAME X Y)
-priv fn subr_set_frame_position(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+priv fn subr_set_frame_position(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { abi.bridge.AbiBridge } {
     if arg_len != 3 { return core.host.wrong_arity() }
     let fid = match resolve_live_frame_id(mut vm, vm.arg_stack[arg_base]) {
         .Ok(id) => id,
@@ -3252,11 +3650,15 @@ priv fn subr_set_frame_position(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u
     }
     vec_set(mut vm, fv, FM_LEFT, xv)
     vec_set(mut vm, fv, FM_TOP, yv)
+    let os_wid = pgtk_win_id_of(vm, fid)
+    if os_wid > 0 {
+        let _ = abi.bridge.AbiBridge.pgtk_move_frame(os_wid, runtime.value.as_fix(xv).to_i32(), runtime.value.as_fix(yv).to_i32())
+    }
     .Ok(runtime.value.V_NIL)
 }
 
 // 1941: (set-frame-size FRAME WIDTH HEIGHT &optional PIXELWISE)
-priv fn subr_set_frame_size(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+priv fn subr_set_frame_size(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { abi.bridge.AbiBridge } {
     if arg_len < 3 || arg_len > 4 { return core.host.wrong_arity() }
     let fid = match resolve_live_frame_id(mut vm, vm.arg_stack[arg_base]) {
         .Ok(id) => id,
@@ -3268,14 +3670,36 @@ priv fn subr_set_frame_size(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) 
     if !runtime.value.is_fix(hv) { return core.host.wrong_type(hv) }
     let nw = runtime.value.as_fix(wv)
     let nh = runtime.value.as_fix(hv)
+    let pixelwise = arg_len == 4 && vm.arg_stack[arg_base + 3] != runtime.value.V_NIL
+    let os_wid = pgtk_win_id_of(vm, fid)
     if nw > 0 && nh > 0 {
-        if resize_frame_dims(mut vm, fid, nw, nh) is .Err(sig) { return sig }
+        if os_wid > 0 {
+            let cw: i32 = 9
+            let ch: i32 = 18
+            let wp: i32 = 0
+            let hp: i32 = 0
+            let sc: i32 = 1
+            let foc: i32 = 0
+            let _ = abi.bridge.AbiBridge.pgtk_get_geometry(os_wid, mut wp, mut hp, mut cw, mut ch, mut sc, mut foc)
+            if cw < 4 { cw = 9 }
+            if ch < 8 { ch = 18 }
+            let target_w_px = if pixelwise { nw.to_i32() } else { (nw * cw.to_i64()).to_i32() }
+            let target_h_px = if pixelwise { nh.to_i32() } else { (nh * ch.to_i64()).to_i32() }
+            let _ = abi.bridge.AbiBridge.pgtk_resize_frame(os_wid, target_w_px, target_h_px)
+            let cols0 = if pixelwise { nw / cw.to_i64() } else { nw }
+            let rows0 = if pixelwise { nh / ch.to_i64() } else { nh }
+            let cols = if cols0 > 0 { cols0 } else { 1 }
+            let rows = if rows0 > 0 { rows0 } else { 1 }
+            if resize_frame_dims(mut vm, fid, cols, rows) is .Err(sig) { return sig }
+        } else {
+            if resize_frame_dims(mut vm, fid, nw, nh) is .Err(sig) { return sig }
+        }
     }
     .Ok(runtime.value.V_NIL)
 }
 
 // 1942: (set-frame-size-and-position-pixelwise FRAME WIDTH HEIGHT X Y &optional GRAVITY)
-priv fn subr_set_frame_size_and_position_pixelwise(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+priv fn subr_set_frame_size_and_position_pixelwise(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { abi.bridge.AbiBridge } {
     if arg_len < 5 || arg_len > 6 { return core.host.wrong_arity() }
     let fid = match resolve_live_frame_id(mut vm, vm.arg_stack[arg_base]) {
         .Ok(id) => id,
@@ -3291,10 +3715,36 @@ priv fn subr_set_frame_size_and_position_pixelwise(mut vm: runtime.gc.Vm, arg_ba
     let yv = vm.arg_stack[arg_base + 4]
     let cur_c = runtime.value.as_fix(vec_get(vm, fv, FM_COLS))
     let cur_r = runtime.value.as_fix(vec_get(vm, fv, FM_ROWS))
-    let new_c = if runtime.value.is_fix(wv) && runtime.value.as_fix(wv) > 0 { runtime.value.as_fix(wv) } else { cur_c }
-    let new_r = if runtime.value.is_fix(hv) && runtime.value.as_fix(hv) > 0 { runtime.value.as_fix(hv) } else { cur_r }
-    if new_c != cur_c || new_r != cur_r {
-        if resize_frame_dims(mut vm, fid, new_c, new_r) is .Err(sig) { return sig }
+    let os_wid = pgtk_win_id_of(vm, fid)
+    if os_wid > 0 {
+        let wp: i32 = 0
+        let hp: i32 = 0
+        let cw: i32 = 9
+        let ch: i32 = 18
+        let sc: i32 = 1
+        let foc: i32 = 0
+        let _ = abi.bridge.AbiBridge.pgtk_get_geometry(os_wid, mut wp, mut hp, mut cw, mut ch, mut sc, mut foc)
+        if cw < 4 { cw = 9 }
+        if ch < 8 { ch = 18 }
+        let tw = if runtime.value.is_fix(wv) && runtime.value.as_fix(wv) > 0 { runtime.value.as_fix(wv).to_i32() } else { wp }
+        let th = if runtime.value.is_fix(hv) && runtime.value.as_fix(hv) > 0 { runtime.value.as_fix(hv).to_i32() } else { hp }
+        if tw > 0 && th > 0 {
+            let _ = abi.bridge.AbiBridge.pgtk_resize_frame(os_wid, tw, th)
+            let nc = if tw / cw > 0 { (tw / cw).to_i64() } else { 1 }
+            let nr = if th / ch > 0 { (th / ch).to_i64() } else { 1 }
+            let _ = resize_frame_dims(mut vm, fid, nc, nr)
+        }
+        let lx = if runtime.value.is_fix(xv) { runtime.value.as_fix(xv) } else { runtime.value.as_fix(vec_get(vm, fv, FM_LEFT)) }
+        let ty = if runtime.value.is_fix(yv) { runtime.value.as_fix(yv) } else { runtime.value.as_fix(vec_get(vm, fv, FM_TOP)) }
+        let clx = if lx < -4096 { -4096 } else if lx > 8192 { 8192 } else { lx }
+        let cty = if ty < -4096 { -4096 } else if ty > 8192 { 8192 } else { ty }
+        let _ = abi.bridge.AbiBridge.pgtk_move_frame(os_wid, clx.to_i32(), cty.to_i32())
+    } else {
+        let new_c = if runtime.value.is_fix(wv) && runtime.value.as_fix(wv) > 0 { runtime.value.as_fix(wv) } else { cur_c }
+        let new_r = if runtime.value.is_fix(hv) && runtime.value.as_fix(hv) > 0 { runtime.value.as_fix(hv) } else { cur_r }
+        if new_c != cur_c || new_r != cur_r {
+            if resize_frame_dims(mut vm, fid, new_c, new_r) is .Err(sig) { return sig }
+        }
     }
     if runtime.value.is_fix(xv) { vec_set(mut vm, fv, FM_LEFT, xv) }
     if runtime.value.is_fix(yv) { vec_set(mut vm, fv, FM_TOP, yv) }
@@ -3535,10 +3985,25 @@ priv fn subr_set_text_conversion_style(mut vm: runtime.gc.Vm, arg_base: u64, arg
 }
 
 // 1977: (frame-parameters &optional FRAME)
+priv fn resolve_any_frame_id(mut vm: runtime.gc.Vm, arg: u64) -> Result<u32, runtime.control.Control> {
+    if arg == runtime.value.V_NIL {
+        return .Ok(selected_frame_id(vm))
+    }
+    if runtime.value.is_veclike(arg) {
+        let vi = runtime.value.as_idx(arg)
+        if vi < vm.veclikes.len() {
+            if vm.veclikes[vi] is .Frame(fid) {
+                return .Ok(fid)
+            }
+        }
+    }
+    .Err(core.host.wrong_type(arg))
+}
+
 priv fn subr_frame_parameters(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
     if arg_len > 1 { return core.host.wrong_arity() }
     let f_arg = if arg_len == 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
-    let fid = match resolve_live_frame_id(mut vm, f_arg) {
+    let fid = match resolve_any_frame_id(mut vm, f_arg) {
         .Ok(id) => id,
         .Err(sig) => return sig,
     }
@@ -3552,7 +4017,7 @@ priv fn subr_frame_parameters(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64
 // 1978: (frame-parameter FRAME PARAMETER)
 priv fn subr_frame_parameter(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
     if arg_len != 2 { return core.host.wrong_arity() }
-    let fid = match resolve_live_frame_id(mut vm, vm.arg_stack[arg_base]) {
+    let fid = match resolve_any_frame_id(mut vm, vm.arg_stack[arg_base]) {
         .Ok(id) => id,
         .Err(sig) => return sig,
     }
@@ -3565,7 +4030,7 @@ priv fn subr_frame_parameter(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64)
 }
 
 // 1979: (modify-frame-parameters FRAME ALIST)
-priv fn subr_modify_frame_parameters(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+priv fn subr_modify_frame_parameters(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { abi.bridge.AbiBridge } {
     if arg_len != 2 { return core.host.wrong_arity() }
     let fid = match resolve_live_frame_id(mut vm, vm.arg_stack[arg_base]) {
         .Ok(id) => id,
@@ -3575,6 +4040,7 @@ priv fn subr_modify_frame_parameters(mut vm: runtime.gc.Vm, arg_base: u64, arg_l
         .Ok(v) => v,
         .Err(sig) => return sig,
     }
+    let os_wid = pgtk_win_id_of(vm, fid)
     let alist = vec_get(vm, fv, FM_PARAMS)
     let changes = vm.arg_stack[arg_base + 1]
     let cur = changes
@@ -3593,21 +4059,74 @@ priv fn subr_modify_frame_parameters(mut vm: runtime.gc.Vm, arg_base: u64, arg_l
                 if nv > 0 && nv < 32768 {
                     let cur_r = runtime.value.as_fix(vec_get(vm, fv, FM_ROWS))
                     let _ = resize_frame_dims(mut vm, fid, nv, cur_r)
+                    if os_wid > 0 {
+                        let wp: i32 = 0
+                        let hp: i32 = 0
+                        let cw: i32 = 9
+                        let ch: i32 = 18
+                        let sc: i32 = 1
+                        let foc: i32 = 0
+                        let _ = abi.bridge.AbiBridge.pgtk_get_geometry(os_wid, mut wp, mut hp, mut cw, mut ch, mut sc, mut foc)
+                        if cw < 4 { cw = 9 }
+                        let _ = abi.bridge.AbiBridge.pgtk_resize_frame(os_wid, (nv * cw.to_i64()).to_i32(), if hp > 0 { hp } else { (cur_r * ch.to_i64()).to_i32() })
+                    }
                 }
             } else if is_sym_named(vm, k, "height") && runtime.value.is_fix(v) {
                 let nv = runtime.value.as_fix(v)
                 if nv > 0 && nv < 32768 {
                     let cur_c = runtime.value.as_fix(vec_get(vm, fv, FM_COLS))
                     let _ = resize_frame_dims(mut vm, fid, cur_c, nv)
+                    if os_wid > 0 {
+                        let wp: i32 = 0
+                        let hp: i32 = 0
+                        let cw: i32 = 9
+                        let ch: i32 = 18
+                        let sc: i32 = 1
+                        let foc: i32 = 0
+                        let _ = abi.bridge.AbiBridge.pgtk_get_geometry(os_wid, mut wp, mut hp, mut cw, mut ch, mut sc, mut foc)
+                        if ch < 8 { ch = 18 }
+                        let _ = abi.bridge.AbiBridge.pgtk_resize_frame(os_wid, if wp > 0 { wp } else { (cur_c * cw.to_i64()).to_i32() }, (nv * ch.to_i64()).to_i32())
+                    }
                 }
             } else if is_sym_named(vm, k, "parent-frame") {
                 vec_set(mut vm, fv, FM_PARENT, v)
             } else if is_sym_named(vm, k, "visibility") {
                 vec_set(mut vm, fv, FM_VISIBLE, v)
+                if os_wid > 0 {
+                    let _ = abi.bridge.AbiBridge.pgtk_set_visible(os_wid, if v == runtime.value.V_NIL { 0i32 } else { 1i32 })
+                }
+            } else if is_sym_named(vm, k, "title") {
+                if os_wid > 0 {
+                    if core.host.extract_str(vm, v) is .Some(ts) {
+                        let tbs: [u8] = ts
+                        let _ = abi.bridge.AbiBridge.pgtk_set_title(os_wid, tbs)
+                    }
+                }
+            } else if is_sym_named(vm, k, "font") {
+                if os_wid > 0 {
+                    if core.host.extract_str(vm, v) is .Some(fs) {
+                        let fbs: [u8] = fs
+                        let _ = abi.bridge.AbiBridge.pgtk_set_font(os_wid, fbs)
+                    }
+                }
             } else if is_sym_named(vm, k, "left") && runtime.value.is_fix(v) {
                 vec_set(mut vm, fv, FM_LEFT, v)
+                if os_wid > 0 {
+                    let lx = runtime.value.as_fix(v)
+                    let ty = runtime.value.as_fix(vec_get(vm, fv, FM_TOP))
+                    let clx = if lx < -4096 { -4096 } else if lx > 8192 { 8192 } else { lx }
+                    let cty = if ty < -4096 { -4096 } else if ty > 8192 { 8192 } else { ty }
+                    let _ = abi.bridge.AbiBridge.pgtk_move_frame(os_wid, clx.to_i32(), cty.to_i32())
+                }
             } else if is_sym_named(vm, k, "top") && runtime.value.is_fix(v) {
                 vec_set(mut vm, fv, FM_TOP, v)
+                if os_wid > 0 {
+                    let lx = runtime.value.as_fix(vec_get(vm, fv, FM_LEFT))
+                    let ty = runtime.value.as_fix(v)
+                    let clx = if lx < -4096 { -4096 } else if lx > 8192 { 8192 } else { lx }
+                    let cty = if ty < -4096 { -4096 } else if ty > 8192 { 8192 } else { ty }
+                    let _ = abi.bridge.AbiBridge.pgtk_move_frame(os_wid, clx.to_i32(), cty.to_i32())
+                }
             }
         }
         cur = vm.cdr_fast(cur)

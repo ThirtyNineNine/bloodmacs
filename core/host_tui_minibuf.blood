@@ -35,6 +35,7 @@ priv const COLL_FUNCTION: u8 = 0
 priv const COLL_LIST: u8 = 1
 priv const COLL_OBARRAY_HT: u8 = 2
 priv const COLL_OBARRAY_VEC: u8 = 3
+priv const COLL_GLOBAL_OBARRAY: u8 = 5
 priv const COLL_HASH_TABLE: u8 = 4
 
 priv const FLEX_MAX_MATRIX_SIZE: u64 = 65536
@@ -127,7 +128,7 @@ priv fn is_live_str(vm: runtime.gc.Vm, v: u64) -> bool {
 priv fn is_sym_named(vm: runtime.gc.Vm, v: u64, target: str) -> bool {
     if runtime.symbol.sym_id_of(v) is .Some(sid) {
         let si = sid.to_u64()
-        return si < vm.syms.len() && vm.syms[si].name == target
+        return si < vm.syms.len() && vm.sym_names[si] == target
     }
     false
 }
@@ -442,14 +443,14 @@ priv fn alloc_sym_name_str(mut vm: runtime.gc.Vm, sid: u32) -> Result<u64, runti
                 .Err(he) => .Err(runtime.control.sig_of_heap_err(he)),
             }
         }
-        let s_copy = vm.syms[si].name.clone()
+        let s_copy = vm.sym_names[si].clone()
         let bs: [u8] = s_copy
         return match vm.alloc_bytes(bs, false) {
             .Ok(sv) => .Ok(sv),
             .Err(he) => .Err(runtime.control.sig_of_heap_err(he)),
         }
     }
-    let s_copy = vm.syms[si].name.clone()
+    let s_copy = vm.sym_names[si].clone()
     let bs: [u8] = s_copy
     let has_hi = false
     for k in 0..bs.len() {
@@ -772,8 +773,13 @@ priv fn classify_collection(vm: runtime.gc.Vm, coll: u64) -> u8 {
                 return COLL_OBARRAY_VEC
             }
             if k == .Record {
-                if custom_obarray_ht(vm, coll) is .Some(_) {
-                    return COLL_OBARRAY_HT
+                if custom_obarray_ht(vm, coll) is .Some(inner) {
+                    if inner == runtime.value.V_T {
+                        return COLL_GLOBAL_OBARRAY
+                    }
+                    if runtime.value.is_veclike(inner) {
+                        return COLL_OBARRAY_HT
+                    }
                 }
             }
         }
@@ -976,6 +982,28 @@ priv fn try_completion_impl(
             vm.roots_stack[rmark + 4] = vm.cdr_fast(tail)
             list_steps += 1
             raw_key = if runtime.value.is_cons(elt) { vm.car_fast(elt) } else { elt }
+        } else if ctype == COLL_GLOBAL_OBARRAY {
+            let live_str = vm.roots_stack[rmark]
+            let lsi = runtime.value.as_idx(live_str)
+            let p_len = vm.strings[lsi].bytes.len()
+            let p0: u8 = if p_len > 0 { vm.strings[lsi].bytes[0] } else { 0u8 }
+            let slen = vm.syms.len()
+            let found_g = false
+            while idx < slen {
+                let cur_idx = idx
+                idx += 1
+                if (vm.syms[cur_idx].flags & runtime.symbol.SYM_INTERNED) == 0 { continue }
+                if p_len > 0 && !ic {
+                    let sbs: [u8] = vm.sym_names[cur_idx]
+                    if sbs.len() < p_len || sbs[0] != p0 { continue }
+                }
+                let sv = runtime.symbol.sym_val_of(cur_idx.to_u32())
+                elt = sv
+                raw_key = sv
+                found_g = true
+                break
+            }
+            if !found_g { break }
         } else if ctype == COLL_OBARRAY_VEC {
             let live_v = vm.roots_stack[rmark + 1]
             let vlen = vec_len_of(vm, live_v)
@@ -1280,6 +1308,28 @@ priv fn all_completions_impl(
             vm.roots_stack[rmark + 4] = vm.cdr_fast(tail)
             list_steps += 1
             raw_key = if runtime.value.is_cons(elt) { vm.car_fast(elt) } else { elt }
+        } else if ctype == COLL_GLOBAL_OBARRAY {
+            let live_str = vm.roots_stack[rmark]
+            let lsi = runtime.value.as_idx(live_str)
+            let p_len = vm.strings[lsi].bytes.len()
+            let p0: u8 = if p_len > 0 { vm.strings[lsi].bytes[0] } else { 0u8 }
+            let slen = vm.syms.len()
+            let found_g = false
+            while idx < slen {
+                let cur_idx = idx
+                idx += 1
+                if (vm.syms[cur_idx].flags & runtime.symbol.SYM_INTERNED) == 0 { continue }
+                if p_len > 0 && !ic {
+                    let sbs: [u8] = vm.sym_names[cur_idx]
+                    if sbs.len() < p_len || sbs[0] != p0 { continue }
+                }
+                let sv = runtime.symbol.sym_val_of(cur_idx.to_u32())
+                elt = sv
+                raw_key = sv
+                found_g = true
+                break
+            }
+            if !found_g { break }
         } else if ctype == COLL_OBARRAY_VEC {
             let live_v = vm.roots_stack[rmark + 1]
             let vlen = vec_len_of(vm, live_v)
@@ -1514,6 +1564,30 @@ priv fn test_completion_impl(
                 vm.roots_stack.truncate(rmark)
                 return other
             },
+        }
+    } else if ctype == COLL_GLOBAL_OBARRAY {
+        let psi = runtime.value.as_idx(str_v_in)
+        if !ic {
+            let nm = std.text.from_utf8_lossy(vm.strings[psi].bytes.view_of())
+            if runtime.obarray.intern_soft_str(vm, nm) is .Some(sv) {
+                tem = sv
+                found = true
+            }
+        } else {
+            let slen = vm.syms.len()
+            for idx in 0..slen {
+                if (vm.syms[idx].flags & runtime.symbol.SYM_INTERNED) == 0 { continue }
+                let kstr = match alloc_sym_name_str(mut vm, idx.to_u32()) {
+                    .Ok(sv) => sv,
+                    .Err(sig) => { vm.roots_stack.truncate(rmark); return sig },
+                }
+                let live_str = vm.roots_stack[rmark]
+                if str_eq_val(vm, live_str, kstr, true) {
+                    tem = runtime.symbol.sym_val_of(idx.to_u32())
+                    found = true
+                    break
+                }
+            }
         }
     } else if ctype == COLL_OBARRAY_HT {
         let .Some(ht) = custom_obarray_ht(vm, coll_in) else {
@@ -2328,7 +2402,8 @@ priv fn is_nw_tty_interactive(vm: runtime.gc.Vm) -> bool {
     let nonint = (get_sym_val_opt(vm, "noninteractive") ?? runtime.value.V_NIL) != runtime.value.V_NIL
     if nonint { return false }
     let nw_act = (get_sym_val_opt(vm, "bloodmacs--nw-tty-active") ?? runtime.value.V_NIL) != runtime.value.V_NIL
-    if !nw_act { return false }
+    let pgtk_act = (get_sym_val_opt(vm, "internal--pgtk-active") ?? runtime.value.V_NIL) != runtime.value.V_NIL
+    if !nw_act && !pgtk_act { return false }
     let in_mac = (get_sym_val_opt(vm, "executing-kbd-macro") ?? runtime.value.V_NIL) != runtime.value.V_NIL
     !in_mac
 }
@@ -2354,6 +2429,17 @@ priv fn tty_pop_unread_event(mut vm: runtime.gc.Vm) -> Option<u64> {
 priv fn tty_next_key_event(mut vm: runtime.gc.Vm) -> Option<u64> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if tty_pop_unread_event(mut vm) is .Some(ev) {
         return .Some(ev)
+    }
+    let pgtk_act = (get_sym_val_opt(vm, "internal--pgtk-active") ?? runtime.value.V_NIL) != runtime.value.V_NIL
+    if pgtk_act {
+        while true {
+            if tty_pop_unread_event(mut vm) is .Some(ev) {
+                return .Some(ev)
+            }
+            if core.host_ui.poll_pgtk_event_to_lisp(mut vm, 25i32) is .Some(ev) {
+                return .Some(ev)
+            }
+        }
     }
     let rbuf: [u8; 256] = [0; 256]
     let tty_evs: Vec<u32> = Vec.with_capacity(64)
@@ -2599,7 +2685,7 @@ priv fn is_read_char_minibuf_keymap(vm: runtime.gc.Vm, km_v: u64) -> bool {
             if runtime.symbol.sym_id_of(def) is .Some(dsid) {
                 let dsi = dsid.to_u64()
                 if dsi < vm.syms.len() {
-                    let dn = vm.syms[dsi].name.clone()
+                    let dn = vm.sym_names[dsi].clone()
                     if dn == "read-char-from-minibuffer-insert-char"
                         || dn == "read-char-from-minibuffer-insert-other"
                     {
@@ -2609,7 +2695,7 @@ priv fn is_read_char_minibuf_keymap(vm: runtime.gc.Vm, km_v: u64) -> bool {
             }
             if runtime.symbol.sym_id_of(k) is .Some(ksid) {
                 let ksi = ksid.to_u64()
-                if ksi < vm.syms.len() && vm.syms[ksi].name == "remap" && runtime.value.is_cons(def) {
+                if ksi < vm.syms.len() && vm.sym_names[ksi] == "remap" && runtime.value.is_cons(def) {
                     if is_read_char_minibuf_keymap(vm, def) {
                         return true
                     }
@@ -2648,7 +2734,7 @@ priv fn tty_is_custom_mb_cmd(vm: runtime.gc.Vm, v: u64) -> bool {
         if si >= vm.syms.len() || (vm.syms[si].flags & runtime.symbol.SYM_FBOUND) == 0 {
             return false
         }
-        let nm = vm.syms[si].name.clone()
+        let nm = vm.sym_names[si].clone()
         if nm == "self-insert-command"
             || nm == "exit-minibuffer"
             || nm == "minibuffer-complete"

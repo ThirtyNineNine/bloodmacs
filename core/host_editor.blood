@@ -645,16 +645,17 @@ pub fn str_bytepos_to_charpos(bs: [u8], multibyte: bool, bytepos: u64) -> u64 {
 
 /// Decodes the character at 0-indexed logical byte offset `byte_pos` in buffer `bi`.
 pub fn decode_buf_char_at(vm: runtime.gc.Vm, bi: u64, byte_pos: u64) -> u32 {
-    let total = vm.host[0].buffers.bufs[bi].gap.len_bytes()
+    let ti = vm.host[0].buffers.text_buf_id(bi.to_u32()).to_u64()
+    let total = vm.host[0].buffers.bufs[ti].gap.len_bytes()
     if byte_pos >= total { return 0 }
-    let mb = vm.host[0].buffers.bufs[bi].gap.multibyte
-    let b0 = vm.host[0].buffers.bufs[bi].gap.byte_at(byte_pos)
+    let mb = vm.host[0].buffers.bufs[ti].gap.multibyte
+    let b0 = vm.host[0].buffers.bufs[ti].gap.byte_at(byte_pos)
     if !mb || b0 < 128u8 { return b0.to_u32() }
     let tmp: Vec<u8> = Vec.with_capacity(5)
     let rem = total - byte_pos
     let take: u64 = if rem < 5 { rem } else { 5 }
     for k in 0..take {
-        tmp.push(vm.host[0].buffers.bufs[bi].gap.byte_at(byte_pos + k))
+        tmp.push(vm.host[0].buffers.bufs[ti].gap.byte_at(byte_pos + k))
     }
     editor.casefiddle.decode_utf8(tmp.view_of(), 0).0
 }
@@ -735,21 +736,30 @@ pub fn switch_buffer_locals(mut vm: runtime.gc.Vm, old_buf: u32, new_buf: u32) {
                 }
             }
         }
-        // Check auto-local symbols that may have been modified via `setq` while `old_buf` was current.
-        let nauto = vm.host[0].buffers.auto_local_syms.len()
-        for k in 0..nauto {
-            let sid = vm.host[0].buffers.auto_local_syms[k]
-            if vm.host[0].buffers.local_variable_p(sid, old_buf) { continue }
-            let si = sid.to_u64()
-            if si >= vm.syms.len() { continue }
-            let cur_v = if (vm.syms[si].flags & runtime.symbol.SYM_BOUND) != 0 {
-                vm.syms[si].val
-            } else {
-                runtime.value.V_UNBOUND
-            }
-            let def_v = vm.host[0].buffers.default_value(sid) ?? runtime.value.V_UNBOUND
-            if cur_v != def_v {
+        // Check auto-local symbols only if untracked direct `obarray.set_sym` occurred since last sync.
+        if vm.host[0].buffers.auto_local_untracked {
+            vm.host[0].buffers.auto_local_untracked = false
+            let nauto = vm.host[0].buffers.auto_local_syms.len()
+            for k in 0..nauto {
+                let sid = vm.host[0].buffers.auto_local_syms[k]
+                let si = sid.to_u64()
+                if si >= vm.syms.len() { continue }
+                let cur_v = if (vm.syms[si].flags & runtime.symbol.SYM_BOUND) != 0 {
+                    vm.syms[si].val
+                } else {
+                    runtime.value.V_UNBOUND
+                }
+                let didx = vm.host[0].buffers.auto_local_def_idx[k]
+                let def_v = if didx != 0xFFFFFFFFu32 {
+                    vm.host[0].buffers.default_locals[didx.to_u64()].val
+                } else {
+                    runtime.value.V_UNBOUND
+                }
+                if cur_v == def_v { continue }
+                if vm.host[0].buffers.local_variable_p(sid, old_buf) { continue }
+                let lidx = vm.host[0].buffers.bufs[oi].locals.len().to_u32()
                 vm.host[0].buffers.bufs[oi].locals.push(editor.buffer.LocalBinding { sym_id: sid, val: cur_v })
+                vm.host[0].buffers.bufs[oi].locals_idx.insert(sid, lidx)
                 if def_v == runtime.value.V_UNBOUND {
                     vm.syms[si].val = runtime.value.V_UNBOUND
                     vm.syms[si].flags = vm.syms[si].flags & (runtime.symbol.SYM_BOUND ^ 0xFFFFFFFFu32)
@@ -783,6 +793,7 @@ pub fn switch_buffer_locals(mut vm: runtime.gc.Vm, old_buf: u32, new_buf: u32) {
 
 /// Checks if an auto-local symbol was mutated in current buffer and materializes it into `locals`.
 priv fn sync_auto_local_current(mut vm: runtime.gc.Vm, sid: u32) {
+    if !vm.host[0].buffers.auto_local_untracked { return }
     let cur = ensure_live_current_buf(mut vm)
     if vm.host[0].buffers.local_variable_p(sid, cur) { return }
     if !sym_is_auto_local(vm, sid) { return }
@@ -795,7 +806,10 @@ priv fn sync_auto_local_current(mut vm: runtime.gc.Vm, sid: u32) {
     }
     let def_v = vm.host[0].buffers.default_value(sid) ?? runtime.value.V_UNBOUND
     if cur_v != def_v {
-        vm.host[0].buffers.bufs[cur.to_u64()].locals.push(editor.buffer.LocalBinding { sym_id: sid, val: cur_v })
+        let ci_u = cur.to_u64()
+        let lidx = vm.host[0].buffers.bufs[ci_u].locals.len().to_u32()
+        vm.host[0].buffers.bufs[ci_u].locals.push(editor.buffer.LocalBinding { sym_id: sid, val: cur_v })
+        vm.host[0].buffers.bufs[ci_u].locals_idx.insert(sid, lidx)
     }
 }
 
@@ -828,8 +842,22 @@ priv fn on_buf_insert_hooks(
     was_modified: bool,
 ) -> Result<(), runtime.pool.HeapError> {
     if delta_chars == 0 { return .Ok(()) }
-    // 1. Overlays
+    // 1. Overlays & non-selected window points (1:1 GNU Emacs `insdel.c` `window->pointm`)
     adjust_overlays_insert(mut vm, bid, old_pt_char, delta_chars, before_markers)
+    let ins0: u64 = if old_pt_char > 0 { old_pt_char - 1 } else { 0 }
+    let sel_wid = vm.host[0].frame.windows.selected_window
+    let nw = vm.host[0].frame.windows.windows.len()
+    for wi in 0..nw {
+        if vm.host[0].frame.windows.windows[wi].alive
+            && vm.host[0].frame.windows.windows[wi].buf_id == bid
+            && vm.host[0].frame.windows.windows[wi].id != sel_wid
+        {
+            let wp = vm.host[0].frame.windows.windows[wi].window_point
+            if wp > ins0 || (before_markers && wp == ins0) {
+                vm.host[0].frame.windows.windows[wi].window_point = wp + delta_chars
+            }
+        }
+    }
     // 2. Undo record (`undo.c:record_insert`)
     undo_record_insert_after(mut vm, old_pt_char, delta_chars, was_modified)?
     // 3. Text properties (intervals)
@@ -887,10 +915,32 @@ priv fn on_buf_insert_hooks(
 
 priv fn on_buf_delete_hooks(mut vm: runtime.gc.Vm, bid: u32, start_char: u64, end_char: u64) {
     if start_char >= end_char { return }
-    adjust_overlays_delete(mut vm, bid, start_char, end_char)
-    if vm.host[0].buf_intervals.remove(bid) is .Some(tree) {
-        editor.intervals.on_delete(vm, mut tree, start_char, end_char)
-        vm.host[0].buf_intervals.insert(bid, move tree)
+    let s0: u64 = if start_char > 0 { start_char - 1 } else { 0 }
+    let e0: u64 = if end_char > 0 { end_char - 1 } else { 0 }
+    let dlen = e0 - s0
+    let sel_wid = vm.host[0].frame.windows.selected_window
+    let nw = vm.host[0].frame.windows.windows.len()
+    for wi in 0..nw {
+        if vm.host[0].frame.windows.windows[wi].alive
+            && vm.host[0].frame.windows.windows[wi].buf_id == bid
+            && vm.host[0].frame.windows.windows[wi].id != sel_wid
+        {
+            let wp = vm.host[0].frame.windows.windows[wi].window_point
+            if wp >= e0 {
+                vm.host[0].frame.windows.windows[wi].window_point = wp - dlen
+            } else if wp > s0 {
+                vm.host[0].frame.windows.windows[wi].window_point = s0
+            }
+        }
+    }
+    if !vm.host[0].buf_overlays.is_empty() {
+        adjust_overlays_delete(mut vm, bid, start_char, end_char)
+    }
+    if !vm.host[0].buf_intervals.is_empty() {
+        if vm.host[0].buf_intervals.remove(bid) is .Some(tree) {
+            editor.intervals.on_delete(vm, mut tree, start_char, end_char)
+            vm.host[0].buf_intervals.insert(bid, move tree)
+        }
     }
 }
 
@@ -1036,16 +1086,28 @@ pub fn undo_list_get(vm: runtime.gc.Vm) -> u64 {
 /// otherwise the buffer's own local binding (created when absent).
 pub fn set_buffer_local_value(mut vm: runtime.gc.Vm, sid: u32, bid: u32, v: u64) {
     let bi = bid.to_u64()
-    let found = false
-    for j in 0..vm.host[0].buffers.bufs[bi].locals.len() {
-        if vm.host[0].buffers.bufs[bi].locals[j].sym_id == sid {
-            vm.host[0].buffers.bufs[bi].locals[j].val = v
-            found = true
-            break
+    let l_len = vm.host[0].buffers.bufs[bi].locals.len()
+    if l_len > 0 && vm.host[0].buffers.bufs[bi].locals[0].sym_id == sid {
+        vm.host[0].buffers.bufs[bi].locals[0].val = v
+    } else {
+        let found = false
+        for j in 0..l_len {
+            if vm.host[0].buffers.bufs[bi].locals[j].sym_id == sid {
+                vm.host[0].buffers.bufs[bi].locals[j].val = v
+                if j > 0 {
+                    let prev0 = vm.host[0].buffers.bufs[bi].locals[0]
+                    vm.host[0].buffers.bufs[bi].locals[0] = vm.host[0].buffers.bufs[bi].locals[j]
+                    vm.host[0].buffers.bufs[bi].locals[j] = prev0
+                }
+                found = true
+                break
+            }
         }
-    }
-    if !found {
-        vm.host[0].buffers.bufs[bi].locals.push(editor.buffer.LocalBinding { sym_id: sid, val: v })
+        if !found {
+            let lidx = vm.host[0].buffers.bufs[bi].locals.len().to_u32()
+            vm.host[0].buffers.bufs[bi].locals.push(editor.buffer.LocalBinding { sym_id: sid, val: v })
+            vm.host[0].buffers.bufs[bi].locals_idx.insert(sid, lidx)
+        }
     }
     if vm.host[0].buffers.current_buf == bid {
         let si = sid.to_u64()
@@ -1056,18 +1118,31 @@ pub fn set_buffer_local_value(mut vm: runtime.gc.Vm, sid: u32, bid: u32, v: u64)
     }
 }
 
-/// `bset_undo_list (current_buffer, v)`.
+/// `bset_undo_list (current_buffer, v)`: updates BOTH the current buffer's local slot AND `vm.syms`
+/// so `let`-binding `buffer-undo-list` (e.g. `c-save-buffer-state`) always sees `SPECPDL_KIND_LOCAL`.
 @inline(always)
 pub fn undo_list_set(mut vm: runtime.gc.Vm, v: u64) {
     if !vm.host.is_empty() && vm.host[0].sym_cache.inited {
         let sid = vm.host[0].sym_cache.buffer_undo_list
         if sid != 0 {
-            core.host.fast_set_sym_id(mut vm, sid, v)
+            let cur = vm.host[0].buffers.current_buf
+            if cur != editor.buffer.BUF_NONE && vm.host[0].buffers.is_alive(cur) {
+                set_buffer_local_value(mut vm, sid, cur, v)
+            } else {
+                core.host.fast_set_sym_id(mut vm, sid, v)
+            }
             return
         }
     }
     if runtime.obarray.intern_soft_str(vm, "buffer-undo-list") is .Some(sv) {
         if runtime.symbol.sym_id_of(sv) is .Some(sid) {
+            if !vm.host.is_empty() {
+                let cur = vm.host[0].buffers.current_buf
+                if cur != editor.buffer.BUF_NONE && vm.host[0].buffers.is_alive(cur) {
+                    set_buffer_local_value(mut vm, sid, cur, v)
+                    return
+                }
+            }
             let si = sid.to_u64()
             if si < vm.syms.len() {
                 vm.syms[si].val = v
@@ -1289,12 +1364,19 @@ priv fn run_undoable_change(mut vm: runtime.gc.Vm) -> runtime.control.Control ne
     if undo_list_get(vm) == runtime.value.V_T {
         return .Ok(runtime.value.V_NIL)
     }
-    let f = core.host.fast_sym_val(vm, vm.host[0].sym_cache.undo_auto_change)
-    if f == runtime.value.V_UNBOUND {
+    let uac_sid = vm.host[0].sym_cache.undo_auto_change
+    let ui = uac_sid.to_u64()
+    if ui == 0 || ui >= vm.syms.len() || (vm.syms[ui].flags & runtime.symbol.SYM_FBOUND) == 0 {
         return .Ok(runtime.value.V_NIL)
     }
     let empty: [u64; 0] = []
-    runtime.eval.funcall(mut vm, f, empty)
+    let uac_fn = vm.syms[ui].func
+    if runtime.value.is_veclike(uac_fn) {
+        if runtime.bytecode.try_exec_closure_readonly(vm, uac_fn, empty) is .Some(rv) {
+            return .Ok(rv)
+        }
+    }
+    runtime.eval.funcall(mut vm, runtime.symbol.sym_val_of(uac_sid), empty)
 }
 
 /// Lisp string holding `[a, b)` of buffer `bid` with its text properties
@@ -1326,10 +1408,12 @@ pub fn alloc_buf_string_with_props(mut vm: runtime.gc.Vm, bid: u32, a: u64, b: u
         let raw = std.bytes.Bytes.into_vec(move out)
         vm.alloc_vec_bytes(move raw, mb)?
     }
-    if vm.host[0].buf_intervals.get_view(bid) is .Some(tree) {
-        let runs = editor.intervals.extract_runs(vm, tree, a, b)
-        if !runs.is_empty() {
-            vm.str_props.insert(runtime.value.as_idx(str_v).to_u32(), move runs)
+    if !vm.host[0].buf_intervals.is_empty() {
+        if vm.host[0].buf_intervals.get_view(bid) is .Some(tree) {
+            let runs = editor.intervals.extract_runs(vm, tree, a, b)
+            if !runs.is_empty() {
+                vm.set_str_props(runtime.value.as_idx(str_v).to_u32(), move runs)
+            }
         }
     }
     .Ok(str_v)
@@ -1384,20 +1468,25 @@ pub fn undo_record_property_changes(
         let covered_end = if tl < end { tl } else { end }
         let p = if beg < covered_end { beg } else { covered_end }
         while p < covered_end {
-            let tree = match vm.host[0].buf_intervals.get_view(bid) {
-                .Some(t) => t,
-                .None => break,
-            }
-            let next = editor.intervals.next_property_change(vm, tree, p, covered_end) ?? covered_end
-            let seg_end = if next <= p { covered_end } else { next }
-            for i in 0..keys.len() {
-                let nv = if i < vals.len() { vals[i] } else { runtime.value.V_NIL }
-                let ov = editor.intervals.get_text_property(vm, tree, p, keys[i])
-                if ov != nv {
-                    changed = true
-                    if undo_record_property_change(mut vm, p, seg_end, keys[i], ov) is .Err(he) {
-                        return runtime.control.sig_of_heap_err(he)
+            let seg_end: u64 = covered_end
+            let diffs: Vec<(u64, u64)> = Vec.new()
+            if vm.host[0].buf_intervals.get_view(bid) is .Some(tree) {
+                let next = editor.intervals.next_property_change(vm, tree, p, covered_end) ?? covered_end
+                seg_end = if next <= p { covered_end } else { next }
+                for i in 0..keys.len() {
+                    let nv = if i < vals.len() { vals[i] } else { runtime.value.V_NIL }
+                    let ov = editor.intervals.get_text_property(vm, tree, p, keys[i])
+                    if ov != nv {
+                        diffs.push((keys[i], ov))
                     }
+                }
+            } else {
+                break
+            }
+            for di in 0..diffs.len() {
+                changed = true
+                if undo_record_property_change(mut vm, p, seg_end, diffs[di].0, diffs[di].1) is .Err(he) {
+                    return runtime.control.sig_of_heap_err(he)
                 }
             }
             p = seg_end
@@ -1682,6 +1771,45 @@ pub fn do_buf_insert_bytes_hooked(
     .Ok(runtime.value.V_NIL)
 }
 
+/// Same as `do_buf_insert_bytes_hooked`, but inserts WITHOUT inheriting adjacent text properties
+/// (1:1 GNU Emacs `indent.c:Findent_to` -> `insert_char`).
+pub fn do_buf_insert_bytes_hooked_no_inherit(
+    mut vm: runtime.gc.Vm,
+    bs: [u8],
+    before_markers: bool,
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if bs.len() == 0 { return .Ok(runtime.value.V_NIL) }
+    let cur = ensure_live_current_buf(mut vm)
+    let ci = cur.to_u64()
+    let hook_pt = vm.host[0].buffers.bufs[ci].pt_char
+    match run_undoable_change(mut vm) {
+        .Ok(_) => (),
+        other => return other,
+    }
+    match run_first_change_hook(mut vm, cur) {
+        .Ok(_) => (),
+        other => return other,
+    }
+    let bc_args: [u64; 2] = [runtime.value.mk_fix(hook_pt.to_i64()), runtime.value.mk_fix(hook_pt.to_i64())]
+    if core.host_editor_edit.run_change_hooks(mut vm, "before-change-functions", bc_args) is .Some(sig) {
+        return sig
+    }
+    match do_buf_insert_bytes_no_inherit(mut vm, bs, before_markers) {
+        .Ok(_) => (),
+        other => return other,
+    }
+    let new_pt = vm.host[0].buffers.bufs[ci].pt_char
+    let ac_args: [u64; 3] = [
+        runtime.value.mk_fix(hook_pt.to_i64()),
+        runtime.value.mk_fix(new_pt.to_i64()),
+        runtime.value.mk_fix(0),
+    ]
+    if core.host_editor_edit.run_change_hooks(mut vm, "after-change-functions", ac_args) is .Some(sig) {
+        return sig
+    }
+    .Ok(runtime.value.V_NIL)
+}
+
 /// `do_buf_delete_region` wrapped in GNU Emacs change notification (see `do_buf_insert_bytes_hooked`).
 pub fn do_buf_delete_region_hooked(
     mut vm: runtime.gc.Vm,
@@ -1698,18 +1826,24 @@ pub fn do_buf_delete_region_hooked(
         .Ok(_) => (),
         other => return other,
     }
-    match run_first_change_hook(mut vm, cur0) {
-        .Ok(_) => (),
-        other => return other,
+    if !vm.host[0].buffers.bufs[ci0].modified {
+        match run_first_change_hook(mut vm, cur0) {
+            .Ok(_) => (),
+            other => return other,
+        }
     }
     let a = if start_char <= end_char { start_char } else { end_char }
     let b = if start_char <= end_char { end_char } else { start_char }
     let cur = ensure_live_current_buf(mut vm)
     let ci = cur.to_u64()
     core.host.ensure_sym_cache(mut vm)
-    let has_ovs = match vm.host[0].buf_overlays.get_view(cur) {
-        .Some(ovs) => !ovs.is_empty(),
-        .None => false,
+    let has_ovs = if vm.host[0].buf_overlays.is_empty() {
+        false
+    } else {
+        match vm.host[0].buf_overlays.get_view(cur) {
+            .Some(ovs) => !ovs.is_empty(),
+            .None => false,
+        }
     }
     let need_before_hooks = core.host.fast_sym_val_or_nil(vm, vm.host[0].sym_cache.inhibit_mod_hooks) == runtime.value.V_NIL
         && (core.host.fast_sym_val_or_nil(vm, vm.host[0].sym_cache.before_change_fns) != runtime.value.V_NIL || has_ovs)
@@ -1744,13 +1878,17 @@ pub fn do_buf_delete_region_hooked(
     }
     let a = a2
     let b = b3
-    let ac_args: [u64; 3] = [
-        runtime.value.mk_fix(a.to_i64()),
-        runtime.value.mk_fix(a.to_i64()),
-        runtime.value.mk_fix((b - a).to_i64()),
-    ]
-    if core.host_editor_edit.run_change_hooks(mut vm, "after-change-functions", ac_args) is .Some(sig) {
-        return sig
+    let need_after_hooks = core.host.fast_sym_val_or_nil(vm, vm.host[0].sym_cache.inhibit_mod_hooks) == runtime.value.V_NIL
+        && (core.host.fast_sym_val_or_nil(vm, vm.host[0].sym_cache.after_change_fns) != runtime.value.V_NIL || has_ovs)
+    if need_after_hooks {
+        let ac_args: [u64; 3] = [
+            runtime.value.mk_fix(a.to_i64()),
+            runtime.value.mk_fix(a.to_i64()),
+            runtime.value.mk_fix((b - a).to_i64()),
+        ]
+        if core.host_editor_edit.run_change_hooks(mut vm, "after-change-functions", ac_args) is .Some(sig) {
+            return sig
+        }
     }
     .Ok(runtime.value.V_NIL)
 }
@@ -1991,13 +2129,17 @@ priv fn interval_tree_to_str_props(vm: runtime.gc.Vm, tree: editor.intervals.Int
 priv fn save_str_tree(mut vm: runtime.gc.Vm, si: u32, tree: editor.intervals.IntervalTree, slen: u64) {
     let runs = interval_tree_to_str_props(vm, tree, slen)
     if runs.is_empty() {
-        let _ = vm.str_props.remove(si)
+        vm.clear_str_props(si)
     } else {
-        vm.str_props.insert(si, move runs)
+        vm.set_str_props(si, move runs)
     }
 }
 
 priv fn str_props_at_fast(vm: runtime.gc.Vm, si: u32, pos: u64) -> u64 {
+    let idx = si.to_u64()
+    if idx >= vm.strings.len() || !vm.strings[idx].has_props {
+        return runtime.value.V_NIL
+    }
     if vm.str_props.get_view(si) is .Some(runs) {
         for i in 0..runs.len() {
             let r = runs[i]
@@ -2053,10 +2195,18 @@ pub fn create_buffer_hooked(mut vm: runtime.gc.Vm, name: str, inhibit_hooks: boo
                         }
                     }
                     if !found_dd {
+                        let lidx = vm.host[0].buffers.bufs[bi].locals.len().to_u32()
                         vm.host[0].buffers.bufs[bi].locals.push(editor.buffer.LocalBinding { sym_id: dd_sid, val: cur_dd })
+                        vm.host[0].buffers.bufs[bi].locals_idx.insert(dd_sid, lidx)
                     }
                 }
             }
+        }
+        // 1:1 GNU Emacs `buffer.c:Fget_buffer_create`: `buffer-undo-list` is ALWAYS per-buffer,
+        // initialized to `t` (disabled) when buffer name starts with space (e.g. `" *temp*"`), else `nil`.
+        if undo_list_sym(vm) is .Some(ul_sid) {
+            let init_ul = if name.starts_with(" ") { runtime.value.V_T } else { runtime.value.V_NIL }
+            set_buffer_local_value(mut vm, ul_sid, bid, init_ul)
         }
     }
     if created && !inhibit_hooks {
@@ -2131,6 +2281,27 @@ pub fn generate_unique_buf_name(vm: runtime.gc.Vm, base: str, ignore: Option<str
     let base_ignored = if ignore is .Some(ig) { ig == base } else { false }
     if base_ignored || vm.host[0].buffers.get_buffer(base) is .None {
         return base.clone()
+    }
+    // 1:1 GNU Emacs `buffer.c:Fgenerate_new_buffer_name`: hidden buffers (leading space, e.g.
+    // `" *temp*"`) append a 6-digit suffix `"-NNNNNN"` instead of `"<2>"`!
+    let sp: u8 = ' '
+    if base.len() > 0 && base.byte(0) == sp {
+        let seed: u64 = (vm.host[0].buffers.bufs.len() * 1103515245u64 + 12345u64 + vm.mut_epoch * 2654435761u64) % 900000u64
+        let step: u64 = 0
+        while step < 900000u64 {
+            let num = 100000u64 + ((seed + step * 7919u64) % 900000u64)
+            let out = std.bytes.Bytes.with_capacity(base.len() + 8)
+            out.push_str(base)
+            let dash: u8 = '-'
+            out.push_byte(dash)
+            push_u64_dec(mut out, num)
+            let cand = std.bytes.Bytes.into_str(move out) ?? base.clone()
+            let cand_ignored = if ignore is .Some(ig) { ig == cand } else { false }
+            if cand_ignored || vm.host[0].buffers.get_buffer(cand) is .None {
+                return cand
+            }
+            step += 1
+        }
     }
     let n: u64 = 2
     while true {
@@ -2263,16 +2434,23 @@ priv fn subr_buffer_live_p(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -
 
 priv fn subr_buffer_list(mut vm: runtime.gc.Vm, arg_len: u64) -> runtime.control.Control {
     if arg_len > 1 { return core.host.wrong_arity() }
-    let cur = ensure_live_current_buf(mut vm)
+    let _ = ensure_live_current_buf(mut vm)
     let nbufs = vm.host[0].buffers.bufs.len()
     let ids: Vec<u32> = Vec.with_capacity(nbufs)
-    if vm.host[0].buffers.is_alive(cur) {
-        ids.push(cur)
+    let seen: Vec<bool> = Vec.with_capacity(nbufs)
+    for _ in 0..nbufs { seen.push(false) }
+    let mlen = vm.host[0].buffers.mru_order.len()
+    for i in 0..mlen {
+        let id = vm.host[0].buffers.mru_order[i]
+        let idx = id.to_u64()
+        if idx < nbufs && vm.host[0].buffers.bufs[idx].alive && !seen[idx] {
+            seen[idx] = true
+            ids.push(id)
+        }
     }
     for i in 0..nbufs {
-        let id = i.to_u32()
-        if id != cur && vm.host[0].buffers.bufs[i].alive {
-            ids.push(id)
+        if vm.host[0].buffers.bufs[i].alive && !seen[i] {
+            ids.push(i.to_u32())
         }
     }
     let acc = runtime.value.V_NIL
@@ -2357,9 +2535,58 @@ priv fn subr_kill_buffer(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> 
         }
         if !vm.host[0].buffers.is_alive(bid) { return .Ok(runtime.value.V_T) }
     }
+    // 1:1 GNU Emacs `buffer.c:2045`: call `replace-buffer-in-windows` BEFORE destroying `bid`
+    // so dedicated windows / tabs / frames close or switch cleanly (`tab-bar-tests` bug#71386).
+    // Preserve `current_buf` across `replace-buffer-in-windows` when killing a non-current buffer
+    // (`buffer.c:Fkill_buffer` uses `record_unwind_current_buffer` when `b != current_buffer`).
+    let saved_cur_before_rbiw = vm.host[0].buffers.current_buf
+    if runtime.obarray.intern_soft_str(vm, "replace-buffer-in-windows") is .Some(rbiw_sym) {
+        if runtime.symbol.sym_id_of(rbiw_sym) is .Some(rsid) {
+            let rsi = rsid.to_u64()
+            if rsi < vm.syms.len() && (vm.syms[rsi].flags & runtime.symbol.SYM_FBOUND) != 0 {
+                let rargs: [u64; 1] = [bh_kill]
+                let _ = runtime.eval.funcall(mut vm, rbiw_sym, rargs)
+                if saved_cur_before_rbiw != bid
+                    && saved_cur_before_rbiw != editor.buffer.BUF_NONE
+                    && vm.host[0].buffers.is_alive(saved_cur_before_rbiw)
+                {
+                    let cur_after_rbiw = vm.host[0].buffers.current_buf
+                    if cur_after_rbiw != saved_cur_before_rbiw {
+                        switch_buffer_locals(mut vm, cur_after_rbiw, saved_cur_before_rbiw)
+                        let _ = vm.host[0].buffers.set_buffer(saved_cur_before_rbiw)
+                    }
+                }
+                if !vm.host[0].buffers.is_alive(bid) { return .Ok(runtime.value.V_T) }
+            }
+        }
+    }
+    // 1:1 GNU Emacs `buffer.c:Fkill_buffer`: kill live processes attached to `bid` before destroying it
+    // (prevents PTY/pipe fd leaks across `with-temp-buffer` in `term-tests`, `eshell`, `jsonrpc`).
+    core.host_os.kill_buffer_processes(mut vm, bh_kill)
     let was_cur = vm.host[0].buffers.current_buf == bid
     if was_cur {
         switch_buffer_locals(mut vm, bid, editor.buffer.BUF_NONE)
+    }
+    // 1:1 GNU Emacs `buffer.c:Fkill_buffer` + `Fbuffer_file_name`: preserve `buf_file_names`
+    // from `bid`'s saved locals so `(buffer-file-name killed-buf)` still returns the visited file name.
+    let bi_k = bid.to_u64()
+    if bi_k < vm.host[0].buffers.bufs.len() {
+        if runtime.obarray.intern_soft_str(vm, "buffer-file-name") is .Some(bfn_sym) {
+            if runtime.symbol.sym_id_of(bfn_sym) is .Some(sid) {
+                let nloc = vm.host[0].buffers.bufs[bi_k].locals.len()
+                for j in 0..nloc {
+                    if vm.host[0].buffers.bufs[bi_k].locals[j].sym_id == sid {
+                        let lv = vm.host[0].buffers.bufs[bi_k].locals[j].val
+                        if core.host.extract_str(vm, lv) is .Some(s) {
+                            vm.host[0].buf_file_names.insert(bid, s)
+                        } else if lv == runtime.value.V_NIL {
+                            let _ = vm.host[0].buf_file_names.remove(bid)
+                        }
+                        break
+                    }
+                }
+            }
+        }
     }
     let _ = vm.host[0].buf_intervals.remove(bid)
     if vm.host[0].buf_overlays.remove(bid) is .Some(otree) {
@@ -2382,7 +2609,6 @@ priv fn subr_kill_buffer(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> 
         }
     }
     let _ = vm.host[0].buf_undos.remove(bid)
-    let _ = vm.host[0].buf_file_names.remove(bid)
     let _ = vm.host[0].buf_local_maps.remove(bid)
     let _ = vm.host[0].buf_handles.remove(bid)
     let killed = vm.host[0].buffers.kill_buffer(bid)
@@ -2567,7 +2793,23 @@ priv fn subr_rename_buffer(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -
             other => return other,
         }
     }
-    core.host.alloc_str_ctrl(mut vm, final_name)
+    // 1:1 GNU Emacs `buffer.c:1743`: directly invoke `uniquify--rename-buffer-advice` if fbound,
+    // then re-fetch the current buffer's name!
+    if runtime.obarray.intern_soft_str(vm, "uniquify--rename-buffer-advice") is .Some(ua_sym) {
+        if runtime.symbol.sym_id_of(ua_sym) is .Some(uasid) {
+            let uasi = uasid.to_u64()
+            if uasi < vm.syms.len() && (vm.syms[uasi].flags & runtime.symbol.SYM_FBOUND) != 0 {
+                let uargs: [u64; 2] = [name_v, core.host.bool_val(unique)]
+                match runtime.eval.funcall(mut vm, ua_sym, uargs) {
+                    .Ok(_) => (),
+                    other => return other,
+                }
+            }
+        }
+    }
+    let cur_after = ensure_live_current_buf(mut vm)
+    let final_after = vm.host[0].buffers.bufs[cur_after.to_u64()].name.clone()
+    core.host.alloc_str_ctrl(mut vm, final_after)
 }
 
 priv fn resolve_opt_buf_arg(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> Result<u32, runtime.control.Control> {
@@ -2612,26 +2854,26 @@ priv fn subr_buffer_file_name(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64
         .Ok(b) => b,
         .Err(c) => return c,
     }
-    if !vm.host[0].buffers.is_alive(bid) { return .Ok(runtime.value.V_NIL) }
-    if runtime.obarray.intern_soft_str(vm, "buffer-file-name") is .Some(bfn_sym) {
-        if runtime.symbol.sym_id_of(bfn_sym) is .Some(sid) {
-            if bid == vm.host[0].buffers.current_buf {
-                let si = sid.to_u64()
-                if si < vm.syms.len() && (vm.syms[si].flags & runtime.symbol.SYM_BOUND) != 0 {
-                    let v = vm.syms[si].val
-                    if is_live_str(vm, v) || v == runtime.value.V_NIL {
+    if vm.host[0].buffers.is_alive(bid) {
+        if runtime.obarray.intern_soft_str(vm, "buffer-file-name") is .Some(bfn_sym) {
+            if runtime.symbol.sym_id_of(bfn_sym) is .Some(sid) {
+                if bid == vm.host[0].buffers.current_buf {
+                    let si = sid.to_u64()
+                    if si < vm.syms.len() && (vm.syms[si].flags & runtime.symbol.SYM_BOUND) != 0 {
+                        let v = vm.syms[si].val
                         if is_live_str(vm, v) { return .Ok(v) }
+                        if v == runtime.value.V_NIL { return .Ok(runtime.value.V_NIL) }
                     }
-                }
-            } else {
-                let bi = bid.to_u64()
-                let nloc = vm.host[0].buffers.bufs[bi].locals.len()
-                for j in 0..nloc {
-                    if vm.host[0].buffers.bufs[bi].locals[j].sym_id == sid {
-                        let lv = vm.host[0].buffers.bufs[bi].locals[j].val
-                        if is_live_str(vm, lv) { return .Ok(lv) }
-                        if lv == runtime.value.V_NIL { return .Ok(runtime.value.V_NIL) }
-                        break
+                } else {
+                    let bi = bid.to_u64()
+                    let nloc = vm.host[0].buffers.bufs[bi].locals.len()
+                    for j in 0..nloc {
+                        if vm.host[0].buffers.bufs[bi].locals[j].sym_id == sid {
+                            let lv = vm.host[0].buffers.bufs[bi].locals[j].val
+                            if is_live_str(vm, lv) { return .Ok(lv) }
+                            if lv == runtime.value.V_NIL { return .Ok(runtime.value.V_NIL) }
+                            break
+                        }
                     }
                 }
             }
@@ -2709,14 +2951,21 @@ pub fn fast_insert_1(mut vm: runtime.gc.Vm, arg: u64) -> runtime.control.Control
             .Some(ovs) => !ovs.is_empty(),
             .None => false,
         }
-        let no_hooks = (core.host.fast_sym_val_or_nil(vm, vm.host[0].sym_cache.inhibit_mod_hooks) != runtime.value.V_NIL
+        let uac_sid = vm.host[0].sym_cache.undo_auto_change.to_u64()
+        let uac_fbound = uac_sid != 0 && uac_sid < vm.syms.len() && (vm.syms[uac_sid].flags & runtime.symbol.SYM_FBOUND) != 0
+        let no_change_hooks = core.host.fast_sym_val_or_nil(vm, vm.host[0].sym_cache.inhibit_mod_hooks) != runtime.value.V_NIL
             || (core.host.fast_sym_val_or_nil(vm, vm.host[0].sym_cache.before_change_fns) == runtime.value.V_NIL
                 && core.host.fast_sym_val_or_nil(vm, vm.host[0].sym_cache.after_change_fns) == runtime.value.V_NIL
                 && !has_ovs
-                && vm.host[0].buffers.bufs[ti].modified))
-            && (undo_list_get(vm) == runtime.value.V_T || core.host.fast_sym_val(vm, vm.host[0].sym_cache.undo_auto_change) == runtime.value.V_UNBOUND)
+                && vm.host[0].buffers.bufs[ti].modified)
         let needs_conv = src_mb != buf_mb && !text.unicode_props.is_all_ascii(vm.strings[si].bytes.view_of())
-        if no_hooks && !needs_conv {
+        if no_change_hooks && !needs_conv {
+            if undo_list_get(vm) != runtime.value.V_T && uac_fbound {
+                match run_undoable_change(mut vm) {
+                    .Ok(_) => (),
+                    other => return other,
+                }
+            }
             return do_buf_insert_str_zero_clone(mut vm, si, false)
         }
         let raw = vm.strings[si].bytes.clone()
@@ -2888,7 +3137,12 @@ priv fn subr_insert_char(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> 
             out.push(one[j])
         }
     }
-    do_buf_insert_bytes_hooked(mut vm, out.view_of(), false, .None)
+    let inherit = arg_len >= 3 && vm.arg_stack[arg_base + 2] != runtime.value.V_NIL
+    if inherit {
+        do_buf_insert_bytes_hooked(mut vm, out.view_of(), false, .None)
+    } else {
+        do_buf_insert_bytes_hooked_no_inherit(mut vm, out.view_of(), false)
+    }
 }
 
 pub fn fast_delete_region(mut vm: runtime.gc.Vm, s_v: u64, e_v: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
@@ -2953,13 +3207,15 @@ priv fn subr_erase_buffer(mut vm: runtime.gc.Vm, arg_len: u64) -> runtime.contro
 priv fn subr_goto_char(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
     if arg_len != 1 { return core.host.wrong_arity() }
     let _ = ensure_live_current_buf(mut vm)
-    let p_i = match extract_pos_i64(mut vm, vm.arg_stack[arg_base]) {
+    let pos_v = vm.arg_stack[arg_base]
+    let p_i = match extract_pos_i64(mut vm, pos_v) {
         .Ok(v) => v,
         .Err(c) => return c,
     }
     let pos_u: u64 = if p_i < 1 { 1 } else { p_i.to_u64() }
-    let res = vm.host[0].buffers.goto_char(pos_u)
-    .Ok(runtime.value.mk_fix(res.to_i64()))
+    let _ = vm.host[0].buffers.goto_char(pos_u)
+    // 1:1 GNU Emacs `editfns.c:Fgoto_char`: return POSITION (integer or marker) untouched.
+    .Ok(pos_v)
 }
 
 priv fn do_forward_char(mut vm: runtime.gc.Vm, n: i64) -> runtime.control.Control {
@@ -3009,38 +3265,47 @@ priv fn subr_forward_line(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) ->
 
 /// Computes `(bytepos, charpos)` of line-beginning-position for optional arg `n` (default 1) without moving point.
 priv fn calc_line_bol(vm: runtime.gc.Vm, bi: u64, n: i64) -> (u64, u64) {
+    let ti = vm.host[0].buffers.text_buf_id(bi.to_u32()).to_u64()
     let from_b = vm.host[0].buffers.bufs[bi].pt_byte
     let beg_b = vm.host[0].buffers.bufs[bi].begv_byte
     let end_b = vm.host[0].buffers.bufs[bi].zv_byte
-    let res = vm.host[0].buffers.bufs[bi].gap.forward_line_in_range(from_b, n - 1, beg_b, end_b)
+    let res = vm.host[0].buffers.bufs[ti].gap.forward_line_in_range(from_b, n - 1, beg_b, end_b)
     let nb = res.0
     let nc = if nb == beg_b {
         vm.host[0].buffers.bufs[bi].begv_char
     } else if nb == end_b {
         vm.host[0].buffers.bufs[bi].zv_char
     } else {
-        vm.host[0].buffers.bufs[bi].gap.bytepos_to_charpos(nb)
+        vm.host[0].buffers.bufs[ti].gap.bytepos_to_charpos(nb)
     }
     (nb, nc)
 }
 
 /// Computes `(bytepos, charpos)` of line-end-position for optional arg `n` (default 1) without moving point.
 priv fn calc_line_eol(vm: runtime.gc.Vm, bi: u64, n: i64) -> (u64, u64) {
+    let ti = vm.host[0].buffers.text_buf_id(bi.to_u32()).to_u64()
     let beg_b = vm.host[0].buffers.bufs[bi].begv_byte
     let end_b = vm.host[0].buffers.bufs[bi].zv_byte
     let start_b = if n == 1 {
         vm.host[0].buffers.bufs[bi].pt_byte
     } else {
-        vm.host[0].buffers.bufs[bi].gap.forward_line_in_range(
+        let fl = vm.host[0].buffers.bufs[ti].gap.forward_line_in_range(
             vm.host[0].buffers.bufs[bi].pt_byte,
             n - 1,
             beg_b,
             end_b,
-        ).0
+        )
+        // 1:1 GNU Emacs `editfns.c:Fline_end_position` / `cmds.c:Fend_of_line`:
+        // when moving backward (n < 1) hits BEGV before completing N - 1 lines,
+        // stop at BEGV instead of scanning forward to the end of the first line.
+        if n < 1 && fl.1 != 0 {
+            return (beg_b, vm.host[0].buffers.bufs[bi].begv_char)
+        }
+        fl.0
     }
     let nl: u8 = '\n'
     let p = start_b
-    while p < end_b && vm.host[0].buffers.bufs[bi].gap.byte_at(p) != nl {
+    while p < end_b && vm.host[0].buffers.bufs[ti].gap.byte_at(p) != nl {
         p += 1
     }
     let nc = if p == beg_b {
@@ -3048,7 +3313,7 @@ priv fn calc_line_eol(vm: runtime.gc.Vm, bi: u64, n: i64) -> (u64, u64) {
     } else if p == end_b {
         vm.host[0].buffers.bufs[bi].zv_char
     } else {
-        vm.host[0].buffers.bufs[bi].gap.bytepos_to_charpos(p)
+        vm.host[0].buffers.bufs[ti].gap.bytepos_to_charpos(p)
     }
     (p, nc)
 }
@@ -3101,7 +3366,8 @@ priv fn subr_line_pos_or_move(
                         let nc = runtime.value.as_fix(cv).to_u64()
                         if nc != final_c {
                             final_c = nc
-                            final_b = vm.host[0].buffers.bufs[ci].gap.charpos_to_bytepos(final_c)
+                            let ti_f = vm.host[0].buffers.text_buf_id(cur).to_u64()
+                            final_b = vm.host[0].buffers.bufs[ti_f].gap.charpos_to_bytepos(final_c)
                         }
                     }
                 },
@@ -3125,10 +3391,11 @@ priv fn subr_bolp(mut vm: runtime.gc.Vm, arg_len: u64) -> runtime.control.Contro
     if arg_len != 0 { return core.host.wrong_arity() }
     let cur = ensure_live_current_buf(mut vm)
     let ci = cur.to_u64()
+    let ti = vm.host[0].buffers.text_buf_id(cur).to_u64()
     let pt_b = vm.host[0].buffers.bufs[ci].pt_byte
     let beg_b = vm.host[0].buffers.bufs[ci].begv_byte
     let nl: u8 = '\n'
-    let ok = pt_b == beg_b || vm.host[0].buffers.bufs[ci].gap.byte_at(pt_b - 1) == nl
+    let ok = pt_b <= beg_b || vm.host[0].buffers.bufs[ti].gap.byte_at(pt_b - 1) == nl
     .Ok(core.host.bool_val(ok))
 }
 
@@ -3136,10 +3403,11 @@ priv fn subr_eolp(mut vm: runtime.gc.Vm, arg_len: u64) -> runtime.control.Contro
     if arg_len != 0 { return core.host.wrong_arity() }
     let cur = ensure_live_current_buf(mut vm)
     let ci = cur.to_u64()
+    let ti = vm.host[0].buffers.text_buf_id(cur).to_u64()
     let pt_b = vm.host[0].buffers.bufs[ci].pt_byte
     let end_b = vm.host[0].buffers.bufs[ci].zv_byte
     let nl: u8 = '\n'
-    let ok = pt_b == end_b || vm.host[0].buffers.bufs[ci].gap.byte_at(pt_b) == nl
+    let ok = pt_b >= end_b || vm.host[0].buffers.bufs[ti].gap.byte_at(pt_b) == nl
     .Ok(core.host.bool_val(ok))
 }
 
@@ -3238,7 +3506,7 @@ priv fn alloc_buf_substr(mut vm: runtime.gc.Vm, start_char: u64, end_char: u64, 
                 pos = seg_end
             }
             if !runs.is_empty() {
-                vm.str_props.insert(runtime.value.as_idx(str_v).to_u32(), move runs)
+                vm.set_str_props(runtime.value.as_idx(str_v).to_u32(), move runs)
             }
         }
     }
@@ -3603,20 +3871,24 @@ priv fn subr_set_marker_insertion_type(mut vm: runtime.gc.Vm, arg_base: u64, arg
 priv fn subr_make_local_variable(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
     if arg_len != 1 { return core.host.wrong_arity() }
     let sym = vm.arg_stack[arg_base]
-    let .Some(sid) = runtime.subr_data.unwrap_sym_id(vm, sym) else { return core.host.wrong_type(sym) }
+    let .Some(sid0) = runtime.subr_data.unwrap_sym_id(vm, sym) else { return core.host.wrong_type(sym) }
+    let sid = runtime.eval.resolve_var_alias(vm, sid0)
     let si = sid.to_u64()
     if si >= vm.syms.len() { return core.host.wrong_type(sym) }
     if (vm.syms[si].flags & runtime.symbol.SYM_CONSTANT) != 0 {
         return .Signal { sym: runtime.symbol.SYM_SETTING_CONSTANT, data: sym }
     }
-    let _ = ensure_live_current_buf(mut vm)
+    let cur = ensure_live_current_buf(mut vm)
     vm.syms[si].flags = vm.syms[si].flags | runtime.symbol.SYM_LOCALIZED
     let cur_v = if (vm.syms[si].flags & runtime.symbol.SYM_BOUND) != 0 {
         vm.syms[si].val
     } else {
         runtime.value.V_UNBOUND
     }
-    if vm.host[0].buffers.default_value(sid) is .None {
+    // 1:1 GNU Emacs `data.c:Fmake_local_variable`: if `sid` is NOT yet local in `cur`,
+    // `vm.syms[si].val` IS the current (possibly dynamically let-bound!) default value,
+    // so ALWAYS sync `default_value(sid)` to `cur_v` before creating the local slot!
+    if !vm.host[0].buffers.local_variable_p(sid, cur) {
         vm.host[0].buffers.setq_default(sid, cur_v)
     }
     match vm.host[0].buffers.make_local_variable(sid, cur_v) {
@@ -3628,19 +3900,20 @@ priv fn subr_make_local_variable(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: 
 priv fn subr_make_variable_buffer_local(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
     if arg_len != 1 { return core.host.wrong_arity() }
     let sym = vm.arg_stack[arg_base]
-    let .Some(sid) = runtime.subr_data.unwrap_sym_id(vm, sym) else { return core.host.wrong_type(sym) }
+    let .Some(sid0) = runtime.subr_data.unwrap_sym_id(vm, sym) else { return core.host.wrong_type(sym) }
+    let sid = runtime.eval.resolve_var_alias(vm, sid0)
     let si = sid.to_u64()
     if si >= vm.syms.len() { return core.host.wrong_type(sym) }
     if (vm.syms[si].flags & runtime.symbol.SYM_CONSTANT) != 0 {
         return .Signal { sym: runtime.symbol.SYM_SETTING_CONSTANT, data: sym }
     }
-    let _ = ensure_live_current_buf(mut vm)
+    let cur = ensure_live_current_buf(mut vm)
     vm.syms[si].flags = vm.syms[si].flags | runtime.symbol.SYM_AUTO_LOCAL | runtime.symbol.SYM_LOCALIZED
     if (vm.syms[si].flags & runtime.symbol.SYM_BOUND) == 0 {
         vm.syms[si].val = runtime.value.V_NIL
         vm.syms[si].flags = vm.syms[si].flags | runtime.symbol.SYM_BOUND
     }
-    if vm.host[0].buffers.default_value(sid) is .None {
+    if !vm.host[0].buffers.local_variable_p(sid, cur) {
         vm.host[0].buffers.setq_default(sid, vm.syms[si].val)
     }
     vm.host[0].buffers.make_variable_buffer_local(sid)
@@ -3689,7 +3962,7 @@ priv fn subr_local_variable_p(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64
         sync_auto_local_current(mut vm, sid)
     }
     let si = sid.to_u64()
-    let is_always = si < vm.syms.len() && is_always_local_per_buffer_var(vm.syms[si].name)
+    let is_always = si < vm.syms.len() && is_always_local_per_buffer_var(vm.sym_names[si])
     let is_loc = is_always || vm.host[0].buffers.local_variable_p(sid, bid)
     if if_set {
         return .Ok(core.host.bool_val(is_loc || sym_is_auto_local(vm, sid)))
@@ -3700,7 +3973,8 @@ priv fn subr_local_variable_p(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64
 priv fn subr_default_value(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
     if arg_len != 1 { return core.host.wrong_arity() }
     let sym = vm.arg_stack[arg_base]
-    let .Some(sid) = runtime.subr_data.unwrap_sym_id(vm, sym) else { return core.host.wrong_type(sym) }
+    let .Some(sid0) = runtime.subr_data.unwrap_sym_id(vm, sym) else { return core.host.wrong_type(sym) }
+    let sid = runtime.eval.resolve_var_alias(vm, sid0)
     let si = sid.to_u64()
     if si >= vm.syms.len() { return core.host.wrong_type(sym) }
     if !vm.host.is_empty() {
@@ -3736,7 +4010,7 @@ priv fn fire_var_watchers_he(
     let .Some(sid0) = runtime.symbol.sym_id_of(sym) else { return .None }
     let sid = runtime.eval.resolve_var_alias(vm, sid0)
     let si = sid.to_u64()
-    if si >= vm.syms.len() { return .None }
+    if si >= vm.syms.len() || (vm.syms[si].flags & runtime.symbol.SYM_HAS_WATCHERS) == 0 { return .None }
     let .Some(wkey) = runtime.obarray.intern_soft_str(vm, "internal--var-watchers") else { return .None }
     let wlist = editor.intervals.plist_get(vm, vm.syms[si].plist, wkey)
     if wlist == runtime.value.V_NIL { return .None }
@@ -3769,7 +4043,8 @@ priv fn subr_set_default(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> 
     if arg_len != 2 { return core.host.wrong_arity() }
     let sym = vm.arg_stack[arg_base]
     let val = vm.arg_stack[arg_base + 1]
-    let .Some(sid) = runtime.subr_data.unwrap_sym_id(vm, sym) else { return core.host.wrong_type(sym) }
+    let .Some(sid0) = runtime.subr_data.unwrap_sym_id(vm, sym) else { return core.host.wrong_type(sym) }
+    let sid = runtime.eval.resolve_var_alias(vm, sid0)
     let si = sid.to_u64()
     if si >= vm.syms.len() { return core.host.wrong_type(sym) }
     let fl = vm.syms[si].flags
@@ -3805,7 +4080,8 @@ priv fn subr_set_default(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> 
 priv fn subr_default_boundp(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
     if arg_len != 1 { return core.host.wrong_arity() }
     let sym = vm.arg_stack[arg_base]
-    let .Some(sid) = runtime.subr_data.unwrap_sym_id(vm, sym) else { return core.host.wrong_type(sym) }
+    let .Some(sid0) = runtime.subr_data.unwrap_sym_id(vm, sym) else { return core.host.wrong_type(sym) }
+    let sid = runtime.eval.resolve_var_alias(vm, sid0)
     let si = sid.to_u64()
     if si >= vm.syms.len() { return core.host.wrong_type(sym) }
     if !vm.host.is_empty() {
@@ -3827,7 +4103,8 @@ priv fn subr_default_boundp(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) 
 priv fn subr_kill_local_variable(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len != 1 { return core.host.wrong_arity() }
     let sym = vm.arg_stack[arg_base]
-    let .Some(sid) = runtime.symbol.sym_id_of(sym) else { return core.host.wrong_type(sym) }
+    let .Some(sid0) = runtime.symbol.sym_id_of(sym) else { return core.host.wrong_type(sym) }
+    let sid = runtime.eval.resolve_var_alias(vm, sid0)
     let si = sid.to_u64()
     if si >= vm.syms.len() { return core.host.wrong_type(sym) }
     let cur = ensure_live_current_buf(mut vm)
@@ -3865,7 +4142,7 @@ priv fn subr_kill_all_local_variables(mut vm: runtime.gc.Vm, arg_base: u64, arg_
     let kill_perm = arg_len == 1 && vm.arg_stack[arg_base] != runtime.value.V_NIL
     let is_reset = if arg_len == 1 {
         if runtime.symbol.sym_id_of(vm.arg_stack[arg_base]) is .Some(asid) {
-            asid.to_u64() < vm.syms.len() && vm.syms[asid.to_u64()].name == "reset"
+            asid.to_u64() < vm.syms.len() && vm.sym_names[asid.to_u64()] == "reset"
         } else { false }
     } else { false }
     // 1:1 GNU Emacs `buffer.c:Fkill_all_local_variables`: run `change-major-mode-hook` FIRST
@@ -3905,7 +4182,7 @@ priv fn subr_kill_all_local_variables(mut vm: runtime.gc.Vm, arg_base: u64, arg_
         let lb = vm.host[0].buffers.bufs[ci].locals[j]
         let sid = lb.sym_id
         let si = sid.to_u64()
-        let sname = if si < vm.syms.len() { vm.syms[si].name.clone() } else { "" }
+        let sname = if si < vm.syms.len() { vm.sym_names[si].clone() } else { "" }
         // `buffer.c` `init_buffer_once` `-1` always-local per-buffer slots survive `kill-all-local-variables`
         // (even with `KILL-PERMANENT = t`); `truncate-lines` & `buffer-file-coding-system` are built-in permanent locals.
         let is_always_slot = sname == "buffer-file-name" || sname == "default-directory"
@@ -3960,6 +4237,12 @@ priv fn subr_kill_all_local_variables(mut vm: runtime.gc.Vm, arg_base: u64, arg_
         }
     }
     vm.host[0].buffers.bufs[ci].locals = kept
+    vm.host[0].buffers.bufs[ci].locals_idx.clear()
+    let kept_len = vm.host[0].buffers.bufs[ci].locals.len()
+    for kj in 0..kept_len {
+        let ksid = vm.host[0].buffers.bufs[ci].locals[kj].sym_id
+        vm.host[0].buffers.bufs[ci].locals_idx.insert(ksid, kj.to_u32())
+    }
     if is_reset {
         let _ = vm.host[0].buf_file_names.remove(cur)
         vm.host[0].buffers.bufs[ci].read_only = false
@@ -4054,9 +4337,11 @@ pub fn fast_put_text_property_4(
     let r0 = lo.to_u64()
     let r1 = hi.to_u64()
     if r0 >= r1 { return .Ok(runtime.value.V_NIL) }
-    match undo_record_property_changes(mut vm, bid, r0, r1, [prop], [val]) {
-        .Ok(_) => (),
-        sig => return sig,
+    if undo_list_get(vm) != runtime.value.V_T {
+        match undo_record_property_changes(mut vm, bid, r0, r1, [prop], [val]) {
+            .Ok(_) => (),
+            sig => return sig,
+        }
     }
     let tree = take_or_init_buf_intervals(mut vm, bid)
     let res = editor.intervals.put_text_property(mut vm, mut tree, r0, r1, prop, val)
@@ -4407,18 +4692,29 @@ priv fn subr_prop_change(
     // Validate `pos` bounds
     match target {
         .Buf(bid) => {
-            let max_c = vm.host[0].buffers.gap_len_chars_at(bid.to_u64()).to_i64() + 1
+            let bi = bid.to_u64()
+            let max_c = vm.host[0].buffers.gap_len_chars_at(bi).to_i64() + 1
+            let begv_c = if bi < vm.host[0].buffers.bufs.len() && vm.host[0].buffers.bufs[bi].alive {
+                vm.host[0].buffers.bufs[bi].begv_char.to_i64()
+            } else { 1 }
+            let zv_c = if bi < vm.host[0].buffers.bufs.len() && vm.host[0].buffers.bufs[bi].alive {
+                vm.host[0].buffers.bufs[bi].zv_char.to_i64()
+            } else { max_c }
             if p_i < 1 || p_i > max_c {
                 return .Signal { sym: runtime.symbol.SYM_ARGS_OUT_OF_RANGE, data: runtime.value.V_NIL }
             }
             if has_limit && ((forward && lim_i <= p_i) || (!forward && lim_i >= p_i)) {
                 return .Ok(runtime.value.mk_fix(lim_i))
             }
-            let tree_lim: u64 = if has_limit {
-                if lim_i < 1 { 1 } else { lim_i.to_u64() }
+            // 1:1 GNU Emacs `textprop.c:validate_interval_range`: respect narrowing `[BEGV, ZV]`
+            // when `pos` lies inside the accessible portion of the buffer.
+            let in_narrow = p_i >= begv_c && p_i <= zv_c
+            let bound_lim: i64 = if forward {
+                if in_narrow && (!has_limit || lim_i > zv_c) { zv_c } else if has_limit { lim_i } else { 0 }
             } else {
-                0
+                if in_narrow && (!has_limit || lim_i < begv_c) { begv_c } else if has_limit { lim_i } else { 0 }
             }
+            let tree_lim: u64 = if bound_lim > 0 { bound_lim.to_u64() } else { 0 }
             let found: Option<u64> = match vm.host[0].buf_intervals.get_view(bid) {
                 .Some(tree) => if forward {
                     if single_prop {
@@ -4437,10 +4733,18 @@ priv fn subr_prop_change(
             }
             match found {
                 .Some(pos_res) => {
+                    let pr_i = pos_res.to_i64()
+                    if in_narrow && ((forward && pr_i >= zv_c) || (!forward && pr_i <= begv_c)) {
+                        if has_limit {
+                            let clamped_lim = if forward && lim_i > zv_c { zv_c } else if !forward && lim_i < begv_c { begv_c } else { lim_i }
+                            return .Ok(runtime.value.mk_fix(clamped_lim))
+                        }
+                        return .Ok(runtime.value.V_NIL)
+                    }
                     if has_limit && pos_res == tree_lim {
                         return .Ok(runtime.value.mk_fix(lim_i))
                     }
-                    .Ok(runtime.value.mk_fix(pos_res.to_i64()))
+                    .Ok(runtime.value.mk_fix(pr_i))
                 },
                 .None => .Ok(runtime.value.V_NIL),
             }
@@ -4775,7 +5079,45 @@ priv fn subr_overlay_get(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> 
     core.host.ensure_host(mut vm)
     let .Some(pair) = resolve_live_overlay(vm, uid) else { return .Ok(runtime.value.V_NIL) }
     let val = match vm.host[0].buf_overlays.get_view(pair.0) {
-        .Some(otree) => editor.overlay.overlay_get(vm, otree, pair.1, prop),
+        .Some(otree) => {
+            let direct = editor.overlay.overlay_get(vm, otree, pair.1, prop)
+            if direct != runtime.value.V_NIL {
+                direct
+            } else {
+                // 1:1 GNU Emacs `buffer.c:Foverlay_get`: fall back to `(get (overlay-get ov 'category) prop)`.
+                if runtime.obarray.intern_soft_str(vm, "category") is .Some(cat_sym) {
+                    if prop != cat_sym {
+                        let cat_v = editor.overlay.overlay_get(vm, otree, pair.1, cat_sym)
+                        if runtime.symbol.sym_id_of(cat_v) is .Some(csid) {
+                            let csi = csid.to_u64()
+                            let found = runtime.value.V_NIL
+                            if csi < vm.syms.len() {
+                                let pl = vm.syms[csi].plist
+                                let steps: u32 = 0
+                                while runtime.value.is_cons(pl) && steps < 512 {
+                                    let k = vm.car_fast(pl)
+                                    let rest = vm.cdr_fast(pl)
+                                    if !runtime.value.is_cons(rest) { break }
+                                    if k == prop {
+                                        found = vm.car_fast(rest)
+                                        break
+                                    }
+                                    pl = vm.cdr_fast(rest)
+                                    steps += 1
+                                }
+                            }
+                            found
+                        } else {
+                            runtime.value.V_NIL
+                        }
+                    } else {
+                        runtime.value.V_NIL
+                    }
+                } else {
+                    runtime.value.V_NIL
+                }
+            }
+        },
         .None => runtime.value.V_NIL,
     }
     .Ok(val)
@@ -4894,33 +5236,37 @@ pub fn build_overlay_handle_list(mut vm: runtime.gc.Vm, bid: u32, tids: Vec<u32>
 }
 
 pub fn fast_overlays_in(mut vm: runtime.gc.Vm, beg_v: u64, end_v: u64) -> runtime.control.Control {
-    let cur = ensure_live_current_buf(mut vm)
-    let b_i = match extract_pos_i64(mut vm, beg_v) { .Ok(v) => v, .Err(c) => return c }
-    let e_i = match extract_pos_i64(mut vm, end_v) { .Ok(v) => v, .Err(c) => return c }
-    if b_i > e_i { return .Ok(runtime.value.V_NIL) }
+    let cur: u32 = if !vm.host.is_empty() {
+        let c0 = vm.host[0].buffers.current_buf
+        if c0 != editor.buffer.BUF_NONE && vm.host[0].buffers.is_alive(c0) {
+            c0
+        } else {
+            ensure_live_current_buf(mut vm)
+        }
+    } else {
+        ensure_live_current_buf(mut vm)
+    }
+    let b_i: i64 = if runtime.value.is_fix(beg_v) {
+        runtime.value.as_fix(beg_v)
+    } else {
+        match extract_pos_i64(mut vm, beg_v) { .Ok(v) => v, .Err(c) => return c }
+    }
+    let e_i: i64 = if runtime.value.is_fix(end_v) {
+        runtime.value.as_fix(end_v)
+    } else {
+        match extract_pos_i64(mut vm, end_v) { .Ok(v) => v, .Err(c) => return c }
+    }
+    if b_i > e_i || vm.host[0].buf_overlays.is_empty() { return .Ok(runtime.value.V_NIL) }
     let b_u: u64 = if b_i < 1 { 1 } else { b_i.to_u64() }
     let e_u: u64 = if e_i < 1 { 1 } else { e_i.to_u64() }
     let buf_z = vm.host[0].buffers.gap_len_chars_at(cur.to_u64()) + 1
-    let stk = std.mem.take(mut vm.host[0].overlay_stk)
     let tids = std.mem.take(mut vm.host[0].overlay_tids)
-    tids.clear()
     let all_cached = true
     if vm.host[0].buf_overlays.get_view(cur) is .Some(otree) {
-        editor.overlay.overlays_in_z_scratch(otree, b_u, e_u, buf_z, mut stk, mut tids)
-        let tn = tids.len()
-        let nodes = otree.nodes.view_of()
-        let nlen = nodes.len()
-        for j in 0..tn {
-            let ti = tids[j].to_u64()
-            if ti < nlen && nodes[ti].alive && nodes[ti].handle_vidx != editor.overlay.NONE {
-                // Store cached veclike index directly (marked with top bit 0x80000000) to skip Map lookups!
-                tids[j] = nodes[ti].handle_vidx | 0x80000000u32
-            } else {
-                all_cached = false
-            }
-        }
+        all_cached = editor.overlay.overlays_in_handles_z_scratch(otree, b_u, e_u, buf_z, mut tids)
+    } else {
+        tids.clear()
     }
-    vm.host[0].overlay_stk = move stk
     let res: runtime.control.Control = if tids.is_empty() {
         .Ok(runtime.value.V_NIL)
     } else if all_cached {
@@ -5084,20 +5430,25 @@ priv fn subr_move_overlay(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) ->
 // =========================================================================
 
 /// Moves the buffer gap out of `[begv_byte .. zv_byte)` so physical slice
-/// `vm.host[0].buffers.bufs[ci].gap.buf.view_of()[phys_beg .. phys_end]` is 100% contiguous with ZERO allocation!
+/// `vm.host[0].buffers.bufs[ti].gap.buf.view_of()[phys_beg .. phys_end]` is 100% contiguous with ZERO allocation!
+/// Resolves indirect buffers to their base buffer's gap (`ti = text_buf_id(ci)`) and clamps stale bounds.
 pub fn ensure_accessible_contiguous(mut vm: runtime.gc.Vm, ci: u64) -> (u64, u64) {
+    let ti = vm.host[0].buffers.text_buf_id(ci.to_u32()).to_u64()
+    let max_b = vm.host[0].buffers.bufs[ti].gap.len_bytes()
     let begv_b = vm.host[0].buffers.bufs[ci].begv_byte
     let zv_b = vm.host[0].buffers.bufs[ci].zv_byte
-    let gs = vm.host[0].buffers.bufs[ci].gap.gap_start
+    if zv_b > max_b { zv_b = max_b; vm.host[0].buffers.bufs[ci].zv_byte = max_b }
+    if begv_b > zv_b { begv_b = zv_b; vm.host[0].buffers.bufs[ci].begv_byte = zv_b }
+    let gs = vm.host[0].buffers.bufs[ti].gap.gap_start
     if gs > begv_b && gs < zv_b {
         if (gs - begv_b) <= (zv_b - gs) {
-            vm.host[0].buffers.bufs[ci].gap.move_gap_to(begv_b)
+            vm.host[0].buffers.bufs[ti].gap.move_gap_to(begv_b)
         } else {
-            vm.host[0].buffers.bufs[ci].gap.move_gap_to(zv_b)
+            vm.host[0].buffers.bufs[ti].gap.move_gap_to(zv_b)
         }
     }
-    let gs2 = vm.host[0].buffers.bufs[ci].gap.gap_start
-    let ge2 = vm.host[0].buffers.bufs[ci].gap.gap_end
+    let gs2 = vm.host[0].buffers.bufs[ti].gap.gap_start
+    let ge2 = vm.host[0].buffers.bufs[ti].gap.gap_end
     let shift = if gs2 <= begv_b { ge2 - gs2 } else { 0u64 }
     (begv_b + shift, zv_b + shift)
 }
@@ -5125,6 +5476,7 @@ priv fn convert_str_match_to_chars(md: editor.regex.MatchData, bs: [u8], multiby
 }
 
 priv fn convert_buf_match_to_chars(vm: runtime.gc.Vm, bi: u64, begv_b: u64, md: editor.regex.MatchData) -> editor.regex.MatchData {
+    let ti = vm.host[0].buffers.text_buf_id(bi.to_u32()).to_u64()
     let n = md.num_groups
     let starts: Vec<u64> = Vec.with_capacity(n)
     let ends: Vec<u64> = Vec.with_capacity(n)
@@ -5135,72 +5487,271 @@ priv fn convert_buf_match_to_chars(vm: runtime.gc.Vm, bi: u64, begv_b: u64, md: 
             starts.push(editor.regex.NO_MATCH)
             ends.push(editor.regex.NO_MATCH)
         } else {
-            starts.push(vm.host[0].buffers.bufs[bi].gap.bytepos_to_charpos(begv_b + s))
-            ends.push(vm.host[0].buffers.bufs[bi].gap.bytepos_to_charpos(begv_b + e))
+            starts.push(vm.host[0].buffers.bufs[ti].gap.bytepos_to_charpos(begv_b + s))
+            ends.push(vm.host[0].buffers.bufs[ti].gap.bytepos_to_charpos(begv_b + e))
         }
     }
     editor.regex.MatchData { num_groups: n, starts: starts, ends: ends }
 }
 
-pub fn subr_string_match_impl(
+pub fn fast_string_match(
     mut vm: runtime.gc.Vm,
-    arg_base: u64,
-    arg_len: u64,
+    re_v: u64,
+    str_v: u64,
+    start_v: u64,
+    inhibit_arg: bool,
     pure_pred: bool,
     posix: bool,
 ) -> runtime.control.Control {
-    let max_args: u64 = if pure_pred { 3 } else { 4 }
-    if arg_len < 2 || arg_len > max_args { return core.host.wrong_arity() }
     core.host.ensure_host(mut vm)
-    sync_active_syntax_table(mut vm)
-    let re_v = vm.arg_stack[arg_base]
-    let str_v = vm.arg_stack[arg_base + 1]
     if !is_live_str(vm, re_v) { return core.host.wrong_type(re_v) }
     if !is_live_str(vm, str_v) { return core.host.wrong_type(str_v) }
     let si = runtime.value.as_idx(str_v)
     let ri = runtime.value.as_idx(re_v)
     let mb = vm.strings[si].multibyte
     let pat_mb = vm.strings[ri].multibyte
-    let slen = str_char_len(vm.strings[si].bytes.view_of(), mb)
 
-    let start_c: u64 = if arg_len >= 3 && vm.arg_stack[arg_base + 2] != runtime.value.V_NIL {
-        let sv = vm.arg_stack[arg_base + 2]
-        if !runtime.value.is_fix(sv) { return core.host.wrong_type(sv) }
-        let raw_i = runtime.value.as_fix(sv)
+    let start_b: u64 = if start_v != runtime.value.V_NIL {
+        if !runtime.value.is_fix(start_v) { return core.host.wrong_type(start_v) }
+        let slen = str_char_len(vm.strings[si].bytes.view_of(), mb)
+        let raw_i = runtime.value.as_fix(start_v)
         let eff = if raw_i < 0 { slen.to_i64() + raw_i } else { raw_i }
         if eff < 0 || eff > slen.to_i64() {
-            return .Signal { sym: runtime.symbol.SYM_ARGS_OUT_OF_RANGE, data: sv }
+            return .Signal { sym: runtime.symbol.SYM_ARGS_OUT_OF_RANGE, data: start_v }
         }
-        eff.to_u64()
+        str_charpos_to_bytepos(vm.strings[si].bytes.view_of(), mb, eff.to_u64())
     } else {
         0
     }
     core.host.ensure_sym_cache(mut vm)
     let inhibit = pure_pred
-        || (arg_len >= 4 && vm.arg_stack[arg_base + 3] != runtime.value.V_NIL)
+        || inhibit_arg
         || core.host.fast_sym_val_or_nil(vm, vm.host[0].sym_cache.inhibit_changing_match_data) != runtime.value.V_NIL
     let cfs_v = core.host.fast_sym_val(vm, vm.host[0].sym_cache.case_fold_search)
     let case_fold = if cfs_v == runtime.value.V_UNBOUND { true } else { cfs_v != runtime.value.V_NIL }
-    let pat_v = vm.arg_stack[arg_base]
+    // General fast path for anchored-prefix ASCII literal regexes (`\`LITERAL`, e.g. `\`VARIATION SELECTOR-`)
+    if inhibit && start_b == 0 {
+        let pbs = vm.strings[ri].bytes.view_of()
+        let plen = pbs.len()
+        if plen >= 3 && pbs[0] == 92u8 && pbs[1] == 96u8 {
+            let pure_lit = true
+            let pi: u64 = 2
+            while pi < plen {
+                let pb = pbs[pi]
+                if pb >= 128u8 || pb == 92u8 || pb == 46u8 || pb == 42u8 || pb == 43u8 || pb == 63u8 || pb == 91u8 || pb == 94u8 || pb == 36u8 {
+                    pure_lit = false
+                    break
+                }
+                pi += 1
+            }
+            if pure_lit {
+                let lit_len = plen - 2
+                let sbs = vm.strings[si].bytes.view_of()
+                if sbs.len() < lit_len {
+                    return .Ok(runtime.value.V_NIL)
+                }
+                let matched = true
+                if !case_fold {
+                    let k: u64 = 0
+                    while k < lit_len {
+                        if sbs[k] != pbs[k + 2] { matched = false; break }
+                        k += 1
+                    }
+                } else {
+                    let k: u64 = 0
+                    while k < lit_len {
+                        let a = sbs[k]
+                        let b = pbs[k + 2]
+                        let al = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }
+                        let bl = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+                        if al != bl { matched = false; break }
+                        k += 1
+                    }
+                }
+                return .Ok(if matched { runtime.value.mk_fix(0) } else { runtime.value.V_NIL })
+            }
+        }
+        // General fast path for anchored-suffix `C[ASCII_CLASS]+\'` (e.g. `-[0-9A-F]+\'` in `char-from-name`)
+        if plen >= 7
+            && pbs[1] == 91u8
+            && pbs[plen - 4] == 93u8
+            && pbs[plen - 3] == 43u8
+            && pbs[plen - 2] == 92u8
+            && pbs[plen - 1] == 39u8
+        {
+            let lead = pbs[0]
+            let lead_ok = lead < 128u8
+                && lead != 92u8 && lead != 46u8 && lead != 42u8 && lead != 43u8
+                && lead != 63u8 && lead != 91u8 && lead != 94u8 && lead != 36u8
+            let cls_end = plen - 4
+            if lead_ok && cls_end > 2 && pbs[2] != 94u8 && pbs[2] != 93u8 {
+                let cls_ok = true
+                let ci: u64 = 2
+                while ci < cls_end {
+                    let cb = pbs[ci]
+                    if cb >= 128u8 || cb == 92u8 || cb == 91u8 || cb == 93u8 {
+                        cls_ok = false
+                        break
+                    }
+                    ci += 1
+                }
+                if cls_ok {
+                    // Build 128-bit ASCII membership mask (lo: 0..63, hi: 64..127)
+                    let m_lo: u64 = 0
+                    let m_hi: u64 = 0
+                    let pi2: u64 = 2
+                    while pi2 < cls_end {
+                        let c0 = pbs[pi2]
+                        if pi2 + 2 < cls_end && pbs[pi2 + 1] == 45u8 {
+                            let c1 = pbs[pi2 + 2]
+                            let ch = c0
+                            while ch <= c1 {
+                                if ch < 64u8 { m_lo = m_lo | (1u64 << ch.to_u64()) } else { m_hi = m_hi | (1u64 << (ch - 64u8).to_u64()) }
+                                if ch == 127u8 { break }
+                                ch += 1u8
+                            }
+                            pi2 += 3
+                        } else {
+                            if c0 < 64u8 { m_lo = m_lo | (1u64 << c0.to_u64()) } else { m_hi = m_hi | (1u64 << (c0 - 64u8).to_u64()) }
+                            pi2 += 1
+                        }
+                    }
+                    if case_fold {
+                        let uc_bits = (m_hi >> 1) & 0x3FFFFFFu64
+                        let lc_bits = (m_hi >> 33) & 0x3FFFFFFu64
+                        let both = uc_bits | lc_bits
+                        m_hi = m_hi | (both << 1) | (both << 33)
+                    }
+                    let lead_in_cls = if lead < 64u8 {
+                        ((m_lo >> lead.to_u64()) & 1u64) != 0
+                    } else {
+                        ((m_hi >> (lead - 64u8).to_u64()) & 1u64) != 0
+                    }
+                    if !lead_in_cls {
+                        let sbs = vm.strings[si].bytes.view_of()
+                        let slen = sbs.len()
+                        let pos = slen
+                        let bail_non_ascii = false
+                        while pos > 0 {
+                            let sb = sbs[pos - 1]
+                            if sb >= 128u8 {
+                                if case_fold { bail_non_ascii = true }
+                                break
+                            }
+                            let hit = if sb < 64u8 {
+                                ((m_lo >> sb.to_u64()) & 1u64) != 0
+                            } else {
+                                ((m_hi >> (sb - 64u8).to_u64()) & 1u64) != 0
+                            }
+                            if !hit { break }
+                            pos -= 1
+                        }
+                        if !bail_non_ascii {
+                            if pos == slen || pos == 0 {
+                                return .Ok(runtime.value.V_NIL)
+                            }
+                            let lb = sbs[pos - 1]
+                            if lb >= 128u8 && case_fold {
+                                // Fall through for non-ASCII case-fold edge cases
+                            } else {
+                                let l_ok = if !case_fold {
+                                    lb == lead
+                                } else {
+                                    let a = if lb >= 65u8 && lb <= 90u8 { lb + 32u8 } else { lb }
+                                    let b = if lead >= 65u8 && lead <= 90u8 { lead + 32u8 } else { lead }
+                                    a == b
+                                }
+                                if !l_ok {
+                                    return .Ok(runtime.value.V_NIL)
+                                }
+                                let bpos = pos - 1
+                                let cpos: u64 = if !mb {
+                                    bpos
+                                } else {
+                                    let cnt: u64 = 0
+                                    let bi: u64 = 0
+                                    while bi < bpos {
+                                        if (sbs[bi] & 0xC0u8) != 0x80u8 { cnt += 1 }
+                                        bi += 1
+                                    }
+                                    cnt
+                                }
+                                return .Ok(runtime.value.mk_fix(cpos.to_i64()))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     let pat_bytes = std.mem.take(mut vm.strings[ri].bytes)
-    let slot_res = vm.host[0].regex_cache.get_or_compile_id(pat_v, vm.mut_epoch, pat_bytes.view_of(), case_fold, pat_mb)
+    let slot_res = vm.host[0].regex_cache.get_or_compile_id(re_v, vm.mut_epoch, pat_bytes.view_of(), case_fold, pat_mb)
     vm.strings[ri].bytes = move pat_bytes
     let slot = match slot_res {
         .Ok(s) => s,
         .Err(msg) => return signal_invalid_regexp(mut vm, msg),
     }
-    let start_b = str_charpos_to_bytepos(vm.strings[si].bytes.view_of(), mb, start_c)
+    let need_syn = vm.host[0].regex_cache.entries[slot].prog.uses_syntax
+    if need_syn {
+        sync_active_syntax_table(mut vm)
+    }
     let str_bytes = std.mem.take(mut vm.strings[si].bytes)
-    let stbl = std.mem.replace(
-        mut vm.host[0].syntax_table,
+    let stbl = if need_syn {
+        std.mem.replace(
+            mut vm.host[0].syntax_table,
+            editor.syntax.SyntaxTable {
+                ascii: Vec.new(),
+                non_ascii_default: 0,
+                extra_keys: Vec.new(),
+                extra_vals: Vec.new(),
+                extra_ranges: Vec.new(),
+            },
+        )
+    } else {
         editor.syntax.SyntaxTable {
             ascii: Vec.new(),
             non_ascii_default: 0,
             extra_keys: Vec.new(),
             extra_vals: Vec.new(),
             extra_ranges: Vec.new(),
-        },
-    )
+        }
+    }
+    if inhibit {
+        let res_raw = vm.host[0].regex_cache.exec_slot_forward_start_only(
+            slot,
+            str_bytes.view_of(),
+            start_b,
+            str_bytes.len(),
+            stbl,
+            editor.regex.ExecLimits.default(),
+            { => false },
+            mb,
+            posix,
+        )
+        if need_syn {
+            vm.host[0].syntax_table = move stbl
+        }
+        let start_opt = match res_raw {
+            .Ok(opt) => opt,
+            .Err(msg) => {
+                vm.strings[si].bytes = move str_bytes
+                return signal_err_msg(mut vm, "error", msg)
+            },
+        }
+        let out_ctrl = match start_opt {
+            .Some(bpos) => {
+                let cpos = if !mb || bpos == 0 || text.unicode_props.is_all_ascii(str_bytes.view_of()[0..bpos]) {
+                    bpos
+                } else {
+                    str_bytepos_to_charpos(str_bytes.view_of(), mb, bpos)
+                }
+                runtime.control.Control.Ok(runtime.value.mk_fix(cpos.to_i64()))
+            },
+            .None => runtime.control.Control.Ok(runtime.value.V_NIL),
+        }
+        vm.strings[si].bytes = move str_bytes
+        return out_ctrl
+    }
     let res_raw = vm.host[0].regex_cache.exec_slot_forward(
         slot,
         str_bytes.view_of(),
@@ -5212,7 +5763,9 @@ pub fn subr_string_match_impl(
         mb,
         posix,
     )
-    vm.host[0].syntax_table = move stbl
+    if need_syn {
+        vm.host[0].syntax_table = move stbl
+    }
     vm.strings[si].bytes = move str_bytes
     let res = match res_raw {
         .Ok(opt) => opt,
@@ -5222,15 +5775,29 @@ pub fn subr_string_match_impl(
         .Some(md) => {
             let char_md = convert_str_match_to_chars(md, vm.strings[si].bytes.view_of(), mb)
             let start_pos = char_md.starts[0]
-            if !inhibit {
-                vm.host[0].match_data = .Some(char_md)
-                vm.host[0].last_match_str = str_v
-                vm.host[0].last_match_buf = editor.buffer.BUF_NONE
-            }
+            vm.host[0].match_data = .Some(char_md)
+            vm.host[0].last_match_str = str_v
+            vm.host[0].last_match_buf = editor.buffer.BUF_NONE
             .Ok(runtime.value.mk_fix(start_pos.to_i64()))
         },
         .None => .Ok(runtime.value.V_NIL),
     }
+}
+
+pub fn subr_string_match_impl(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+    pure_pred: bool,
+    posix: bool,
+) -> runtime.control.Control {
+    let max_args: u64 = if pure_pred { 3 } else { 4 }
+    if arg_len < 2 || arg_len > max_args { return core.host.wrong_arity() }
+    let re_v = vm.arg_stack[arg_base]
+    let str_v = vm.arg_stack[arg_base + 1]
+    let start_v = if arg_len >= 3 { vm.arg_stack[arg_base + 2] } else { runtime.value.V_NIL }
+    let inh_arg = arg_len >= 4 && vm.arg_stack[arg_base + 3] != runtime.value.V_NIL
+    fast_string_match(mut vm, re_v, str_v, start_v, inh_arg, pure_pred, posix)
 }
 
 priv fn compute_literal_match_end(haystack: [u8], match_start: u64, needle: [u8], case_fold: bool) -> u64 {
@@ -5294,12 +5861,13 @@ priv fn subr_search_literal(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64, 
     } else {
         begv_c
     }
-    let bound_b = vm.host[0].buffers.bufs[ci].gap.charpos_to_bytepos(bound_c)
+    let ti = vm.host[0].buffers.text_buf_id(cur).to_u64()
+    let bound_b = vm.host[0].buffers.bufs[ti].gap.charpos_to_bytepos(bound_c)
     let noerror = if arg_len >= 3 { vm.arg_stack[arg_base + 2] } else { runtime.value.V_NIL }
     let case_fold = read_special_bool(vm, "case-fold-search", true)
 
     let span = ensure_accessible_contiguous(mut vm, ci)
-    let raw_buf = vm.host[0].buffers.bufs[ci].gap.buf.view_of()
+    let raw_buf = vm.host[0].buffers.bufs[ti].gap.buf.view_of()
     let acc = raw_buf[span.0..span.1]
     let cur_rel = pt_b - begv_b
     let bnd_rel = bound_b - begv_b
@@ -5348,8 +5916,8 @@ priv fn subr_search_literal(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64, 
         return .Ok(runtime.value.V_NIL)
     }
 
-    let s_char = vm.host[0].buffers.bufs[ci].gap.bytepos_to_charpos(begv_b + last_s)
-    let e_char = vm.host[0].buffers.bufs[ci].gap.bytepos_to_charpos(begv_b + last_e)
+    let s_char = vm.host[0].buffers.bufs[ti].gap.bytepos_to_charpos(begv_b + last_s)
+    let e_char = vm.host[0].buffers.bufs[ti].gap.bytepos_to_charpos(begv_b + last_e)
     let new_pt = if forward { e_char } else { s_char }
     let _ = vm.host[0].buffers.goto_char(new_pt)
 
@@ -5362,6 +5930,83 @@ priv fn subr_search_literal(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64, 
     .Ok(runtime.value.mk_fix(new_pt.to_i64()))
 }
 
+/// Rewrites unescaped space runs outside `[...]` in `pat` using `search-spaces-regexp`
+/// (`search.c:compile_pattern_1` / `regex-emacs.c:whitespace_regexp`).
+priv fn apply_search_spaces_regexp(vm: runtime.gc.Vm, pat: [u8]) -> Option<Vec<u8>> {
+    let .Some(ssr_sym) = runtime.obarray.intern_soft_str(vm, "search-spaces-regexp") else {
+        return .None
+    }
+    let ssr_v = match runtime.obarray.symbol_value(vm, ssr_sym) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    if !is_live_str(vm, ssr_v) { return .None }
+    let si = runtime.value.as_idx(ssr_v)
+    let ssr = vm.strings[si].bytes.view_of()
+    if ssr.len() == 0 { return .None }
+    let n = pat.len()
+    let has_space = false
+    for i in 0..n {
+        if pat[i] == ' ' {
+            has_space = true
+            break
+        }
+    }
+    if !has_space { return .None }
+    let out: Vec<u8> = Vec.with_capacity(n + ssr.len() * 2 + 16)
+    let i: u64 = 0
+    let in_class = false
+    let class_start = false
+    while i < n {
+        let b = pat[i]
+        if in_class {
+            out.push(b)
+            if b == ']' && !class_start {
+                in_class = false
+            } else if b == '^' && class_start {
+                // `[^]` still treats `]` as first char
+            } else {
+                class_start = false
+            }
+            i += 1
+            continue
+        }
+        if b == '\\' {
+            out.push(b)
+            i += 1
+            if i < n {
+                out.push(pat[i])
+                i += 1
+            }
+            continue
+        }
+        if b == '[' {
+            in_class = true
+            class_start = true
+            out.push(b)
+            i += 1
+            continue
+        }
+        if b == ' ' {
+            while i < n && pat[i] == ' ' {
+                i += 1
+            }
+            out.reserve(ssr.len() + 6)
+            out.push(92u8)
+            out.push(40u8)
+            out.push(63u8)
+            out.push(58u8)
+            for k in 0..ssr.len() { out.push(ssr[k]) }
+            out.push(92u8)
+            out.push(41u8)
+            continue
+        }
+        out.push(b)
+        i += 1
+    }
+    .Some(move out)
+}
+
 pub fn subr_re_search_impl(
     mut vm: runtime.gc.Vm,
     arg_base: u64,
@@ -5372,13 +6017,17 @@ pub fn subr_re_search_impl(
     if arg_len < 1 || arg_len > 4 { return core.host.wrong_arity() }
     let cur = ensure_live_current_buf(mut vm)
     let ci = cur.to_u64()
+    let ti = vm.host[0].buffers.text_buf_id(cur).to_u64()
     sync_active_syntax_table(mut vm)
     let re_v = vm.arg_stack[arg_base]
     if !is_live_str(vm, re_v) { return core.host.wrong_type(re_v) }
     let ri = runtime.value.as_idx(re_v)
     let pat_mb = vm.strings[ri].multibyte
-    let pat = vm.strings[ri].bytes.clone()
-    let buf_mb = vm.host[0].buffers.bufs[ci].gap.multibyte
+    let pat = match apply_search_spaces_regexp(vm, vm.strings[ri].bytes.view_of()) {
+        .Some(exp) => move exp,
+        .None => vm.strings[ri].bytes.clone(),
+    }
+    let buf_mb = vm.host[0].buffers.bufs[ti].gap.multibyte
 
     let raw_count: i64 = if arg_len >= 4 && vm.arg_stack[arg_base + 3] != runtime.value.V_NIL {
         let cv = vm.arg_stack[arg_base + 3]
@@ -5416,7 +6065,7 @@ pub fn subr_re_search_impl(
     } else {
         begv_c
     }
-    let bound_b = vm.host[0].buffers.bufs[ci].gap.charpos_to_bytepos(bound_c)
+    let bound_b = vm.host[0].buffers.bufs[ti].gap.charpos_to_bytepos(bound_c)
     let noerror = if arg_len >= 3 { vm.arg_stack[arg_base + 2] } else { runtime.value.V_NIL }
     let case_fold = read_special_bool(vm, "case-fold-search", true)
     let inhibit_md = read_special_bool(vm, "inhibit-changing-match-data", false)
@@ -5425,8 +6074,9 @@ pub fn subr_re_search_impl(
         .Ok(s) => s,
         .Err(msg) => return signal_invalid_regexp(mut vm, msg),
     }
+    let sprops = collect_syntax_prop_runs(vm, cur)
     let span = ensure_accessible_contiguous(mut vm, ci)
-    let raw_buf = vm.host[0].buffers.bufs[ci].gap.buf.view_of()
+    let raw_buf = vm.host[0].buffers.bufs[ti].gap.buf.view_of()
     let acc = raw_buf[span.0..span.1]
     let cur_rel = pt_b - begv_b
     let bnd_rel = bound_b - begv_b
@@ -5438,8 +6088,9 @@ pub fn subr_re_search_impl(
             if cur_rel > bnd_rel {
                 .Ok(.None)
             } else {
-                editor.regex.re_search_forward_opts(
+                editor.regex.re_search_forward_props(
                     vm.host[0].regex_cache.entries[slot].prog, acc, cur_rel, bnd_rel, vm.host[0].syntax_table,
+                    sprops.runs.view_of(), sprops.tables.view_of(),
                     editor.regex.ExecLimits.default(), { => false }, buf_mb, posix,
                 )
             }
@@ -5447,8 +6098,9 @@ pub fn subr_re_search_impl(
             if bnd_rel > cur_rel {
                 .Ok(.None)
             } else {
-                editor.regex.re_search_backward_opts(
+                editor.regex.re_search_backward_props(
                     vm.host[0].regex_cache.entries[slot].prog, acc, cur_rel, bnd_rel, vm.host[0].syntax_table,
+                    sprops.runs.view_of(), sprops.tables.view_of(),
                     editor.regex.ExecLimits.default(), { => false }, buf_mb, posix,
                 )
             }
@@ -5544,13 +6196,14 @@ pub fn subr_looking_at_impl(
     if arg_len < 1 || arg_len > max_args { return core.host.wrong_arity() }
     let cur = ensure_live_current_buf(mut vm)
     let ci = cur.to_u64()
+    let ti = vm.host[0].buffers.text_buf_id(cur).to_u64()
     sync_active_syntax_table(mut vm)
     let re_v = vm.arg_stack[arg_base]
     if !is_live_str(vm, re_v) { return core.host.wrong_type(re_v) }
     let ri = runtime.value.as_idx(re_v)
     let pat_mb = vm.strings[ri].multibyte
     let pat = vm.strings[ri].bytes.clone()
-    let buf_mb = vm.host[0].buffers.bufs[ci].gap.multibyte
+    let buf_mb = vm.host[0].buffers.bufs[ti].gap.multibyte
     let inhibit = pure_pred
         || (arg_len == 2 && vm.arg_stack[arg_base + 1] != runtime.value.V_NIL)
         || read_special_bool(vm, "inhibit-changing-match-data", false)
@@ -5560,13 +6213,17 @@ pub fn subr_looking_at_impl(
         .Ok(s) => s,
         .Err(msg) => return signal_invalid_regexp(mut vm, msg),
     }
-    let begv_b = vm.host[0].buffers.bufs[ci].begv_byte
-    let pt_b = vm.host[0].buffers.bufs[ci].pt_byte
+    let sprops = collect_syntax_prop_runs(vm, cur)
     let span = ensure_accessible_contiguous(mut vm, ci)
-    let raw_buf = vm.host[0].buffers.bufs[ci].gap.buf.view_of()
+    let begv_b = vm.host[0].buffers.bufs[ci].begv_byte
+    let zv_b = vm.host[0].buffers.bufs[ci].zv_byte
+    let pt_b0 = vm.host[0].buffers.bufs[ci].pt_byte
+    let pt_b = if pt_b0 < begv_b { begv_b } else if pt_b0 > zv_b { zv_b } else { pt_b0 }
+    let raw_buf = vm.host[0].buffers.bufs[ti].gap.buf.view_of()
     let acc = raw_buf[span.0..span.1]
-    let look_res = editor.regex.looking_at_opts(
+    let look_res = editor.regex.looking_at_props(
         vm.host[0].regex_cache.entries[slot].prog, acc, pt_b - begv_b, vm.host[0].syntax_table,
+        sprops.runs.view_of(), sprops.tables.view_of(),
         editor.regex.ExecLimits.default(), { => false }, buf_mb, posix,
     )
     let res = match look_res {
@@ -5801,8 +6458,16 @@ priv fn subr_replace_match(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -
     if str_arg != runtime.value.V_NIL {
         if !is_live_str(vm, str_arg) { return core.host.wrong_type(str_arg) }
         let si = runtime.value.as_idx(str_arg)
-        let mb = vm.strings[si].multibyte
-        let src = vm.strings[si].bytes.clone()
+        let src_mb = vm.strings[si].multibyte
+        let raw_src = vm.strings[si].bytes.clone()
+        // 1:1 GNU Emacs `search.c:Freplace_match`: if either STRING or NEWTEXT is multibyte,
+        // promote the unibyte side to multibyte so Unicode characters are never truncated!
+        let out_mb = src_mb || rep_mb
+        let src = if out_mb && !src_mb {
+            core.host_editor_edit.convert_bytes_for_target(raw_src.view_of(), false, true)
+        } else {
+            raw_src
+        }
         let b_starts: Vec<u64> = Vec.with_capacity(ng)
         let b_ends: Vec<u64> = Vec.with_capacity(ng)
         for i in 0..ng {
@@ -5810,15 +6475,15 @@ priv fn subr_replace_match(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -
                 b_starts.push(editor.regex.NO_MATCH)
                 b_ends.push(editor.regex.NO_MATCH)
             } else {
-                b_starts.push(str_charpos_to_bytepos(src.view_of(), mb, md_vecs.0[i]))
-                b_ends.push(str_charpos_to_bytepos(src.view_of(), mb, md_vecs.1[i]))
+                b_starts.push(str_charpos_to_bytepos(src.view_of(), out_mb, md_vecs.0[i]))
+                b_ends.push(str_charpos_to_bytepos(src.view_of(), out_mb, md_vecs.1[i]))
             }
         }
         let sub_s = b_starts[subexp]
         let sub_e = b_ends[subexp]
         let byte_md = editor.regex.MatchData { num_groups: ng, starts: b_starts, ends: b_ends }
-        let rep_eff = if rep_mb != mb {
-            core.host_editor_edit.convert_bytes_for_target(rep_bytes.view_of(), rep_mb, mb)
+        let rep_eff = if rep_mb != out_mb {
+            core.host_editor_edit.convert_bytes_for_target(rep_bytes.view_of(), rep_mb, out_mb)
         } else {
             rep_bytes
         }
@@ -5831,7 +6496,7 @@ priv fn subr_replace_match(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -
         for i in 0..sub_s { out.push(src[i]) }
         for i in 0..expanded.len() { out.push(expanded[i]) }
         for i in sub_e..src.len() { out.push(src[i]) }
-        return match vm.alloc_vec_bytes(move out, mb) {
+        return match vm.alloc_vec_bytes(move out, out_mb) {
             .Ok(v) => .Ok(v),
             .Err(he) => runtime.control.sig_of_heap_err(he),
         }
@@ -5840,8 +6505,9 @@ priv fn subr_replace_match(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -
     // Buffer replacement (zero-copy gap move to end of buffer before expanding match backrefs)
     let cur = ensure_live_current_buf(mut vm)
     let ci = cur.to_u64()
-    let full_len = vm.host[0].buffers.bufs[ci].gap.len_bytes()
-    vm.host[0].buffers.bufs[ci].gap.move_gap_to(full_len)
+    let ti = vm.host[0].buffers.text_buf_id(cur).to_u64()
+    let full_len = vm.host[0].buffers.bufs[ti].gap.len_bytes()
+    vm.host[0].buffers.bufs[ti].gap.move_gap_to(full_len)
     let b_starts: Vec<u64> = Vec.with_capacity(ng)
     let b_ends: Vec<u64> = Vec.with_capacity(ng)
     for i in 0..ng {
@@ -5849,18 +6515,18 @@ priv fn subr_replace_match(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -
             b_starts.push(editor.regex.NO_MATCH)
             b_ends.push(editor.regex.NO_MATCH)
         } else {
-            b_starts.push(vm.host[0].buffers.bufs[ci].gap.charpos_to_bytepos(md_vecs.0[i]))
-            b_ends.push(vm.host[0].buffers.bufs[ci].gap.charpos_to_bytepos(md_vecs.1[i]))
+            b_starts.push(vm.host[0].buffers.bufs[ti].gap.charpos_to_bytepos(md_vecs.0[i]))
+            b_ends.push(vm.host[0].buffers.bufs[ti].gap.charpos_to_bytepos(md_vecs.1[i]))
         }
     }
     let byte_md = editor.regex.MatchData { num_groups: ng, starts: b_starts, ends: b_ends }
-    let buf_mb = vm.host[0].buffers.bufs[ci].gap.multibyte
+    let buf_mb = vm.host[0].buffers.bufs[ti].gap.multibyte
     let rep_eff = if rep_mb != buf_mb {
         core.host_editor_edit.convert_bytes_for_target(rep_bytes.view_of(), rep_mb, buf_mb)
     } else {
         rep_bytes
     }
-    let raw_full = vm.host[0].buffers.bufs[ci].gap.buf.view_of()
+    let raw_full = vm.host[0].buffers.bufs[ti].gap.buf.view_of()
     let exp_res = editor.regex.expand_replacement_subexp(raw_full[0..full_len], byte_md, subexp, rep_eff.view_of(), opts)
     let expanded = match exp_res {
         .Ok(v) => v,
@@ -5874,12 +6540,16 @@ priv fn subr_replace_match(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -
     if core.host_editor_edit.run_change_hooks(mut vm, "before-change-functions", bc_args) is .Some(sig) {
         return sig
     }
-    match do_buf_delete_region(mut vm, sub_cs, sub_ce) {
-        .Ok(_) => (),
-        other => return other,
+    let exp_chars = str_char_len(expanded.view_of(), buf_mb)
+    let empty_runs: Vec<runtime.pool.StrPropRun> = Vec.new()
+    // 1:1 GNU Emacs `search.c:Freplace_match`: atomic `replace_range` preserves markers at `sub_ce`
+    // (including `save-excursion` point markers when `electric-quote` replaces the just-typed char!).
+    let ins_res = core.host_editor_edit.do_replace_range_atomic(
+        mut vm, cur, sub_cs, sub_ce, expanded.view_of(), exp_chars, empty_runs.view_of(), true, true,
+    )
+    if ins_res is .Ok(_) {
+        let _ = vm.host[0].buffers.goto_char(sub_cs + exp_chars)
     }
-    let _ = vm.host[0].buffers.goto_char(sub_cs)
-    let ins_res = do_buf_insert_bytes(mut vm, expanded.view_of(), false, .None)
     match ins_res {
         .Ok(_) => {
             // Update `match_data` group endpoints 1:1 with `search.c:update_search_regs`
@@ -5982,7 +6652,7 @@ pub fn is_syntax_table_val(vm: runtime.gc.Vm, v: u64) -> bool {
             let ci = cid.to_u64()
             if ci < vm.char_tables.len() {
                 if runtime.symbol.sym_id_of(vm.char_tables[ci].purpose) is .Some(ps) {
-                    vm.syms[ps.to_u64()].name == "syntax-table"
+                    vm.sym_names[ps.to_u64()] == "syntax-table"
                 } else {
                     false
                 }
@@ -6082,28 +6752,24 @@ priv fn ensure_std_syntax_table_lisp(mut vm: runtime.gc.Vm) -> Result<u64, runti
 priv fn lookup_buf_syntax_table_lisp(vm: runtime.gc.Vm, bid: u32) -> Option<u64> {
     if bid == editor.buffer.BUF_NONE || !vm.host[0].buffers.is_alive(bid) { return .None }
     let bi = bid.to_u64()
-    let nloc = vm.host[0].buffers.bufs[bi].locals.len()
-    for j in 0..nloc {
-        if vm.host[0].buffers.bufs[bi].locals[j].sym_id == SYNTAX_TABLE_LOCAL_KEY {
-            return .Some(vm.host[0].buffers.bufs[bi].locals[j].val)
-        }
+    if vm.host[0].buffers.bufs[bi].locals_idx.lookup(SYNTAX_TABLE_LOCAL_KEY) is .Some(j) {
+        return .Some(vm.host[0].buffers.bufs[bi].locals[j.to_u64()].val)
     }
     .None
 }
 
 priv fn set_buf_syntax_table_lisp(mut vm: runtime.gc.Vm, bid: u32, ct: u64) {
     let bi = bid.to_u64()
-    let nloc = vm.host[0].buffers.bufs[bi].locals.len()
-    for j in 0..nloc {
-        if vm.host[0].buffers.bufs[bi].locals[j].sym_id == SYNTAX_TABLE_LOCAL_KEY {
-            vm.host[0].buffers.bufs[bi].locals[j].val = ct
-            return
-        }
+    if vm.host[0].buffers.bufs[bi].locals_idx.lookup(SYNTAX_TABLE_LOCAL_KEY) is .Some(j) {
+        vm.host[0].buffers.bufs[bi].locals[j.to_u64()].val = ct
+        return
     }
+    let idx = vm.host[0].buffers.bufs[bi].locals.len().to_u32()
     vm.host[0].buffers.bufs[bi].locals.push(editor.buffer.LocalBinding {
         sym_id: SYNTAX_TABLE_LOCAL_KEY,
         val: ct,
     })
+    vm.host[0].buffers.bufs[bi].locals_idx.insert(SYNTAX_TABLE_LOCAL_KEY, idx)
 }
 
 priv fn current_buffer_syntax_table_lisp(mut vm: runtime.gc.Vm) -> Result<u64, runtime.pool.HeapError> {
@@ -6129,21 +6795,34 @@ priv fn sync_syntax_table_from_lisp(vm: runtime.gc.Vm, ct: u64) -> editor.syntax
         extra_vals: Vec.new(),
         extra_ranges: Vec.new(),
     }
-    if runtime.tables.map_char_table_entries(vm, ct) is .Ok(runs) {
-        tbl.extra_keys.reserve(runs.len())
-        tbl.extra_vals.reserve(runs.len())
-        tbl.extra_ranges.reserve(runs.len())
-        for i in 0..runs.len() {
-            let lo = runs[i].0
-            let hi = runs[i].1
-            let val = runs[i].2
-            if hi < 128 { continue }
-            let eff_lo = if lo < 128 { 128i64 } else { lo }
-            if unpack_syntax_entry_lisp(vm, val) is .Some(entry) {
-                if eff_lo == hi {
-                    tbl.extra_keys.push(eff_lo.to_u32())
-                    tbl.extra_vals.push(entry)
-                } else {
+    // Walk parent chain from root -> child so child non-ASCII syntax entries override inherited parent entries!
+    let chain: Vec<u64> = Vec.with_capacity(4)
+    let cur = ct
+    let hops: u32 = 0
+    while cur != runtime.value.V_NIL && hops < 16 {
+        chain.push(cur)
+        let next_p = match runtime.tables.char_table_parent(vm, cur) {
+            .Ok(p) => p,
+            .Err(_) => runtime.value.V_NIL,
+        }
+        if next_p == cur { break }
+        cur = next_p
+        hops += 1
+    }
+    let ci = chain.len()
+    while ci > 0 {
+        ci -= 1
+        if runtime.tables.map_char_table_entries(vm, chain[ci]) is .Ok(runs) {
+            tbl.extra_ranges.reserve(runs.len())
+            for i in 0..runs.len() {
+                let lo = runs[i].0
+                let hi = runs[i].1
+                let val = runs[i].2
+                if hi < 128 { continue }
+                let eff_lo = if lo < 128 { 128i64 } else { lo }
+                if unpack_syntax_entry_lisp(vm, val) is .Some(entry) {
+                    // O(1) push in parent->child order; `SyntaxTable.lookup` scans `extra_ranges` in reverse
+                    // so child entries override parent entries without quadratic `extra_keys` dedup scans!
                     tbl.extra_ranges.push(editor.syntax.SyntaxRange {
                         lo: eff_lo.to_u32(),
                         hi: hi.to_u32(),
@@ -6157,7 +6836,7 @@ priv fn sync_syntax_table_from_lisp(vm: runtime.gc.Vm, ct: u64) -> editor.syntax
 }
 
 /// Synchronizes `vm.host[0].syntax_table` with the current buffer's live Lisp `CharTable`
-/// (zero-work O(1) fast path if no Lisp syntax table has been materialized yet).
+/// (zero-work O(1) fast path + 2-slot LRU swap so alternating buffer syntax tables never rebuild!).
 pub fn sync_active_syntax_table(mut vm: runtime.gc.Vm) {
     if vm.host.is_empty() { return }
     let std_opt = vm.host[0].buffers.default_value(SYNTAX_TABLE_LOCAL_KEY)
@@ -6169,13 +6848,42 @@ pub fn sync_active_syntax_table(mut vm: runtime.gc.Vm) {
     }
     let ct_opt: Option<u64> = if buf_opt is .Some(bct) { .Some(bct) } else { std_opt }
     if ct_opt is .Some(ct) {
-        if ct == vm.host[0].cached_syntax_ct && vm.host[0].cached_syntax_epoch == vm.host[0].syntax_chartab_epoch {
+        let ep = vm.host[0].syntax_chartab_epoch
+        if ct == vm.host[0].cached_syntax_ct && vm.host[0].cached_syntax_epoch == ep {
+            return
+        }
+        if ct == vm.host[0].prev_syntax_ct && vm.host[0].prev_syntax_epoch == ep {
+            // O(1) 2-slot swap: zero rebuilds when alternating between e.g. elisp-mode & standard syntax tables!
+            let tmp_tbl = std.mem.replace(
+                mut vm.host[0].syntax_table,
+                editor.syntax.SyntaxTable {
+                    ascii: Vec.new(),
+                    non_ascii_default: 0,
+                    extra_keys: Vec.new(),
+                    extra_vals: Vec.new(),
+                    extra_ranges: Vec.new(),
+                },
+            )
+            let prev_tbl = std.mem.replace(mut vm.host[0].prev_syntax_table, move tmp_tbl)
+            vm.host[0].syntax_table = move prev_tbl
+            let old_ct = vm.host[0].cached_syntax_ct
+            let old_ep = vm.host[0].cached_syntax_epoch
+            vm.host[0].cached_syntax_ct = ct
+            vm.host[0].cached_syntax_epoch = ep
+            vm.host[0].prev_syntax_ct = old_ct
+            vm.host[0].prev_syntax_epoch = old_ep
             return
         }
         if is_syntax_table_val(vm, ct) {
-            vm.host[0].syntax_table = sync_syntax_table_from_lisp(vm, ct)
+            let rebuilt = sync_syntax_table_from_lisp(vm, ct)
+            let old_tbl = std.mem.replace(mut vm.host[0].syntax_table, move rebuilt)
+            let old_ct = vm.host[0].cached_syntax_ct
+            let old_ep = vm.host[0].cached_syntax_epoch
+            vm.host[0].prev_syntax_table = move old_tbl
+            vm.host[0].prev_syntax_ct = old_ct
+            vm.host[0].prev_syntax_epoch = old_ep
             vm.host[0].cached_syntax_ct = ct
-            vm.host[0].cached_syntax_epoch = vm.host[0].syntax_chartab_epoch
+            vm.host[0].cached_syntax_epoch = ep
         }
     }
 }
@@ -6439,6 +7147,18 @@ priv fn subr_modify_syntax_entry(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: 
     .Ok(runtime.value.V_NIL)
 }
 
+pub fn cur_buf_syntax_class(mut vm: runtime.gc.Vm, ch: u32) -> u8 {
+    let cur = ensure_live_current_buf(mut vm)
+    let ci = cur.to_u64()
+    sync_active_syntax_table(mut vm)
+    let eff_c: u32 = if !vm.host[0].buffers.bufs[ci].gap.multibyte && ch >= 128 && ch <= 255 {
+        4194048u32 + ch
+    } else {
+        ch
+    }
+    vm.host[0].syntax_table.class_of(eff_c)
+}
+
 priv fn subr_char_syntax(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
     if arg_len != 1 { return core.host.wrong_arity() }
     let ch_v = vm.arg_stack[arg_base]
@@ -6623,7 +7343,7 @@ priv fn subr_parse_partial_sexp(
     let comment_stop: i8 = if arg_len >= 6 && vm.arg_stack[arg_base + 5] != runtime.value.V_NIL {
         let cs_v = vm.arg_stack[arg_base + 5]
         let is_st = if runtime.symbol.sym_id_of(cs_v) is .Some(csid) {
-            vm.syms[csid.to_u64()].name == "syntax-table"
+            vm.sym_names[csid.to_u64()] == "syntax-table"
         } else {
             false
         }
@@ -6733,23 +7453,24 @@ priv fn subr_parse_partial_sexp(
         comment_end_can_be_escaped: esc_end,
     }
     let prop_data = collect_syntax_prop_runs(vm, cur2)
+    let ti = vm.host[0].buffers.text_buf_id(cur2).to_u64()
     let span = ensure_accessible_contiguous(mut vm, ci)
-    let raw_buf = vm.host[0].buffers.bufs[ci].gap.buf.view_of()
+    let raw_buf = vm.host[0].buffers.bufs[ti].gap.buf.view_of()
     editor.syntax.parse_partial_sexp_props(
         raw_buf[span.0..span.1], from_rel, to_rel, vm.host[0].syntax_table,
         prop_data.runs.view_of(), prop_data.tables.view_of(), opts, mut state,
     )
-    let stop_c = vm.host[0].buffers.bufs[ci].gap.bytepos_to_charpos(begv_b + state.location)
+    let stop_c = vm.host[0].buffers.bufs[ti].gap.bytepos_to_charpos(begv_b + state.location)
     let _ = vm.host[0].buffers.goto_char(stop_c)
 
     // Convert 11 fields back into Lisp list (1:1 `syntax.c:Fparse_partial_sexp`)
     let v0 = runtime.value.mk_fix(state.depth)
     let v1 = match state.innermost_open {
-        .Some(rb) => runtime.value.mk_fix(vm.host[0].buffers.bufs[ci].gap.bytepos_to_charpos(begv_b + rb).to_i64()),
+        .Some(rb) => runtime.value.mk_fix(vm.host[0].buffers.bufs[ti].gap.bytepos_to_charpos(begv_b + rb).to_i64()),
         .None => runtime.value.V_NIL,
     }
     let v2 = match state.last_complete_sexp {
-        .Some(rb) => runtime.value.mk_fix(vm.host[0].buffers.bufs[ci].gap.bytepos_to_charpos(begv_b + rb).to_i64()),
+        .Some(rb) => runtime.value.mk_fix(vm.host[0].buffers.bufs[ti].gap.bytepos_to_charpos(begv_b + rb).to_i64()),
         .None => runtime.value.V_NIL,
     }
     let v3 = match state.in_string {
@@ -6777,7 +7498,7 @@ priv fn subr_parse_partial_sexp(
     }
     let v8 = if state.in_comment != 0 || state.in_string.is_some() {
         match state.comment_or_string_start {
-            .Some(rb) => runtime.value.mk_fix(vm.host[0].buffers.bufs[ci].gap.bytepos_to_charpos(begv_b + rb).to_i64()),
+            .Some(rb) => runtime.value.mk_fix(vm.host[0].buffers.bufs[ti].gap.bytepos_to_charpos(begv_b + rb).to_i64()),
             .None => runtime.value.V_NIL,
         }
     } else {
@@ -6787,7 +7508,7 @@ priv fn subr_parse_partial_sexp(
     let k = state.open_parens.len()
     while k > 0 {
         k -= 1
-        let cp = vm.host[0].buffers.bufs[ci].gap.bytepos_to_charpos(begv_b + state.open_parens[k])
+        let cp = vm.host[0].buffers.bufs[ti].gap.bytepos_to_charpos(begv_b + state.open_parens[k])
         v9 = match vm.alloc_cons(runtime.value.mk_fix(cp.to_i64()), v9) {
             .Ok(c) => c,
             .Err(he) => return runtime.control.sig_of_heap_err(he),
@@ -6839,18 +7560,19 @@ priv fn subr_scan_sexps(
     while true {
         let cur = ensure_live_current_buf(mut vm)
         let ci = cur.to_u64()
+        let ti = vm.host[0].buffers.text_buf_id(cur).to_u64()
         sync_active_syntax_table(mut vm)
         let begv_c = vm.host[0].buffers.bufs[ci].begv_char
         let zv_c = vm.host[0].buffers.bufs[ci].zv_char
         let begv_b = vm.host[0].buffers.bufs[ci].begv_byte
         let from_c = if from_i < begv_c.to_i64() { begv_c } else if from_i > zv_c.to_i64() { zv_c } else { from_i.to_u64() }
-        let from_rel = vm.host[0].buffers.bufs[ci].gap.charpos_to_bytepos(from_c) - begv_b
+        let from_rel = vm.host[0].buffers.bufs[ti].gap.charpos_to_bytepos(from_c) - begv_b
         let ignore_comments = read_special_bool(vm, "parse-sexp-ignore-comments", false)
         let esc_end = read_special_bool(vm, "comment-end-can-be-escaped", false)
         let mb_sym = read_special_bool(vm, "multibyte-syntax-as-symbol", false)
         let prop_data = collect_syntax_prop_runs(vm, cur)
         let span = ensure_accessible_contiguous(mut vm, ci)
-        let raw_buf = vm.host[0].buffers.bufs[ci].gap.buf.view_of()
+        let raw_buf = vm.host[0].buffers.bufs[ti].gap.buf.view_of()
         let scan_res = editor.syntax.scan_lists_props(
             raw_buf[span.0..span.1], from_rel, count, 0, vm.host[0].syntax_table,
             prop_data.runs.view_of(), prop_data.tables.view_of(),
@@ -6862,12 +7584,12 @@ priv fn subr_scan_sexps(
             if done_now < zv_c.to_i64() {
                 let crossed = match scan_res {
                     .Ok(.Some(res_rel)) => {
-                        let rc = vm.host[0].buffers.bufs[ci].gap.bytepos_to_charpos(begv_b + res_rel)
+                        let rc = vm.host[0].buffers.bufs[ti].gap.bytepos_to_charpos(begv_b + res_rel)
                         rc.to_i64() >= done_now
                     },
                     .Ok(.None) => true,
                     .Err(se) => {
-                        let ec = vm.host[0].buffers.bufs[ci].gap.bytepos_to_charpos(begv_b + se.end_rel)
+                        let ec = vm.host[0].buffers.bufs[ti].gap.bytepos_to_charpos(begv_b + se.end_rel)
                         ec.to_i64() >= done_now
                     },
                 }
@@ -6933,6 +7655,7 @@ priv fn subr_case_op(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64, kind: u
     let si = runtime.value.as_idx(v)
     let src = vm.strings[si].bytes.clone()
     let str_mb = vm.strings[si].multibyte
+    sync_active_syntax_table(mut vm)
     let out = editor.casefiddle.casify_bytes_ctx(vm, src.view_of(), str_mb, kind, case_tbl, vm.host[0].syntax_table, csw, false)
     match vm.alloc_vec_bytes(move out, str_mb) {
         .Ok(sv) => .Ok(sv),
@@ -6952,11 +7675,8 @@ priv const CASE_TABLE_LOCAL_KEY: u32 = 4294967279u32
 priv fn lookup_buf_case_table(vm: runtime.gc.Vm, bid: u32) -> Option<u64> {
     if bid == editor.buffer.BUF_NONE || !vm.host[0].buffers.is_alive(bid) { return .None }
     let bi = bid.to_u64()
-    let nloc = vm.host[0].buffers.bufs[bi].locals.len()
-    for j in 0..nloc {
-        if vm.host[0].buffers.bufs[bi].locals[j].sym_id == CASE_TABLE_LOCAL_KEY {
-            return .Some(vm.host[0].buffers.bufs[bi].locals[j].val)
-        }
+    if vm.host[0].buffers.bufs[bi].locals_idx.lookup(CASE_TABLE_LOCAL_KEY) is .Some(j) {
+        return .Some(vm.host[0].buffers.bufs[bi].locals[j.to_u64()].val)
     }
     .None
 }
@@ -6998,7 +7718,13 @@ pub fn ensure_standard_case_table(mut vm: runtime.gc.Vm) -> Result<u64, runtime.
             }
         }
     }
-    editor.casefiddle.populate_unicode_case_table(mut vm, ct, up_ct)
+    // 1:1 GNU Emacs `casetab.c:init_casetab_once`: during `loadup.el` (`purify-flag` non-nil),
+    // `standard-case-table` starts ASCII-only so `mule.el` snapshots pure-ASCII `ascii-case-table`
+    // before `characters.el` populates full Unicode case pairs into `standard-case-table`!
+    let purifying = read_special_bool(vm, "purify-flag", false)
+    if !purifying {
+        editor.casefiddle.populate_unicode_case_table(mut vm, ct, up_ct)
+    }
     editor.casefiddle.ensure_case_table_extras(mut vm, ct, purp)?;
     vm.host[0].buffers.setq_default(CASE_TABLE_LOCAL_KEY, ct)
     vm.host[0].standard_case_table = ct
@@ -7017,14 +7743,13 @@ pub fn current_case_table(mut vm: runtime.gc.Vm) -> Result<u64, runtime.pool.Hea
 
 priv fn set_buf_case_table(mut vm: runtime.gc.Vm, bid: u32, ct: u64) {
     let bi = bid.to_u64()
-    let nloc = vm.host[0].buffers.bufs[bi].locals.len()
-    for j in 0..nloc {
-        if vm.host[0].buffers.bufs[bi].locals[j].sym_id == CASE_TABLE_LOCAL_KEY {
-            vm.host[0].buffers.bufs[bi].locals[j].val = ct
-            return
-        }
+    if vm.host[0].buffers.bufs[bi].locals_idx.lookup(CASE_TABLE_LOCAL_KEY) is .Some(j) {
+        vm.host[0].buffers.bufs[bi].locals[j.to_u64()].val = ct
+        return
     }
+    let idx = vm.host[0].buffers.bufs[bi].locals.len().to_u32()
     vm.host[0].buffers.bufs[bi].locals.push(editor.buffer.LocalBinding { sym_id: CASE_TABLE_LOCAL_KEY, val: ct })
+    vm.host[0].buffers.bufs[bi].locals_idx.insert(CASE_TABLE_LOCAL_KEY, idx)
 }
 
 /// `prepare_casing_context`: a table whose canonical slots were invalidated (set to nil by the
@@ -7101,7 +7826,22 @@ pub fn dispatch(
         },
         604 => {
             if arg_len != 1 { return core.host.wrong_arity() }
-            .Ok(core.host.bool_val(core.host.is_vl_kind(vm, vm.arg_stack[arg_base], .Frame)))
+            let fv = vm.arg_stack[arg_base]
+            if !core.host.is_vl_kind(vm, fv, .Frame) {
+                return .Ok(runtime.value.V_NIL)
+            }
+            let vi = runtime.value.as_idx(fv)
+            let fid: u32 = match vm.veclikes[vi] {
+                .Frame(id) => id,
+                _ => 0u32,
+            }
+            if core.host_tui_window_frame.pgtk_win_id_of(vm, fid) > 0 {
+                return match runtime.obarray.intern_str(mut vm, "pgtk") {
+                    .Ok(ps) => .Ok(ps),
+                    .Err(he) => runtime.control.sig_of_heap_err(he),
+                }
+            }
+            .Ok(runtime.value.V_T)
         },
         605 => {
             if arg_len != 1 { return core.host.wrong_arity() }
@@ -7498,6 +8238,7 @@ pub fn dispatch(
             }
             let cur = ensure_live_current_buf(mut vm)
             let ci = cur.to_u64()
+            let ti = vm.host[0].buffers.text_buf_id(cur).to_u64()
             sync_active_syntax_table(mut vm)
             let begv = vm.host[0].buffers.bufs[ci].begv_char
             let zv = vm.host[0].buffers.bufs[ci].zv_char
@@ -7508,20 +8249,27 @@ pub fn dispatch(
             let sbs = spec_bytes.view_of()
             let negate = !sbs.is_empty() && sbs[0] == 94 // '^'
             let start_i: u64 = if negate { 1 } else { 0 }
+            // 1:1 `syntax.c:skip_syntaxes`: build 16-bit class mask where both '-' and ' ' map to Swhitespace (0).
+            let cls_mask: u32 = 0
+            for k in start_i..sbs.len() {
+                if editor.syntax.char_to_syntax_class(sbs[k]) is .Some(sc) {
+                    if sc < 16u8 {
+                        cls_mask = cls_mask | (1u32 << sc.to_u32())
+                    }
+                }
+            }
             let moved: i64 = 0
             let cur_pt = pt
             while (if fwd { cur_pt < lim } else { cur_pt > lim }) {
                 let ch_pos = if fwd { cur_pt } else { cur_pt - 1 }
-                let bpos = vm.host[0].buffers.bufs[ci].gap.charpos_to_bytepos(ch_pos)
+                let bpos = vm.host[0].buffers.bufs[ti].gap.charpos_to_bytepos(ch_pos)
                 let cp = decode_buf_char_at(vm, ci, bpos)
                 let entry = editor.syntax.lookup_entry_props(
                     cp, bpos - begv_b, vm.host[0].syntax_table,
                     prop_data.runs.view_of(), prop_data.tables.view_of(),
                 )
-                let cls = editor.syntax.syntax_class_to_char(editor.syntax.entry_class(entry)) ?? 32u8
-                let in_set = for k in start_i..sbs.len() {
-                    if sbs[k] == cls { break true }
-                } else { false }
+                let ecls = editor.syntax.entry_class(entry)
+                let in_set = ecls < 16u8 && (cls_mask & (1u32 << ecls.to_u32())) != 0u32
                 let matches = if negate { !in_set } else { in_set }
                 if !matches { break }
                 if fwd { cur_pt += 1; moved += 1 } else { cur_pt -= 1; moved -= 1 }
@@ -7542,17 +8290,18 @@ pub fn dispatch(
             }
             let cur = ensure_live_current_buf(mut vm)
             let ci = cur.to_u64()
+            let ti = vm.host[0].buffers.text_buf_id(cur).to_u64()
             sync_active_syntax_table(mut vm)
             let begv_b = vm.host[0].buffers.bufs[ci].begv_byte
             let pt_b = vm.host[0].buffers.bufs[ci].pt_byte
             let prop_data = collect_syntax_prop_runs(vm, cur)
             let span = ensure_accessible_contiguous(mut vm, ci)
-            let raw_buf = vm.host[0].buffers.bufs[ci].gap.buf.view_of()
+            let raw_buf = vm.host[0].buffers.bufs[ti].gap.buf.view_of()
             let new_rel = editor.syntax.backward_prefix_chars_props(
                 raw_buf[span.0..span.1], pt_b - begv_b, vm.host[0].syntax_table,
                 prop_data.runs.view_of(), prop_data.tables.view_of(),
             )
-            let new_c = vm.host[0].buffers.bufs[ci].gap.bytepos_to_charpos(begv_b + new_rel)
+            let new_c = vm.host[0].buffers.bufs[ti].gap.bytepos_to_charpos(begv_b + new_rel)
             let _ = vm.host[0].buffers.goto_char(new_c)
             .Ok(runtime.value.V_NIL)
         },
@@ -8100,8 +8849,9 @@ priv fn subr_line_number_at_pos(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u
         pos_byte
     }
     let lines: u64 = 1
+    let ti_l = vm.host[0].buffers.text_buf_id(cur).to_u64()
     for b in start_byte..end_byte {
-        if vm.host[0].buffers.bufs[ci].gap.byte_at(b) == 10u8 {
+        if vm.host[0].buffers.bufs[ti_l].gap.byte_at(b) == 10u8 {
             lines += 1
         }
     }
@@ -8618,7 +9368,7 @@ priv fn subr_clear_string(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) ->
     let sv = vm.arg_stack[arg_base]
     if !is_live_str(vm, sv) { return core.host.wrong_type(sv) }
     let si = runtime.value.as_idx(sv)
-    let _ = vm.str_props.remove(si.to_u32())
+    vm.clear_str_props(si.to_u32())
     let len = vm.strings[si].bytes.len()
     for k in 0..len {
         vm.strings[si].bytes[k] = 0u8
@@ -8636,7 +9386,7 @@ priv fn extract_str_or_sym_bytes(vm: runtime.gc.Vm, v: u64) -> Option<(Vec<u8>, 
     if runtime.symbol.sym_id_of(v) is .Some(sid) {
         let si = sid.to_u64()
         if si < vm.syms.len() {
-            let sbs: [u8] = vm.syms[si].name
+            let sbs: [u8] = vm.sym_names[si]
             let out: Vec<u8> = Vec.with_capacity(sbs.len())
             for k in 0..sbs.len() { out.push(sbs[k]) }
             return .Some((out, true))

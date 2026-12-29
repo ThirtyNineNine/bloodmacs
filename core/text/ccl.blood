@@ -55,6 +55,8 @@ pub const OP_EXTENSION: i32 = 0x1F
 // Extended CCL sub-opcodes (`field1 >> 6`)
 pub const EX_READ_MULTIBYTE_CHAR2: i32 = 0x00
 pub const EX_WRITE_MULTIBYTE_CHAR2: i32 = 0x01
+pub const EX_LOOKUP_INT_CONST_TBL: i32 = 0x13
+pub const EX_LOOKUP_CHAR_CONST_TBL: i32 = 0x14
 
 // CCL expression operators
 pub const EXPR_PLUS: i32 = 0x00
@@ -446,7 +448,10 @@ pub fn ccl_validate(prog: [i32]) -> Result<(), CclError> {
             return .Err(.InvalidCommand { ic: this_ic, code: code })
         } else if cmd == OP_EXTENSION {
             let excmd = field1 >> 6
-            if excmd != EX_READ_MULTIBYTE_CHAR2 && excmd != EX_WRITE_MULTIBYTE_CHAR2 {
+            if excmd == EX_LOOKUP_INT_CONST_TBL || excmd == EX_LOOKUP_CHAR_CONST_TBL {
+                if ic >= n { return .Err(.OutOfBounds { ic: this_ic }) }
+                ic += 1
+            } else if excmd != EX_READ_MULTIBYTE_CHAR2 && excmd != EX_WRITE_MULTIBYTE_CHAR2 {
                 return .Err(.InvalidCommand { ic: this_ic, code: code })
             }
         } else {
@@ -567,6 +572,22 @@ priv fn run_ccl_vm(
     max_steps: u64,
     max_output: u64,
     mut dst_chars: Vec<i32>,
+) -> Result<(), CclError> {
+    let no_tbl: Vec<(i32, i32, i32)> = Vec.new()
+    run_ccl_vm_tables(prog, mut status, src_chars, allow_io, last_block, max_steps, max_output, mut dst_chars, no_tbl.view_of())
+}
+
+@overflow(wrap)
+priv fn run_ccl_vm_tables(
+    prog: [i32],
+    mut status: CclStatus,
+    src_chars: [i32],
+    allow_io: bool,
+    last_block: bool,
+    max_steps: u64,
+    max_output: u64,
+    mut dst_chars: Vec<i32>,
+    tbl_entries: [(i32, i32, i32)],
 ) -> Result<(), CclError> {
     if status.regs.len() != 8 {
         return .Err(.InvalidRegisters)
@@ -1008,6 +1029,33 @@ priv fn run_ccl_vm(
                 dst_chars.push(status.regs[rrr])
                 continue
             }
+            if excmd == EX_LOOKUP_INT_CONST_TBL || excmd == EX_LOOKUP_CHAR_CONST_TBL {
+                if ic >= n { return .Err(.OutOfBounds { ic: ic }) }
+                let tid = prog[ic.to_u64()]
+                ic += 1
+                let key_val = if excmd == EX_LOOKUP_INT_CONST_TBL { status.regs[big_r] } else { status.regs[rrr] }
+                let hit = false
+                let out_v: i32 = 0
+                for ti in 0..tbl_entries.len() {
+                    if tbl_entries[ti].0 == tid && tbl_entries[ti].1 == key_val {
+                        out_v = tbl_entries[ti].2
+                        hit = true
+                        break
+                    }
+                }
+                if hit {
+                    if excmd == EX_LOOKUP_INT_CONST_TBL {
+                        status.regs[big_r] = 2 // GNU Emacs `charset_unicode` ID
+                        status.regs[rrr] = out_v
+                    } else {
+                        status.regs[big_r] = out_v
+                    }
+                    status.regs[7] = 1
+                } else {
+                    status.regs[7] = 0
+                }
+                continue
+            }
             return .Err(.InvalidCommand { ic: this_ic, code: code })
         }
         return .Err(.InvalidCommand { ic: this_ic, code: code })
@@ -1026,6 +1074,20 @@ priv fn run_ccl_vm(
 
 /// Executes a pure register-only CCL program (matches GNU Emacs `(ccl-execute PROG REGISTERS)`).
 /// Rejects any I/O instructions, invalid opcodes, out-of-bounds jumps, or runaway loops.
+pub fn ccl_execute_with_tables(prog: [i32], mut regs: Vec<i32>, tbl_entries: [(i32, i32, i32)]) -> Result<(), CclError> {
+    if regs.len() != 8 {
+        return .Err(.InvalidRegisters)
+    }
+    let st = CclStatus { regs: regs.clone(), ic: 2, consumed: 0, produced: 0, steps: 0 }
+    let empty_src: Vec<i32> = Vec.new()
+    let dst: Vec<i32> = Vec.new()
+    run_ccl_vm_tables(prog, mut st, empty_src.view_of(), false, true, DEFAULT_MAX_STEPS, 0, mut dst, tbl_entries)?
+    for i in 0..8u64 {
+        regs[i] = st.regs[i]
+    }
+    .Ok(())
+}
+
 pub fn ccl_execute_with_limit(prog: [i32], mut regs: Vec<i32>, max_steps: u64) -> Result<(), CclError> {
     if regs.len() != 8 {
         return .Err(.InvalidRegisters)
@@ -1033,7 +1095,8 @@ pub fn ccl_execute_with_limit(prog: [i32], mut regs: Vec<i32>, max_steps: u64) -
     let st = CclStatus { regs: regs.clone(), ic: 2, consumed: 0, produced: 0, steps: 0 }
     let empty_src: Vec<i32> = Vec.new()
     let dst: Vec<i32> = Vec.new()
-    run_ccl_vm(prog, mut st, empty_src.view_of(), false, true, max_steps, 0, mut dst)?
+    let no_tbl: Vec<(i32, i32, i32)> = Vec.new()
+    run_ccl_vm_tables(prog, mut st, empty_src.view_of(), false, true, max_steps, 0, mut dst, no_tbl.view_of())?
     for i in 0..8u64 {
         regs[i] = st.regs[i]
     }

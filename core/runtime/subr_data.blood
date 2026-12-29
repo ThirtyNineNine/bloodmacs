@@ -122,15 +122,7 @@ priv fn bool_val(b: bool) -> u64 {
 }
 
 priv fn swp_enabled(vm: runtime.gc.Vm) -> bool {
-    if runtime.obarray.intern_soft_str(vm, "symbols-with-pos-enabled") is .Some(sv) {
-        if runtime.symbol.sym_id_of(sv) is .Some(sid) {
-            let si = sid.to_u64()
-            if si < vm.syms.len() && (vm.syms[si].flags & runtime.symbol.SYM_BOUND) != 0 {
-                return vm.syms[si].val != runtime.value.V_NIL
-            }
-        }
-    }
-    false
+    vm.sympos_active()
 }
 
 priv fn unwrap_sym_val(vm: runtime.gc.Vm, v: u64) -> Option<u64> {
@@ -208,7 +200,7 @@ priv fn is_natnum(vm: runtime.gc.Vm, v: u64) -> bool {
     false
 }
 
-priv fn is_function(vm: runtime.gc.Vm, v0: u64) -> bool {
+pub fn is_function(vm: runtime.gc.Vm, v0: u64) -> bool {
     let obj = v0
     let hops: u32 = 0
     while hops < 64 {
@@ -227,7 +219,7 @@ priv fn is_function(vm: runtime.gc.Vm, v0: u64) -> bool {
         return !((sid >= 560 && sid <= 576) || (sid >= 1329 && sid <= 1331))
     }
     if runtime.value.is_veclike(obj) {
-        if core.host.is_module_function(vm, obj) { return true }
+        if core.host.is_module_function(vm, obj) || compiler.native_comp.is_native_comp_function(vm, obj) { return true }
         let i = runtime.value.as_idx(obj)
         if i < vm.veclikes.len() {
             return match vm.veclikes[i] {
@@ -249,7 +241,7 @@ priv fn is_function(vm: runtime.gc.Vm, v0: u64) -> bool {
         // 1:1 GNU Emacs 32: non-macro/non-keymap `(autoload file &optional doc interactive type)` is a function!
         if runtime.symbol.sym_id_of(head) is .Some(hsid) {
             let hi = hsid.to_u64()
-            if hi < vm.syms.len() && vm.syms[hi].name == "autoload" {
+            if hi < vm.syms.len() && vm.sym_names[hi] == "autoload" {
                 let c1 = vm.cdr_fast(obj)
                 if !runtime.value.is_cons(c1) { return false }
                 let c2 = vm.cdr_fast(c1)
@@ -264,7 +256,7 @@ priv fn is_function(vm: runtime.gc.Vm, v0: u64) -> bool {
                 if runtime.symbol.sym_id_of(t_arg) is .Some(tsid) {
                     let ti = tsid.to_u64()
                     if ti < vm.syms.len() {
-                        if vm.syms[ti].name == "macro" || vm.syms[ti].name == "keymap" {
+                        if vm.sym_names[ti] == "macro" || vm.sym_names[ti] == "keymap" {
                             return false
                         }
                     }
@@ -361,6 +353,7 @@ priv fn subr_type_of(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runt
     if runtime.value.is_cons(v) { return intern_ok(mut vm, "cons") }
     if runtime.value.is_subr(v) { return intern_ok(mut vm, "subr") }
     if runtime.value.is_veclike(v) {
+        if compiler.native_comp.is_native_comp_function(vm, v) { return intern_ok(mut vm, "subr") }
         let i = runtime.value.as_idx(v)
         if i < vm.veclikes.len() {
             let rec_t: Option<u64> = match vm.veclikes[i] {
@@ -420,9 +413,9 @@ priv fn format_message_to_lisp_str(
             if runtime.symbol.sym_id_of(qv) is .Some(qsid) {
                 let qsi = qsid.to_u64()
                 if qsi < vm.syms.len() {
-                    if vm.syms[qsi].name == "grave" {
+                    if vm.sym_names[qsi] == "grave" {
                         style = 2
-                    } else if vm.syms[qsi].name == "straight" {
+                    } else if vm.sym_names[qsi] == "straight" {
                         style = 1
                     }
                 }
@@ -474,7 +467,20 @@ priv fn format_message_to_lisp_str(
     res
 }
 
+@inline(always)
 pub fn overriding_plist_env_val(vm: runtime.gc.Vm) -> u64 {
+    let oid = vm.sym_ope_id.to_u64()
+    if oid != 0 && oid < vm.syms.len() {
+        let fl = vm.syms[oid].flags
+        if (fl & runtime.symbol.SYM_VAR_ALIAS) == 0 {
+            return if (fl & runtime.symbol.SYM_BOUND) != 0 { vm.syms[oid].val } else { runtime.value.V_NIL }
+        }
+    }
+    overriding_plist_env_val_slow(vm)
+}
+
+@inline(never)
+priv fn overriding_plist_env_val_slow(vm: runtime.gc.Vm) -> u64 {
     if runtime.obarray.intern_soft_str(vm, "overriding-plist-environment") is .Some(osym) {
         if runtime.obarray.symbol_value(vm, osym) is .Ok(ov) {
             return ov
@@ -569,9 +575,9 @@ priv fn obarray_ht(vm: runtime.gc.Vm, ob: u64) -> Option<u64> {
     if i >= vm.veclikes.len() { return .None }
     match vm.veclikes[i] {
         .Record(elems) => {
-            if elems.len() >= 2 {
+            if elems.len() >= 2 && runtime.value.is_veclike(elems[1]) {
                 if runtime.symbol.sym_id_of(elems[0]) is .Some(sid) {
-                    if sid.to_u64() < vm.syms.len() && vm.syms[sid.to_u64()].name == "obarray" {
+                    if sid.to_u64() < vm.syms.len() && vm.sym_names[sid.to_u64()] == "obarray" {
                         return .Some(elems[1])
                     }
                 }
@@ -582,10 +588,33 @@ priv fn obarray_ht(vm: runtime.gc.Vm, ob: u64) -> Option<u64> {
     }
 }
 
+priv fn resolve_eff_obarray(vm: runtime.gc.Vm, arg_ob: u64) -> u64 {
+    if arg_ob != runtime.value.V_NIL {
+        return arg_ob
+    }
+    // 1:1 GNU Emacs `lread.c:Fintern` / `Fintern_soft` / `Funintern`:
+    // default OBARRAY is the current dynamic value of `obarray` (`Vobarray`).
+    match runtime.obarray.intern_soft_str(vm, "obarray") {
+        .Some(osym) => match runtime.symbol.sym_id_of(osym) {
+            .Some(osid) => {
+                let osi = osid.to_u64()
+                if osi < vm.syms.len() && (vm.syms[osi].flags & runtime.symbol.SYM_BOUND) != 0 {
+                    vm.syms[osi].val
+                } else {
+                    runtime.value.V_NIL
+                }
+            },
+            .None => runtime.value.V_NIL,
+        },
+        .None => runtime.value.V_NIL,
+    }
+}
+
 priv fn subr_intern_soft(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
     if arg_len < 1 || arg_len > 2 { return wrong_arity() }
     let v = vm.arg_stack[arg_base]
-    let ob = if arg_len == 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
+    let raw_ob = if arg_len == 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
+    let ob = resolve_eff_obarray(vm, raw_ob)
     if ob != runtime.value.V_NIL {
         if obarray_ht(vm, ob) is .Some(ht) {
             let key_v = if runtime.value.is_str(v) {
@@ -604,7 +633,7 @@ priv fn subr_intern_soft(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> 
                                 .Err(he) => return sig_heap_err(he),
                             },
                             .None => {
-                                let bs: [u8] = vm.syms[si].name.clone()
+                                let bs: [u8] = vm.sym_names[si].clone()
                                 match vm.alloc_bytes(bs, false) {
                                     .Ok(sv) => sv,
                                     .Err(he) => return sig_heap_err(he),
@@ -612,7 +641,7 @@ priv fn subr_intern_soft(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> 
                             },
                         }
                     } else {
-                        let bs: [u8] = vm.syms[si].name.clone()
+                        let bs: [u8] = vm.sym_names[si].clone()
                         let has_hi = false
                         for k in 0..bs.len() { if bs[k] >= 128u8 { has_hi = true; break } }
                         match vm.alloc_bytes(bs, has_hi) {
@@ -666,7 +695,7 @@ priv fn subr_intern_soft(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> 
                     return .Ok(runtime.value.V_NIL)
                 }
             }
-            let name = vm.syms[si].name.clone()
+            let name = vm.sym_names[si].clone()
             if runtime.obarray.intern_soft_str(vm, name) is .Some(found) {
                 if found == bare { return .Ok(bare) }
             }
@@ -757,28 +786,116 @@ pub fn check_fset_cycle(mut vm: runtime.gc.Vm, sym: u64, def: u64) -> Option<run
 pub fn record_defun_in_load_list(mut vm: runtime.gc.Vm, sym_arg: u64) {
     let .Some(sym) = unwrap_sym_val(vm, sym_arg) else { return }
     let .Some(cll_sym) = runtime.obarray.intern_soft_str(vm, "current-load-list") else { return }
-    let cur = match runtime.obarray.symbol_value(vm, cll_sym) {
-        .Ok(v) => v,
-        .Err(_) => runtime.value.V_NIL,
-    }
-    let lip = match runtime.obarray.intern_soft_str(vm, "load-in-progress") {
-        .Some(lip_sym) => match runtime.obarray.symbol_value(vm, lip_sym) {
+    let .Some(cll_sid) = runtime.symbol.sym_id_of(cll_sym) else { return }
+    let cll_si = cll_sid.to_u64()
+    let cur = if cll_si < vm.syms.len() && (vm.syms[cll_si].flags & (runtime.symbol.SYM_BOUND | runtime.symbol.SYM_VAR_ALIAS)) == runtime.symbol.SYM_BOUND {
+        vm.syms[cll_si].val
+    } else {
+        match runtime.obarray.symbol_value(vm, cll_sym) {
             .Ok(v) => v,
             .Err(_) => runtime.value.V_NIL,
-        },
-        .None => runtime.value.V_NIL,
-    }
-    if lip == runtime.value.V_NIL && cur == runtime.value.V_NIL { return }
-    let defun_sym = runtime.symbol.sym_val_of(runtime.symbol.SYM_DEFUN)
-    if runtime.value.is_cons(cur) {
-        let head = vm.car_fast(cur)
-        if runtime.value.is_cons(head) && vm.car_fast(head) == defun_sym && vm.cdr_fast(head) == sym {
-            return
         }
     }
-    if vm.alloc_cons(defun_sym, sym) is .Ok(pair) {
-        if vm.alloc_cons(pair, cur) is .Ok(next) {
-            let _ = runtime.obarray.set_sym(mut vm, cll_sym, next)
+    if cur == runtime.value.V_NIL {
+        let lip = match runtime.obarray.intern_soft_str(vm, "load-in-progress") {
+            .Some(lip_sym) => match runtime.obarray.symbol_value(vm, lip_sym) {
+                .Ok(v) => v,
+                .Err(_) => runtime.value.V_NIL,
+            },
+            .None => runtime.value.V_NIL,
+        }
+        if lip == runtime.value.V_NIL { return }
+    }
+    let defun_sym = runtime.symbol.sym_val_of(runtime.symbol.SYM_DEFUN)
+    let pair = vm.alloc_cons_fast(defun_sym, sym)
+    if pair == runtime.value.V_UNBOUND {
+        pair = match vm.alloc_cons(defun_sym, sym) {
+            .Ok(v) => v,
+            .Err(_) => return,
+        }
+    }
+    let next = vm.alloc_cons_fast(pair, cur)
+    if next == runtime.value.V_UNBOUND {
+        next = match vm.alloc_cons(pair, cur) {
+            .Ok(v) => v,
+            .Err(_) => return,
+        }
+    }
+    if cll_si < vm.syms.len()
+        && (vm.syms[cll_si].flags & (runtime.symbol.SYM_CONSTANT | runtime.symbol.SYM_LOCALIZED | runtime.symbol.SYM_AUTO_LOCAL | runtime.symbol.SYM_VAR_ALIAS | runtime.symbol.SYM_DEFVAR_BOOL | runtime.symbol.SYM_DEFVAR_INT | runtime.symbol.SYM_C_VALIDATED)) == 0
+        && vm.syms[cll_si].plist == runtime.value.V_NIL
+    {
+        vm.syms[cll_si].val = next
+        vm.syms[cll_si].flags = vm.syms[cll_si].flags | runtime.symbol.SYM_BOUND
+    } else {
+        let _ = runtime.obarray.set_sym(mut vm, cll_sym, next)
+    }
+}
+
+/// 1:1 GNU Emacs `data.c:add_to_function_history`: records `(file olddef ...)` on `sym`'s
+/// `function-history` plist property when `defalias` or `autoload` overwrites an existing binding.
+pub fn add_to_function_history(mut vm: runtime.gc.Vm, sym: u64, olddef: u64) {
+    if olddef == runtime.value.V_NIL { return }
+    let .Ok(fh_key) = runtime.obarray.intern_str(mut vm, "function-history") else { return }
+    let .Some(sid) = runtime.symbol.sym_id_of(sym) else { return }
+    let si = sid.to_u64()
+    if si >= vm.syms.len() { return }
+    let past = runtime.value.V_NIL
+    let pl = vm.syms[si].plist
+    let psteps: u32 = 0
+    while runtime.value.is_cons(pl) && psteps < 512 {
+        let k = vm.car_fast(pl)
+        let rest = vm.cdr_fast(pl)
+        if !runtime.value.is_cons(rest) { break }
+        if k == fh_key {
+            past = vm.car_fast(rest)
+            break
+        }
+        pl = vm.cdr_fast(rest)
+        psteps += 1
+    }
+    let file = runtime.value.V_NIL
+    if runtime.obarray.intern_soft_str(vm, "current-load-list") is .Some(cll_sym) {
+        if runtime.obarray.symbol_value(vm, cll_sym) is .Ok(tail0) {
+            let tail = tail0
+            let steps: u32 = 0
+            while runtime.value.is_cons(tail) && steps < 65536 {
+                let nxt = vm.cdr_fast(tail)
+                let car_v = vm.car_fast(tail)
+                if nxt == runtime.value.V_NIL && runtime.value.is_str(car_v) {
+                    file = car_v
+                    break
+                }
+                tail = nxt
+                steps += 1
+            }
+        }
+    }
+    // Check if `file` is already present in `past` (plist keyed by `equal`).
+    let cur = past
+    let prev_val_cell = runtime.value.V_NIL
+    let idx: u32 = 0
+    while runtime.value.is_cons(cur) && idx < 512 {
+        let k = vm.car_fast(cur)
+        let rest = vm.cdr_fast(cur)
+        if !runtime.value.is_cons(rest) { break }
+        if vm.equal(k, file) {
+            if idx == 0 {
+                // Same file as last change: keep existing history entry.
+                return
+            }
+            if prev_val_cell != runtime.value.V_NIL {
+                vm.cons[runtime.value.as_cons_idx(prev_val_cell)].cdr = vm.cdr_fast(rest)
+            }
+            break
+        }
+        prev_val_cell = rest
+        cur = vm.cdr_fast(rest)
+        idx += 1
+    }
+    if vm.alloc_cons(olddef, past) is .Ok(c2) {
+        if vm.alloc_cons(file, c2) is .Ok(c1) {
+            let _ = plist_put_sym(mut vm, sym, fh_key, c1)
         }
     }
 }
@@ -797,7 +914,7 @@ priv fn subr_defalias(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> run
         let head = vm.car_fast(def)
         if runtime.symbol.sym_id_of(head) is .Some(hsid) {
             let hsi = hsid.to_u64()
-            if hsi < vm.syms.len() && vm.syms[hsi].name == "macro" {
+            if hsi < vm.syms.len() && vm.sym_names[hsi] == "macro" {
                 is_macro = true
                 check_fn = vm.cdr_fast(def)
             }
@@ -807,6 +924,16 @@ priv fn subr_defalias(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> run
         if runtime.elc_loader.validate_bytecode_val(vm, check_fn) is .Err(_) {
             return .Signal { sym: runtime.symbol.SYM_ERROR, data: check_fn }
         }
+    }
+    let olddef = runtime.value.V_NIL
+    if runtime.symbol.sym_id_of(sym) is .Some(osid) {
+        let osi = osid.to_u64()
+        if osi < vm.syms.len() && (vm.syms[osi].flags & runtime.symbol.SYM_FBOUND) != 0 {
+            olddef = vm.syms[osi].func
+        }
+    }
+    if olddef != runtime.value.V_NIL {
+        add_to_function_history(mut vm, sym, olddef)
     }
     match runtime.obarray.fset(mut vm, sym, def, is_macro) {
         .Ok(_) => (),
@@ -920,8 +1047,8 @@ priv fn subr_makunbound(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> r
         return .Ok(v)
     }
     // 1:1 GNU Emacs data.c:set_internal: forbid unbinding built-in C forwarded variables.
-    if is_builtin_forwarded_var(vm.syms[si].name) {
-        let sname = vm.syms[si].name.clone()
+    if is_builtin_forwarded_var(vm.sym_names[si]) {
+        let sname = vm.sym_names[si].clone()
         let msg_s = "Built-in variable may not be unbound : ${sname}"
         let msg_v = match vm.alloc_bytes(msg_s, true) {
             .Ok(sv) => sv,
@@ -969,7 +1096,8 @@ priv fn subr_eval(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime
 priv fn subr_unintern(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
     if arg_len < 1 || arg_len > 2 { return wrong_arity() }
     let v = vm.arg_stack[arg_base]
-    let ob = if arg_len == 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
+    let raw_ob = if arg_len == 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
+    let ob = resolve_eff_obarray(vm, raw_ob)
     if ob != runtime.value.V_NIL {
         if obarray_ht(vm, ob) is .Some(ht) {
             let key_v = if runtime.value.is_str(v) {
@@ -977,7 +1105,7 @@ priv fn subr_unintern(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> run
             } else if unwrap_sym_id(vm, v) is .Some(sid) {
                 let si = sid.to_u64()
                 if si < vm.syms.len() {
-                    let bs: [u8] = vm.syms[si].name.clone()
+                    let bs: [u8] = vm.sym_names[si].clone()
                     match vm.alloc_bytes(bs, true) {
                         .Ok(sv) => sv,
                         .Err(he) => return sig_heap_err(he),
@@ -997,7 +1125,7 @@ priv fn subr_unintern(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> run
     if runtime.symbol.sym_id_of(v) is .Some(sid) {
         let si = sid.to_u64()
         if si < vm.syms.len() {
-            let name = vm.syms[si].name.clone()
+            let name = vm.sym_names[si].clone()
             if runtime.obarray.intern_soft_str(vm, name) is .Some(found) {
                 if found == v {
                     return .Ok(bool_val(runtime.obarray.unintern_str(mut vm, name)))
@@ -1066,7 +1194,7 @@ priv fn char_idx_to_byte(bs: [u8], multibyte: bool, char_idx: u64) -> u64 {
     pos
 }
 
-priv fn subr_read_from_string(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+priv fn subr_read_from_string(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len < 1 || arg_len > 3 { return wrong_arity() }
     let str_v = vm.arg_stack[arg_base]
     if !runtime.value.is_str(str_v) { return wrong_type(str_v) }
@@ -1132,9 +1260,26 @@ priv fn subr_read_from_string(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64
     let start_byte = if is_one_to_one { start_ch } else { char_idx_to_byte(bs, true, start_ch) }
     let end_byte = if end_ch == char_len { bs.len() } else if is_one_to_one { end_ch } else { char_idx_to_byte(bs, true, end_ch) }
     let read_res_raw = runtime.reader.read_from_bytes(mut vm, bs[0..end_byte], start_byte)
+    let need_ucs = match read_res_raw {
+        .Err(.InvalidReadSyntax { detail }) => detail == "need-ucs-names",
+        _ => false,
+    }
+    if need_ucs {
+        vm.strings[si].bytes = move raw_bytes
+        if runtime.obarray.intern_soft_str(vm, "ucs-names") is .Some(un_fn) {
+            vm.root_push(.Stack, str_v)
+            let _ = runtime.eval.funcall(mut vm, un_fn, [])
+            let _ = vm.root_pop(.Stack)
+        }
+        raw_bytes = std.mem.take(mut vm.strings[si].bytes)
+        let bs2 = raw_bytes.view_of()
+        let eb2 = if end_byte <= bs2.len() { end_byte } else { bs2.len() }
+        read_res_raw = runtime.reader.read_from_bytes(mut vm, bs2[0..eb2], start_byte)
+    }
+    let bs_end = raw_bytes.view_of()
     let end_char_pos: u64 = match read_res_raw {
         .Ok(pair) => if pair.1 >= start_byte {
-            if is_one_to_one { pair.1 } else { start_ch + count_chars(bs, true, start_byte, pair.1) }
+            if is_one_to_one { pair.1 } else { start_ch + count_chars(bs_end, true, start_byte, pair.1) }
         } else {
             start_ch
         },
@@ -1815,13 +1960,13 @@ pub fn dispatch(mut vm: runtime.gc.Vm, id: u16, arg_base: u64, arg_len: u64) -> 
         115 => {
             if arg_len != 1 { return wrong_arity() }
             let v = vm.arg_stack[arg_base]
-            .Ok(bool_val(is_veclike_kind(vm, v, .Record) && !core.host.is_module_or_user_ptr(vm, v)))
+            .Ok(bool_val(is_veclike_kind(vm, v, .Record) && !core.host.is_module_or_user_ptr(vm, v) && !compiler.native_comp.is_native_comp_function(vm, v)))
         },
         // 116: subrp
         116 => {
             if arg_len != 1 { return wrong_arity() }
             let v = vm.arg_stack[arg_base]
-            .Ok(bool_val(runtime.value.is_subr(v) || is_veclike_kind(vm, v, .Subr)))
+            .Ok(bool_val(runtime.value.is_subr(v) || is_veclike_kind(vm, v, .Subr) || compiler.native_comp.is_native_comp_function(vm, v)))
         },
         // 117: functionp
         117 => {
@@ -1922,8 +2067,8 @@ pub fn dispatch(mut vm: runtime.gc.Vm, id: u16, arg_base: u64, arg_len: u64) -> 
                     }
                 }
             }
-            let is_mb = has_non_ascii_str(vm.syms[si].name)
-            let name = vm.syms[si].name.clone()
+            let is_mb = has_non_ascii_str(vm.sym_names[si])
+            let name = vm.sym_names[si].clone()
             match vm.alloc_bytes(name, is_mb) {
                 .Ok(sv) => .Ok(sv),
                 .Err(he) => sig_heap_err(he),
@@ -1983,7 +2128,8 @@ pub fn dispatch(mut vm: runtime.gc.Vm, id: u16, arg_base: u64, arg_len: u64) -> 
                 let n = vm.strings[si].bytes.len()
                 for k in 0..n { if vm.strings[si].bytes[k] >= 128u8 { is_uni_hi = true; break } }
             }
-            let ob = if arg_len == 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
+            let raw_ob = if arg_len == 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
+            let ob = resolve_eff_obarray(vm, raw_ob)
             if ob != runtime.value.V_NIL {
                 if obarray_ht(vm, ob) is .Some(ht) {
                     match runtime.tables.gethash(vm, ht, v, runtime.value.V_UNBOUND) {
@@ -2081,13 +2227,17 @@ pub fn dispatch(mut vm: runtime.gc.Vm, id: u16, arg_base: u64, arg_len: u64) -> 
                 .Err(he) => sig_heap_err(he),
             }
         },
-        // 144: special-variable-p
+        // 144: special-variable-p (`eval.c:Fspecial_variable_p`: t/nil/constants/keywords + declared special, follows varalias!)
         144 => {
             if arg_len != 1 { return wrong_arity() }
             let v = vm.arg_stack[arg_base]
-            let ok = if unwrap_sym_id(vm, v) is .Some(sid) {
+            let ok = if v == runtime.value.V_NIL || v == runtime.value.V_T {
+                true
+            } else if unwrap_sym_id(vm, v) is .Some(sid0) {
+                let sid = runtime.eval.resolve_var_alias(vm, sid0)
                 let si = sid.to_u64()
-                si < vm.syms.len() && (vm.syms[si].flags & runtime.symbol.SYM_SPECIAL) != 0
+                si < vm.syms.len()
+                    && (vm.syms[si].flags & (runtime.symbol.SYM_SPECIAL | runtime.symbol.SYM_CONSTANT)) != 0
             } else {
                 false
             }
@@ -2296,7 +2446,7 @@ pub fn dispatch(mut vm: runtime.gc.Vm, id: u16, arg_base: u64, arg_len: u64) -> 
             if arg_len < 2 || arg_len > 3 { return wrong_arity() }
             let sym = vm.arg_stack[arg_base]
             let initv = vm.arg_stack[arg_base + 1]
-            let .Some(sid0) = runtime.symbol.sym_id_of(sym) else {
+            let .Some(sid0) = unwrap_sym_id(vm, sym) else {
                 return wrong_type(sym)
             }
             let sid = runtime.eval.resolve_var_alias(vm, sid0)
@@ -2323,6 +2473,14 @@ pub fn dispatch(mut vm: runtime.gc.Vm, id: u16, arg_base: u64, arg_len: u64) -> 
                 vm.syms[si].val = initv
                 vm.syms[si].flags = vm.syms[si].flags | runtime.symbol.SYM_BOUND
             }
+            if arg_len == 3 {
+                let doc = vm.arg_stack[arg_base + 2]
+                if doc != runtime.value.V_NIL {
+                    if runtime.obarray.intern_str(mut vm, "variable-documentation") is .Ok(doc_key) {
+                        let _ = plist_put_sym(mut vm, sym, doc_key, doc)
+                    }
+                }
+            }
             .Ok(sym)
         },
         // 167: defconst-1 (sym initvalue &optional docstring) -> marks SYM_SPECIAL, sets unconditionally, returns sym
@@ -2330,7 +2488,7 @@ pub fn dispatch(mut vm: runtime.gc.Vm, id: u16, arg_base: u64, arg_len: u64) -> 
             if arg_len < 2 || arg_len > 3 { return wrong_arity() }
             let sym = vm.arg_stack[arg_base]
             let initv = vm.arg_stack[arg_base + 1]
-            let .Some(sid0) = runtime.symbol.sym_id_of(sym) else {
+            let .Some(sid0) = unwrap_sym_id(vm, sym) else {
                 return wrong_type(sym)
             }
             let sid = runtime.eval.resolve_var_alias(vm, sid0)
@@ -2342,18 +2500,34 @@ pub fn dispatch(mut vm: runtime.gc.Vm, id: u16, arg_base: u64, arg_len: u64) -> 
             vm.syms[sid0.to_u64()].flags = vm.syms[sid0.to_u64()].flags | runtime.symbol.SYM_SPECIAL
             vm.syms[si].flags = vm.syms[si].flags | runtime.symbol.SYM_SPECIAL | runtime.symbol.SYM_BOUND
             vm.syms[si].val = initv
+            if arg_len == 3 {
+                let doc = vm.arg_stack[arg_base + 2]
+                if doc != runtime.value.V_NIL {
+                    if runtime.obarray.intern_str(mut vm, "variable-documentation") is .Ok(doc_key) {
+                        let _ = plist_put_sym(mut vm, sym, doc_key, doc)
+                    }
+                }
+            }
             .Ok(sym)
         },
         // 168: internal--define-uninitialized-variable (sym &optional docstring) -> marks SYM_SPECIAL, returns nil
         168 => {
             if arg_len < 1 || arg_len > 2 { return wrong_arity() }
             let sym = vm.arg_stack[arg_base]
-            let .Some(sid) = runtime.symbol.sym_id_of(sym) else {
+            let .Some(sid) = unwrap_sym_id(vm, sym) else {
                 return wrong_type(sym)
             }
             let si = sid.to_u64()
             if si >= vm.syms.len() { return wrong_type(sym) }
             vm.syms[si].flags = vm.syms[si].flags | runtime.symbol.SYM_SPECIAL
+            if arg_len == 2 {
+                let doc = vm.arg_stack[arg_base + 1]
+                if doc != runtime.value.V_NIL {
+                    if runtime.obarray.intern_str(mut vm, "variable-documentation") is .Ok(doc_key) {
+                        let _ = plist_put_sym(mut vm, sym, doc_key, doc)
+                    }
+                }
+            }
             .Ok(runtime.value.V_NIL)
         },
         // 169: cl-type-of (exact GNU Emacs 32.0.50 data.c Fcl_type_of)

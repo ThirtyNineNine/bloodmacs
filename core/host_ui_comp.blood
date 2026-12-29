@@ -1,0 +1,1043 @@
+namespace core.host_ui_comp
+
+// Native Elisp Compilation C-Primitives (`emacs/src/comp.c` & `data.c`, SubrId `2200..=2224`).
+//
+// SubrId Allocation:
+//   2200: comp--init-ctxt
+//   2201: comp--release-ctxt
+//   2202: comp--compile-ctxt-to-file0
+//   2203: comp--register-subr
+//   2204: comp--late-register-subr
+//   2205: comp--register-lambda
+//   2206: comp--install-trampoline
+//   2207: comp--subr-signature
+//   2208: comp-el-to-eln-filename
+//   2209: comp-el-to-eln-rel-filename
+//   2210: comp-libgccjit-version
+//   2211: comp-native-compiler-options-effective-p
+//   2212: comp-native-driver-options-effective-p
+//   2213: native-elisp-load
+//   2214: native-comp-available-p                  (rebinds host_ui 1101)
+//   2215: subr-native-elisp-p                      (rebinds host_ui 1100)
+//   2216: native-comp-function-p                   (rebinds host_libs 1277)
+//   2217: native-comp-unit-file                    (rebinds host_libs 1278)
+//   2218: native-comp-unit-set-file                (rebinds host_libs 1279)
+//   2219: subr-native-comp-unit                    (rebinds host_libs 1280)
+//   2220: subr-native-lambda-list                  (rebinds host_libs 1281)
+//   2221: subr-type                                (rebinds host_ui 1140)
+//   2222: subr-name                                (rebinds host_ui 1099)
+//   2223: subr-primitive-p                         (rebinds host_ui 1139)
+//   2224: compiled-function-p                      (rebinds host_ui 1141)
+
+// =========================================================================
+// Registration (ZERO heap allocations — safe for tiny `Vm.new(16)` tests!)
+// =========================================================================
+
+pub fn register(mut vm: runtime.gc.Vm) {
+    runtime.obarray.register_subr(mut vm, "comp--init-ctxt", 2200)
+    runtime.obarray.register_subr(mut vm, "comp--release-ctxt", 2201)
+    runtime.obarray.register_subr(mut vm, "comp--compile-ctxt-to-file0", 2202)
+    runtime.obarray.register_subr(mut vm, "comp--register-subr", 2203)
+    runtime.obarray.register_subr(mut vm, "comp--late-register-subr", 2204)
+    runtime.obarray.register_subr(mut vm, "comp--register-lambda", 2205)
+    runtime.obarray.register_subr(mut vm, "comp--install-trampoline", 2206)
+    runtime.obarray.register_subr(mut vm, "comp--subr-signature", 2207)
+    runtime.obarray.register_subr(mut vm, "comp-el-to-eln-filename", 2208)
+    runtime.obarray.register_subr(mut vm, "comp-el-to-eln-rel-filename", 2209)
+    runtime.obarray.register_subr(mut vm, "comp-libgccjit-version", 2210)
+    runtime.obarray.register_subr(mut vm, "comp-native-compiler-options-effective-p", 2211)
+    runtime.obarray.register_subr(mut vm, "comp-native-driver-options-effective-p", 2212)
+    runtime.obarray.register_subr(mut vm, "native-elisp-load", 2213)
+    runtime.obarray.register_subr(mut vm, "native-comp-available-p", 2214)
+    runtime.obarray.register_subr(mut vm, "subr-native-elisp-p", 2215)
+    runtime.obarray.register_subr(mut vm, "native-comp-function-p", 2216)
+    runtime.obarray.register_subr(mut vm, "native-comp-unit-file", 2217)
+    runtime.obarray.register_subr(mut vm, "native-comp-unit-set-file", 2218)
+    runtime.obarray.register_subr(mut vm, "subr-native-comp-unit", 2219)
+    runtime.obarray.register_subr(mut vm, "subr-native-lambda-list", 2220)
+    runtime.obarray.register_subr(mut vm, "subr-type", 2221)
+    runtime.obarray.register_subr(mut vm, "subr-name", 2222)
+    runtime.obarray.register_subr(mut vm, "subr-primitive-p", 2223)
+    runtime.obarray.register_subr(mut vm, "compiled-function-p", 2224)
+}
+
+// =========================================================================
+// Session Initialization (`syms_of_comp` variables, error conditions & feature)
+// =========================================================================
+
+priv fn set_plist_prop(mut vm: runtime.gc.Vm, sym: u64, key_name: str, val: u64) {
+    let .Some(sid) = runtime.symbol.sym_id_of(sym) else { return }
+    let si = sid.to_u64()
+    if si >= vm.syms.len() { return }
+    let .Ok(key) = runtime.obarray.intern_str(mut vm, key_name) else { return }
+    let cur = vm.syms[si].plist
+    let steps: u32 = 0
+    while runtime.value.is_cons(cur) && steps < 256 {
+        let k = vm.car_fast(cur)
+        let rest = vm.cdr_fast(cur)
+        if !runtime.value.is_cons(rest) { break }
+        if k == key {
+            let _ = vm.setcar(rest, val)
+            return
+        }
+        cur = vm.cdr_fast(rest)
+        steps += 1
+    }
+    if vm.alloc_cons(val, vm.syms[si].plist) is .Ok(c2) {
+        if vm.alloc_cons(key, c2) is .Ok(c1) {
+            vm.syms[si].plist = c1
+        }
+    }
+}
+
+priv fn define_comp_error(mut vm: runtime.gc.Vm, name: str, parents: [str], msg: str) {
+    let .Ok(sym) = runtime.obarray.intern_str(mut vm, name) else { return }
+    let conds = runtime.value.V_NIL
+    let i = parents.len()
+    while i > 0 {
+        i -= 1
+        if runtime.obarray.intern_str(mut vm, parents[i]) is .Ok(psym) {
+            if vm.alloc_cons(psym, conds) is .Ok(c) {
+                conds = c
+            }
+        }
+    }
+    if vm.alloc_cons(sym, conds) is .Ok(c0) {
+        set_plist_prop(mut vm, sym, "error-conditions", c0)
+    }
+    let mbs: [u8] = msg
+    if vm.alloc_bytes(mbs, false) is .Ok(mv) {
+        set_plist_prop(mut vm, sym, "error-message", mv)
+    }
+}
+
+priv fn get_global_or_nil(vm: runtime.gc.Vm, name: str) -> u64 {
+    if runtime.obarray.intern_soft_str(vm, name) is .Some(sym) {
+        if runtime.obarray.symbol_value(vm, sym) is .Ok(v) {
+            return v
+        }
+    }
+    runtime.value.V_NIL
+}
+
+priv fn ensure_ht_var(mut vm: runtime.gc.Vm, name: str, test_kind: runtime.tables.HashTest, weakness: runtime.tables.TableWeakness) {
+    let cur = get_global_or_nil(vm, name)
+    if core.host.is_vl_kind(vm, cur, .HashTable) { return }
+    if runtime.tables.make_hash_table(mut vm, test_kind, weakness, 16) is .Ok(ht) {
+        core.host.bind_special(mut vm, name, ht)
+    }
+}
+
+/// Initializes all GNU Emacs 32.0.50 `comp.c` variables, error conditions, and `(provide 'native-compile)`.
+/// Safe & idempotent on both fresh startup (`init_session_vars`) and post-dump reload (`sync_host_after_dump_load`).
+pub fn init_comp_vars(mut vm: runtime.gc.Vm) {
+    if get_global_or_nil(vm, "comp-abi-hash") == runtime.value.V_NIL {
+        if vm.alloc_bytes(b"abc02232", false) is .Ok(v) {
+            core.host.bind_special(mut vm, "comp-abi-hash", v)
+        }
+    }
+    if get_global_or_nil(vm, "comp-native-version-dir") == runtime.value.V_NIL {
+        if vm.alloc_bytes(b"32.0.50-abc02232", false) is .Ok(v) {
+            core.host.bind_special(mut vm, "comp-native-version-dir", v)
+        }
+    }
+    if get_global_or_nil(vm, "comp--#$$") == runtime.value.V_NIL {
+        let hd_bs: [u8; 2] = [35u8, 36u8]
+        if vm.alloc_bytes(hd_bs, false) is .Ok(v) {
+            core.host.bind_special(mut vm, "comp--#$$", v)
+        }
+    }
+    ensure_ht_var(mut vm, "comp-deferred-pending-h", .Eq, .None)
+    ensure_ht_var(mut vm, "comp-eln-to-el-h", .Equal, .None)
+    ensure_ht_var(mut vm, "comp-installed-trampolines-h", .Eq, .None)
+    ensure_ht_var(mut vm, "comp-no-native-file-h", .Equal, .None)
+    ensure_ht_var(mut vm, "comp-loaded-comp-units-h", .Equal, .Value)
+    ensure_ht_var(mut vm, "comp-subr-arities-h", .Equal, .None)
+
+    if get_global_or_nil(vm, "native-comp-eln-load-path") == runtime.value.V_NIL {
+        if vm.alloc_bytes(b"/tmp/bloodmacs-eln-cache/", false) is .Ok(dir_v) {
+            if vm.alloc_cons(dir_v, runtime.value.V_NIL) is .Ok(lp) {
+                core.host.bind_special(mut vm, "native-comp-eln-load-path", lp)
+            }
+        }
+    }
+
+    let p_err: [str; 1] = ["error"]
+    let p_nce: [str; 2] = ["native-compiler-error", "error"]
+    let p_nlf: [str; 2] = ["native-lisp-load-failed", "error"]
+    define_comp_error(mut vm, "native-compiler-error", p_err, "Native compiler error")
+    define_comp_error(mut vm, "native-ice", p_nce, "Internal native compiler error")
+    define_comp_error(mut vm, "native-lisp-load-failed", p_err, "Native elisp load failed")
+    define_comp_error(mut vm, "native-lisp-wrong-reloc", p_nlf, "Primitive redefined or wrong relocation")
+    define_comp_error(mut vm, "wrong-register-subr-call", p_nlf, "comp--register-subr can only be called during native lisp load phase.")
+    define_comp_error(mut vm, "native-lisp-file-inconsistent", p_nlf, "eln file inconsistent with current runtime configuration, please recompile")
+    define_comp_error(mut vm, "comp-sanitizer-error", p_err, "Native code sanitizer runtime error")
+
+    // `(provide 'native-compile)` (1:1 `comp.c:5853`)
+    if runtime.obarray.intern_str(mut vm, "native-compile") is .Ok(nc_sym) {
+        let feats = get_global_or_nil(vm, "features")
+        let has_nc = false
+        let cur = feats
+        let steps: u32 = 0
+        while runtime.value.is_cons(cur) && steps < 4096 {
+            if vm.car_fast(cur) == nc_sym { has_nc = true; break }
+            cur = vm.cdr_fast(cur)
+            steps += 1
+        }
+        if !has_nc {
+            if vm.alloc_cons(nc_sym, feats) is .Ok(new_feats) {
+                core.host.bind_special(mut vm, "features", new_feats)
+            }
+        }
+    }
+}
+
+// =========================================================================
+// Helper Utilities (Signals, Elisp Calls, Subr Helpers)
+// =========================================================================
+
+priv fn signal_named_1(mut vm: runtime.gc.Vm, cond_name: str, arg: u64) -> runtime.control.Control {
+    let sym_id: u32 = match runtime.obarray.intern_str(mut vm, cond_name) {
+        .Ok(s) => runtime.symbol.sym_id_of(s) ?? runtime.symbol.SYM_ERROR,
+        .Err(_) => runtime.symbol.SYM_ERROR,
+    }
+    let data = match vm.alloc_cons(arg, runtime.value.V_NIL) {
+        .Ok(c) => c,
+        .Err(_) => arg,
+    }
+    .Signal { sym: sym_id, data: data }
+}
+
+priv fn signal_named_msg(mut vm: runtime.gc.Vm, cond_name: str, msg: str) -> runtime.control.Control {
+    let mbs: [u8] = msg
+    let mv = match vm.alloc_bytes(mbs, false) {
+        .Ok(s) => s,
+        .Err(_) => runtime.value.V_NIL,
+    }
+    signal_named_1(mut vm, cond_name, mv)
+}
+
+priv fn signal_named_2(mut vm: runtime.gc.Vm, cond_name: str, a0: u64, a1: u64) -> runtime.control.Control {
+    let sym_id: u32 = match runtime.obarray.intern_str(mut vm, cond_name) {
+        .Ok(s) => runtime.symbol.sym_id_of(s) ?? runtime.symbol.SYM_ERROR,
+        .Err(_) => runtime.symbol.SYM_ERROR,
+    }
+    let c2 = match vm.alloc_cons(a1, runtime.value.V_NIL) {
+        .Ok(c) => c,
+        .Err(_) => runtime.value.V_NIL,
+    }
+    let c1 = match vm.alloc_cons(a0, c2) {
+        .Ok(c) => c,
+        .Err(_) => c2,
+    }
+    .Signal { sym: sym_id, data: c1 }
+}
+
+priv fn call_fn_1(
+    mut vm: runtime.gc.Vm,
+    fn_name: str,
+    a0: u64
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let sym = match runtime.obarray.intern_str(mut vm, fn_name) {
+        .Ok(s) => s,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let args: [u64; 1] = [a0]
+    runtime.eval.funcall(mut vm, sym, args)
+}
+
+priv fn call_fn_2(
+    mut vm: runtime.gc.Vm,
+    fn_name: str,
+    a0: u64,
+    a1: u64
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let sym = match runtime.obarray.intern_str(mut vm, fn_name) {
+        .Ok(s) => s,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let args: [u64; 2] = [a0, a1]
+    runtime.eval.funcall(mut vm, sym, args)
+}
+
+priv fn is_primitive_subr(vm: runtime.gc.Vm, v: u64) -> bool {
+    if runtime.value.is_subr(v) { return true }
+    if runtime.value.is_veclike(v) {
+        let vi = runtime.value.as_idx(v)
+        if vi < vm.veclikes.len() {
+            if vm.veclikes[vi] is .Subr(_) { return true }
+        }
+    }
+    false
+}
+
+priv fn is_any_subr(vm: runtime.gc.Vm, v: u64) -> bool {
+    is_primitive_subr(vm, v) || compiler.native_comp.is_native_comp_function(vm, v)
+}
+
+priv fn extract_subr_id(vm: runtime.gc.Vm, v: u64) -> Option<u16> {
+    if runtime.value.is_subr(v) { return .Some(runtime.value.as_subr_id(v)) }
+    if runtime.value.is_veclike(v) {
+        let vi = runtime.value.as_idx(v)
+        if vi < vm.veclikes.len() {
+            if vm.veclikes[vi] is .Subr(id) { return .Some(id) }
+        }
+    }
+    .None
+}
+
+priv fn strip_nondirectory(path: str) -> str {
+    let bs: [u8] = path
+    let last_sl: u64 = 0
+    let found = false
+    for i in 0..bs.len() {
+        if bs[i] == '/' {
+            last_sl = i
+            found = true
+        }
+    }
+    if found {
+        let tail: view str = path[last_sl + 1..bs.len()]
+        tail.to_owned()
+    } else {
+        path.clone()
+    }
+}
+
+priv fn strip_suffix(s: str, n: u64) -> str {
+    let bs: [u8] = s
+    if bs.len() <= n { return "" }
+    let sub: view str = s[0..bs.len() - n]
+    sub.to_owned()
+}
+
+// =========================================================================
+// Subr Implementations (`2200..=2224`)
+// =========================================================================
+
+// 2200: (comp--init-ctxt)
+priv fn subr_comp_init_ctxt(mut vm: runtime.gc.Vm, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 0 { return core.host.wrong_arity() }
+    core.host.ensure_host(mut vm)
+    if vm.host[0].native_comp.ctxt_active {
+        return signal_named_msg(mut vm, "native-ice", "compiler context already taken")
+    }
+    vm.host[0].native_comp.ctxt_active = true
+    .Ok(runtime.value.V_T)
+}
+
+// 2201: (comp--release-ctxt)
+priv fn subr_comp_release_ctxt(mut vm: runtime.gc.Vm, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 0 { return core.host.wrong_arity() }
+    core.host.ensure_host(mut vm)
+    vm.host[0].native_comp.ctxt_active = false
+    .Ok(runtime.value.V_T)
+}
+
+// 2202: (comp--compile-ctxt-to-file0 FILENAME)
+priv fn subr_comp_compile_ctxt_to_file0(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let fname_v = vm.arg_stack[arg_base]
+    let .Some(fname_s) = core.host.extract_str(vm, fname_v) else {
+        return core.host.wrong_type(fname_v)
+    }
+    core.host.ensure_host(mut vm)
+    if !vm.host[0].native_comp.ctxt_active {
+        return signal_named_msg(mut vm, "native-ice", "compiler context not initialized")
+    }
+    let comp_ctxt = get_global_or_nil(vm, "comp-ctxt")
+    if comp_ctxt == runtime.value.V_NIL {
+        return signal_named_msg(mut vm, "native-ice", "comp-ctxt is nil")
+    }
+    let abi_hash = core.host.extract_str(vm, get_global_or_nil(vm, "comp-abi-hash")) ?? "abc02232"
+
+    let eln_bytes = match compiler.native_comp.compile_ctxt_to_eln_bytes(mut vm, comp_ctxt, abi_hash) {
+        .Ok(bs) => bs,
+        .Err(ctrl) => return ctrl,
+    }
+
+    // Atomic temp-file write + stale cleanup + rename (1:1 `comp.c:4910-4926`)
+    let base_s = if fname_s.ends_with(".eln") { strip_suffix(fname_s, 4) } else { fname_s.clone() }
+    let base_bs: [u8] = base_s
+    let base_v = match vm.alloc_bytes(base_bs, true) {
+        .Ok(v) => v,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let suf_v = match vm.alloc_bytes(b".eln.tmp", false) {
+        .Ok(v) => v,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let tmp_v: u64 = match runtime.obarray.intern_soft_str(vm, "make-temp-file") {
+        .Some(mtf_sym) => {
+            let mtf_args: [u64; 4] = [base_v, runtime.value.V_NIL, suf_v, runtime.value.V_NIL]
+            match runtime.eval.funcall(mut vm, mtf_sym, mtf_args) {
+                .Ok(v) => v,
+                other => return other,
+            }
+        },
+        .None => {
+            let fallback_s = "${base_s}.eln.tmp"
+            let fbs: [u8] = fallback_s
+            match vm.alloc_bytes(fbs, true) {
+                .Ok(v) => v,
+                .Err(he) => return runtime.control.sig_of_heap_err(he),
+            }
+        },
+    }
+    let tmp_s = core.host.extract_str(vm, tmp_v) ?? "${base_s}.eln.tmp"
+    let wrote_ok = try {
+        std.sys.Fs.write(tmp_s, eln_bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !wrote_ok {
+        return signal_named_2(mut vm, "native-compiler-error", fname_v, tmp_v)
+    }
+
+    if runtime.obarray.intern_soft_str(vm, "comp-clean-up-stale-eln") is .Some(clean_sym) {
+        if runtime.symbol.sym_id_of(clean_sym) is .Some(csid) {
+            let csi = csid.to_u64()
+            if (vm.syms[csi].flags & runtime.symbol.SYM_FBOUND) != 0 {
+                let cargs: [u64; 1] = [fname_v]
+                let _ = runtime.eval.funcall(mut vm, clean_sym, cargs)
+            }
+        }
+    }
+    let replaced = false
+    if runtime.obarray.intern_soft_str(vm, "comp-delete-or-replace-file") is .Some(rep_sym) {
+        if runtime.symbol.sym_id_of(rep_sym) is .Some(rsid) {
+            let rsi = rsid.to_u64()
+            if (vm.syms[rsi].flags & runtime.symbol.SYM_FBOUND) != 0 {
+                let rargs: [u64; 2] = [fname_v, tmp_v]
+                match runtime.eval.funcall(mut vm, rep_sym, rargs) {
+                    .Ok(_) => { replaced = true },
+                    other => return other,
+                }
+            }
+        }
+    }
+    if !replaced {
+        let ren_ok = try {
+            std.sys.Fs.rename(tmp_s, fname_s)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !ren_ok {
+            return signal_named_2(mut vm, "native-compiler-error", fname_v, tmp_v)
+        }
+    }
+    .Ok(fname_v)
+}
+
+priv fn make_native_subr_obj(
+    mut vm: runtime.gc.Vm,
+    sym_name_v: u64,
+    minarg_in: u64,
+    maxarg_in: u64,
+    c_name_v: u64,
+    type_v: u64,
+    rest_v: u64,
+    comp_u: u64
+) -> Result<u64, runtime.control.Control> {
+    if !compiler.native_comp.is_native_comp_unit(vm, comp_u) {
+        return .Err(signal_named_msg(mut vm, "wrong-register-subr-call", "not a native-comp-unit"))
+    }
+    let .Some(cu_id) = compiler.native_comp.native_comp_unit_id(vm, comp_u) else {
+        return .Err(signal_named_msg(mut vm, "wrong-register-subr-call", "invalid comp-unit id"))
+    }
+    let .Some(c_name_s) = core.host.extract_str(vm, c_name_v) else {
+        return .Err(core.host.wrong_type(c_name_v))
+    }
+    core.host.ensure_host(mut vm)
+    let ui = cu_id.to_u64()
+    if ui >= vm.host[0].native_comp.units.len() {
+        return .Err(signal_named_msg(mut vm, "wrong-register-subr-call", "comp-unit out of range"))
+    }
+    let .Some(fn_idx) = vm.host[0].native_comp.units[ui].func_by_cname.lookup(c_name_s) else {
+        return .Err(signal_named_1(mut vm, "native-lisp-file-inconsistent", c_name_v))
+    }
+
+    // Parse dynamic `(min . max)` + `lambda-list` vs lexical `min` + `max` (1:1 `comp.c:5416-5433`)
+    let is_dyn = runtime.value.is_cons(minarg_in)
+    let min_v = if is_dyn { vm.car_fast(minarg_in) } else { minarg_in }
+    let max_v = if is_dyn { vm.cdr_fast(minarg_in) } else { maxarg_in }
+    let lambda_list = if is_dyn { maxarg_in } else { runtime.value.V_T }
+    let min_a: i64 = if runtime.value.is_fix(min_v) { runtime.value.as_fix(min_v) } else { 0 }
+    let max_a: i64 = if runtime.value.is_fix(max_v) { runtime.value.as_fix(max_v) } else { -1 }
+
+    // Unpack `rest = (doc-idx intspec command-modes)`
+    let doc_idx_v = if runtime.value.is_cons(rest_v) { vm.car_fast(rest_v) } else { runtime.value.mk_fix(-1) }
+    let r1 = if runtime.value.is_cons(rest_v) { vm.cdr_fast(rest_v) } else { runtime.value.V_NIL }
+    let intspec_v = if runtime.value.is_cons(r1) { vm.car_fast(r1) } else { runtime.value.V_NIL }
+    let r2 = if runtime.value.is_cons(r1) { vm.cdr_fast(r1) } else { runtime.value.V_NIL }
+    let cmd_modes_v = if runtime.value.is_cons(r2) { vm.car_fast(r2) } else { runtime.value.V_NIL }
+    let doc_idx: i64 = if runtime.value.is_fix(doc_idx_v) { runtime.value.as_fix(doc_idx_v) } else { -1 }
+
+    match compiler.native_comp.alloc_native_comp_function(
+        mut vm, cu_id, fn_idx, sym_name_v, c_name_v,
+        min_a, max_a, lambda_list, is_dyn, type_v,
+        doc_idx, intspec_v, cmd_modes_v, comp_u,
+    ) {
+        .Ok(nf) => .Ok(nf),
+        .Err(he) => .Err(runtime.control.sig_of_heap_err(he)),
+    }
+}
+
+// 2203: (comp--register-subr NAME C-NAME MINARG MAXARG TYPE REST COMP-U)
+priv fn subr_comp_register_subr(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if arg_len != 7 { return core.host.wrong_arity() }
+    let name_sym = vm.arg_stack[arg_base]
+    let c_name = vm.arg_stack[arg_base + 1]
+    let minarg = vm.arg_stack[arg_base + 2]
+    let maxarg = vm.arg_stack[arg_base + 3]
+    let type_v = vm.arg_stack[arg_base + 4]
+    let rest_v = vm.arg_stack[arg_base + 5]
+    let comp_u = vm.arg_stack[arg_base + 6]
+    let .Some(nsid) = runtime.subr_data.unwrap_sym_id(vm, name_sym) else {
+        return core.host.wrong_type(name_sym)
+    }
+    let nsi = nsid.to_u64()
+    let sname_s = if nsi < vm.syms.len() { vm.sym_names[nsi].clone() } else { "" }
+    let sname_bs: [u8] = sname_s
+    let sname_v = match vm.alloc_bytes(sname_bs, true) {
+        .Ok(v) => v,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let tem = match make_native_subr_obj(mut vm, sname_v, minarg, maxarg, c_name, type_v, rest_v, comp_u) {
+        .Ok(v) => v,
+        .Err(ctrl) => return ctrl,
+    }
+    match call_fn_2(mut vm, "defalias", name_sym, tem) {
+        .Ok(_) => .Ok(tem),
+        other => other,
+    }
+}
+
+// 2204: (comp--late-register-subr NAME C-NAME MINARG MAXARG TYPE REST COMP-U)
+priv fn subr_comp_late_register_subr(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if arg_len != 7 { return core.host.wrong_arity() }
+    let name_sym = vm.arg_stack[arg_base]
+    let pend_h = get_global_or_nil(vm, "comp-deferred-pending-h")
+    let cur_fn = match runtime.obarray.symbol_function(vm, name_sym) {
+        .Ok(v) => v,
+        .Err(_) => runtime.value.V_NIL,
+    }
+    let pend_fn = if core.host.is_vl_kind(vm, pend_h, .HashTable) {
+        runtime.tables.gethash_fast(vm, pend_h, name_sym, runtime.value.V_NIL)
+    } else {
+        runtime.value.V_NIL
+    }
+    if vm.equal(cur_fn, pend_fn) {
+        let reg_res = subr_comp_register_subr(mut vm, arg_base, arg_len)
+        if !(reg_res is .Ok(_)) { return reg_res }
+    }
+    if core.host.is_vl_kind(vm, pend_h, .HashTable) {
+        let _ = runtime.tables.remhash(mut vm, pend_h, name_sym)
+    }
+    .Ok(runtime.value.V_NIL)
+}
+
+// 2205: (comp--register-lambda RELOC-IDX C-NAME MINARG MAXARG TYPE REST COMP-U)
+priv fn subr_comp_register_lambda(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64
+) -> runtime.control.Control {
+    if arg_len != 7 { return core.host.wrong_arity() }
+    let reloc_idx_v = vm.arg_stack[arg_base]
+    let c_name = vm.arg_stack[arg_base + 1]
+    let minarg = vm.arg_stack[arg_base + 2]
+    let maxarg = vm.arg_stack[arg_base + 3]
+    let type_v = vm.arg_stack[arg_base + 4]
+    let rest_v = vm.arg_stack[arg_base + 5]
+    let comp_u = vm.arg_stack[arg_base + 6]
+    if !compiler.native_comp.is_native_comp_unit(vm, comp_u) {
+        return signal_named_msg(mut vm, "wrong-register-subr-call", "not a native-comp-unit")
+    }
+    if compiler.native_comp.native_comp_unit_loaded_once(vm, comp_u) {
+        return .Ok(runtime.value.V_NIL)
+    }
+    if !runtime.value.is_fix(reloc_idx_v) {
+        return core.host.wrong_type(reloc_idx_v)
+    }
+    let ridx = runtime.value.as_fix(reloc_idx_v)
+    if ridx < 0 {
+        return .Signal { sym: runtime.symbol.SYM_ARGS_OUT_OF_RANGE, data: reloc_idx_v }
+    }
+    let tem = match make_native_subr_obj(mut vm, c_name, minarg, maxarg, c_name, type_v, rest_v, comp_u) {
+        .Ok(v) => v,
+        .Err(ctrl) => return ctrl,
+    }
+    let guard_h = compiler.native_comp.native_comp_unit_lambda_guard(vm, comp_u)
+    if core.host.is_vl_kind(vm, guard_h, .HashTable) {
+        let _ = runtime.tables.puthash(mut vm, guard_h, tem, runtime.value.V_T)
+    }
+    let cname_h = compiler.native_comp.native_comp_unit_lambda_cnames(vm, comp_u)
+    if core.host.is_vl_kind(vm, cname_h, .HashTable) {
+        let _ = runtime.tables.puthash(mut vm, cname_h, c_name, reloc_idx_v)
+    }
+    let data_vec = compiler.native_comp.native_comp_unit_data_vec(vm, comp_u)
+    if runtime.value.is_veclike(data_vec) {
+        let _ = vm.vec_set(data_vec, ridx.to_u64(), tem)
+    }
+    .Ok(tem)
+}
+
+// 2206: (comp--install-trampoline SUBR-NAME TRAMPOLINE)
+priv fn subr_comp_install_trampoline(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64
+) -> runtime.control.Control {
+    if arg_len != 2 { return core.host.wrong_arity() }
+    let subr_name = vm.arg_stack[arg_base]
+    let trampoline = vm.arg_stack[arg_base + 1]
+    if runtime.subr_data.unwrap_sym_id(vm, subr_name) is .None { return core.host.wrong_type(subr_name) }
+    if !is_any_subr(vm, trampoline) { return core.host.wrong_type(trampoline) }
+    let orig = match runtime.obarray.symbol_function(vm, subr_name) {
+        .Ok(v) => v,
+        .Err(_) => return core.host.wrong_type(runtime.value.V_NIL),
+    }
+    if !is_any_subr(vm, orig) { return core.host.wrong_type(orig) }
+    let tramp_h = get_global_or_nil(vm, "comp-installed-trampolines-h")
+    if core.host.is_vl_kind(vm, tramp_h, .HashTable) {
+        let _ = runtime.tables.puthash(mut vm, tramp_h, subr_name, trampoline)
+    }
+    .Ok(runtime.value.V_T)
+}
+
+// 2207: (comp--subr-signature SUBR)
+priv fn subr_comp_subr_signature(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let subr = vm.arg_stack[arg_base]
+    let name_v = match call_fn_1(mut vm, "subr-name", subr) {
+        .Ok(v) => v,
+        other => return other,
+    }
+    let arity_v = match call_fn_1(mut vm, "subr-arity", subr) {
+        .Ok(v) => v,
+        other => return other,
+    }
+    let name_s = core.host.extract_str(vm, name_v) ?? ""
+    let arity_s = runtime.printer.prin1_to_str(vm, arity_v)
+    core.host.alloc_str_ctrl(mut vm, "${name_s}${arity_s}")
+}
+
+priv fn compute_el_to_eln_rel_str(
+    mut vm: runtime.gc.Vm,
+    fname_v: u64
+) -> Result<str, runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let exp_v = match call_fn_2(mut vm, "expand-file-name", fname_v, runtime.value.V_NIL) {
+        .Ok(v) => v,
+        other => return .Err(other),
+    }
+    let .Some(exp_s) = core.host.extract_str(vm, exp_v) else {
+        return .Err(core.host.wrong_type(fname_v))
+    }
+    let norm_s = match try std.sys.Fs.resolve(exp_s.clone()) {
+        .Ok(r) => r,
+        .Err(_) => exp_s.clone(),
+    }
+    let raw_bytes: Vec<u8> = match try std.sys.Fs.read(norm_s.clone()) {
+        .Ok(bs) => bs,
+        .Err(_) => {
+            let ns_bs: [u8] = norm_s
+            let ns_v = match vm.alloc_bytes(ns_bs, true) {
+                .Ok(v) => v,
+                .Err(_) => fname_v,
+            }
+            return .Err(signal_named_1(mut vm, "file-missing", ns_v))
+        },
+    }
+    let is_gz = norm_s.ends_with(".gz")
+    let content_hash = if is_gz {
+        match libs.zlib_bridge.gzip_decompress_limit(raw_bytes.view_of(), 67108864) {
+            .Ok(plain) => compiler.native_comp.md5_hex_8(plain.view_of()),
+            .Err(_) => compiler.native_comp.md5_hex_8(raw_bytes.view_of()),
+        }
+    } else {
+        compiler.native_comp.md5_hex_8(raw_bytes.view_of())
+    }
+    let path_for_hash = if is_gz { strip_suffix(norm_s, 3) } else { norm_s }
+    let pbs: [u8] = path_for_hash
+    let path_hash = compiler.native_comp.md5_hex_8(pbs)
+    let without_el = if path_for_hash.ends_with(".el") {
+        strip_suffix(path_for_hash, 3)
+    } else {
+        path_for_hash
+    }
+    let base = strip_nondirectory(without_el)
+    .Ok("${base}-${path_hash}-${content_hash}.eln")
+}
+
+// 2209: (comp-el-to-eln-rel-filename FILENAME)
+priv fn subr_comp_el_to_eln_rel_filename(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let fname_v = vm.arg_stack[arg_base]
+    if !runtime.value.is_str(fname_v) { return core.host.wrong_type(fname_v) }
+    match compute_el_to_eln_rel_str(mut vm, fname_v) {
+        .Ok(rel) => core.host.alloc_str_ctrl(mut vm, rel),
+        .Err(ctrl) => ctrl,
+    }
+}
+
+// 2208: (comp-el-to-eln-filename FILENAME &optional BASE-DIR)
+priv fn subr_comp_el_to_eln_filename(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if arg_len < 1 || arg_len > 2 { return core.host.wrong_arity() }
+    let source_v = vm.arg_stack[arg_base]
+    if !runtime.value.is_str(source_v) { return core.host.wrong_type(source_v) }
+    let base_dir_v = if arg_len == 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
+
+    let rel_s = match compute_el_to_eln_rel_str(mut vm, source_v) {
+        .Ok(s) => s,
+        .Err(ctrl) => return ctrl,
+    }
+
+    if base_dir_v == runtime.value.V_NIL {
+        let lp = get_global_or_nil(vm, "native-comp-eln-load-path")
+        let cur = lp
+        let steps: u32 = 0
+        while runtime.value.is_cons(cur) && steps < 256 {
+            let dir_v = vm.car_fast(cur)
+            cur = vm.cdr_fast(cur)
+            steps += 1
+            if !runtime.value.is_str(dir_v) { continue }
+            let ex_ok = match call_fn_1(mut vm, "file-exists-p", dir_v) {
+                .Ok(v) => v != runtime.value.V_NIL,
+                _ => false,
+            }
+            if ex_ok {
+                let wr_ok = match call_fn_1(mut vm, "file-writable-p", dir_v) {
+                    .Ok(v) => v != runtime.value.V_NIL,
+                    _ => false,
+                }
+                if wr_ok {
+                    base_dir_v = dir_v
+                    break
+                }
+            } else {
+                let dir_s = core.host.extract_str(vm, dir_v) ?? ""
+                let made = if !dir_s.is_empty() {
+                    try { std.sys.Fs.make_dir_all(dir_s)?; true } catch { std.sys.IoError { .. } => false }
+                } else {
+                    false
+                }
+                if made {
+                    base_dir_v = dir_v
+                    break
+                }
+            }
+        }
+        if base_dir_v == runtime.value.V_NIL {
+            return signal_named_msg(mut vm, "error", "Cannot find suitable directory for output in `native-comp-eln-load-path'.")
+        }
+    }
+
+    let base_dir_s = core.host.extract_str(vm, base_dir_v) ?? ""
+    if !base_dir_s.starts_with("/") {
+        let inv_dir = get_global_or_nil(vm, "invocation-directory")
+        base_dir_v = match call_fn_2(mut vm, "expand-file-name", base_dir_v, inv_dir) {
+            .Ok(v) => v,
+            other => return other,
+        }
+    }
+    let ver_dir_v = get_global_or_nil(vm, "comp-native-version-dir")
+    if runtime.value.is_str(ver_dir_v) {
+        base_dir_v = match call_fn_2(mut vm, "expand-file-name", ver_dir_v, base_dir_v) {
+            .Ok(v) => v,
+            other => return other,
+        }
+    }
+    if get_global_or_nil(vm, "comp-file-preloaded-p") != runtime.value.V_NIL {
+        if vm.alloc_bytes(b"preloaded", false) is .Ok(pre_v) {
+            base_dir_v = match call_fn_2(mut vm, "expand-file-name", pre_v, base_dir_v) {
+                .Ok(v) => v,
+                other => return other,
+            }
+        }
+    }
+    let rel_bs: [u8] = rel_s
+    let rel_v = match vm.alloc_bytes(rel_bs, true) {
+        .Ok(v) => v,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    call_fn_2(mut vm, "expand-file-name", rel_v, base_dir_v)
+}
+
+// 2210: (comp-libgccjit-version) -> (16 2 1)
+priv fn subr_comp_libgccjit_version(mut vm: runtime.gc.Vm, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 0 { return core.host.wrong_arity() }
+    let c3 = match vm.alloc_cons(runtime.value.mk_fix(1), runtime.value.V_NIL) {
+        .Ok(c) => c,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let c2 = match vm.alloc_cons(runtime.value.mk_fix(2), c3) {
+        .Ok(c) => c,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    match vm.alloc_cons(runtime.value.mk_fix(16), c2) {
+        .Ok(c) => .Ok(c),
+        .Err(he) => runtime.control.sig_of_heap_err(he),
+    }
+}
+
+/// Loads a compiled `.eln` file into the live VM (called by `native-elisp-load` and `load.blood`).
+pub fn load_eln_file(
+    mut vm: runtime.gc.Vm,
+    path_str: str,
+    late_load: bool
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    core.host.ensure_host(mut vm)
+    let pbs: [u8] = path_str
+    let file_v = match vm.alloc_bytes(pbs, true) {
+        .Ok(v) => v,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let raw_bytes: Vec<u8> = match try std.sys.Fs.read(path_str.clone()) {
+        .Ok(bs) => bs,
+        .Err(_) => {
+            let msg = match vm.alloc_bytes(b"file does not exists", false) {
+                .Ok(v) => v,
+                .Err(_) => runtime.value.V_NIL,
+            }
+            return signal_named_2(mut vm, "native-lisp-load-failed", msg, file_v)
+        },
+    }
+    let cu_code = match compiler.native_comp.decode_eln_bytes(raw_bytes.view_of()) {
+        .Ok(c) => c,
+        .Err(_) => return signal_named_1(mut vm, "native-lisp-file-inconsistent", file_v),
+    }
+    let cur_abi = core.host.extract_str(vm, get_global_or_nil(vm, "comp-abi-hash")) ?? "abc02232"
+    if cu_code.abi_hash != cur_abi {
+        return signal_named_1(mut vm, "native-lisp-file-inconsistent", file_v)
+    }
+
+    let optim_qly = match compiler.native_comp.load_static_obj(mut vm, cu_code.optim_qly_text.view_of()) {
+        .Ok(v) => v,
+        other => return other,
+    }
+    vm.root_push(.Stack, optim_qly)
+    let fdoc_v = match compiler.native_comp.load_static_obj(mut vm, cu_code.fdoc_text.view_of()) {
+        .Ok(v) => v,
+        other => {
+            let _ = vm.root_pop(.Stack)
+            return other
+        },
+    }
+    vm.root_push(.Stack, fdoc_v)
+    let data_vec = match compiler.native_comp.load_static_obj(mut vm, cu_code.data_def_text.view_of()) {
+        .Ok(v) => v,
+        other => {
+            let _ = vm.root_pop(.Stack)
+            let _ = vm.root_pop(.Stack)
+            return other
+        },
+    }
+    vm.root_push(.Stack, data_vec)
+    let data_eph_vec = match compiler.native_comp.load_static_obj(mut vm, cu_code.data_eph_text.view_of()) {
+        .Ok(v) => v,
+        other => {
+            let _ = vm.root_pop(.Stack)
+            let _ = vm.root_pop(.Stack)
+            let _ = vm.root_pop(.Stack)
+            return other
+        },
+    }
+
+    let cu_id = vm.host[0].native_comp.units.len().to_u32()
+    vm.host[0].native_comp.units.push(move cu_code)
+    compiler.native_comp.intern_unit_syms(mut vm, cu_id)
+
+    let cu_val = match compiler.native_comp.alloc_native_comp_unit(
+        mut vm, cu_id, file_v, data_vec, fdoc_v, optim_qly, data_eph_vec,
+    ) {
+        .Ok(v) => v,
+        .Err(he) => {
+            let _ = vm.root_pop(.Stack)
+            let _ = vm.root_pop(.Stack)
+            let _ = vm.root_pop(.Stack)
+            return runtime.control.sig_of_heap_err(he)
+        },
+    }
+    let _ = vm.root_pop(.Stack)
+    let _ = vm.root_pop(.Stack)
+    let _ = vm.root_pop(.Stack)
+
+    vm.root_push(.Stack, cu_val)
+    compiler.native_comp.native_comp_unit_set_load_ongoing(mut vm, cu_val, true)
+    let run_res = compiler.native_comp.run_unit_top_level(mut vm, cu_val, cu_id, late_load)
+    let cur_cu = vm.root_pop(.Stack)
+    compiler.native_comp.native_comp_unit_set_load_ongoing(mut vm, cur_cu, false)
+    compiler.native_comp.native_comp_unit_set_loaded_once(mut vm, cur_cu, true)
+    compiler.native_comp.native_comp_unit_set_data_eph(mut vm, cur_cu, runtime.value.V_NIL)
+
+    let loaded_h = get_global_or_nil(vm, "comp-loaded-comp-units-h")
+    if core.host.is_vl_kind(vm, loaded_h, .HashTable) {
+        let _ = runtime.tables.puthash(mut vm, loaded_h, file_v, cur_cu)
+    }
+    run_res
+}
+
+// 2213: (native-elisp-load FILENAME &optional LATE-LOAD)
+priv fn subr_native_elisp_load(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if arg_len < 1 || arg_len > 2 { return core.host.wrong_arity() }
+    let fname_v = vm.arg_stack[arg_base]
+    let .Some(fname_s) = core.host.extract_str(vm, fname_v) else {
+        return core.host.wrong_type(fname_v)
+    }
+    let late = arg_len == 2 && vm.arg_stack[arg_base + 1] != runtime.value.V_NIL
+    load_eln_file(mut vm, fname_s, late)
+}
+
+// 2222: (subr-name SUBR) — supports BOTH C primitives AND `native-comp-function`!
+priv fn subr_subr_name_ext(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64
+) -> runtime.control.Control {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let v = vm.arg_stack[arg_base]
+    if compiler.native_comp.native_comp_function_name_val(vm, v) is .Some(nv) {
+        return .Ok(nv)
+    }
+    let .Some(id) = extract_subr_id(vm, v) else {
+        return core.host.wrong_type(v)
+    }
+    let target = runtime.value.mk_subr(id)
+    for i in 0..vm.syms.len() {
+        if (vm.syms[i].flags & runtime.symbol.SYM_FBOUND) != 0 && vm.syms[i].func == target {
+            let name = vm.sym_names[i].clone()
+            return core.host.alloc_str_ctrl(mut vm, name)
+        }
+    }
+    core.host.alloc_str_ctrl(mut vm, "<subr>")
+}
+
+// =========================================================================
+// Unified Dispatcher (`sid` 2200..=2229)
+// =========================================================================
+
+pub fn dispatch(
+    mut vm: runtime.gc.Vm,
+    sid: u16,
+    arg_base: u64,
+    arg_len: u64
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    match sid {
+        2200 => subr_comp_init_ctxt(mut vm, arg_len),
+        2201 => subr_comp_release_ctxt(mut vm, arg_len),
+        2202 => subr_comp_compile_ctxt_to_file0(mut vm, arg_base, arg_len),
+        2203 => subr_comp_register_subr(mut vm, arg_base, arg_len),
+        2204 => subr_comp_late_register_subr(mut vm, arg_base, arg_len),
+        2205 => subr_comp_register_lambda(mut vm, arg_base, arg_len),
+        2206 => subr_comp_install_trampoline(mut vm, arg_base, arg_len),
+        2207 => subr_comp_subr_signature(mut vm, arg_base, arg_len),
+        2208 => subr_comp_el_to_eln_filename(mut vm, arg_base, arg_len),
+        2209 => subr_comp_el_to_eln_rel_filename(mut vm, arg_base, arg_len),
+        2210 => subr_comp_libgccjit_version(mut vm, arg_len),
+        2211 => {
+            if arg_len != 0 { return core.host.wrong_arity() }
+            .Ok(runtime.value.V_T)
+        },
+        2212 => {
+            if arg_len != 0 { return core.host.wrong_arity() }
+            .Ok(runtime.value.V_T)
+        },
+        2213 => subr_native_elisp_load(mut vm, arg_base, arg_len),
+        2214 => {
+            if arg_len != 0 { return core.host.wrong_arity() }
+            .Ok(runtime.value.V_T)
+        },
+        2215 | 2216 => {
+            if arg_len != 1 { return core.host.wrong_arity() }
+            .Ok(core.host.bool_val(compiler.native_comp.is_native_comp_function(vm, vm.arg_stack[arg_base])))
+        },
+        2217 => {
+            if arg_len != 1 { return core.host.wrong_arity() }
+            let v = vm.arg_stack[arg_base]
+            match compiler.native_comp.native_comp_unit_file(vm, v) {
+                .Some(fv) => .Ok(fv),
+                .None => core.host.wrong_type(v),
+            }
+        },
+        2218 => {
+            if arg_len != 2 { return core.host.wrong_arity() }
+            let v = vm.arg_stack[arg_base]
+            let nf = vm.arg_stack[arg_base + 1]
+            if !compiler.native_comp.native_comp_unit_set_file(mut vm, v, nf) {
+                return core.host.wrong_type(v)
+            }
+            .Ok(v)
+        },
+        2219 => {
+            if arg_len != 1 { return core.host.wrong_arity() }
+            let v = vm.arg_stack[arg_base]
+            if compiler.native_comp.native_comp_function_unit(vm, v) is .Some(cu) {
+                return .Ok(cu)
+            }
+            if !is_primitive_subr(vm, v) { return core.host.wrong_type(v) }
+            .Ok(runtime.value.V_NIL)
+        },
+        2220 => {
+            if arg_len != 1 { return core.host.wrong_arity() }
+            let v = vm.arg_stack[arg_base]
+            if compiler.native_comp.native_comp_function_lambda_list(vm, v) is .Some(ll) {
+                return .Ok(ll)
+            }
+            if !is_primitive_subr(vm, v) { return core.host.wrong_type(v) }
+            .Ok(runtime.value.V_T)
+        },
+        2221 => {
+            if arg_len != 1 { return core.host.wrong_arity() }
+            let v = vm.arg_stack[arg_base]
+            if compiler.native_comp.native_comp_function_type(vm, v) is .Some(tv) {
+                return .Ok(tv)
+            }
+            if !is_primitive_subr(vm, v) { return core.host.wrong_type(v) }
+            .Ok(runtime.value.V_NIL)
+        },
+        2222 => subr_subr_name_ext(mut vm, arg_base, arg_len),
+        2223 => {
+            if arg_len != 1 { return core.host.wrong_arity() }
+            .Ok(core.host.bool_val(is_primitive_subr(vm, vm.arg_stack[arg_base])))
+        },
+        2224 => {
+            if arg_len != 1 { return core.host.wrong_arity() }
+            let v = vm.arg_stack[arg_base]
+            let ok = runtime.bytecode.is_bytecode_closure(vm, v)
+                || compiler.native_comp.is_native_comp_function(vm, v)
+            .Ok(core.host.bool_val(ok))
+        },
+        _ => .Signal { sym: runtime.symbol.SYM_VOID_FUNCTION, data: runtime.value.mk_fix(sid.to_i64()) },
+    }
+}

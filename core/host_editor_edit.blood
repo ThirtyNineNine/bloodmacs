@@ -297,10 +297,11 @@ priv fn str_charpos_to_bytepos(bs: [u8], multibyte: bool, charpos: u64) -> u64 {
 }
 
 priv fn decode_buf_char_at(vm: runtime.gc.Vm, bi: u64, byte_pos: u64) -> (u32, u64) {
-    let total = vm.host[0].buffers.bufs[bi].gap.len_bytes()
+    let ti = vm.host[0].buffers.text_buf_id(bi.to_u32()).to_u64()
+    let total = vm.host[0].buffers.bufs[ti].gap.len_bytes()
     if byte_pos >= total { return (0u32, 0u64) }
-    let mb = vm.host[0].buffers.bufs[bi].gap.multibyte
-    let b0 = vm.host[0].buffers.bufs[bi].gap.byte_at(byte_pos)
+    let mb = vm.host[0].buffers.bufs[ti].gap.multibyte
+    let b0 = vm.host[0].buffers.bufs[ti].gap.byte_at(byte_pos)
     if !mb {
         return (b0.to_u32(), 1u64)
     }
@@ -309,7 +310,7 @@ priv fn decode_buf_char_at(vm: runtime.gc.Vm, bi: u64, byte_pos: u64) -> (u32, u
     let rem = total - byte_pos
     let take: u64 = if rem < 5 { rem } else { 5 }
     for k in 0..take {
-        tmp.push(vm.host[0].buffers.bufs[bi].gap.byte_at(byte_pos + k))
+        tmp.push(vm.host[0].buffers.bufs[ti].gap.byte_at(byte_pos + k))
     }
     let d = text.unicode_props.decode_emacs_char(tmp.view_of(), 0)
     (d.0, if d.1 > 0 { d.1 } else { 1 })
@@ -398,13 +399,17 @@ priv fn save_str_tree(mut vm: runtime.gc.Vm, si: u32, tree: editor.intervals.Int
         }
     }
     if runs.is_empty() {
-        let _ = vm.str_props.remove(si)
+        vm.clear_str_props(si)
     } else {
-        vm.str_props.insert(si, move runs)
+        vm.set_str_props(si, move runs)
     }
 }
 
 priv fn str_props_at_fast(vm: runtime.gc.Vm, si: u32, pos: u64) -> u64 {
+    let idx = si.to_u64()
+    if idx >= vm.strings.len() || !vm.strings[idx].has_props {
+        return runtime.value.V_NIL
+    }
     if vm.str_props.get_view(si) is .Some(runs) {
         for i in 0..runs.len() {
             let r = runs[i]
@@ -567,7 +572,7 @@ priv fn is_single_hook_fn(vm: runtime.gc.Vm, v: u64) -> bool {
     if runtime.symbol.sym_id_of(hd) is .Some(sid) {
         let si = sid.to_u64()
         if si < vm.syms.len() {
-            return vm.syms[si].name == "lambda" || vm.syms[si].name == "closure"
+            return vm.sym_names[si] == "lambda" || vm.sym_names[si] == "closure"
         }
     }
     false
@@ -756,14 +761,14 @@ priv fn alloc_buf_substr_from(
     end_char: u64,
     with_props: bool,
 ) -> runtime.control.Control {
-    let bi = bid.to_u64()
+    let ti = vm.host[0].buffers.text_buf_id(bid).to_u64()
     let a = if start_char <= end_char { start_char } else { end_char }
     let b = if start_char <= end_char { end_char } else { start_char }
-    let mb = vm.host[0].buffers.bufs[bi].gap.multibyte
-    let b_from = vm.host[0].buffers.bufs[bi].gap.charpos_to_bytepos(a)
-    let b_to = vm.host[0].buffers.bufs[bi].gap.charpos_to_bytepos(b)
+    let mb = vm.host[0].buffers.bufs[ti].gap.multibyte
+    let b_from = vm.host[0].buffers.bufs[ti].gap.charpos_to_bytepos(a)
+    let b_to = vm.host[0].buffers.bufs[ti].gap.charpos_to_bytepos(b)
     let out = std.bytes.Bytes.with_capacity(if b_to > b_from { b_to - b_from } else { 0 })
-    vm.host[0].buffers.bufs[bi].gap.copy_range(b_from, b_to, mut out)
+    vm.host[0].buffers.bufs[ti].gap.copy_range(b_from, b_to, mut out)
     let raw = std.bytes.Bytes.into_vec(move out)
     let str_v = match vm.alloc_vec_bytes(move raw, mb) {
         .Ok(v) => v,
@@ -773,7 +778,7 @@ priv fn alloc_buf_substr_from(
         if vm.host[0].buf_intervals.get_view(bid) is .Some(tree) {
             let runs = editor.intervals.extract_runs(vm, tree, a, b)
             if !runs.is_empty() {
-                vm.str_props.insert(runtime.value.as_idx(str_v).to_u32(), move runs)
+                vm.set_str_props(runtime.value.as_idx(str_v).to_u32(), move runs)
             }
         }
     }
@@ -953,29 +958,30 @@ priv fn subr_byte_to_position(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64
     let pos_byte_1 = runtime.value.as_fix(bv)
     let cur = ensure_live_current_buf(mut vm)
     let ci = cur.to_u64()
-    let z_byte = vm.host[0].buffers.bufs[ci].gap.len_bytes().to_i64() + 1
+    let ti = vm.host[0].buffers.text_buf_id(cur).to_u64()
+    let z_byte = vm.host[0].buffers.bufs[ti].gap.len_bytes().to_i64() + 1
     if pos_byte_1 < 1 || pos_byte_1 > z_byte {
         return .Ok(runtime.value.V_NIL)
     }
     let b0 = (pos_byte_1 - 1).to_u64()
-    let len_b = vm.host[0].buffers.bufs[ci].gap.len_bytes()
+    let len_b = vm.host[0].buffers.bufs[ti].gap.len_bytes()
     let len_c = vm.host[0].buffers.gap_len_chars_at(ci)
     if b0 == len_b {
         return .Ok(runtime.value.mk_fix((len_c + 1).to_i64()))
     }
-    if !vm.host[0].buffers.bufs[ci].gap.multibyte || len_c == len_b {
+    if !vm.host[0].buffers.bufs[ti].gap.multibyte || len_c == len_b {
         return .Ok(runtime.value.mk_fix(pos_byte_1))
     }
     // Back up to character head if pointing inside a multibyte sequence (1:1 editfns.c:967)
     let p = b0
     let back: u64 = 0
-    while p > 0 && back < 4 && (vm.host[0].buffers.bufs[ci].gap.byte_at(p) & 0xC0u8) == 0x80u8 {
+    while p > 0 && back < 4 && (vm.host[0].buffers.bufs[ti].gap.byte_at(p) & 0xC0u8) == 0x80u8 {
         p -= 1
         back += 1
     }
     let dec_len = decode_buf_char_at(vm, ci, p).1
     let aligned = if p + dec_len > b0 { p } else { b0 }
-    let cpos = vm.host[0].buffers.bufs[ci].gap.bytepos_to_charpos(aligned)
+    let cpos = vm.host[0].buffers.bufs[ti].gap.bytepos_to_charpos(aligned)
     .Ok(runtime.value.mk_fix(cpos.to_i64()))
 }
 
@@ -1008,7 +1014,8 @@ priv fn subr_position_bytes(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) 
     if pos_i < 1 || pos_i > z {
         return .Ok(runtime.value.V_NIL)
     }
-    let b0 = vm.host[0].buffers.bufs[ci].gap.charpos_to_bytepos(pos_i.to_u64())
+    let ti = vm.host[0].buffers.text_buf_id(cur).to_u64()
+    let b0 = vm.host[0].buffers.bufs[ti].gap.charpos_to_bytepos(pos_i.to_u64())
     .Ok(runtime.value.mk_fix((b0 + 1).to_i64()))
 }
 
@@ -1089,14 +1096,16 @@ priv fn subr_compare_buffer_substrings(mut vm: runtime.gc.Vm, arg_base: u64, arg
 
     let fold = read_special_bool(vm, "case-fold-search", false)
     let case_tbl = vm.host[0].standard_case_table
-    let mb1 = vm.host[0].buffers.bufs[bi1].gap.multibyte
-    let mb2 = vm.host[0].buffers.bufs[bi2].gap.multibyte
+    let ti1 = vm.host[0].buffers.text_buf_id(bi1.to_u32()).to_u64()
+    let ti2 = vm.host[0].buffers.text_buf_id(bi2.to_u32()).to_u64()
+    let mb1 = vm.host[0].buffers.bufs[ti1].gap.multibyte
+    let mb2 = vm.host[0].buffers.bufs[ti2].gap.multibyte
     let i1 = lo1.to_u64()
     let endp1 = hi1.to_u64()
     let i2 = lo2.to_u64()
     let endp2 = hi2.to_u64()
-    let b1 = vm.host[0].buffers.bufs[bi1].gap.charpos_to_bytepos(i1)
-    let b2 = vm.host[0].buffers.bufs[bi2].gap.charpos_to_bytepos(i2)
+    let b1 = vm.host[0].buffers.bufs[ti1].gap.charpos_to_bytepos(i1)
+    let b2 = vm.host[0].buffers.bufs[ti2].gap.charpos_to_bytepos(i2)
     let chars: i64 = 0
 
     while i1 < endp1 && i2 < endp2 {
@@ -1748,7 +1757,7 @@ priv fn is_callable_source(vm: runtime.gc.Vm, v: u64) -> bool {
         if runtime.symbol.sym_id_of(hd) is .Some(sid) {
             let si = sid.to_u64()
             if si < vm.syms.len() {
-                return vm.syms[si].name == "lambda" || vm.syms[si].name == "closure"
+                return vm.sym_names[si] == "lambda" || vm.sym_names[si] == "closure"
             }
         }
     }
@@ -1824,7 +1833,7 @@ pub fn record_change(mut vm: runtime.gc.Vm, beg: u64, len: u64) -> runtime.contr
 
 /// Performs atomic `insdel.c:replace_range` on `[from, to)` in current buffer `cur`,
 /// preserving exact marker adjustment, point adjustment, overlay updates, undo, and `inherit` intervals!
-priv fn do_replace_range_atomic(
+pub fn do_replace_range_atomic(
     mut vm: runtime.gc.Vm,
     cur: u32,
     from: u64,
@@ -1836,11 +1845,12 @@ priv fn do_replace_range_atomic(
     record_undo: bool,
 ) -> runtime.control.Control {
     let ci = cur.to_u64()
+    let ti = vm.host[0].buffers.text_buf_id(cur).to_u64()
     let del_chars = if to > from { to - from } else { 0 }
     if del_chars == 0 && ins_chars == 0 { return .Ok(runtime.value.V_NIL) }
 
-    let from_byte = vm.host[0].buffers.bufs[ci].gap.charpos_to_bytepos(from)
-    let to_byte = vm.host[0].buffers.bufs[ci].gap.charpos_to_bytepos(to)
+    let from_byte = vm.host[0].buffers.bufs[ti].gap.charpos_to_bytepos(from)
+    let to_byte = vm.host[0].buffers.bufs[ti].gap.charpos_to_bytepos(to)
     let del_bytes = to_byte - from_byte
     let ins_b_len = ins_bytes.len()
 
@@ -1861,10 +1871,10 @@ priv fn do_replace_range_atomic(
 
     // Mutate gap buffer directly
     if del_bytes > 0 {
-        vm.host[0].buffers.bufs[ci].gap.delete_range(from_byte, to_byte)
+        vm.host[0].buffers.bufs[ti].gap.delete_range(from_byte, to_byte)
     }
     if ins_b_len > 0 {
-        vm.host[0].buffers.bufs[ci].gap.insert_bytes(from_byte, ins_bytes)
+        vm.host[0].buffers.bufs[ti].gap.insert_bytes(from_byte, ins_bytes)
     }
 
     let delta_chars_i = ins_chars.to_i64() - del_chars.to_i64()
@@ -1919,7 +1929,8 @@ priv fn do_replace_range_atomic(
         vm.host[0].buf_overlays.insert(cur, move otree)
     }
 
-    // Update intervals (exact `insdel.c:1668-1678`)
+    // Update intervals (exact `insdel.c:1668-1678`: pure insertion with `inherit` MUST honor
+    // `front-sticky`/`rear-nonsticky` via `on_insert_sticky` so minibuffer prompts don't bleed `read-only`!)
     let has_runs = !src_runs.is_empty()
     let has_tree = vm.host[0].buf_intervals.get_view(cur) is .Some(_)
     if has_tree || has_runs {
@@ -1928,7 +1939,13 @@ priv fn do_replace_range_atomic(
             .Some(t) => t,
             .None => editor.intervals.IntervalTree.with_len(total_before),
         }
-        editor.intervals.on_replace_range(vm, mut tree, from, del_chars, ins_chars, inherit)
+        if inherit && del_chars == 0 && ins_chars > 0 {
+            let s_front = intern_or_nil(mut vm, "front-sticky")
+            let s_rear = intern_or_nil(mut vm, "rear-nonsticky")
+            let _ = editor.intervals.on_insert_sticky(mut vm, mut tree, from, ins_chars, s_front, s_rear)
+        } else {
+            editor.intervals.on_replace_range(vm, mut tree, from, del_chars, ins_chars, inherit)
+        }
         vm.host[0].buf_intervals.insert(cur, move tree)
     }
     match graft_and_record(mut vm, cur, from, src_runs) {
@@ -2019,7 +2036,8 @@ priv fn subr_replace_region_contents(
 
     // Extract source bytes (converted for target buffer), char count, and text-property runs.
     let ci = cur.to_u64()
-    let dst_mb = vm.host[0].buffers.bufs[ci].gap.multibyte
+    let ti_dst = vm.host[0].buffers.text_buf_id(cur).to_u64()
+    let dst_mb = vm.host[0].buffers.bufs[ti_dst].gap.multibyte
     let src_bytes: Vec<u8> = Vec.new()
     let src_runs: Vec<runtime.pool.StrPropRun> = Vec.new()
     let size_b: u64 = 0
@@ -2048,11 +2066,12 @@ priv fn subr_replace_region_contents(
         let send = vm.host[0].buffers.bufs[sbi].zv_char
         size_b = send - sbeg
         if size_b > 0 {
-            let smb = vm.host[0].buffers.bufs[sbi].gap.multibyte
+            let sti = vm.host[0].buffers.text_buf_id(sbid).to_u64()
+            let smb = vm.host[0].buffers.bufs[sti].gap.multibyte
             let b_from = vm.host[0].buffers.bufs[sbi].begv_byte
             let b_to = vm.host[0].buffers.bufs[sbi].zv_byte
             let tmp = std.bytes.Bytes.with_capacity(b_to - b_from)
-            vm.host[0].buffers.bufs[sbi].gap.copy_range(b_from, b_to, mut tmp)
+            vm.host[0].buffers.bufs[sti].gap.copy_range(b_from, b_to, mut tmp)
             let raw = std.bytes.Bytes.into_vec(move tmp)
             src_bytes = convert_bytes_for_target(raw.view_of(), smb, dst_mb)
             if vm.host[0].buf_intervals.get_view(sbid) is .Some(stree) {
@@ -2088,12 +2107,12 @@ priv fn subr_replace_region_contents(
         }
         size_b = srng.1 - srng.0
         if size_b > 0 {
-            let sbi = sbid.to_u64()
-            let smb = vm.host[0].buffers.bufs[sbi].gap.multibyte
-            let b_from = vm.host[0].buffers.bufs[sbi].gap.charpos_to_bytepos(srng.0)
-            let b_to = vm.host[0].buffers.bufs[sbi].gap.charpos_to_bytepos(srng.1)
+            let sti = vm.host[0].buffers.text_buf_id(sbid).to_u64()
+            let smb = vm.host[0].buffers.bufs[sti].gap.multibyte
+            let b_from = vm.host[0].buffers.bufs[sti].gap.charpos_to_bytepos(srng.0)
+            let b_to = vm.host[0].buffers.bufs[sti].gap.charpos_to_bytepos(srng.1)
             let tmp = std.bytes.Bytes.with_capacity(b_to - b_from)
-            vm.host[0].buffers.bufs[sbi].gap.copy_range(b_from, b_to, mut tmp)
+            vm.host[0].buffers.bufs[sti].gap.copy_range(b_from, b_to, mut tmp)
             let raw = std.bytes.Bytes.into_vec(move tmp)
             src_bytes = convert_bytes_for_target(raw.view_of(), smb, dst_mb)
             if vm.host[0].buf_intervals.get_view(sbid) is .Some(stree) {
@@ -2141,10 +2160,11 @@ priv fn subr_replace_region_contents(
 
     // Non-destructive diff: preserve maximal common prefix & suffix (and match properties if identical).
     let ci = cur.to_u64()
-    let a_b0 = vm.host[0].buffers.bufs[ci].gap.charpos_to_bytepos(min_a)
-    let a_b1 = vm.host[0].buffers.bufs[ci].gap.charpos_to_bytepos(max_a)
+    let ti_diff = vm.host[0].buffers.text_buf_id(cur).to_u64()
+    let a_b0 = vm.host[0].buffers.bufs[ti_diff].gap.charpos_to_bytepos(min_a)
+    let a_b1 = vm.host[0].buffers.bufs[ti_diff].gap.charpos_to_bytepos(max_a)
     let a_tmp = std.bytes.Bytes.with_capacity(a_b1 - a_b0)
-    vm.host[0].buffers.bufs[ci].gap.copy_range(a_b0, a_b1, mut a_tmp)
+    vm.host[0].buffers.bufs[ti_diff].gap.copy_range(a_b0, a_b1, mut a_tmp)
     let a_raw = std.bytes.Bytes.into_vec(move a_tmp)
 
     let a_dec = decode_region_chars(a_raw.view_of(), dst_mb)
@@ -2287,7 +2307,7 @@ priv fn subr_translate_region_internal(
                         let cti = cid.to_u64()
                         if cti < vm.char_tables.len() {
                             if runtime.symbol.sym_id_of(vm.char_tables[cti].purpose) is .Some(ps) {
-                                vm.syms[ps.to_u64()].name == "translation-table"
+                                vm.sym_names[ps.to_u64()] == "translation-table"
                             } else { false }
                         } else { false }
                     },
@@ -4152,7 +4172,7 @@ pub fn is_category_table(vm: runtime.gc.Vm, v: u64) -> bool {
             match runtime.symbol.sym_id_of(vm.char_tables[ci].purpose) {
                 .Some(ps) => {
                     let psi = ps.to_u64()
-                    psi < vm.syms.len() && vm.syms[psi].name == "category-table"
+                    psi < vm.syms.len() && vm.sym_names[psi] == "category-table"
                 },
                 .None => false,
             }
@@ -4261,10 +4281,12 @@ priv fn set_buf_category_table(mut vm: runtime.gc.Vm, bid: u32, ct: u64) {
             return
         }
     }
+    let lidx = vm.host[0].buffers.bufs[bi].locals.len().to_u32()
     vm.host[0].buffers.bufs[bi].locals.push(editor.buffer.LocalBinding {
         sym_id: CATEGORY_TABLE_LOCAL_KEY,
         val: ct,
     })
+    vm.host[0].buffers.bufs[bi].locals_idx.insert(CATEGORY_TABLE_LOCAL_KEY, lidx)
 }
 
 priv fn current_category_table(mut vm: runtime.gc.Vm) -> Result<u64, runtime.control.Control> {
@@ -4737,6 +4759,7 @@ priv fn copy_category_table_deep(mut vm: runtime.gc.Vm, src_ct: u64) -> Result<u
         defalt: new_defalt,
         parent: parent,
         parent_cid: parent_cid,
+        max_explicit_ch: runtime.tables.MAX_CHAR.to_u64(),
         extras: new_extras,
         ascii: ascii,
         super_vals: super_vals,
@@ -4985,6 +5008,25 @@ priv fn subr_composition_sort_rules(mut vm: runtime.gc.Vm, arg_base: u64, arg_le
 }
 
 // 1395: (find-composition-internal POS LIMIT STRING DETAIL-P)
+priv fn is_combining_mark_cp(cp: u32) -> bool {
+    if cp < 0x300u32 { return false }
+    if text.unicode_props.char_ccc(cp) > 0u8 { return true }
+    match text.unicode_props.char_category(cp) {
+        .Mn | .Mc | .Me => true,
+        _ => false,
+    }
+}
+
+priv fn buf_char_at_pos(vm: runtime.gc.Vm, bi: u64, ti: u64, p: i64) -> u32 {
+    let bpos = vm.host[0].buffers.bufs[ti].gap.charpos_to_bytepos(p.to_u64())
+    let zv_b = vm.host[0].buffers.bufs[bi].zv_byte
+    let avail = if zv_b > bpos { zv_b - bpos } else { 0 }
+    let take = if avail > 4 { 4 } else { avail }
+    let tmp: [u8; 4] = [0; 4]
+    for k in 0..take { tmp[k] = vm.host[0].buffers.bufs[ti].gap.byte_at(bpos + k) }
+    text.unicode_props.decode_emacs_char(tmp[0..take], 0).0
+}
+
 priv fn subr_find_composition_internal(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
     if arg_len != 4 { return core.host.wrong_arity() }
     let pos_v = vm.arg_stack[arg_base]
@@ -5126,6 +5168,51 @@ priv fn subr_find_composition_internal(mut vm: runtime.gc.Vm, arg_base: u64, arg
     }
 
     if found_start < 0 || found_prop == runtime.value.V_NIL {
+        // 1:1 GNU Emacs `composite.c:Ffind_composition`: when no static `composition`
+        // text property is present and `auto-composition-mode` is active on a buffer,
+        // detect automatic base + combining mark cluster (e.g. `o` + U+0308 in `erc--split-line`).
+        let auto_comp = match runtime.obarray.intern_soft_str(vm, "auto-composition-mode") {
+            .Some(asym) => match runtime.symbol.sym_id_of(asym) {
+                .Some(asid) => {
+                    let asi = asid.to_u64()
+                    asi >= vm.syms.len() || (vm.syms[asi].flags & runtime.symbol.SYM_BOUND) == 0 || vm.syms[asi].val != runtime.value.V_NIL
+                },
+                .None => true,
+            },
+            .None => true,
+        }
+        if auto_comp {
+            if target is .Buf(bid) {
+                let bi = bid.to_u64()
+                let ti = vm.host[0].buffers.text_buf_id(bid).to_u64()
+                let begv = vm.host[0].buffers.bufs[bi].begv_char.to_i64()
+                let zv = vm.host[0].buffers.bufs[bi].zv_char.to_i64()
+                if vm.host[0].buffers.bufs[ti].gap.multibyte && fixed_pos >= begv && fixed_pos < zv {
+                    let cp0 = buf_char_at_pos(vm, bi, ti, fixed_pos)
+                    let c_start: i64 = -1
+                    let c_end: i64 = -1
+                    if is_combining_mark_cp(cp0) && fixed_pos > begv {
+                        let s = fixed_pos
+                        while s > begv && is_combining_mark_cp(buf_char_at_pos(vm, bi, ti, s)) { s -= 1 }
+                        let e = fixed_pos + 1
+                        while e < zv && is_combining_mark_cp(buf_char_at_pos(vm, bi, ti, e)) { e += 1 }
+                        if e > s + 1 { c_start = s; c_end = e }
+                    } else if fixed_pos + 1 < zv && is_combining_mark_cp(buf_char_at_pos(vm, bi, ti, fixed_pos + 1)) {
+                        let e = fixed_pos + 1
+                        while e < zv && is_combining_mark_cp(buf_char_at_pos(vm, bi, ti, e)) { e += 1 }
+                        c_start = fixed_pos
+                        c_end = e
+                    }
+                    if c_start >= 0 && c_end > c_start + 1 {
+                        let sv0 = runtime.value.mk_fix(c_start)
+                        let ev0 = runtime.value.mk_fix(c_end)
+                        let c3 = match vm.alloc_cons(runtime.value.V_T, runtime.value.V_NIL) { .Ok(c) => c, .Err(he) => return runtime.control.sig_of_heap_err(he) }
+                        let c2 = match vm.alloc_cons(ev0, c3) { .Ok(c) => c, .Err(he) => return runtime.control.sig_of_heap_err(he) }
+                        return match vm.alloc_cons(sv0, c2) { .Ok(c) => .Ok(c), .Err(he) => runtime.control.sig_of_heap_err(he) }
+                    }
+                }
+            }
+        }
         return .Ok(runtime.value.V_NIL)
     }
 

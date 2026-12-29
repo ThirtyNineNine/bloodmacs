@@ -56,8 +56,10 @@ pub struct Vm {
     pub veclikes: Vec<runtime.pool.VecLikeData>
     free_veclikes: Vec<u32>
 
-    // Dense symbol table (64B SymbolCell, 0 Set<str>!) + global SwissTable obarray + typed table slabs
+    // Dense symbol table (32B @repr(C) SymbolCell, 0 Set<str>!) + parallel names/hashes + global SwissTable obarray
     pub syms: Vec<runtime.symbol.SymbolCell>
+    pub sym_names: Vec<str>
+    pub sym_hashes: Vec<u64>
     pub obarray: runtime.obarray.ObarrayData
     pub pure_str_table: u64
     pub hash_tables: Vec<runtime.tables.HashTableData>
@@ -74,6 +76,7 @@ pub struct Vm {
     pub lex_stack: Vec<runtime.specpdl.LexSlot>
     pub arg_stack: Vec<u64>
     pub bc_stack: Vec<u64>
+    pub bc_stack_top: u64
     pub handlers: Vec<runtime.control.Handler>
     pub gc_epoch: u64
     pub mut_epoch: u64
@@ -103,6 +106,20 @@ pub struct Vm {
     pub signal_dirty: bool
     // Fast 1-byte guard: true iff any `.SymWithPos` has been created in this VM (0 overhead on eq/memq/assq/hash-table when false!)
     pub has_sympos: bool
+    // Cached SymId of `symbols-with-pos-enabled` so `sympos_active()` checks `vm.syms[id].val != V_NIL` in 1 load (0 string hashing!)
+    pub sym_swp_id: u32
+    // Cached SymId of `overriding-plist-environment` (0 string hashing on `get`/`put`/`symbol-plist`!)
+    pub sym_ope_id: u32
+    // Cached SymId of `char-code-property-alist` (0 string hashing on `unicode-property-table-internal`!)
+    pub sym_ccpa_id: u32
+    // Cached SymId of `read-symbol-shorthands` (0 string hashing on every read symbol!)
+    pub sym_rsh_id: u32
+    // Cached SymId of `internal-macroexpand-for-load` (0 string hashing on every loaded form!)
+    pub sym_imfl_id: u32
+    // Nesting depth of `call-interactively`/`funcall-interactively` (0 in non-interactive Elisp)
+    pub in_interactive_call: u32
+    // Cached 15 SymIds for `printer.read_print_vars` (0 `intern_soft_str` hashes on `prin1`/`princ`!)
+    pub print_sym_ids: Vec<u32>
     // Active `print-unreadable-function` renders (empty unless `print-unreadable-function` is non-nil; 0-alloc at `Vm.new`)
     pub print_unreadable_map: Vec<(u64, Option<Vec<u8>>)>
     // Reusable re-entrant `BcCache` pool so `eval -> bytecode` calls never re-decode `.elc` closures (0-alloc at `Vm.new`)
@@ -146,6 +163,8 @@ pub fn Vm.new(capacity: u64) -> Vm {
         veclikes: Vec.with_capacity(256),
         free_veclikes: Vec.new(),
         syms: Vec.with_capacity(256),
+        sym_names: Vec.with_capacity(256),
+        sym_hashes: Vec.with_capacity(256),
         obarray: runtime.obarray.ObarrayData.new(512),
         pure_str_table: runtime.value.V_NIL,
         hash_tables: Vec.with_capacity(16),
@@ -158,6 +177,7 @@ pub fn Vm.new(capacity: u64) -> Vm {
         lex_stack: Vec.with_capacity(256),
         arg_stack: Vec.with_capacity(256),
         bc_stack: Vec.with_capacity(1024),
+        bc_stack_top: 0,
         handlers: Vec.with_capacity(64),
         gc_epoch: 0,
         mut_epoch: 0,
@@ -176,6 +196,13 @@ pub fn Vm.new(capacity: u64) -> Vm {
         sym_raw_names: Map.new(),
         signal_dirty: false,
         has_sympos: false,
+        sym_swp_id: 0,
+        sym_ope_id: 0,
+        sym_ccpa_id: 0,
+        sym_rsh_id: 0,
+        sym_imfl_id: 0,
+        in_interactive_call: 0,
+        print_sym_ids: Vec.new(),
         print_unreadable_map: Vec.new(),
         bc_caches: Vec.new(),
         bc_active_depth: 0,
@@ -587,31 +614,406 @@ pub fn Vm.float_val(vm: Vm, v: u64) -> Result<f64, runtime.pool.HeapError> {
 }
 
 pub fn Vm.alloc_vec_bytes(mut vm: Vm, move buf: Vec<u8>, multibyte: bool) -> Result<u64, runtime.pool.HeapError> {
-    sync_cons_bump(mut vm)
-    check_alloc_limits(mut vm)?
+    let fast_bump = vm.alloc_budget == 0 && vm.cons_bump_rem > 1
+    let fast_free = !fast_bump && vm.alloc_budget == 0 && vm.cons_free_rem > 0 && vm.live_total + vm.cons_free_rem_start + 1 < vm.capacity
+    if fast_bump {
+        vm.cons_bump_rem -= 1
+    } else if !fast_free {
+        sync_cons_bump(mut vm)
+        check_alloc_limits(mut vm)?
+    }
     if !vm.free_strings.is_empty() {
         let idx = vm.free_strings.pop() ?? 0
-        vm.strings[idx.to_u64()] = runtime.pool.RawStr { bytes: buf, multibyte: multibyte, alive: true }
+        vm.strings[idx.to_u64()] = runtime.pool.RawStr { bytes: buf, multibyte: multibyte, alive: true, has_props: false }
         vm.live_total += 1
         vm.alloc_total += 1
         vm.stats.live_strings += 1
-        recompute_cons_bump(mut vm)
+        if !fast_bump && !fast_free { recompute_cons_bump(mut vm) }
         return .Ok(runtime.value.mk_str(idx))
     }
     if vm.strings.len() >= runtime.pool.FREE_NONE.to_u64() {
+        if fast_bump { vm.cons_bump_rem += 1 }
         return .Err(.OutOfMemory { capacity: vm.capacity })
     }
     let idx = vm.strings.len().to_u32()
-    vm.strings.push(runtime.pool.RawStr { bytes: buf, multibyte: multibyte, alive: true })
+    vm.strings.push(runtime.pool.RawStr { bytes: buf, multibyte: multibyte, alive: true, has_props: false })
     vm.live_total += 1
     vm.alloc_total += 1
     vm.stats.live_strings += 1
-    recompute_cons_bump(mut vm)
+    if !fast_bump && !fast_free { recompute_cons_bump(mut vm) }
     .Ok(runtime.value.mk_str(idx))
+}
+
+/// Register-returning fast recycled substring copy (returns `V_UNBOUND` on error/slow limit).
+pub fn Vm.alloc_str_substr_fast(mut vm: Vm, src_idx: u64, bf: u64, bt: u64, multibyte: bool) -> u64 {
+    let fast_bump = vm.alloc_budget == 0 && vm.cons_bump_rem > 1
+    let fast_free = !fast_bump && vm.alloc_budget == 0 && vm.cons_free_rem > 0 && vm.live_total + vm.cons_free_rem_start + 1 < vm.capacity
+    if !fast_bump && !fast_free {
+        return match vm.alloc_str_substr(src_idx, bf, bt, multibyte) {
+            .Ok(v) => v,
+            .Err(_) => runtime.value.V_UNBOUND,
+        }
+    }
+    if fast_bump { vm.cons_bump_rem -= 1 }
+    let total = bt - bf
+    let reused = !vm.free_strings.is_empty()
+    let idx: u32 = if reused {
+        vm.free_strings.pop() ?? 0
+    } else {
+        if vm.strings.len() >= runtime.pool.FREE_NONE.to_u64() {
+            if fast_bump { vm.cons_bump_rem += 1 }
+            return runtime.value.V_UNBOUND
+        }
+        vm.strings.len().to_u32()
+    }
+    let buf: Vec<u8> = if reused {
+        std.mem.replace(mut vm.strings[idx.to_u64()].bytes, Vec.new())
+    } else {
+        Vec.with_capacity(total)
+    }
+    if total == 0 {
+        buf.clear()
+    } else if buf.is_empty() && total <= 32 {
+        let src_bs = vm.strings[src_idx].bytes.view_of()
+        for j in 0..total {
+            buf.push(src_bs[bf + j])
+        }
+    } else {
+        if buf.len() < total {
+            std.Vec.resize_u8(mut buf, total, 0)
+        } else if buf.len() > total {
+            buf.truncate(total)
+        }
+        std.Vec.copy_from_slice(mut buf, 0, vm.strings[src_idx].bytes.view_of(), bf, total)
+    }
+    if reused {
+        let i = idx.to_u64()
+        vm.strings[i].bytes = buf
+        vm.strings[i].multibyte = multibyte
+        vm.strings[i].alive = true
+        vm.strings[i].has_props = false
+    } else {
+        vm.strings.push(runtime.pool.RawStr { bytes: buf, multibyte: multibyte, alive: true, has_props: false })
+    }
+    vm.live_total += 1
+    vm.alloc_total += 1
+    vm.stats.live_strings += 1
+    runtime.value.mk_str(idx)
+}
+
+/// Register-returning fast recycled string concat (returns `V_UNBOUND` on error/slow limit).
+pub fn Vm.alloc_str_concat_fast(mut vm: Vm, parts: [u64], total_bytes: u64, multibyte: bool) -> u64 {
+    let fast_bump = vm.alloc_budget == 0 && vm.cons_bump_rem > 1
+    let fast_free = !fast_bump && vm.alloc_budget == 0 && vm.cons_free_rem > 0 && vm.live_total + vm.cons_free_rem_start + 1 < vm.capacity
+    if !fast_bump && !fast_free {
+        return match vm.alloc_str_concat(parts, total_bytes, multibyte) {
+            .Ok(v) => v,
+            .Err(_) => runtime.value.V_UNBOUND,
+        }
+    }
+    if fast_bump { vm.cons_bump_rem -= 1 }
+    let reused = !vm.free_strings.is_empty()
+    let idx: u32 = if reused {
+        vm.free_strings.pop() ?? 0
+    } else {
+        if vm.strings.len() >= runtime.pool.FREE_NONE.to_u64() {
+            if fast_bump { vm.cons_bump_rem += 1 }
+            return runtime.value.V_UNBOUND
+        }
+        vm.strings.len().to_u32()
+    }
+    let buf: Vec<u8> = if reused {
+        std.mem.replace(mut vm.strings[idx.to_u64()].bytes, Vec.new())
+    } else {
+        Vec.with_capacity(total_bytes)
+    }
+    if total_bytes == 0 {
+        buf.clear()
+    } else if buf.is_empty() && total_bytes <= 32 {
+        for k in 0..parts.len() {
+            let sv = parts[k]
+            if sv != runtime.value.V_NIL {
+                let si = runtime.value.as_idx(sv)
+                let sbs = vm.strings[si].bytes.view_of()
+                for j in 0..sbs.len() {
+                    buf.push(sbs[j])
+                }
+            }
+        }
+    } else {
+        if buf.len() < total_bytes {
+            std.Vec.resize_u8(mut buf, total_bytes, 0)
+        } else if buf.len() > total_bytes {
+            buf.truncate(total_bytes)
+        }
+        let off: u64 = 0
+        for k in 0..parts.len() {
+            let sv = parts[k]
+            if sv != runtime.value.V_NIL {
+                let si = runtime.value.as_idx(sv)
+                let slen = vm.strings[si].bytes.len()
+                if slen > 0 {
+                    std.Vec.copy_from_slice(mut buf, off, vm.strings[si].bytes.view_of(), 0, slen)
+                    off += slen
+                }
+            }
+        }
+    }
+    if reused {
+        let i = idx.to_u64()
+        vm.strings[i].bytes = buf
+        vm.strings[i].multibyte = multibyte
+        vm.strings[i].alive = true
+        vm.strings[i].has_props = false
+    } else {
+        vm.strings.push(runtime.pool.RawStr { bytes: buf, multibyte: multibyte, alive: true, has_props: false })
+    }
+    vm.live_total += 1
+    vm.alloc_total += 1
+    vm.stats.live_strings += 1
+    runtime.value.mk_str(idx)
 }
 
 /// Zero-malloc recycled string concatenation directly from `vm.arg_stack[arg_base..arg_base+arg_len]`.
 pub fn Vm.alloc_str_concat_args(mut vm: Vm, arg_base: u64, arg_len: u64, total: u64, multibyte: bool) -> Result<u64, runtime.pool.HeapError> {
+    let fast_bump = vm.alloc_budget == 0 && vm.cons_bump_rem > 1
+    let fast_free = !fast_bump && vm.alloc_budget == 0 && vm.cons_free_rem > 0 && vm.live_total + vm.cons_free_rem_start + 1 < vm.capacity
+    if fast_bump {
+        vm.cons_bump_rem -= 1
+    } else if !fast_free {
+        sync_cons_bump(mut vm)
+        check_alloc_limits(mut vm)?
+    }
+    let reused = !vm.free_strings.is_empty()
+    let idx: u32 = if reused {
+        vm.free_strings.pop() ?? 0
+    } else {
+        if vm.strings.len() >= runtime.pool.FREE_NONE.to_u64() {
+            if fast_bump { vm.cons_bump_rem += 1 }
+            return .Err(.OutOfMemory { capacity: vm.capacity })
+        }
+        vm.strings.len().to_u32()
+    }
+    let buf: Vec<u8> = if reused {
+        std.mem.replace(mut vm.strings[idx.to_u64()].bytes, Vec.new())
+    } else {
+        Vec.with_capacity(total)
+    }
+    if total == 0 {
+        buf.clear()
+    } else {
+        if buf.len() < total {
+            std.Vec.resize_u8(mut buf, total, 0)
+        } else if buf.len() > total {
+            buf.truncate(total)
+        }
+        let pos: u64 = 0
+        for i in 0..arg_len {
+            let si = runtime.value.as_idx(vm.arg_stack[arg_base + i])
+            let sl = vm.strings[si].bytes.view_of()
+            let n = sl.len()
+            if n > 0 {
+                std.Vec.copy_from_slice(mut buf, pos, sl, 0, n)
+                pos += n
+            }
+        }
+    }
+    if reused {
+        let i = idx.to_u64()
+        vm.strings[i].bytes = buf
+        vm.strings[i].multibyte = multibyte
+        vm.strings[i].alive = true
+        vm.strings[i].has_props = false
+    } else {
+        vm.strings.push(runtime.pool.RawStr { bytes: buf, multibyte: multibyte, alive: true, has_props: false })
+    }
+    vm.live_total += 1
+    vm.alloc_total += 1
+    vm.stats.live_strings += 1
+    if !fast_bump && !fast_free { recompute_cons_bump(mut vm) }
+    .Ok(runtime.value.mk_str(idx))
+}
+
+/// Zero-malloc recycled substring slice copy directly from `vm.strings[src_idx].bytes[bf..bt]`.
+pub fn Vm.alloc_str_substr(mut vm: Vm, src_idx: u64, bf: u64, bt: u64, multibyte: bool) -> Result<u64, runtime.pool.HeapError> {
+    let fast_bump = vm.alloc_budget == 0 && vm.cons_bump_rem > 1
+    let fast_free = !fast_bump && vm.alloc_budget == 0 && vm.cons_free_rem > 0 && vm.live_total + vm.cons_free_rem_start + 1 < vm.capacity
+    if fast_bump {
+        vm.cons_bump_rem -= 1
+    } else if !fast_free {
+        sync_cons_bump(mut vm)
+        check_alloc_limits(mut vm)?
+    }
+    let total = bt - bf
+    let reused = !vm.free_strings.is_empty()
+    let idx: u32 = if reused {
+        vm.free_strings.pop() ?? 0
+    } else {
+        if vm.strings.len() >= runtime.pool.FREE_NONE.to_u64() {
+            if fast_bump { vm.cons_bump_rem += 1 }
+            return .Err(.OutOfMemory { capacity: vm.capacity })
+        }
+        vm.strings.len().to_u32()
+    }
+    let buf: Vec<u8> = if reused {
+        std.mem.replace(mut vm.strings[idx.to_u64()].bytes, Vec.new())
+    } else {
+        Vec.with_capacity(total)
+    }
+    if total == 0 {
+        buf.clear()
+    } else if buf.is_empty() && total <= 32 {
+        let src_bs = vm.strings[src_idx].bytes.view_of()
+        for j in 0..total {
+            buf.push(src_bs[bf + j])
+        }
+    } else {
+        if buf.len() < total {
+            std.Vec.resize_u8(mut buf, total, 0)
+        } else if buf.len() > total {
+            buf.truncate(total)
+        }
+        std.Vec.copy_from_slice(mut buf, 0, vm.strings[src_idx].bytes.view_of(), bf, total)
+    }
+    if reused {
+        let i = idx.to_u64()
+        vm.strings[i].bytes = buf
+        vm.strings[i].multibyte = multibyte
+        vm.strings[i].alive = true
+        vm.strings[i].has_props = false
+    } else {
+        vm.strings.push(runtime.pool.RawStr { bytes: buf, multibyte: multibyte, alive: true, has_props: false })
+    }
+    vm.live_total += 1
+    vm.alloc_total += 1
+    vm.stats.live_strings += 1
+    if !fast_bump && !fast_free { recompute_cons_bump(mut vm) }
+    .Ok(runtime.value.mk_str(idx))
+}
+
+/// Zero-malloc recycled concatenation of Lisp string slices `parts[0..]` (caller validated: all
+/// non-nil entries are live strings without text properties, `total_bytes` is exact sum of byte lengths).
+pub fn Vm.alloc_str_concat(mut vm: Vm, parts: [u64], total_bytes: u64, multibyte: bool) -> Result<u64, runtime.pool.HeapError> {
+    let fast_bump = vm.alloc_budget == 0 && vm.cons_bump_rem > 1
+    let fast_free = !fast_bump && vm.alloc_budget == 0 && vm.cons_free_rem > 0 && vm.live_total + vm.cons_free_rem_start + 1 < vm.capacity
+    if fast_bump {
+        vm.cons_bump_rem -= 1
+    } else if !fast_free {
+        sync_cons_bump(mut vm)
+        check_alloc_limits(mut vm)?
+    }
+    let reused = !vm.free_strings.is_empty()
+    let idx: u32 = if reused {
+        vm.free_strings.pop() ?? 0
+    } else {
+        if vm.strings.len() >= runtime.pool.FREE_NONE.to_u64() {
+            if fast_bump { vm.cons_bump_rem += 1 }
+            return .Err(.OutOfMemory { capacity: vm.capacity })
+        }
+        vm.strings.len().to_u32()
+    }
+    let buf: Vec<u8> = if reused {
+        std.mem.replace(mut vm.strings[idx.to_u64()].bytes, Vec.new())
+    } else {
+        Vec.with_capacity(total_bytes)
+    }
+    if total_bytes == 0 {
+        buf.clear()
+    } else if buf.is_empty() && total_bytes <= 32 {
+        for k in 0..parts.len() {
+            let sv = parts[k]
+            if sv != runtime.value.V_NIL {
+                let si = runtime.value.as_idx(sv)
+                let sbs = vm.strings[si].bytes.view_of()
+                for j in 0..sbs.len() {
+                    buf.push(sbs[j])
+                }
+            }
+        }
+    } else {
+        if buf.len() < total_bytes {
+            std.Vec.resize_u8(mut buf, total_bytes, 0)
+        } else if buf.len() > total_bytes {
+            buf.truncate(total_bytes)
+        }
+        let off: u64 = 0
+        for k in 0..parts.len() {
+            let sv = parts[k]
+            if sv != runtime.value.V_NIL {
+                let si = runtime.value.as_idx(sv)
+                let slen = vm.strings[si].bytes.len()
+                if slen > 0 {
+                    std.Vec.copy_from_slice(mut buf, off, vm.strings[si].bytes.view_of(), 0, slen)
+                    off += slen
+                }
+            }
+        }
+    }
+    if reused {
+        let i = idx.to_u64()
+        vm.strings[i].bytes = buf
+        vm.strings[i].multibyte = multibyte
+        vm.strings[i].alive = true
+        vm.strings[i].has_props = false
+    } else {
+        vm.strings.push(runtime.pool.RawStr { bytes: buf, multibyte: multibyte, alive: true, has_props: false })
+    }
+    vm.live_total += 1
+    vm.alloc_total += 1
+    vm.stats.live_strings += 1
+    if !fast_bump && !fast_free { recompute_cons_bump(mut vm) }
+    .Ok(runtime.value.mk_str(idx))
+}
+
+pub fn Vm.alloc_bytes(mut vm: Vm, raw: [u8], multibyte: bool) -> Result<u64, runtime.pool.HeapError> {
+    let fast_bump = vm.alloc_budget == 0 && vm.cons_bump_rem > 1
+    let fast_free = !fast_bump && vm.alloc_budget == 0 && vm.cons_free_rem > 0 && vm.live_total + vm.cons_free_rem_start + 1 < vm.capacity
+    if fast_bump {
+        vm.cons_bump_rem -= 1
+    } else if !fast_free {
+        sync_cons_bump(mut vm)
+        check_alloc_limits(mut vm)?
+    }
+    let total = raw.len()
+    let reused = !vm.free_strings.is_empty()
+    let idx: u32 = if reused {
+        vm.free_strings.pop() ?? 0
+    } else {
+        if vm.strings.len() >= runtime.pool.FREE_NONE.to_u64() {
+            if fast_bump { vm.cons_bump_rem += 1 }
+            return .Err(.OutOfMemory { capacity: vm.capacity })
+        }
+        vm.strings.len().to_u32()
+    }
+    if reused {
+        let i = idx.to_u64()
+        let buf = std.mem.replace(mut vm.strings[i].bytes, Vec.new())
+        if total == 0 {
+            buf.clear()
+        } else {
+            if buf.len() < total {
+                std.Vec.resize_u8(mut buf, total, 0)
+            } else if buf.len() > total {
+                buf.truncate(total)
+            }
+            std.Vec.copy_from_slice(mut buf, 0, raw, 0, total)
+        }
+        vm.strings[i].bytes = move buf
+        vm.strings[i].multibyte = multibyte
+        vm.strings[i].alive = true
+        vm.strings[i].has_props = false
+    } else {
+        vm.strings.push(runtime.pool.RawStr { bytes: raw.to_vec(), multibyte: multibyte, alive: true, has_props: false })
+    }
+    vm.live_total += 1
+    vm.alloc_total += 1
+    vm.stats.live_strings += 1
+    if !fast_bump && !fast_free { recompute_cons_bump(mut vm) }
+    .Ok(runtime.value.mk_str(idx))
+}
+
+/// Zero-malloc recycled string concatenation directly from a slice of Lisp string/nil `vals`.
+pub fn Vm.alloc_str_concat_slice(mut vm: Vm, vals: [u64], total: u64, multibyte: bool) -> Result<u64, runtime.pool.HeapError> {
     sync_cons_bump(mut vm)
     check_alloc_limits(mut vm)?
     let reused = !vm.free_strings.is_empty()
@@ -632,8 +1034,10 @@ pub fn Vm.alloc_str_concat_args(mut vm: Vm, arg_base: u64, arg_len: u64, total: 
     if total > 0 {
         std.Vec.resize_u8(mut buf, total, 0)
         let pos: u64 = 0
-        for i in 0..arg_len {
-            let si = runtime.value.as_idx(vm.arg_stack[arg_base + i])
+        for i in 0..vals.len() {
+            let iv = vals[i]
+            if iv == runtime.value.V_NIL { continue }
+            let si = runtime.value.as_idx(iv)
             let sl = vm.strings[si].bytes.view_of()
             let n = sl.len()
             if n > 0 {
@@ -644,76 +1048,13 @@ pub fn Vm.alloc_str_concat_args(mut vm: Vm, arg_base: u64, arg_len: u64, total: 
     }
     if reused {
         let i = idx.to_u64()
-        vm.strings[i].bytes = buf
+        vm.strings[i].bytes = move buf
         vm.strings[i].multibyte = multibyte
         vm.strings[i].alive = true
+        vm.strings[i].has_props = false
     } else {
-        vm.strings.push(runtime.pool.RawStr { bytes: buf, multibyte: multibyte, alive: true })
+        vm.strings.push(runtime.pool.RawStr { bytes: move buf, multibyte: multibyte, alive: true, has_props: false })
     }
-    vm.live_total += 1
-    vm.alloc_total += 1
-    vm.stats.live_strings += 1
-    recompute_cons_bump(mut vm)
-    .Ok(runtime.value.mk_str(idx))
-}
-
-/// Zero-malloc recycled substring slice copy directly from `vm.strings[src_idx].bytes[bf..bt]`.
-pub fn Vm.alloc_str_substr(mut vm: Vm, src_idx: u64, bf: u64, bt: u64, multibyte: bool) -> Result<u64, runtime.pool.HeapError> {
-    sync_cons_bump(mut vm)
-    check_alloc_limits(mut vm)?
-    let total = bt - bf
-    let reused = !vm.free_strings.is_empty()
-    let idx: u32 = if reused {
-        vm.free_strings.pop() ?? 0
-    } else {
-        if vm.strings.len() >= runtime.pool.FREE_NONE.to_u64() {
-            return .Err(.OutOfMemory { capacity: vm.capacity })
-        }
-        vm.strings.len().to_u32()
-    }
-    let buf: Vec<u8> = if reused {
-        std.mem.replace(mut vm.strings[idx.to_u64()].bytes, Vec.new())
-    } else {
-        Vec.with_capacity(total)
-    }
-    buf.clear()
-    if total > 0 {
-        std.Vec.resize_u8(mut buf, total, 0)
-        std.Vec.copy_from_slice(mut buf, 0, vm.strings[src_idx].bytes.view_of(), bf, total)
-    }
-    if reused {
-        let i = idx.to_u64()
-        vm.strings[i].bytes = buf
-        vm.strings[i].multibyte = multibyte
-        vm.strings[i].alive = true
-    } else {
-        vm.strings.push(runtime.pool.RawStr { bytes: buf, multibyte: multibyte, alive: true })
-    }
-    vm.live_total += 1
-    vm.alloc_total += 1
-    vm.stats.live_strings += 1
-    recompute_cons_bump(mut vm)
-    .Ok(runtime.value.mk_str(idx))
-}
-
-pub fn Vm.alloc_bytes(mut vm: Vm, raw: [u8], multibyte: bool) -> Result<u64, runtime.pool.HeapError> {
-    sync_cons_bump(mut vm)
-    check_alloc_limits(mut vm)?
-    let buf: Vec<u8> = raw.to_vec()
-    if !vm.free_strings.is_empty() {
-        let idx = vm.free_strings.pop() ?? 0
-        vm.strings[idx.to_u64()] = runtime.pool.RawStr { bytes: buf, multibyte: multibyte, alive: true }
-        vm.live_total += 1
-        vm.alloc_total += 1
-        vm.stats.live_strings += 1
-        recompute_cons_bump(mut vm)
-        return .Ok(runtime.value.mk_str(idx))
-    }
-    if vm.strings.len() >= runtime.pool.FREE_NONE.to_u64() {
-        return .Err(.OutOfMemory { capacity: vm.capacity })
-    }
-    let idx = vm.strings.len().to_u32()
-    vm.strings.push(runtime.pool.RawStr { bytes: buf, multibyte: multibyte, alive: true })
     vm.live_total += 1
     vm.alloc_total += 1
     vm.stats.live_strings += 1
@@ -730,6 +1071,28 @@ pub fn Vm.str_bytes(vm: Vm, v: u64) -> Result<Vec<u8>, runtime.pool.HeapError> {
         return .Err(.InvalidArgument { what: "dead-string" })
     }
     .Ok(vm.strings[i].bytes.clone())
+}
+
+@inline(always)
+pub fn Vm.set_str_props(mut vm: Vm, si: u32, move runs: Vec<runtime.pool.StrPropRun>) {
+    let idx = si.to_u64()
+    if runs.is_empty() {
+        if idx < vm.strings.len() { vm.strings[idx].has_props = false }
+        let _ = vm.str_props.remove(si)
+    } else {
+        if idx < vm.strings.len() { vm.strings[idx].has_props = true }
+        vm.str_props.insert(si, move runs)
+    }
+}
+
+@inline(always)
+pub fn Vm.clear_str_props(mut vm: Vm, si: u32) {
+    let idx = si.to_u64()
+    if idx < vm.strings.len() {
+        if !vm.strings[idx].has_props { return }
+        vm.strings[idx].has_props = false
+    }
+    let _ = vm.str_props.remove(si)
 }
 
 priv fn alloc_veclike_data(mut vm: Vm, move data: runtime.pool.VecLikeData) -> Result<u64, runtime.pool.HeapError> {
@@ -1118,7 +1481,7 @@ priv fn is_live_val(vm: Vm, v: u64) -> bool {
 }
 
 @inline(always)
-priv fn is_sym_with_pos(vm: Vm, v: u64) -> bool {
+pub fn is_sym_with_pos(vm: Vm, v: u64) -> bool {
     if !runtime.value.is_veclike(v) { return false }
     let i = runtime.value.as_idx(v)
     if i >= vm.veclikes.len() { return false }
@@ -1142,8 +1505,22 @@ priv fn strip_sym_pos(vm: Vm, v: u64) -> u64 {
     v
 }
 
+@inline(always)
+pub fn Vm.sympos_active(vm: Vm) -> bool {
+    if !vm.has_sympos { return false }
+    let sid = vm.sym_swp_id.to_u64()
+    if sid != 0 && sid < vm.syms.len() {
+        return (vm.syms[sid].flags & runtime.symbol.SYM_BOUND) != 0 && vm.syms[sid].val != runtime.value.V_NIL
+    }
+    symbols_with_pos_is_enabled(vm)
+}
+
 @inline(never)
 priv fn symbols_with_pos_is_enabled(vm: Vm) -> bool {
+    let sid_c = vm.sym_swp_id.to_u64()
+    if sid_c != 0 && sid_c < vm.syms.len() {
+        return (vm.syms[sid_c].flags & runtime.symbol.SYM_BOUND) != 0 && vm.syms[sid_c].val != runtime.value.V_NIL
+    }
     if runtime.obarray.intern_soft_str(vm, "symbols-with-pos-enabled") is .Some(sv) {
         if runtime.symbol.sym_id_of(sv) is .Some(sid) {
             let si = sid.to_u64()
@@ -1160,23 +1537,24 @@ priv fn eq_sympos_slow(vm: Vm, a: u64, b: u64) -> bool {
     if !is_sym_with_pos(vm, a) && !is_sym_with_pos(vm, b) {
         return false
     }
-    if !symbols_with_pos_is_enabled(vm) {
+    if !vm.sympos_active() {
         return false
     }
     strip_sym_pos(vm, a) == strip_sym_pos(vm, b)
 }
 
-@inline(never)
+@inline(always)
 pub fn Vm.strip_sym_pos_if_enabled(vm: Vm, v: u64) -> u64 {
+    if !vm.has_sympos || !runtime.value.is_veclike(v) { return v }
     if !is_sym_with_pos(vm, v) { return v }
-    if !symbols_with_pos_is_enabled(vm) { return v }
+    if !vm.sympos_active() { return v }
     strip_sym_pos(vm, v)
 }
 
 @inline(always)
 pub fn Vm.eq_val(vm: Vm, a: u64, b: u64) -> bool {
     if a == b { return true }
-    if !vm.has_sympos { return false }
+    if !vm.sympos_active() { return false }
     if !runtime.value.is_veclike(a) && !runtime.value.is_veclike(b) {
         return false
     }
@@ -1440,6 +1818,22 @@ pub fn Vm.equal(vm: Vm, a0: u64, b0: u64) -> bool {
                     },
                     _ => return false,
                 },
+                // GNU Emacs 32.0.50 `fns.c` `internal_equal`: markers are `equal` iff both point
+                // to the same buffer at the same position (or both point to no buffer!).
+                .Marker(ma) => match vm.veclikes[ib] {
+                    .Marker(mb) => {
+                        if vm.host.len() == 0 { return false }
+                        let ba = vm.host[0].buffers.markers.buf_id(ma)
+                        let bb = vm.host[0].buffers.markers.buf_id(mb)
+                        if ba != bb { return false }
+                        if ba != editor.marker.MARKER_NO_BUF
+                            && vm.host[0].buffers.markers.charpos(ma) != vm.host[0].buffers.markers.charpos(mb)
+                        {
+                            return false
+                        }
+                    },
+                    _ => return false,
+                },
                 // GNU Emacs 32.0.50 `fns.c` `overlay_equal`: same buffer, same start/end,
                 // `equal` plists; `front-advance` / `rear-advance` are ignored.
                 .Overlay(ua) => match vm.veclikes[ib] {
@@ -1517,7 +1911,7 @@ priv fn mark_push(mut vm: Vm, v: u64) -> bool {
     } else if tag == runtime.value.TAG_STR {
         if idx < vm.strings.len() && vm.strings[idx].alive {
             let newly = vm.mark_strings.set(idx)
-            if newly && !vm.str_props.is_empty() {
+            if newly && vm.strings[idx].has_props {
                 vm.worklist.push(v)
             }
             return newly
@@ -1754,7 +2148,8 @@ pub fn Vm.gc_collect(mut vm: Vm) -> GcStats {
     for i in 0..vm.specpdl.len() { let _ = mark_push(mut vm, vm.specpdl[i].old_val) }
     for i in 0..vm.lex_stack.len() { let _ = mark_push(mut vm, vm.lex_stack[i].val) }
     for i in 0..vm.arg_stack.len() { let _ = mark_push(mut vm, vm.arg_stack[i]) }
-    for i in 0..vm.bc_stack.len() { let _ = mark_push(mut vm, vm.bc_stack[i]) }
+    let btop = if vm.bc_stack_top < vm.bc_stack.len() { vm.bc_stack_top } else { vm.bc_stack.len() }
+    for i in 0..btop { let _ = mark_push(mut vm, vm.bc_stack[i]) }
     for i in 0..vm.handlers.len() { let _ = mark_push(mut vm, vm.handlers[i].tag_or_clauses) }
     for i in 0..vm.bt_frames.len() { let _ = mark_push(mut vm, vm.bt_frames[i].fun) }
     for i in 0..vm.bt_args.len() { let _ = mark_push(mut vm, vm.bt_args[i]) }
@@ -1768,6 +2163,7 @@ pub fn Vm.gc_collect(mut vm: Vm) -> GcStats {
     }
     for i in 0..vm.finalizer_log.len() { let _ = mark_push(mut vm, vm.finalizer_log[i]) }
     if !vm.host.is_empty() {
+        vm.host[0].buffers.spare_gap_buf = Vec.new()
         core.host.push_host_gc_roots(mut vm)
     }
     drain_mark_worklist(mut vm)
@@ -1926,9 +2322,14 @@ pub fn Vm.gc_collect(mut vm: Vm) -> GcStats {
                 live_strings += 1
             } else {
                 vm.strings[i].alive = false
-                vm.strings[i].bytes = Vec.new()
+                if vm.strings[i].bytes.len() <= 64 {
+                    vm.strings[i].bytes.clear()
+                } else {
+                    vm.strings[i].bytes = Vec.new()
+                }
                 vm.bc_watched_str.clear_bit(i)
-                if !vm.str_props.is_empty() {
+                if vm.strings[i].has_props {
+                    vm.strings[i].has_props = false
                     let _ = vm.str_props.remove(i.to_u32())
                 }
                 vm.free_strings.push(i.to_u32())
@@ -2144,7 +2545,8 @@ pub fn Vm.compact_cons(mut vm: Vm) {
     for i in 0..vm.specpdl.len() { vm.specpdl[i].old_val = remap_cons_val(vm.specpdl[i].old_val, remap_ro) }
     for i in 0..vm.lex_stack.len() { vm.lex_stack[i].val = remap_cons_val(vm.lex_stack[i].val, remap_ro) }
     for i in 0..vm.arg_stack.len() { vm.arg_stack[i] = remap_cons_val(vm.arg_stack[i], remap_ro) }
-    for i in 0..vm.bc_stack.len() { vm.bc_stack[i] = remap_cons_val(vm.bc_stack[i], remap_ro) }
+    let btop = if vm.bc_stack_top < vm.bc_stack.len() { vm.bc_stack_top } else { vm.bc_stack.len() }
+    for i in 0..btop { vm.bc_stack[i] = remap_cons_val(vm.bc_stack[i], remap_ro) }
     for i in 0..vm.handlers.len() { vm.handlers[i].tag_or_clauses = remap_cons_val(vm.handlers[i].tag_or_clauses, remap_ro) }
     for i in 0..vm.finalizer_log.len() { vm.finalizer_log[i] = remap_cons_val(vm.finalizer_log[i], remap_ro) }
     vm.pure_str_table = remap_cons_val(vm.pure_str_table, remap_ro)

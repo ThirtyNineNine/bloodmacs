@@ -209,6 +209,12 @@ priv fn close_kernel_fds_if_empty(mut mgr: FileNotifyManager) needs { std.sys.Fs
 
 priv fn detach_slot_from_wd(mut mgr: FileNotifyManager, wd: i32, slot: u32, kernel_already_removed: bool) needs { std.sys.Fs } {
     if mgr.wd_to_slots.remove(wd) is .Some(list) {
+        if list.len() == 1 && list[0] == slot {
+            if !kernel_already_removed && mgr.ifd >= 0 {
+                std.sys.pal_watch_linux_rm_watch(mgr.ifd, wd)
+            }
+            return
+        }
         let kept: Vec<u32> = Vec.with_capacity(list.len())
         for i in 0..list.len() {
             let s = list[i]
@@ -621,10 +627,14 @@ pub fn FileNotifyManager.add_watch(
     let has_fname = !is_dir
     let fname: str = if is_dir { "" } else { os_layer.fileio.file_name_nondirectory(abs_path) }
 
-    // Verify watched directory exists and is a directory!
-    let dir_ok = match os_layer.fileio.file_stat(dir) {
-        .Ok(st) => st.kind is .Dir,
-        .Err(_) => false,
+    // Verify watched directory exists and is a directory (skip redundant 2nd `stat` when `is_dir` already succeeded!).
+    let dir_ok = if is_dir {
+        true
+    } else {
+        match os_layer.fileio.file_stat(dir) {
+            .Ok(st) => st.kind is .Dir,
+            .Err(_) => false,
+        }
     }
     if !dir_ok {
         return .Err(.DirNotFound { path: dir })

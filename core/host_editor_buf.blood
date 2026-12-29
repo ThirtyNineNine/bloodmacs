@@ -215,7 +215,10 @@ priv fn sync_auto_local_current(mut vm: runtime.gc.Vm, sid: u32) {
     }
     let def_v = vm.host[0].buffers.default_value(sid) ?? runtime.value.V_UNBOUND
     if cur_v != def_v {
-        vm.host[0].buffers.bufs[cur.to_u64()].locals.push(editor.buffer.LocalBinding { sym_id: sid, val: cur_v })
+        let ci_l = cur.to_u64()
+        let lidx = vm.host[0].buffers.bufs[ci_l].locals.len().to_u32()
+        vm.host[0].buffers.bufs[ci_l].locals.push(editor.buffer.LocalBinding { sym_id: sid, val: cur_v })
+        vm.host[0].buffers.bufs[ci_l].locals_idx.insert(sid, lidx)
     }
 }
 
@@ -265,7 +268,9 @@ priv fn switch_locals(mut vm: runtime.gc.Vm, old_buf: u32, new_buf: u32) {
             }
             let def_v = vm.host[0].buffers.default_value(sid) ?? runtime.value.V_UNBOUND
             if cur_v != def_v {
+                let lidx = vm.host[0].buffers.bufs[oi].locals.len().to_u32()
                 vm.host[0].buffers.bufs[oi].locals.push(editor.buffer.LocalBinding { sym_id: sid, val: cur_v })
+                vm.host[0].buffers.bufs[oi].locals_idx.insert(sid, lidx)
                 if def_v == runtime.value.V_UNBOUND {
                     vm.syms[si].val = runtime.value.V_UNBOUND
                     vm.syms[si].flags = vm.syms[si].flags & (runtime.symbol.SYM_BOUND ^ 0xFFFFFFFFu32)
@@ -367,7 +372,7 @@ priv fn eval_buffer_local_value(mut vm: runtime.gc.Vm, var_sym: u64, bid: u32) -
     let cur = ensure_live_cur(mut vm)
     sync_auto_local_current(mut vm, sid)
 
-    let sym_name = vm.syms[si].name.clone()
+    let sym_name = vm.sym_names[si].clone()
     let bi = bid.to_u64()
 
     // Special per-buffer fields stored directly on `HostState` / `Buffer`
@@ -908,7 +913,7 @@ priv fn subr_make_indirect_buffer(mut vm: runtime.gc.Vm, arg_base: u64, arg_len:
             let lb = vm.host[0].buffers.bufs[rbi].locals[j]
             let si = lb.sym_id.to_u64()
             if si < vm.syms.len() {
-                if is_clone_excluded_var(vm.syms[si].name) { continue }
+                if is_clone_excluded_var(vm.sym_names[si]) { continue }
                 let lv = if root_base == cur_before {
                     if (vm.syms[si].flags & runtime.symbol.SYM_BOUND) != 0 {
                         vm.syms[si].val
@@ -923,8 +928,14 @@ priv fn subr_make_indirect_buffer(mut vm: runtime.gc.Vm, arg_base: u64, arg_len:
                 cloned_locals.push(lb)
             }
         }
-        vm.host[0].buffers.bufs[ind_id.to_u64()].locals = cloned_locals
-        vm.host[0].buffers.bufs[ind_id.to_u64()].read_only = vm.host[0].buffers.bufs[rbi].read_only
+        let ind_i = ind_id.to_u64()
+        let cloned_idx: Map<u32, u32> = Map.new()
+        for cj in 0..cloned_locals.len() {
+            cloned_idx.insert(cloned_locals[cj].sym_id, cj.to_u32())
+        }
+        vm.host[0].buffers.bufs[ind_i].locals = cloned_locals
+        vm.host[0].buffers.bufs[ind_i].locals_idx = cloned_idx
+        vm.host[0].buffers.bufs[ind_i].read_only = vm.host[0].buffers.bufs[rbi].read_only
 
         // 2. Copy local keymap if any
         if vm.host[0].buf_local_maps.lookup(root_base) is .Some(lmap) {
@@ -1063,7 +1074,7 @@ priv fn subr_restore_buffer_modified_p(mut vm: runtime.gc.Vm, arg_base: u64, arg
     let is_mod = flag != runtime.value.V_NIL
     let is_autosaved = if runtime.symbol.sym_id_of(flag) is .Some(fsid) {
         let fsi = fsid.to_u64()
-        fsi < vm.syms.len() && vm.syms[fsi].name == "autosaved"
+        fsi < vm.syms.len() && vm.sym_names[fsi] == "autosaved"
     } else {
         false
     }

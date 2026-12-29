@@ -89,6 +89,7 @@ pub struct Buffer {
     pub alive: bool
     pub mark_id: u32
     pub locals: Vec<LocalBinding>
+    pub locals_idx: Map<u32, u32>
 }
 
 /// Registry of all buffers, current buffer selection, buffer-local defaults, and the unified `MarkerPool`.
@@ -99,10 +100,16 @@ pub struct BufferTable {
     pub mru_order: Vec<u32>
     pub markers: editor.marker.MarkerPool
     pub default_locals: Vec<LocalBinding>
+    pub default_locals_idx: Map<u32, u32>
+    pub indirect_count: u32
     pub auto_local_syms: Vec<u32>
+    pub auto_local_def_idx: Vec<u32>
+    pub auto_local_untracked: bool
     /// Labeled restrictions of `with-restriction`, in push order (innermost active entry is the top).
     pub labeled: Vec<LabeledRestriction>
     pub labeled_stamp: u64
+    /// Single-slot reusable large gap storage (>= 1 MiB) recycled across temp buffers (freed on GC).
+    pub spare_gap_buf: Vec<u8>
 }
 
 /// Creates a `BufferTable` initialized with the default `"*scratch*"` buffer (matching GNU Emacs).
@@ -114,9 +121,14 @@ pub fn BufferTable.new() -> BufferTable {
         mru_order: Vec.with_capacity(16),
         markers: editor.marker.MarkerPool.new(),
         default_locals: Vec.new(),
+        default_locals_idx: Map.new(),
+        indirect_count: 0,
         auto_local_syms: Vec.new(),
+        auto_local_def_idx: Vec.new(),
+        auto_local_untracked: false,
         labeled: Vec.new(),
         labeled_stamp: 0,
+        spare_gap_buf: Vec.new(),
     }
     let id = t.get_buffer_create("*scratch*")
     t.current_buf = id
@@ -132,9 +144,14 @@ pub fn BufferTable.empty() -> BufferTable {
         mru_order: Vec.with_capacity(16),
         markers: editor.marker.MarkerPool.new(),
         default_locals: Vec.new(),
+        default_locals_idx: Map.new(),
+        indirect_count: 0,
         auto_local_syms: Vec.new(),
+        auto_local_def_idx: Vec.new(),
+        auto_local_untracked: false,
         labeled: Vec.new(),
         labeled_stamp: 0,
+        spare_gap_buf: Vec.new(),
     }
 }
 
@@ -159,7 +176,9 @@ pub fn BufferTable.text_buf_id(table: BufferTable, id: u32) -> u32 {
 }
 
 /// Reports whether any live indirect buffer references `id` as its base buffer.
+@inline(always)
 pub fn BufferTable.has_indirect_buffers(table: BufferTable, id: u32) -> bool {
+    if table.indirect_count == 0 { return false }
     for i in 0..table.bufs.len() {
         if table.bufs[i].alive && table.bufs[i].base_buf == id {
             return true
@@ -189,6 +208,20 @@ priv fn mru_push_back(mut table: BufferTable, id: u32) {
 pub fn BufferTable.bury_buffer(mut table: BufferTable, id: u32) {
     if !table.is_alive(id) { return }
     mru_push_back(mut table, id)
+}
+
+/// Moves `id` to the front of `mru_order` (`record_buffer` in `buffer.c`).
+pub fn BufferTable.record_buffer(mut table: BufferTable, id: u32) {
+    if !table.is_alive(id) { return }
+    mru_remove(mut table, id)
+    let n = table.mru_order.len()
+    table.mru_order.push(id)
+    let i = n
+    while i > 0 {
+        table.mru_order[i] = table.mru_order[i - 1]
+        i -= 1
+    }
+    table.mru_order[0] = id
 }
 
 /// Synchronizes `pt`/`begv`/`zv` on all live buffers sharing `text_id` (base + indirects)
@@ -424,6 +457,7 @@ pub fn BufferTable.get_buffer_create_with_multibyte(mut table: BufferTable, name
         alive: true,
         mark_id: mark_id,
         locals: Vec.new(),
+        locals_idx: Map.new(),
     }
     table.bufs.push(move b)
     let key = name.clone()
@@ -470,8 +504,10 @@ pub fn BufferTable.make_indirect_buffer(mut table: BufferTable, base_id: u32, na
         alive: true,
         mark_id: mark_id,
         locals: Vec.new(),
+        locals_idx: Map.new(),
     }
     table.bufs.push(move b)
+    table.indirect_count += 1
     let key = name.clone()
     table.name_to_id.insert(move key, id)
     table.mru_order.push(id)
@@ -509,7 +545,9 @@ pub fn BufferTable.kill_buffer(mut table: BufferTable, id: u32) -> bool {
         return false
     }
     // Kill any live indirect buffers referencing this base buffer first (1:1 with Emacs).
-    if table.bufs[idx].base_buf == BUF_NONE {
+    if table.bufs[idx].base_buf != BUF_NONE {
+        if table.indirect_count > 0 { table.indirect_count -= 1 }
+    } else if table.indirect_count > 0 {
         let ind_ids: Vec<u32> = Vec.new()
         for i in 0..table.bufs.len() {
             if table.bufs[i].alive && table.bufs[i].base_buf == id {
@@ -534,7 +572,13 @@ pub fn BufferTable.kill_buffer(mut table: BufferTable, id: u32) -> bool {
     table.bufs[idx].last_name = bname
     table.bufs[idx].name = ""
     table.bufs[idx].locals.clear()
-    table.bufs[idx].gap = editor.gap.GapBuf.with_capacity(0, true)
+    table.bufs[idx].locals_idx.clear()
+    let old_gap = std.mem.replace(mut table.bufs[idx].gap, editor.gap.GapBuf.with_capacity(0, true))
+    if old_gap.buf.len() >= 1048576 {
+        let reuse = old_gap.buf
+        reuse.clear()
+        table.spare_gap_buf = move reuse
+    }
     table.bufs[idx].pt_char = 1
     table.bufs[idx].pt_byte = 0
     table.bufs[idx].begv_char = 1
@@ -1394,31 +1438,38 @@ priv fn is_auto_local(table: BufferTable, sym_id: u32) -> bool {
     false
 }
 
-/// Returns the default (global) value of `sym_id` if registered via `setq_default` / `set_var`.
+/// Returns the default (global) value of `sym_id` if registered via `setq_default` / `set_var` (O(1)!).
+@inline(always)
 pub fn BufferTable.default_value(table: BufferTable, sym_id: u32) -> Option<u64> {
-    for i in 0..table.default_locals.len() {
-        if table.default_locals[i].sym_id == sym_id {
-            return .Some(table.default_locals[i].val)
-        }
+    if table.default_locals_idx.lookup(sym_id) is .Some(idx) {
+        return .Some(table.default_locals[idx.to_u64()].val)
     }
     .None
 }
 
-/// Sets the default (global) value of `sym_id` (1:1 with GNU Emacs `setq-default`).
+/// Sets the default (global) value of `sym_id` (1:1 with GNU Emacs `setq-default`, O(1)!).
 pub fn BufferTable.setq_default(mut table: BufferTable, sym_id: u32, val: u64) {
-    for i in 0..table.default_locals.len() {
-        if table.default_locals[i].sym_id == sym_id {
-            table.default_locals[i].val = val
-            return
+    if table.default_locals_idx.lookup(sym_id) is .Some(idx) {
+        table.default_locals[idx.to_u64()].val = val
+        return
+    }
+    let idx = table.default_locals.len().to_u32()
+    table.default_locals.push(LocalBinding { sym_id: sym_id, val: val })
+    table.default_locals_idx.insert(sym_id, idx)
+    for k in 0..table.auto_local_syms.len() {
+        if table.auto_local_syms[k] == sym_id {
+            table.auto_local_def_idx[k] = idx
+            break
         }
     }
-    table.default_locals.push(LocalBinding { sym_id: sym_id, val: val })
 }
 
 /// Marks `sym_id` as automatically buffer-local when set (`make-variable-buffer-local`).
 pub fn BufferTable.make_variable_buffer_local(mut table: BufferTable, sym_id: u32) {
     if !is_auto_local(table, sym_id) {
         table.auto_local_syms.push(sym_id)
+        let didx = table.default_locals_idx.lookup(sym_id) ?? 0xFFFFFFFFu32
+        table.auto_local_def_idx.push(didx)
     }
 }
 
@@ -1427,11 +1478,13 @@ pub fn BufferTable.make_variable_buffer_local(mut table: BufferTable, sym_id: u3
 pub fn BufferTable.make_local_variable(mut table: BufferTable, sym_id: u32, fallback_default: u64) -> Result<u32, BufferError> {
     if !has_live_current(table) { return .Err(.NoBuffer) }
     let ci = table.current_buf.to_u64()
-    if find_local_idx(table.bufs[ci].locals, sym_id) is .Some(_) {
+    if table.bufs[ci].locals_idx.lookup(sym_id) is .Some(_) {
         return .Ok(sym_id)
     }
     let init_val = table.default_value(sym_id) ?? fallback_default
+    let idx = table.bufs[ci].locals.len().to_u32()
     table.bufs[ci].locals.push(LocalBinding { sym_id: sym_id, val: init_val })
+    table.bufs[ci].locals_idx.insert(sym_id, idx)
     .Ok(sym_id)
 }
 
@@ -1440,11 +1493,13 @@ pub fn BufferTable.make_local_variable(mut table: BufferTable, sym_id: u32, fall
 pub fn BufferTable.setq_local(mut table: BufferTable, sym_id: u32, val: u64) -> Result<u64, BufferError> {
     if !has_live_current(table) { return .Err(.NoBuffer) }
     let ci = table.current_buf.to_u64()
-    if find_local_idx(table.bufs[ci].locals, sym_id) is .Some(idx) {
-        table.bufs[ci].locals[idx].val = val
+    if table.bufs[ci].locals_idx.lookup(sym_id) is .Some(idx) {
+        table.bufs[ci].locals[idx.to_u64()].val = val
         return .Ok(val)
     }
+    let idx = table.bufs[ci].locals.len().to_u32()
     table.bufs[ci].locals.push(LocalBinding { sym_id: sym_id, val: val })
+    table.bufs[ci].locals_idx.insert(sym_id, idx)
     .Ok(val)
 }
 
@@ -1453,12 +1508,14 @@ pub fn BufferTable.setq_local(mut table: BufferTable, sym_id: u32, val: u64) -> 
 pub fn BufferTable.set_var(mut table: BufferTable, sym_id: u32, val: u64) -> Result<u64, BufferError> {
     if has_live_current(table) {
         let ci = table.current_buf.to_u64()
-        if find_local_idx(table.bufs[ci].locals, sym_id) is .Some(idx) {
-            table.bufs[ci].locals[idx].val = val
+        if table.bufs[ci].locals_idx.lookup(sym_id) is .Some(idx) {
+            table.bufs[ci].locals[idx.to_u64()].val = val
             return .Ok(val)
         }
         if is_auto_local(table, sym_id) {
+            let idx = table.bufs[ci].locals.len().to_u32()
             table.bufs[ci].locals.push(LocalBinding { sym_id: sym_id, val: val })
+            table.bufs[ci].locals_idx.insert(sym_id, idx)
             return .Ok(val)
         }
     }
@@ -1470,7 +1527,7 @@ pub fn BufferTable.set_var(mut table: BufferTable, sym_id: u32, val: u64) -> Res
 pub fn BufferTable.local_variable_p(table: BufferTable, sym_id: u32, buf_id: u32) -> bool {
     let bi = buf_id.to_u64()
     if bi >= table.bufs.len() || !table.bufs[bi].alive { return false }
-    find_local_idx(table.bufs[bi].locals, sym_id) is .Some(_)
+    table.bufs[bi].locals_idx.lookup(sym_id) is .Some(_)
 }
 
 /// Reports whether `sym_id` has a buffer-local binding in the current buffer.
@@ -1484,8 +1541,8 @@ pub fn BufferTable.local_variable_p_current(table: BufferTable, sym_id: u32) -> 
 pub fn BufferTable.buffer_local_value(table: BufferTable, sym_id: u32, buf_id: u32) -> Option<u64> {
     let bi = buf_id.to_u64()
     if bi >= table.bufs.len() || !table.bufs[bi].alive { return .None }
-    if find_local_idx(table.bufs[bi].locals, sym_id) is .Some(idx) {
-        return .Some(table.bufs[bi].locals[idx].val)
+    if table.bufs[bi].locals_idx.lookup(sym_id) is .Some(idx) {
+        return .Some(table.bufs[bi].locals[idx.to_u64()].val)
     }
     table.default_value(sym_id)
 }
@@ -1494,10 +1551,13 @@ pub fn BufferTable.buffer_local_value(table: BufferTable, sym_id: u32, buf_id: u
 pub fn BufferTable.kill_local_variable(mut table: BufferTable, sym_id: u32) -> Result<u32, BufferError> {
     if !has_live_current(table) { return .Err(.NoBuffer) }
     let ci = table.current_buf.to_u64()
-    if find_local_idx(table.bufs[ci].locals, sym_id) is .Some(idx) {
+    if table.bufs[ci].locals_idx.remove(sym_id) is .Some(idx_u32) {
+        let idx = idx_u32.to_u64()
         let last = table.bufs[ci].locals.len() - 1
         if idx < last {
-            table.bufs[ci].locals[idx] = table.bufs[ci].locals[last]
+            let moved = table.bufs[ci].locals[last]
+            table.bufs[ci].locals[idx] = moved
+            table.bufs[ci].locals_idx.insert(moved.sym_id, idx_u32)
         }
         table.bufs[ci].locals.truncate(last)
     }
@@ -1507,7 +1567,9 @@ pub fn BufferTable.kill_local_variable(mut table: BufferTable, sym_id: u32) -> R
 /// Removes all buffer-local bindings in the current buffer (`kill-all-local-variables`).
 pub fn BufferTable.kill_all_local_variables(mut table: BufferTable) {
     if !has_live_current(table) { return }
-    table.bufs[table.current_buf.to_u64()].locals.clear()
+    let ci = table.current_buf.to_u64()
+    table.bufs[ci].locals.clear()
+    table.bufs[ci].locals_idx.clear()
 }
 
 /// Inserts an owned raw `Vec<u8>` into the current buffer at point.
@@ -1537,4 +1599,25 @@ pub fn BufferTable.insert_owned_raw(mut table: BufferTable, move raw: Vec<u8>) -
         return .Ok(())
     }
     table.insert(raw.view_of())
+}
+
+/// Commits an in-place whole-buffer unibyte replacement already written into `gap.buf[0..new_len]`.
+pub fn BufferTable.commit_whole_unibyte_replace(mut table: BufferTable, old_pt: u64, new_len: u64) {
+    let cur = table.current_buf
+    let ci = cur.to_u64()
+    let old_n = table.bufs[ci].zv_byte
+    table.bufs[ci].gap.set_unibyte_prefix_len(new_len)
+    table.bufs[ci].begv_char = 1
+    table.bufs[ci].begv_byte = 0
+    table.bufs[ci].zv_char = new_len + 1
+    table.bufs[ci].zv_byte = new_len
+    let max_p = new_len + 1
+    let np = if old_pt <= max_p { old_pt } else { max_p }
+    table.bufs[ci].pt_char = np
+    table.bufs[ci].pt_byte = np - 1
+    table.bufs[ci].modiff = modiff_incr(table.bufs[ci].modiff, old_n + new_len)
+    table.bufs[ci].chars_modiff = table.bufs[ci].modiff
+    table.bufs[ci].modified = true
+    table.markers.on_delete(cur, 0, old_n, 1, old_n + 1)
+    table.markers.on_insert(cur, 0, new_len, new_len)
 }

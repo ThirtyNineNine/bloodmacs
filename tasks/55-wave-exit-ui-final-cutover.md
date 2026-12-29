@@ -3,7 +3,7 @@ id: "55"
 title: "WAVE-EXIT UI Checkpoint & Final Cutover: 6,914 ERT, --strict-all < 1.0x, rollback & release"
 priority: "P0"
 status: pending
-depends_on: ["G53", "G54"]
+depends_on: ["G53", "G54", "G59"]
 gate_out: "G55"
 tz: ["FR-01", "FR-02", "FR-03", "FR-04", "FR-05", "FR-06", "FR-07", "FR-08", "FR-09", "FR-10", "FR-11", "FR-12", "NFR-01", "NFR-02", "NFR-03", "NFR-04", "NFR-05", "NFR-06", "NFR-07", "NFR-08", "NFR-09", "NFR-10"]
 scenarios: ["scenarios/55-wave-exit-ui-final-cutover.feature"]

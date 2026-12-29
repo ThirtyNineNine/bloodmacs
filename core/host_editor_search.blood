@@ -99,6 +99,7 @@ priv fn subr_forward_comment(
 
     let cur = core.host_editor.ensure_live_current_buf(mut vm)
     let ci = cur.to_u64()
+    let ti = vm.host[0].buffers.text_buf_id(cur).to_u64()
     core.host_editor.sync_active_syntax_table(mut vm)
 
     let begv_b = vm.host[0].buffers.bufs[ci].begv_byte
@@ -107,13 +108,13 @@ priv fn subr_forward_comment(
     let esc_end = core.host_editor.read_special_bool(vm, "comment-end-can-be-escaped", false)
     let prop_data = core.host_editor.collect_syntax_prop_runs(vm, cur)
     let span = core.host_editor.ensure_accessible_contiguous(mut vm, ci)
-    let raw_buf = vm.host[0].buffers.bufs[ci].gap.buf.view_of()
+    let raw_buf = vm.host[0].buffers.bufs[ti].gap.buf.view_of()
 
     let res = editor.syntax.forward_comment_props(
         raw_buf[span.0..span.1], pt_rel, count, vm.host[0].syntax_table,
         prop_data.runs.view_of(), prop_data.tables.view_of(), esc_end,
     )
-    let new_c = vm.host[0].buffers.bufs[ci].gap.bytepos_to_charpos(begv_b + res.1)
+    let new_c = vm.host[0].buffers.bufs[ti].gap.bytepos_to_charpos(begv_b + res.1)
     let _ = vm.host[0].buffers.goto_char(new_c)
     .Ok(core.host.bool_val(res.0))
 }
@@ -144,7 +145,102 @@ priv fn subr_forward_word(
 
     let cur = core.host_editor.ensure_live_current_buf(mut vm)
     let ci = cur.to_u64()
+    let ti = vm.host[0].buffers.text_buf_id(cur).to_u64()
     core.host_editor.sync_active_syntax_table(mut vm)
+
+    // 1:1 GNU Emacs `syntax.c:scan_words`: honor `find-word-boundary-function-table` (e.g. `subword-mode`)!
+    let wbt_v = if runtime.obarray.intern_soft_str(vm, "find-word-boundary-function-table") is .Some(wsym) {
+        match runtime.obarray.symbol_value(vm, wsym) {
+            .Ok(v) => v,
+            .Err(_) => runtime.value.V_NIL,
+        }
+    } else {
+        runtime.value.V_NIL
+    }
+    if core.host.is_vl_kind(vm, wbt_v, .CharTable) {
+        let rem: i64 = if count > 0 { count } else { -count }
+        let fwd = count > 0
+        let pos_c = vm.host[0].buffers.bufs[ci].pt_char
+        let begv_c = vm.host[0].buffers.bufs[ci].begv_char
+        let zv_c = vm.host[0].buffers.bufs[ci].zv_char
+        let used_fn = false
+        let hit_end = false
+        while rem > 0 {
+            if fwd {
+                if pos_c >= zv_c { hit_end = true; break }
+            } else {
+                if pos_c <= begv_c { hit_end = true; break }
+            }
+            let probe_c = if fwd { pos_c } else { pos_c - 1 }
+            let probe_b = vm.host[0].buffers.bufs[ti].gap.charpos_to_bytepos(probe_c)
+            let total_b = vm.host[0].buffers.bufs[ti].gap.len_bytes()
+            let ch_u32: u32 = if probe_b < total_b {
+                let mb = vm.host[0].buffers.bufs[ti].gap.multibyte
+                if !mb {
+                    vm.host[0].buffers.bufs[ti].gap.byte_at(probe_b).to_u32()
+                } else {
+                    let tmp: [u8; 4] = [0; 4]
+                    let avail = total_b - probe_b
+                    let take = if avail > 4 { 4 } else { avail }
+                    for k in 0..take { tmp[k] = vm.host[0].buffers.bufs[ti].gap.byte_at(probe_b + k) }
+                    text.unicode_props.decode_emacs_char(tmp[0..take], 0).0
+                }
+            } else {
+                0u32
+            }
+            let bfn = if ch_u32.to_i64() <= runtime.tables.MAX_CHAR {
+                runtime.tables.char_table_ref_fast(vm, wbt_v, ch_u32.to_u64())
+            } else {
+                runtime.value.V_NIL
+            }
+            if bfn == runtime.value.V_NIL {
+                if !used_fn { break }
+                // Fall back to 1 normal word step
+                let begv_b = vm.host[0].buffers.bufs[ci].begv_byte
+                let cur_b = vm.host[0].buffers.bufs[ti].gap.charpos_to_bytepos(pos_c)
+                let words_esc = core.host_editor.read_special_bool(vm, "words-include-escapes", false)
+                let prop_data = core.host_editor.collect_syntax_prop_runs(vm, cur)
+                let span = core.host_editor.ensure_accessible_contiguous(mut vm, ci)
+                let raw_buf = vm.host[0].buffers.bufs[ti].gap.buf.view_of()
+                let step_c: i64 = if fwd { 1 } else { -1 }
+                match editor.syntax.scan_words_props(
+                    raw_buf[span.0..span.1], cur_b - begv_b, step_c, vm.host[0].syntax_table,
+                    prop_data.runs.view_of(), prop_data.tables.view_of(), words_esc,
+                ) {
+                    .Some(nr) => { pos_c = vm.host[0].buffers.bufs[ti].gap.bytepos_to_charpos(begv_b + nr) },
+                    .None => { pos_c = if fwd { zv_c } else { begv_c }; hit_end = true; break },
+                }
+                rem -= 1
+                continue
+            }
+            used_fn = true
+            let lim_c = if fwd { zv_c } else { begv_c }
+            let fargs: [u64; 2] = [runtime.value.mk_fix(probe_c.to_i64()), runtime.value.mk_fix(lim_c.to_i64())]
+            let fres = match runtime.eval.funcall(mut vm, bfn, fargs) {
+                .Ok(v) => v,
+                other => return other,
+            }
+            if runtime.value.is_fix(fres) {
+                let np_i = runtime.value.as_fix(fres)
+                let np = if np_i < begv_c.to_i64() { begv_c } else if np_i > zv_c.to_i64() { zv_c } else { np_i.to_u64() }
+                if (fwd && np <= pos_c) || (!fwd && np >= pos_c) {
+                    pos_c = if fwd { zv_c } else { begv_c }
+                    hit_end = true
+                    break
+                }
+                pos_c = np
+                rem -= 1
+            } else {
+                pos_c = if fwd { zv_c } else { begv_c }
+                hit_end = true
+                break
+            }
+        }
+        if used_fn {
+            let _ = vm.host[0].buffers.goto_char(pos_c)
+            return .Ok(if hit_end { runtime.value.V_NIL } else { runtime.value.V_T })
+        }
+    }
 
     let begv_c = vm.host[0].buffers.bufs[ci].begv_char
     let zv_c = vm.host[0].buffers.bufs[ci].zv_char
@@ -154,7 +250,7 @@ priv fn subr_forward_word(
     let words_esc = core.host_editor.read_special_bool(vm, "words-include-escapes", false)
     let prop_data = core.host_editor.collect_syntax_prop_runs(vm, cur)
     let span = core.host_editor.ensure_accessible_contiguous(mut vm, ci)
-    let raw_buf = vm.host[0].buffers.bufs[ci].gap.buf.view_of()
+    let raw_buf = vm.host[0].buffers.bufs[ti].gap.buf.view_of()
     let sw_res = editor.syntax.scan_words_props(
         raw_buf[span.0..span.1], pt_rel, count, vm.host[0].syntax_table,
         prop_data.runs.view_of(), prop_data.tables.view_of(), words_esc,
@@ -162,7 +258,7 @@ priv fn subr_forward_word(
 
     match sw_res {
         .Some(new_rel) => {
-            let new_c = vm.host[0].buffers.bufs[ci].gap.bytepos_to_charpos(begv_b + new_rel)
+            let new_c = vm.host[0].buffers.bufs[ti].gap.bytepos_to_charpos(begv_b + new_rel)
             let _ = vm.host[0].buffers.goto_char(new_c)
             .Ok(runtime.value.V_T)
         },
@@ -362,17 +458,18 @@ priv fn subr_scan_lists(
     while true {
         let cur = core.host_editor.ensure_live_current_buf(mut vm)
         let ci = cur.to_u64()
+        let ti = vm.host[0].buffers.text_buf_id(cur).to_u64()
         core.host_editor.sync_active_syntax_table(mut vm)
         let begv_c = vm.host[0].buffers.bufs[ci].begv_char
         let zv_c = vm.host[0].buffers.bufs[ci].zv_char
         let begv_b = vm.host[0].buffers.bufs[ci].begv_byte
         let from_c = if from_i < begv_c.to_i64() { begv_c } else if from_i > zv_c.to_i64() { zv_c } else { from_i.to_u64() }
-        let from_rel = vm.host[0].buffers.bufs[ci].gap.charpos_to_bytepos(from_c) - begv_b
+        let from_rel = vm.host[0].buffers.bufs[ti].gap.charpos_to_bytepos(from_c) - begv_b
         let ignore_comments = core.host_editor.read_special_bool(vm, "parse-sexp-ignore-comments", false)
         let esc_end = core.host_editor.read_special_bool(vm, "comment-end-can-be-escaped", false)
         let prop_data = core.host_editor.collect_syntax_prop_runs(vm, cur)
         let span = core.host_editor.ensure_accessible_contiguous(mut vm, ci)
-        let raw_buf = vm.host[0].buffers.bufs[ci].gap.buf.view_of()
+        let raw_buf = vm.host[0].buffers.bufs[ti].gap.buf.view_of()
         let sl_res = editor.syntax.scan_lists_props(
             raw_buf[span.0..span.1], from_rel, count, depth, vm.host[0].syntax_table,
             prop_data.runs.view_of(), prop_data.tables.view_of(),
@@ -383,12 +480,12 @@ priv fn subr_scan_lists(
             if done_now < zv_c.to_i64() {
                 let crossed = match sl_res {
                     .Ok(.Some(res_rel)) => {
-                        let rc = vm.host[0].buffers.bufs[ci].gap.bytepos_to_charpos(begv_b + res_rel)
+                        let rc = vm.host[0].buffers.bufs[ti].gap.bytepos_to_charpos(begv_b + res_rel)
                         rc.to_i64() >= done_now
                     },
                     .Ok(.None) => true,
                     .Err(se) => {
-                        let ec = vm.host[0].buffers.bufs[ci].gap.bytepos_to_charpos(begv_b + se.end_rel)
+                        let ec = vm.host[0].buffers.bufs[ti].gap.bytepos_to_charpos(begv_b + se.end_rel)
                         ec.to_i64() >= done_now
                     },
                 }

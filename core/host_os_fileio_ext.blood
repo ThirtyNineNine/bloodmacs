@@ -131,7 +131,7 @@ priv fn is_sym_named(vm: runtime.gc.Vm, v: u64, name: str) -> bool {
     if opt is .Some(sid) {
         let i: u64 = sid.to_u64()
         if i < vm.syms.len() {
-            return vm.syms[i].name == name
+            return vm.sym_names[i] == name
         }
     }
     false
@@ -744,12 +744,12 @@ priv fn clamp_offset(v: i64) -> i64 {
     v
 }
 
-// (OFFSET-EAST, NAME) of a POSIX rule at Unix second T.
-priv fn posix_tz_at(r: TzRule, t: i64) -> (i64, str) {
+// (OFFSET-EAST, NAME, IS-DST) of a POSIX rule at Unix second T.
+priv fn posix_tz_at_dst(r: TzRule, t: i64) -> (i64, str, bool) {
     if !r.has_dst {
-        return (r.std_east, r.std_name.clone())
+        return (r.std_east, r.std_name.clone(), false)
     }
-    let y: i64 = year_of_day(t / 86400)
+    let y: i64 = year_of_day(if t >= 0 { t / 86400 } else { (t - 86399) / 86400 })
     let start_utc: i64 = rule_day(r.start_kind, r.start_a, r.start_b, r.start_c, y) * 86400 + r.start_time - r.std_east
     let end_utc: i64 = rule_day(r.end_kind, r.end_a, r.end_b, r.end_c, y) * 86400 + r.end_time - r.dst_east
     let in_dst: bool = if start_utc <= end_utc {
@@ -758,9 +758,14 @@ priv fn posix_tz_at(r: TzRule, t: i64) -> (i64, str) {
         t >= start_utc || t < end_utc
     }
     if in_dst {
-        return (r.dst_east, r.dst_name.clone())
+        return (r.dst_east, r.dst_name.clone(), true)
     }
-    (r.std_east, r.std_name.clone())
+    (r.std_east, r.std_name.clone(), false)
+}
+
+priv fn posix_tz_at(r: TzRule, t: i64) -> (i64, str) {
+    let z = posix_tz_at_dst(r, t)
+    (z.0, z.1)
 }
 
 // ---- TZif files (/etc/localtime, /usr/share/zoneinfo/...) ----
@@ -782,8 +787,8 @@ priv fn be_i64(b: [u8], at: u64) -> i64 {
     (be_u32(b, at) << 32 | be_u32(b, at + 4)).to_i64()
 }
 
-// (OFFSET-EAST, NAME) at Unix second T from TZif bytes, or None.
-priv fn tzif_at(b: [u8], t: i64) -> Option<(i64, str)> {
+// (OFFSET-EAST, NAME, IS-DST) at Unix second T from TZif bytes, or None.
+priv fn tzif_at_dst(b: [u8], t: i64) -> Option<(i64, str, bool)> {
     let n: u64 = b.len()
     if n < 44 || b[0] != 'T' || b[1] != 'Z' || b[2] != 'i' || b[3] != 'f' {
         return .None
@@ -791,7 +796,6 @@ priv fn tzif_at(b: [u8], t: i64) -> Option<(i64, str)> {
     let hdr: u64 = if b[4] >= '2' { 1 } else { 0 }
     let off0: u64 = 0
     if hdr == 1 {
-        // Skip the 32-bit block: header, times, indices, types, abbrevs, leaps.
         let skip: u64 = 44 + be_u32(b, 32) * 5 + be_u32(b, 36) * 6 + be_u32(b, 40) + be_u32(b, 28) * 8 + be_u32(b, 24) + be_u32(b, 20)
         if skip + 44 > n || b[skip] != 'T' || b[skip + 1] != 'Z' || b[skip + 2] != 'i' || b[skip + 3] != 'f' {
             return .None
@@ -831,7 +835,7 @@ priv fn tzif_at(b: [u8], t: i64) -> Option<(i64, str)> {
         return .None
     }
     let gmtoff: i64 = be_i32(b, types_at + type_i * 6)
-    // ttinfo: int32 gmtoff, uint8 isdst, uint8 abbrind.
+    let isdst: bool = b[types_at + type_i * 6 + 4] != 0
     let abbrind: u64 = b[types_at + type_i * 6 + 5].to_u64()
     let a0: u64 = chars_at + abbrind
     if a0 >= n {
@@ -841,7 +845,15 @@ priv fn tzif_at(b: [u8], t: i64) -> Option<(i64, str)> {
     while e < n && b[e] != 0 {
         e += 1
     }
-    .Some((gmtoff, std.text.from_utf8_lossy(b[a0..e].to_vec().view_of())))
+    .Some((gmtoff, std.text.from_utf8_lossy(b[a0..e].to_vec().view_of()), isdst))
+}
+
+// (OFFSET-EAST, NAME) at Unix second T from TZif bytes, or None.
+priv fn tzif_at(b: [u8], t: i64) -> Option<(i64, str)> {
+    match tzif_at_dst(b, t) {
+        .Some(z) => .Some((z.0, z.1)),
+        .None => .None,
+    }
 }
 
 // "+02", "+012345": hours, then minutes and seconds only when non-zero.
@@ -874,24 +886,108 @@ priv fn numeric_zone_name(off: i64) -> str {
 
 // (OFFSET-EAST, NAME) of a TZ string: a POSIX rule, else a zoneinfo file
 // name (an optional leading ':' is dropped). (0, "") when it is neither.
-priv fn resolve_tz_spec(spec: str, t: i64) -> (i64, str) needs { std.sys.Fs } {
+priv fn resolve_tz_spec_dst(spec: str, t: i64) -> (i64, str, bool) needs { std.sys.Fs } {
     let name: str = if spec.starts_with(":") { spec[1..spec.len()].clone() } else { spec }
     if name.len() == 0 {
-        return (0, "UTC")
+        return (0, "UTC", false)
     }
     match parse_posix_tz(name) {
-        .Some(r) => return posix_tz_at(r, t),
+        .Some(r) => return posix_tz_at_dst(r, t),
         .None => {},
     }
     if !name.contains("..") {
         if read_bytes_opt("/usr/share/zoneinfo/${name}") is .Some(zb) {
-            match tzif_at(zb.view_of(), t) {
+            match tzif_at_dst(zb.view_of(), t) {
                 .Some(z) => return z,
                 .None => {},
             }
         }
     }
-    (0, "")
+    (0, "", false)
+}
+
+priv fn resolve_tz_spec(spec: str, t: i64) -> (i64, str) needs { std.sys.Fs } {
+    let z = resolve_tz_spec_dst(spec, t)
+    (z.0, z.1)
+}
+
+/// Public timezone resolver returning `(offset_east_sec, tz_abbr, is_dst)` at UTC timestamp `t`.
+/// Honors explicit `zone_v` (`t`/`utc`, fixnum, `(OFFSET NAME)`, POSIX TZ / zoneinfo string),
+/// `set-time-zone-rule`, `$TZ`, and `/etc/localtime` (1:1 GNU Emacs `timefns.c`).
+pub fn zone_at_with_dst(vm: runtime.gc.Vm, t: i64, zone_v: u64) -> (i64, str, bool) needs { std.sys.Fs } {
+    if zone_v == runtime.value.V_T || is_sym_named(vm, zone_v, "utc") {
+        return (0, "UTC", false)
+    }
+    if runtime.value.is_fix(zone_v) {
+        let off: i64 = runtime.value.as_fix(zone_v)
+        return (off, numeric_zone_name(off), false)
+    }
+    if runtime.value.is_cons(zone_v) {
+        let car_v = vm.car_fast(zone_v)
+        let off: i64 = if runtime.value.is_fix(car_v) { runtime.value.as_fix(car_v) } else { 0 }
+        let tail = vm.cdr_fast(zone_v)
+        let abbr: str = if runtime.value.is_cons(tail) {
+            core.host.extract_str(vm, vm.car_fast(tail)) ?? numeric_zone_name(off)
+        } else {
+            numeric_zone_name(off)
+        }
+        return (off, abbr, false)
+    }
+    if core.host.extract_str(vm, zone_v) is .Some(spec) {
+        let z = resolve_tz_spec_dst(spec, t)
+        let nm = if z.1.is_empty() { numeric_zone_name(z.0) } else { z.1 }
+        return (z.0, nm, z.2)
+    }
+    let rule_v: u64 = var_val(vm, TZ_RULE_VAR)
+    if rule_v == runtime.value.V_T {
+        return (0, "UTC", false)
+    }
+    if runtime.value.is_fix(rule_v) {
+        let roff: i64 = runtime.value.as_fix(rule_v)
+        return (roff, numeric_zone_name(roff), false)
+    }
+    if core.host.extract_str(vm, rule_v) is .Some(rs) {
+        let z = resolve_tz_spec_dst(rs, t)
+        let nm = if z.1.is_empty() { numeric_zone_name(z.0) } else { z.1 }
+        return (z.0, nm, z.2)
+    }
+    if env_from_list(vm, "TZ") is .Some(ez) {
+        if !ez.is_empty() {
+            let z = resolve_tz_spec_dst(ez, t)
+            let nm = if z.1.is_empty() { numeric_zone_name(z.0) } else { z.1 }
+            return (z.0, nm, z.2)
+        }
+    }
+    if read_bytes_opt("/etc/localtime") is .Some(lb) {
+        if tzif_at_dst(lb.view_of(), t) is .Some(z) {
+            return z
+        }
+    }
+    (0, "UTC", false)
+}
+
+/// Resolves UTC offset for local wall-clock seconds `local_sec` and `dst_hint` (`-1` auto, `0` std, `1` dst).
+pub fn zone_for_local(vm: runtime.gc.Vm, local_sec: i64, dst_hint: i32, zone_v: u64) -> (i64, str, bool) needs { std.sys.Fs } {
+    let z0 = zone_at_with_dst(vm, local_sec, zone_v)
+    let z1 = zone_at_with_dst(vm, local_sec - z0.0, zone_v)
+    let z2 = zone_at_with_dst(vm, local_sec - z1.0, zone_v)
+    if dst_hint < 0 {
+        return z2
+    }
+    let want_dst = dst_hint > 0
+    if z2.2 == want_dst {
+        return z2
+    }
+    // Probe half a year away to obtain the STD or DST offset explicitly requested by `encode-time`.
+    let alt = zone_at_with_dst(vm, local_sec - z2.0 + 15768000, zone_v)
+    if alt.2 == want_dst {
+        return alt
+    }
+    let alt2 = zone_at_with_dst(vm, local_sec - z2.0 - 15768000, zone_v)
+    if alt2.2 == want_dst {
+        return alt2
+    }
+    z2
 }
 
 // Private variable holding the rule installed by `set-time-zone-rule':
@@ -1295,8 +1391,8 @@ priv fn p_file_system_info(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -
 }
 
 // ---- 1480: make-directory-internal (DIRECTORY) ----
-// mkdir(2) of the expanded name.
-priv fn p_make_directory_internal(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
+// mkdir(2) of the expanded name, honoring `default-file-modes`.
+priv fn p_make_directory_internal(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, abi.bridge.AbiBridge } {
     if arg_len != 1 {
         return core.host.wrong_arity()
     }
@@ -1307,7 +1403,13 @@ priv fn p_make_directory_internal(mut vm: runtime.gc.Vm, arg_base: u64, arg_len:
     }
     let target: str = expand_path(vm, dir)
     match try std.sys.Fs.create_dir(target) {
-        .Ok(_) => .Ok(runtime.value.V_NIL),
+        .Ok(_) => {
+            core.host.ensure_host(mut vm)
+            let mode = vm.host[0].default_file_modes
+            let tbs: [u8] = target
+            let _ = abi.bridge.AbiBridge.chmod_path(tbs, mode)
+            .Ok(runtime.value.V_NIL)
+        },
         .Err(e) => {
             if e.kind is .Exists {
                 return file_error(mut vm, "file-already-exists", "File exists", e, [target])
@@ -1411,11 +1513,32 @@ priv fn p_set_file_selinux_context(mut vm: runtime.gc.Vm, arg_base: u64, arg_len
 // file-missing); a fixnum flag must be -1 or 0; any other value must be a
 // time value. The engine keeps no visited-file modtime per buffer, so the
 // result of the check is the only effect.
-priv fn p_set_visited_file_modtime(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
+priv fn p_set_visited_file_modtime(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len > 1 {
         return core.host.wrong_arity()
     }
     let v: u64 = if arg_len == 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
+    if runtime.obarray.intern_soft_str(vm, "buffer-file-name") is .Some(bsym) {
+        if runtime.obarray.symbol_value(vm, bsym) is .Ok(bval) {
+            if runtime.value.is_str(bval) {
+                if runtime.obarray.intern_str(mut vm, "set-visited-file-modtime") is .Ok(op_sym) {
+                    match core.host_os.fast_find_file_name_handler(mut vm, bval, op_sym) {
+                        .Ok(h) => {
+                            if h != runtime.value.V_NIL {
+                                if arg_len == 0 {
+                                    let h0: [u64; 1] = [op_sym]
+                                    return runtime.eval.funcall(mut vm, h, h0)
+                                }
+                                let h1: [u64; 2] = [op_sym, v]
+                                return runtime.eval.funcall(mut vm, h, h1)
+                            }
+                        },
+                        other => return other,
+                    }
+                }
+            }
+        }
+    }
     if v == runtime.value.V_NIL {
         let cur: u32 = vm.host[0].buffers.current_buf
         let file_opt: Option<str> = match runtime.obarray.intern_soft_str(vm, "buffer-file-name") {
@@ -2010,8 +2133,63 @@ pub fn register(mut vm: runtime.gc.Vm) {
 // -----------------------------------------------------------------------------
 // Dispatch: args live in vm.arg_stack[arg_base .. arg_base + arg_len].
 // -----------------------------------------------------------------------------
+priv fn try_dispatch_fnh_ext(
+    mut vm: runtime.gc.Vm,
+    sid: u16,
+    arg_base: u64,
+    arg_len: u64,
+) -> Option<runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if arg_len == 0 { return .None }
+    let op_name: str = match sid {
+        1470 => "add-name-to-file",
+        1472 => "delete-directory",
+        1476 => "file-acl",
+        1478 => "file-selinux-context",
+        1479 => "file-system-info",
+        1480 => "make-directory-internal",
+        1484 => "set-file-acl",
+        1485 => "set-file-selinux-context",
+        1487 => "unhandled-file-name-directory",
+        _ => return .None,
+    }
+    let has_second = sid == 1470
+    let op_sym = match runtime.obarray.intern_str(mut vm, op_name) {
+        .Ok(s) => s,
+        .Err(_) => return .None,
+    }
+    let handler = runtime.value.V_NIL
+    let fn1 = vm.arg_stack[arg_base]
+    if runtime.value.is_str(fn1) {
+        match core.host_os.fast_find_file_name_handler(mut vm, fn1, op_sym) {
+            .Ok(h) => { handler = h },
+            other => return .Some(other),
+        }
+    }
+    if handler == runtime.value.V_NIL && has_second && arg_len >= 2 {
+        let fn2 = vm.arg_stack[arg_base + 1]
+        if runtime.value.is_str(fn2) {
+            match core.host_os.fast_find_file_name_handler(mut vm, fn2, op_sym) {
+                .Ok(h2) => { handler = h2 },
+                other => return .Some(other),
+            }
+        }
+    }
+    if handler == runtime.value.V_NIL {
+        return .None
+    }
+    let hargs: Vec<u64> = Vec.with_capacity(arg_len + 1)
+    hargs.push(op_sym)
+    for k in 0..arg_len {
+        hargs.push(vm.arg_stack[arg_base + k])
+    }
+    .Some(runtime.eval.funcall(mut vm, handler, hargs.view_of()))
+}
+
 pub fn dispatch(mut vm: runtime.gc.Vm, sid: u16, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     core.host.ensure_host(mut vm)
+    if try_dispatch_fnh_ext(mut vm, sid, arg_base, arg_len) is .Some(fnh_ctrl) {
+        return fnh_ctrl
+    }
     match sid {
         1470 => p_add_name_to_file(mut vm, arg_base, arg_len),
         1471 => p_clear_buffer_auto_save_failure(arg_len),

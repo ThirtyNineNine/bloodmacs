@@ -34,6 +34,7 @@ pub struct OverlayTree {
     pub nodes: Vec<OverlayNode>
     pub root: u32
     pub sym_evaporate: u64
+    pub has_lazy: bool
     priv free_list: Vec<u32>
     priv live_count: u64
 }
@@ -43,6 +44,7 @@ pub fn OverlayTree.new() -> OverlayTree {
         nodes: Vec.new(),
         root: NONE,
         sym_evaporate: runtime.value.V_UNBOUND,
+        has_lazy: false,
         free_list: Vec.new(),
         live_count: 0,
     }
@@ -53,6 +55,7 @@ pub fn OverlayTree.with_capacity(cap: u64) -> OverlayTree {
         nodes: Vec.with_capacity(cap),
         root: NONE,
         sym_evaporate: runtime.value.V_UNBOUND,
+        has_lazy: false,
         free_list: Vec.new(),
         live_count: 0,
     }
@@ -96,6 +99,7 @@ priv fn add_pos(p: u64, d: i64) -> u64 {
 @inline(always)
 priv fn apply_shift(mut tree: OverlayTree, u: u32, d: i64) {
     if u == NONE || d == 0 { return }
+    tree.has_lazy = true
     let ui = u.to_u64()
     tree.nodes[ui].start = add_pos(tree.nodes[ui].start, d)
     tree.nodes[ui].end = add_pos(tree.nodes[ui].end, d)
@@ -585,16 +589,17 @@ priv fn overlays_in_rec(
     buf_z: u64,
     mut out: Vec<u32>,
 ) {
-    let nd = nodes[idx.to_u64()]
-    let child_shift = shift + nd.lazy
-    if nd.left != NONE {
-        let l_max = add_pos(nodes[nd.left.to_u64()].max_end, child_shift)
+    let u = idx.to_u64()
+    let child_shift = shift + nodes[u].lazy
+    let left_id = nodes[u].left
+    if left_id != NONE {
+        let l_max = add_pos(nodes[left_id.to_u64()].max_end, child_shift)
         if l_max >= beg {
-            overlays_in_rec(nodes, nd.left, child_shift, beg, end, beg_lt_end, inc_eof, buf_z, mut out)
+            overlays_in_rec(nodes, left_id, child_shift, beg, end, beg_lt_end, inc_eof, buf_z, mut out)
         }
     }
-    let u_start = add_pos(nd.start, shift)
-    let u_end = add_pos(nd.end, shift)
+    let u_start = add_pos(nodes[u].start, shift)
+    let u_end = add_pos(nodes[u].end, shift)
     let hit = if u_start < u_end {
         beg < u_end && u_start < end
     } else {
@@ -608,10 +613,11 @@ priv fn overlays_in_rec(
     } else {
         u_start <= beg
     }
-    if go_right && nd.right != NONE {
-        let r_max = add_pos(nodes[nd.right.to_u64()].max_end, child_shift)
+    let right_id = nodes[u].right
+    if go_right && right_id != NONE {
+        let r_max = add_pos(nodes[right_id.to_u64()].max_end, child_shift)
         if r_max >= beg {
-            overlays_in_rec(nodes, nd.right, child_shift, beg, end, beg_lt_end, inc_eof, buf_z, mut out)
+            overlays_in_rec(nodes, right_id, child_shift, beg, end, beg_lt_end, inc_eof, buf_z, mut out)
         }
     }
 }
@@ -632,6 +638,165 @@ pub fn overlays_in_z_scratch(
     if nodes[tree.root.to_u64()].max_end < beg { return }
     let inc_eof = buf_z > 0 && end >= buf_z
     overlays_in_rec(nodes, tree.root, 0, beg, end, beg < end, inc_eof, buf_z, mut out)
+}
+
+/// Direct single-pass handle-emitting variant of `overlays_in_rec`:
+/// emits `handle_vidx | 0x80000000` directly during tree traversal so the caller skips the
+/// second random-access pass over `nodes[ti]`! Returns `true` iff every emitted entry was cached.
+priv fn overlays_in_handles_rec(
+    nodes: [OverlayNode],
+    idx: u32,
+    shift: i64,
+    beg: u64,
+    end: u64,
+    beg_lt_end: bool,
+    inc_eof: bool,
+    buf_z: u64,
+    mut out: Vec<u32>,
+    mut all_cached: bool,
+) {
+    let u = idx.to_u64()
+    let child_shift = shift + nodes[u].lazy
+    let left_id = nodes[u].left
+    if left_id != NONE {
+        let l_max = add_pos(nodes[left_id.to_u64()].max_end, child_shift)
+        if l_max >= beg {
+            overlays_in_handles_rec(nodes, left_id, child_shift, beg, end, beg_lt_end, inc_eof, buf_z, mut out, mut all_cached)
+        }
+    }
+    let u_start = add_pos(nodes[u].start, shift)
+    let u_end = add_pos(nodes[u].end, shift)
+    let hit = if u_start < u_end {
+        beg < u_end && u_start < end
+    } else {
+        beg <= u_start && u_start <= end && (u_start < end || !beg_lt_end || (inc_eof && u_start == buf_z))
+    }
+    if hit {
+        let hv = nodes[u].handle_vidx
+        if hv != NONE && nodes[u].alive {
+            out.push(hv | 0x80000000u32)
+        } else {
+            out.push(idx)
+            all_cached = false
+        }
+    }
+    let go_right = if beg_lt_end {
+        u_start < end || (inc_eof && u_start <= end)
+    } else {
+        u_start <= beg
+    }
+    let right_id = nodes[u].right
+    if go_right && right_id != NONE {
+        let r_max = add_pos(nodes[right_id.to_u64()].max_end, child_shift)
+        if r_max >= beg {
+            overlays_in_handles_rec(nodes, right_id, child_shift, beg, end, beg_lt_end, inc_eof, buf_z, mut out, mut all_cached)
+        }
+    }
+}
+
+/// Ultra-lean branch-free traversal when `!tree.has_lazy` (no pending lazy shifts: 0 `add_pos` calls!).
+priv fn overlays_in_handles_nolazy_rec(
+    nodes: [OverlayNode],
+    idx: u32,
+    beg: u64,
+    end: u64,
+    beg_lt_end: bool,
+    inc_eof: bool,
+    buf_z: u64,
+    mut out: Vec<u32>,
+    mut all_cached: bool,
+) {
+    let u = idx.to_u64()
+    let left_id = nodes[u].left
+    if left_id != NONE && nodes[left_id.to_u64()].max_end >= beg {
+        overlays_in_handles_nolazy_rec(nodes, left_id, beg, end, beg_lt_end, inc_eof, buf_z, mut out, mut all_cached)
+    }
+    let u_start = nodes[u].start
+    let u_end = nodes[u].end
+    let hit = if u_start < u_end {
+        beg < u_end && u_start < end
+    } else {
+        beg <= u_start && u_start <= end && (u_start < end || !beg_lt_end || (inc_eof && u_start == buf_z))
+    }
+    if hit {
+        let hv = nodes[u].handle_vidx
+        if hv != NONE && nodes[u].alive {
+            out.push(hv | 0x80000000u32)
+        } else {
+            out.push(idx)
+            all_cached = false
+        }
+    }
+    let right_id = nodes[u].right
+    if right_id != NONE && (if beg_lt_end { u_start < end || (inc_eof && u_start <= end) } else { u_start <= beg }) {
+        if nodes[right_id.to_u64()].max_end >= beg {
+            overlays_in_handles_nolazy_rec(nodes, right_id, beg, end, beg_lt_end, inc_eof, buf_z, mut out, mut all_cached)
+        }
+    }
+}
+
+/// Register-only (6-arg) traversal for the 99.9% common case: `!tree.has_lazy && beg < end && !inc_eof`!
+priv fn overlays_in_handles_fast_rec(
+    nodes: [OverlayNode],
+    idx: u32,
+    beg: u64,
+    end: u64,
+    mut out: Vec<u32>,
+    mut all_cached: bool,
+) {
+    let cur = idx
+    while true {
+        let u = cur.to_u64()
+        let left_id = nodes[u].left
+        if left_id != NONE && nodes[left_id.to_u64()].max_end >= beg {
+            overlays_in_handles_fast_rec(nodes, left_id, beg, end, mut out, mut all_cached)
+        }
+        let u_start = nodes[u].start
+        if u_start >= end {
+            return
+        }
+        let u_end = nodes[u].end
+        if if u_start < u_end { beg < u_end } else { beg <= u_start } {
+            let hv = nodes[u].handle_vidx
+            if hv != NONE && nodes[u].alive {
+                out.push(hv | 0x80000000u32)
+            } else {
+                out.push(cur)
+                all_cached = false
+            }
+        }
+        let right_id = nodes[u].right
+        if right_id != NONE && nodes[right_id.to_u64()].max_end >= beg {
+            cur = right_id
+        } else {
+            return
+        }
+    }
+}
+
+pub fn overlays_in_handles_z_scratch(
+    tree: OverlayTree,
+    beg: u64,
+    end: u64,
+    buf_z: u64,
+    mut out: Vec<u32>,
+) -> bool {
+    out.clear()
+    if tree.root == NONE || beg > end { return true }
+    let nodes = tree.nodes.view_of()
+    if nodes[tree.root.to_u64()].max_end < beg { return true }
+    let inc_eof = buf_z > 0 && end >= buf_z
+    let all_cached = true
+    if !tree.has_lazy {
+        if beg < end && !inc_eof {
+            overlays_in_handles_fast_rec(nodes, tree.root, beg, end, mut out, mut all_cached)
+        } else {
+            overlays_in_handles_nolazy_rec(nodes, tree.root, beg, end, beg < end, inc_eof, buf_z, mut out, mut all_cached)
+        }
+    } else {
+        overlays_in_handles_rec(nodes, tree.root, 0, beg, end, beg < end, inc_eof, buf_z, mut out, mut all_cached)
+    }
+    all_cached
 }
 
 /// Convenience wrapper for `overlays_in_z` when `end < Z` (`buf_z = 0`).
@@ -1056,6 +1221,7 @@ pub fn clear(mut tree: OverlayTree) {
     tree.nodes.clear()
     tree.free_list.clear()
     tree.root = NONE
+    tree.has_lazy = false
     tree.live_count = 0
 }
 

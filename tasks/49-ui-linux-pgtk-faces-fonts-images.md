@@ -15,6 +15,8 @@ files: ["core/ui/pgtk.blood", "core/ui/font.blood", "core/ui/image.blood", "core
 
 Implement native Linux GUI (`pgtk` Wayland/X11), `xfaces`, `font`/`ftfont`/`harfbuzz`, and `image` C-primitives wired into `./artifacts/tools/bloodmacs` and pass GUI `src-tests` (`xfaces-tests.el`, `font-tests.el`, `image-tests.el`).
 
+> Scope clarification: Task 49 closed only the in-memory PGTK/xfaces/font/image C-primitives and headless batch `src-tests`. Real GTK3/Cairo/Pango/HarfBuzz Wayland/X11 windowing, rendering, childframes, and input are tracked as mandatory blocking atomic Tasks `56`, `57`, `58`, and `59` (`RETRO-9`) before `WAVE-EXIT` (`55`).
+
 ### Paths
 
 - Bad path: when Missing `DISPLAY`/`WAYLAND_DISPLAY`, corrupt image file, or unknown font family, then falls back cleanly to TTY or signals exact Emacs 32 error without crashing GUI loop; invariant: GUI resource handles (surfaces, fonts, images) are freed cleanly on frame delete or GC.

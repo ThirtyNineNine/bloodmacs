@@ -1,0 +1,2597 @@
+namespace compiler.native_comp
+
+// Native Elisp Compilation Backend & LIMPLE Execution Engine (`comp.c`).
+//
+// Architecture:
+// - `native-comp-unit` is a GC-traced Lisp `Record` (`#s(native-comp-unit ...)`), so all
+//   associated Lisp vectors/hash-tables (`data_vec`, `data_fdoc_v`, `lambda_gc_guard_h`,
+//   `lambda_c_name_idx_h`, `optimize_qualities`, `data_eph_vec`) are automatically traced
+//   by `Vm.gc_collect()` and remapped by `Vm.compact_cons()`.
+// - `native-comp-function` is a GC-traced Lisp `Record` (`#s(native-comp-function ...)`),
+//   holding `(cu_id, fn_idx)` and all subr metadata (`name`, `c_name`, `min_args`, `max_args`,
+//   `lambda_list`, `type`, `doc_idx`, `intspec`, `command_modes`, `comp_unit`, `is_dyn`).
+// - `NativeCompState` (stored on `HostState`) holds ONLY pure Blood value types (compiled
+//   `CompUnitCode` tables & `ctxt_active` flag) — ZERO raw Lisp `u64` values, making GC
+//   rooting and cons compaction 100% leak-free by construction.
+// - Deterministic binary `.eln` format (`"BMELN001"`): functions sorted by `c_name`, basic
+//   blocks ordered with `'entry` first then lexicographically by name, ensuring 100%
+//   bit-for-bit reproducible stage1/stage2 bootstrap (`comp-tests-bootstrap`).
+
+// =========================================================================
+// Record Slot Layouts (`native-comp-unit` & `native-comp-function`)
+// =========================================================================
+
+pub const CU_SLOT_TAG: u64 = 0
+pub const CU_SLOT_ID: u64 = 1
+pub const CU_SLOT_FILE: u64 = 2
+pub const CU_SLOT_DATA_VEC: u64 = 3
+pub const CU_SLOT_FDOC_V: u64 = 4
+pub const CU_SLOT_LAMBDA_GUARD: u64 = 5
+pub const CU_SLOT_LAMBDA_CNAMES: u64 = 6
+pub const CU_SLOT_OPTIM_QLY: u64 = 7
+pub const CU_SLOT_LOADED_ONCE: u64 = 8
+pub const CU_SLOT_LOAD_ONGOING: u64 = 9
+pub const CU_SLOT_DATA_EPH_VEC: u64 = 10
+pub const CU_REC_LEN: u64 = 11
+
+pub const NF_SLOT_TAG: u64 = 0
+pub const NF_SLOT_CU_ID: u64 = 1
+pub const NF_SLOT_FN_IDX: u64 = 2
+pub const NF_SLOT_NAME: u64 = 3
+pub const NF_SLOT_C_NAME: u64 = 4
+pub const NF_SLOT_MIN_ARGS: u64 = 5
+pub const NF_SLOT_MAX_ARGS: u64 = 6
+pub const NF_SLOT_LAMBDA_LIST: u64 = 7
+pub const NF_SLOT_TYPE: u64 = 8
+pub const NF_SLOT_DOC_IDX: u64 = 9
+pub const NF_SLOT_INTSPEC: u64 = 10
+pub const NF_SLOT_CMD_MODES: u64 = 11
+pub const NF_SLOT_COMP_UNIT: u64 = 12
+pub const NF_SLOT_IS_DYN: u64 = 13
+pub const NF_REC_LEN: u64 = 14
+
+// `comp-mvar` Record slots (verified against `emacs/lisp/emacs-lisp/comp.el`)
+priv const MVAR_TYPESET: u64 = 1
+priv const MVAR_VALSET: u64 = 2
+priv const MVAR_RANGE: u64 = 3
+priv const MVAR_NEG: u64 = 4
+priv const MVAR_SLOT: u64 = 6
+
+// `comp-block` Record slots
+priv const BLOCK_INSNS: u64 = 2
+
+// =========================================================================
+// Compact Compiled LIMPLE IR (`@derive(Copy)`, <= 24 bytes per insn)
+// =========================================================================
+
+pub const ARG_SLOT: u8 = 0
+pub const ARG_FIX: u8 = 1
+pub const ARG_NIL: u8 = 2
+pub const ARG_T: u8 = 3
+pub const ARG_RELOC_DEF: u8 = 4
+pub const ARG_RELOC_EPH: u8 = 5
+
+@derive(Copy, Eq)
+pub struct LimpleArg {
+    pub kind: u8
+    pub val: u64
+}
+
+pub const OP_JUMP: u8 = 0
+pub const OP_COND_JUMP_EQ: u8 = 1
+pub const OP_COND_JUMP_BASE_EQ: u8 = 2
+pub const OP_COND_JUMP_NARG_LEQ: u8 = 3
+pub const OP_MOVE: u8 = 4
+pub const OP_SETIMM_DEF: u8 = 5
+pub const OP_SETIMM_EPH: u8 = 6
+pub const OP_SET_PAR: u8 = 7
+pub const OP_SET_ARGS: u8 = 8
+pub const OP_SET_REST_ARGS: u8 = 9
+pub const OP_INC_ARGS: u8 = 10
+pub const OP_PUSH_HANDLER_CATCH: u8 = 11
+pub const OP_PUSH_HANDLER_CC: u8 = 12
+pub const OP_POP_HANDLER: u8 = 13
+pub const OP_FETCH_HANDLER: u8 = 14
+pub const OP_CALL: u8 = 15
+pub const OP_CALLREF: u8 = 16
+pub const OP_DIRECT_CALL: u8 = 17
+pub const OP_DIRECT_CALLREF: u8 = 18
+pub const OP_RETURN: u8 = 19
+pub const OP_UNREACHABLE: u8 = 20
+pub const OP_SET_INTERNAL: u8 = 21
+pub const OP_SPECBIND: u8 = 22
+pub const OP_UNBIND_N: u8 = 23
+pub const OP_UNWIND_PROTECT: u8 = 24
+pub const OP_SAVE_CURRENT_BUF: u8 = 25
+pub const OP_SAVE_EXCURSION: u8 = 26
+pub const OP_SAVE_RESTRICTION: u8 = 27
+pub const OP_SANITIZER_ASSERT: u8 = 28
+pub const OP_MAYBE_GC_QUIT: u8 = 29
+pub const OP_NEGATE: u8 = 30
+
+pub const INSN_FLAG_HAS_DST: u8 = 1
+
+@derive(Copy)
+pub struct LimpleInsn {
+    pub op: u8
+    pub flags: u8
+    pub dst: u16
+    pub arg_off: u32
+    pub arg_cnt: u32
+    pub target1: u32
+    pub target2: u32
+}
+
+pub struct LimpleFunc {
+    pub c_name: str
+    pub frame_size: u32
+    pub is_lex: bool
+    pub is_nargs: bool
+    pub min_args: i32
+    pub max_args: i32
+    pub speed: i32
+    pub safety: i32
+    pub insns: Vec<LimpleInsn>
+    pub args: Vec<LimpleArg>
+}
+
+pub struct CompUnitCode {
+    pub abi_hash: str
+    pub optim_qly_text: Vec<u8>
+    pub fdoc_text: Vec<u8>
+    pub data_def_text: Vec<u8>
+    pub data_eph_text: Vec<u8>
+    pub sym_names: Vec<str>
+    pub sym_ids: Vec<u32>
+    pub funcs: Vec<LimpleFunc>
+    pub func_by_cname: Map<str, u32>
+    pub top_level_idx: i32
+    pub late_top_level_idx: i32
+}
+
+pub struct NativeCompState {
+    pub ctxt_active: bool
+    pub units: Vec<CompUnitCode>
+    pub quit_counter: u32
+}
+
+pub fn NativeCompState.new() -> NativeCompState {
+    NativeCompState {
+        ctxt_active: false,
+        units: Vec.new(),
+        quit_counter: 0,
+    }
+}
+
+// =========================================================================
+// Unwind & Handler Records (local to each LIMPLE activation)
+// =========================================================================
+
+priv const UW_SPECBIND: u8 = 0
+priv const UW_UNWIND_PROTECT: u8 = 1
+priv const UW_SAVE_CURRENT_BUF: u8 = 2
+priv const UW_SAVE_EXCURSION: u8 = 3
+priv const UW_SAVE_RESTRICTION: u8 = 4
+
+@derive(Copy)
+priv struct LimpleUnwind {
+    kind: u8
+    spec_mark: u32
+    root_idx: u64
+    buf_id: u32
+    exc_marker_id: u32
+    exc_saved_buf: u32
+    res_buf: u32
+    res_beg_marker: u32
+    res_end_marker: u32
+    res_labeled_stamp: u64
+    res_was_widened: bool
+}
+
+@derive(Copy)
+priv struct LimpleHandler {
+    is_catch: bool
+    cond_root_idx: u64
+    caught_root_idx: u64
+    handler_pc: u32
+    unwind_mark: u32
+    spec_mark: u32
+    arg_mark: u64
+    vm_handler_mark: u64
+    active: bool
+}
+
+// =========================================================================
+// Record Predicates & Accessors (Public API for Runtime & Host)
+// =========================================================================
+
+@inline(always)
+priv fn is_sym_named(vm: runtime.gc.Vm, v: u64, name: str) -> bool {
+    if runtime.symbol.sym_id_of(v) is .Some(sid) {
+        let si = sid.to_u64()
+        if si < vm.syms.len() {
+            return vm.sym_names[si] == name
+        }
+    }
+    false
+}
+
+@inline(always)
+pub fn is_native_comp_unit(vm: runtime.gc.Vm, v: u64) -> bool {
+    if !runtime.value.is_veclike(v) { return false }
+    let vi = runtime.value.as_idx(v)
+    if vi >= vm.veclikes.len() { return false }
+    match vm.veclikes[vi] {
+        .Record(elems) => elems.len() >= CU_REC_LEN && is_sym_named(vm, elems[0], "native-comp-unit"),
+        _ => false,
+    }
+}
+
+@inline(always)
+pub fn is_native_comp_function(vm: runtime.gc.Vm, v: u64) -> bool {
+    if !runtime.value.is_veclike(v) { return false }
+    let vi = runtime.value.as_idx(v)
+    if vi >= vm.veclikes.len() { return false }
+    match vm.veclikes[vi] {
+        .Record(elems) => elems.len() >= NF_REC_LEN && is_sym_named(vm, elems[0], "native-comp-function"),
+        _ => false,
+    }
+}
+
+priv fn rec_get_slot(vm: runtime.gc.Vm, v: u64, slot: u64) -> Option<u64> {
+    if !runtime.value.is_veclike(v) { return .None }
+    let vi = runtime.value.as_idx(v)
+    if vi >= vm.veclikes.len() { return .None }
+    match vm.veclikes[vi] {
+        .Record(elems) => if slot < elems.len() { .Some(elems[slot]) } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn rec_set_slot(mut vm: runtime.gc.Vm, v: u64, slot: u64, val: u64) -> bool {
+    if !runtime.value.is_veclike(v) { return false }
+    let vi = runtime.value.as_idx(v)
+    if vi >= vm.veclikes.len() { return false }
+    let cur = std.Vec.replace(mut vm.veclikes, vi, move runtime.pool.VecLikeData.Free) ?? runtime.pool.VecLikeData.Free
+    let ok = false
+    let put_back = match move cur {
+        .Record(elems) => {
+            if slot < elems.len() {
+                elems[slot] = val
+                ok = true
+            }
+            runtime.pool.VecLikeData.Record(elems)
+        },
+        other => other,
+    }
+    vm.veclikes[vi] = put_back
+    if ok { vm.note_veclike_mut(vi) }
+    ok
+}
+
+pub fn native_comp_function_arity(vm: runtime.gc.Vm, v: u64) -> Option<(i64, i64)> {
+    if !is_native_comp_function(vm, v) { return .None }
+    let min_v = rec_get_slot(vm, v, NF_SLOT_MIN_ARGS) ?? runtime.value.mk_fix(0)
+    let max_v = rec_get_slot(vm, v, NF_SLOT_MAX_ARGS) ?? runtime.value.mk_fix(-1)
+    let min_a = if runtime.value.is_fix(min_v) { runtime.value.as_fix(min_v) } else { 0 }
+    let max_a = if runtime.value.is_fix(max_v) { runtime.value.as_fix(max_v) } else { -1 }
+    .Some((min_a, max_a))
+}
+
+pub fn native_comp_function_name_val(vm: runtime.gc.Vm, v: u64) -> Option<u64> {
+    if !is_native_comp_function(vm, v) { return .None }
+    rec_get_slot(vm, v, NF_SLOT_NAME)
+}
+
+pub fn native_comp_function_name(vm: runtime.gc.Vm, v: u64) -> Option<str> {
+    let nv = native_comp_function_name_val(vm, v)?
+    core.host.extract_str(vm, nv)
+}
+
+pub fn native_comp_function_type(vm: runtime.gc.Vm, v: u64) -> Option<u64> {
+    if !is_native_comp_function(vm, v) { return .None }
+    rec_get_slot(vm, v, NF_SLOT_TYPE)
+}
+
+pub fn native_comp_function_unit(vm: runtime.gc.Vm, v: u64) -> Option<u64> {
+    if !is_native_comp_function(vm, v) { return .None }
+    rec_get_slot(vm, v, NF_SLOT_COMP_UNIT)
+}
+
+pub fn native_comp_function_lambda_list(vm: runtime.gc.Vm, v: u64) -> Option<u64> {
+    if !is_native_comp_function(vm, v) { return .None }
+    let is_dyn = rec_get_slot(vm, v, NF_SLOT_IS_DYN) ?? runtime.value.V_NIL
+    if is_dyn != runtime.value.V_NIL {
+        rec_get_slot(vm, v, NF_SLOT_LAMBDA_LIST)
+    } else {
+        .Some(runtime.value.V_T)
+    }
+}
+
+pub fn native_comp_function_doc(vm: runtime.gc.Vm, v: u64) -> Option<u64> {
+    if !is_native_comp_function(vm, v) { return .None }
+    let cu = rec_get_slot(vm, v, NF_SLOT_COMP_UNIT) ?? runtime.value.V_NIL
+    let doc_idx_v = rec_get_slot(vm, v, NF_SLOT_DOC_IDX) ?? runtime.value.V_NIL
+    if !runtime.value.is_fix(doc_idx_v) { return .Some(runtime.value.V_NIL) }
+    let idx = runtime.value.as_fix(doc_idx_v)
+    if idx < 0 { return .Some(runtime.value.V_NIL) }
+    let fdoc_v = rec_get_slot(vm, cu, CU_SLOT_FDOC_V) ?? runtime.value.V_NIL
+    if runtime.value.is_veclike(fdoc_v) {
+        if vm.vec_get(fdoc_v, idx.to_u64()) is .Ok(dv) {
+            return .Some(dv)
+        }
+    }
+    .Some(runtime.value.V_NIL)
+}
+
+pub fn native_comp_function_intspec(vm: runtime.gc.Vm, v: u64) -> Option<u64> {
+    if !is_native_comp_function(vm, v) { return .None }
+    rec_get_slot(vm, v, NF_SLOT_INTSPEC)
+}
+
+pub fn native_comp_function_command_modes(vm: runtime.gc.Vm, v: u64) -> Option<u64> {
+    if !is_native_comp_function(vm, v) { return .None }
+    rec_get_slot(vm, v, NF_SLOT_CMD_MODES)
+}
+
+pub fn native_comp_unit_file(vm: runtime.gc.Vm, v: u64) -> Option<u64> {
+    if !is_native_comp_unit(vm, v) { return .None }
+    rec_get_slot(vm, v, CU_SLOT_FILE)
+}
+
+pub fn native_comp_unit_set_file(mut vm: runtime.gc.Vm, v: u64, new_file: u64) -> bool {
+    if !is_native_comp_unit(vm, v) { return false }
+    rec_set_slot(mut vm, v, CU_SLOT_FILE, new_file)
+}
+
+pub fn native_comp_unit_id(vm: runtime.gc.Vm, v: u64) -> Option<u32> {
+    if !is_native_comp_unit(vm, v) { return .None }
+    let id_v = rec_get_slot(vm, v, CU_SLOT_ID)?
+    if runtime.value.is_fix(id_v) {
+        let n = runtime.value.as_fix(id_v)
+        if n >= 0 { return .Some(n.to_u32()) }
+    }
+    .None
+}
+
+pub fn native_comp_unit_loaded_once(vm: runtime.gc.Vm, v: u64) -> bool {
+    if !is_native_comp_unit(vm, v) { return false }
+    (rec_get_slot(vm, v, CU_SLOT_LOADED_ONCE) ?? runtime.value.V_NIL) != runtime.value.V_NIL
+}
+
+pub fn native_comp_unit_set_loaded_once(mut vm: runtime.gc.Vm, v: u64, flag: bool) {
+    let _ = rec_set_slot(mut vm, v, CU_SLOT_LOADED_ONCE, core.host.bool_val(flag))
+}
+
+pub fn native_comp_unit_load_ongoing(vm: runtime.gc.Vm, v: u64) -> bool {
+    if !is_native_comp_unit(vm, v) { return false }
+    (rec_get_slot(vm, v, CU_SLOT_LOAD_ONGOING) ?? runtime.value.V_NIL) != runtime.value.V_NIL
+}
+
+pub fn native_comp_unit_set_load_ongoing(mut vm: runtime.gc.Vm, v: u64, flag: bool) {
+    let _ = rec_set_slot(mut vm, v, CU_SLOT_LOAD_ONGOING, core.host.bool_val(flag))
+}
+
+pub fn native_comp_unit_data_vec(vm: runtime.gc.Vm, v: u64) -> u64 {
+    rec_get_slot(vm, v, CU_SLOT_DATA_VEC) ?? runtime.value.V_NIL
+}
+
+pub fn native_comp_unit_set_data_eph(mut vm: runtime.gc.Vm, v: u64, eph_v: u64) {
+    let _ = rec_set_slot(mut vm, v, CU_SLOT_DATA_EPH_VEC, eph_v)
+}
+
+pub fn native_comp_unit_lambda_guard(vm: runtime.gc.Vm, v: u64) -> u64 {
+    rec_get_slot(vm, v, CU_SLOT_LAMBDA_GUARD) ?? runtime.value.V_NIL
+}
+
+pub fn native_comp_unit_lambda_cnames(vm: runtime.gc.Vm, v: u64) -> u64 {
+    rec_get_slot(vm, v, CU_SLOT_LAMBDA_CNAMES) ?? runtime.value.V_NIL
+}
+
+pub fn alloc_native_comp_unit(
+    mut vm: runtime.gc.Vm,
+    cu_id: u32,
+    file_v: u64,
+    data_vec: u64,
+    fdoc_v: u64,
+    optim_qly: u64,
+    data_eph_vec: u64
+) -> Result<u64, runtime.pool.HeapError> {
+    let tag_sym = runtime.obarray.intern_str(mut vm, "native-comp-unit")?
+    let guard_h = runtime.tables.make_hash_table(mut vm, .Eq, .None, 16)?
+    let cname_h = runtime.tables.make_hash_table(mut vm, .Equal, .None, 16)?
+    let elems: Vec<u64> = Vec.with_capacity(CU_REC_LEN)
+    elems.push(tag_sym)
+    elems.push(runtime.value.mk_fix(cu_id.to_i64()))
+    elems.push(file_v)
+    elems.push(data_vec)
+    elems.push(fdoc_v)
+    elems.push(guard_h)
+    elems.push(cname_h)
+    elems.push(optim_qly)
+    elems.push(runtime.value.V_NIL)
+    elems.push(runtime.value.V_NIL)
+    elems.push(data_eph_vec)
+    vm.alloc_veclike(move runtime.pool.VecLikeData.Record(move elems))
+}
+
+pub fn alloc_native_comp_function(
+    mut vm: runtime.gc.Vm,
+    cu_id: u32,
+    fn_idx: u32,
+    name_v: u64,
+    c_name_v: u64,
+    min_args: i64,
+    max_args: i64,
+    lambda_list: u64,
+    is_dyn: bool,
+    type_v: u64,
+    doc_idx: i64,
+    intspec: u64,
+    cmd_modes: u64,
+    comp_unit: u64
+) -> Result<u64, runtime.pool.HeapError> {
+    let tag_sym = runtime.obarray.intern_str(mut vm, "native-comp-function")?
+    let elems: Vec<u64> = Vec.with_capacity(NF_REC_LEN)
+    elems.push(tag_sym)
+    elems.push(runtime.value.mk_fix(cu_id.to_i64()))
+    elems.push(runtime.value.mk_fix(fn_idx.to_i64()))
+    elems.push(name_v)
+    elems.push(c_name_v)
+    elems.push(runtime.value.mk_fix(min_args))
+    elems.push(runtime.value.mk_fix(max_args))
+    elems.push(lambda_list)
+    elems.push(type_v)
+    elems.push(runtime.value.mk_fix(doc_idx))
+    elems.push(intspec)
+    elems.push(cmd_modes)
+    elems.push(comp_unit)
+    elems.push(core.host.bool_val(is_dyn))
+    vm.alloc_veclike(move runtime.pool.VecLikeData.Record(move elems))
+}
+
+// =========================================================================
+// Pure Blood RFC 1321 MD5 (`comp_hash_string` / `comp_hash_source_file`)
+// =========================================================================
+
+@inline(always)
+@overflow(wrap)
+priv fn rotl32(x: u32, s: u32) -> u32 {
+    let sh = s & 31u32
+    if sh == 0u32 { x } else { (x << sh) | (x >> (32u32 - sh)) }
+}
+
+@overflow(wrap)
+pub fn md5_hex_8(data: [u8]) -> str {
+    let k: [u32; 64] = [
+        0xd76aa478u32, 0xe8c7b756u32, 0x242070dbu32, 0xc1bdceeeu32,
+        0xf57c0fafu32, 0x4787c62au32, 0xa8304613u32, 0xfd469501u32,
+        0x698098d8u32, 0x8b44f7afu32, 0xffff5bb1u32, 0x895cd7beu32,
+        0x6b901122u32, 0xfd987193u32, 0xa679438eu32, 0x49b40821u32,
+        0xf61e2562u32, 0xc040b340u32, 0x265e5a51u32, 0xe9b6c7aau32,
+        0xd62f105du32, 0x02441453u32, 0xd8a1e681u32, 0xe7d3fbc8u32,
+        0x21e1cde6u32, 0xc33707d6u32, 0xf4d50d87u32, 0x455a14edu32,
+        0xa9e3e905u32, 0xfcefa3f8u32, 0x676f02d9u32, 0x8d2a4c8au32,
+        0xfffa3942u32, 0x8771f681u32, 0x6d9d6122u32, 0xfde5380cu32,
+        0xa4beea44u32, 0x4bdecfa9u32, 0xf6bb4b60u32, 0xbebfbc70u32,
+        0x289b7ec6u32, 0xeaa127fau32, 0xd4ef3085u32, 0x04881d05u32,
+        0xd9d4d039u32, 0xe6db99e5u32, 0x1fa27cf8u32, 0xc4ac5665u32,
+        0xf4292244u32, 0x432aff97u32, 0xab9423a7u32, 0xfc93a039u32,
+        0x655b59c3u32, 0x8f0ccc92u32, 0xffeff47du32, 0x85845dd1u32,
+        0x6fa87e4fu32, 0xfe2ce6e0u32, 0xa3014314u32, 0x4e0811a1u32,
+        0xf7537e82u32, 0xbd3af235u32, 0x2ad7d2bbu32, 0xeb86d391u32,
+    ]
+    let r: [u32; 64] = [
+        7, 12, 17, 22,  7, 12, 17, 22,  7, 12, 17, 22,  7, 12, 17, 22,
+        5,  9, 14, 20,  5,  9, 14, 20,  5,  9, 14, 20,  5,  9, 14, 20,
+        4, 11, 16, 23,  4, 11, 16, 23,  4, 11, 16, 23,  4, 11, 16, 23,
+        6, 10, 15, 21,  6, 10, 15, 21,  6, 10, 15, 21,  6, 10, 15, 21,
+    ]
+
+    let orig_len = data.len()
+    let bit_len: u64 = orig_len * 8
+    let pad_rem = (orig_len + 1) & 63
+    let pad_zeros = if pad_rem <= 56 { 56 - pad_rem } else { 120 - pad_rem }
+    let total_len = orig_len + 1 + pad_zeros + 8
+    let buf: Vec<u8> = Vec.with_capacity(total_len)
+    for i in 0..orig_len { buf.push(data[i]) }
+    buf.push(0x80u8)
+    for _ in 0..pad_zeros { buf.push(0u8) }
+    for b in 0..8u64 {
+        buf.push(((bit_len >> (b * 8)) & 0xFFu64).to_u8())
+    }
+
+    let a0: u32 = 0x67452301u32
+    let b0: u32 = 0xefcdab89u32
+    let c0: u32 = 0x98badcfeu32
+    let d0: u32 = 0x10325476u32
+
+    let off: u64 = 0
+    while off < total_len {
+        let m: [u32; 16] = [0u32; 16]
+        for j in 0..16u64 {
+            let p = off + j * 4
+            m[j] = buf[p].to_u32()
+                | (buf[p + 1].to_u32() << 8)
+                | (buf[p + 2].to_u32() << 16)
+                | (buf[p + 3].to_u32() << 24)
+        }
+        let a = a0
+        let b = b0
+        let c = c0
+        let d = d0
+        for i in 0..64u64 {
+            let f: u32 = 0u32
+            let g: u64 = 0
+            if i < 16 {
+                f = (b & c) | ((b ^ 0xFFFFFFFFu32) & d)
+                g = i
+            } else if i < 32 {
+                f = (d & b) | ((d ^ 0xFFFFFFFFu32) & c)
+                g = (5 * i + 1) & 15
+            } else if i < 48 {
+                f = b ^ c ^ d
+                g = (3 * i + 5) & 15
+            } else {
+                f = c ^ (b | (d ^ 0xFFFFFFFFu32))
+                g = (7 * i) & 15
+            }
+            let tmp = d
+            d = c
+            c = b
+            b = b + rotl32(a + f + k[i] + m[g], r[i])
+            a = tmp
+        }
+        a0 = a0 + a
+        b0 = b0 + b
+        c0 = c0 + c
+        d0 = d0 + d
+        off += 64
+    }
+
+    // First 4 bytes of MD5 digest (little-endian `a0`) -> 8 lowercase hex chars
+    let digits: [u8; 16] = [
+        48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
+        56u8, 57u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8,
+    ]
+    let out = std.bytes.Bytes.with_capacity(8)
+    for bi in 0..4u64 {
+        let byte_v = ((a0 >> (bi * 8).to_u32()) & 0xFFu32).to_u8()
+        out.push_byte(digits[(byte_v >> 4).to_u64()])
+        out.push_byte(digits[(byte_v & 15u8).to_u64()])
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// =========================================================================
+// Binary Serialization Helpers (Deterministic Little-Endian `"BMELN001"`)
+// =========================================================================
+
+priv fn put_u8(mut out: Vec<u8>, v: u8) { out.push(v) }
+
+@overflow(wrap)
+priv fn put_u16(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xFFu16).to_u8())
+    out.push(((v >> 8) & 0xFFu16).to_u8())
+}
+
+@overflow(wrap)
+priv fn put_u32(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8) & 0xFFu32).to_u8())
+    out.push(((v >> 16) & 0xFFu32).to_u8())
+    out.push(((v >> 24) & 0xFFu32).to_u8())
+}
+
+@overflow(wrap)
+priv fn put_i32(mut out: Vec<u8>, v: i32) {
+    put_u32(mut out, v.to_u32())
+}
+
+@overflow(wrap)
+priv fn put_u64(mut out: Vec<u8>, v: u64) {
+    for b in 0..8u64 {
+        out.push(((v >> (b * 8)) & 0xFFu64).to_u8())
+    }
+}
+
+priv fn put_bytes(mut out: Vec<u8>, bs: [u8]) {
+    put_u32(mut out, bs.len().to_u32())
+    out.reserve(bs.len())
+    for i in 0..bs.len() { out.push(bs[i]) }
+}
+
+priv fn put_str(mut out: Vec<u8>, s: str) {
+    let bs: [u8] = s
+    put_bytes(mut out, bs)
+}
+
+priv fn read_u8(raw: [u8], mut pos: u64) -> Result<u8, str> {
+    if pos >= raw.len() { return .Err("truncated eln (u8)") }
+    let v = raw[pos]
+    pos += 1
+    .Ok(v)
+}
+
+@overflow(wrap)
+priv fn read_u16(raw: [u8], mut pos: u64) -> Result<u16, str> {
+    if pos + 2 > raw.len() { return .Err("truncated eln (u16)") }
+    let v = raw[pos].to_u16() | (raw[pos + 1].to_u16() << 8)
+    pos += 2
+    .Ok(v)
+}
+
+@overflow(wrap)
+priv fn read_u32(raw: [u8], mut pos: u64) -> Result<u32, str> {
+    if pos + 4 > raw.len() { return .Err("truncated eln (u32)") }
+    let v = raw[pos].to_u32()
+        | (raw[pos + 1].to_u32() << 8)
+        | (raw[pos + 2].to_u32() << 16)
+        | (raw[pos + 3].to_u32() << 24)
+    pos += 4
+    .Ok(v)
+}
+
+@overflow(wrap)
+priv fn read_i32(raw: [u8], mut pos: u64) -> Result<i32, str> {
+    let u = read_u32(raw, mut pos)?
+    .Ok(u.to_i32())
+}
+
+@overflow(wrap)
+priv fn read_u64(raw: [u8], mut pos: u64) -> Result<u64, str> {
+    if pos + 8 > raw.len() { return .Err("truncated eln (u64)") }
+    let v: u64 = 0
+    for b in 0..8u64 {
+        v = v | (raw[pos + b].to_u64() << (b * 8))
+    }
+    pos += 8
+    .Ok(v)
+}
+
+priv fn read_bytes(raw: [u8], mut pos: u64) -> Result<Vec<u8>, str> {
+    let n = read_u32(raw, mut pos)?.to_u64()
+    if pos + n > raw.len() { return .Err("truncated eln (bytes)") }
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n { out.push(raw[pos + i]) }
+    pos += n
+    .Ok(out)
+}
+
+priv fn read_str(raw: [u8], mut pos: u64) -> Result<str, str> {
+    let bs = read_bytes(raw, mut pos)?
+    .Ok(std.text.from_utf8_lossy(bs.view_of()))
+}
+
+pub fn encode_eln_bytes(cu: CompUnitCode) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(4096)
+    let magic: [u8] = b"BMELN001"
+    for i in 0..8u64 { out.push(magic[i]) }
+    let abi_s = cu.abi_hash.clone()
+    put_str(mut out, abi_s)
+    put_bytes(mut out, cu.optim_qly_text.view_of())
+    put_bytes(mut out, cu.fdoc_text.view_of())
+    put_bytes(mut out, cu.data_def_text.view_of())
+    put_bytes(mut out, cu.data_eph_text.view_of())
+    put_u32(mut out, cu.sym_names.len().to_u32())
+    for i in 0..cu.sym_names.len() {
+        let sn = cu.sym_names[i].clone()
+        put_str(mut out, sn)
+    }
+    put_u32(mut out, cu.funcs.len().to_u32())
+    for fi in 0..cu.funcs.len() {
+        let fn_cn = cu.funcs[fi].c_name.clone()
+        put_str(mut out, fn_cn)
+        put_u32(mut out, cu.funcs[fi].frame_size)
+        let fflags: u8 = (if cu.funcs[fi].is_lex { 1u8 } else { 0u8 })
+            | (if cu.funcs[fi].is_nargs { 2u8 } else { 0u8 })
+        put_u8(mut out, fflags)
+        put_i32(mut out, cu.funcs[fi].min_args)
+        put_i32(mut out, cu.funcs[fi].max_args)
+        put_i32(mut out, cu.funcs[fi].speed)
+        put_i32(mut out, cu.funcs[fi].safety)
+        let na = cu.funcs[fi].args.len()
+        put_u32(mut out, na.to_u32())
+        for ai in 0..na {
+            let a = cu.funcs[fi].args[ai]
+            put_u8(mut out, a.kind)
+            put_u64(mut out, a.val)
+        }
+        let ni = cu.funcs[fi].insns.len()
+        put_u32(mut out, ni.to_u32())
+        for ii in 0..ni {
+            let ins = cu.funcs[fi].insns[ii]
+            put_u8(mut out, ins.op)
+            put_u8(mut out, ins.flags)
+            put_u16(mut out, ins.dst)
+            put_u32(mut out, ins.arg_off)
+            put_u32(mut out, ins.arg_cnt)
+            put_u32(mut out, ins.target1)
+            put_u32(mut out, ins.target2)
+        }
+    }
+    out
+}
+
+pub fn decode_eln_bytes(raw: [u8]) -> Result<CompUnitCode, str> {
+    if raw.len() < 8 { return .Err("invalid eln header") }
+    let magic: [u8] = b"BMELN001"
+    for i in 0..8u64 {
+        if raw[i] != magic[i] { return .Err("invalid eln magic") }
+    }
+    let pos: u64 = 8
+    let abi_hash = read_str(raw, mut pos)?
+    let optim_qly_text = read_bytes(raw, mut pos)?
+    let fdoc_text = read_bytes(raw, mut pos)?
+    let data_def_text = read_bytes(raw, mut pos)?
+    let data_eph_text = read_bytes(raw, mut pos)?
+    let nsyms = read_u32(raw, mut pos)?.to_u64()
+    if nsyms > 1000000 { return .Err("corrupt eln sym count") }
+    let sym_names: Vec<str> = Vec.with_capacity(nsyms)
+    for _ in 0..nsyms {
+        sym_names.push(read_str(raw, mut pos)?)
+    }
+    let nfuncs = read_u32(raw, mut pos)?.to_u64()
+    if nfuncs > 1000000 { return .Err("corrupt eln func count") }
+    let funcs: Vec<LimpleFunc> = Vec.with_capacity(nfuncs)
+    let func_by_cname: Map<str, u32> = Map.new()
+    let top_idx: i32 = -1
+    let late_idx: i32 = -1
+    for fi in 0..nfuncs {
+        let c_name = read_str(raw, mut pos)?
+        let frame_size = read_u32(raw, mut pos)?
+        let fflags = read_u8(raw, mut pos)?
+        let min_args = read_i32(raw, mut pos)?
+        let max_args = read_i32(raw, mut pos)?
+        let speed = read_i32(raw, mut pos)?
+        let safety = read_i32(raw, mut pos)?
+        let na = read_u32(raw, mut pos)?.to_u64()
+        if na > 10000000 { return .Err("corrupt eln arg count") }
+        let args: Vec<LimpleArg> = Vec.with_capacity(na)
+        for _ in 0..na {
+            let k = read_u8(raw, mut pos)?
+            let v = read_u64(raw, mut pos)?
+            args.push(LimpleArg { kind: k, val: v })
+        }
+        let ni = read_u32(raw, mut pos)?.to_u64()
+        if ni > 10000000 { return .Err("corrupt eln insn count") }
+        let insns: Vec<LimpleInsn> = Vec.with_capacity(ni)
+        for _ in 0..ni {
+            let op = read_u8(raw, mut pos)?
+            let flags = read_u8(raw, mut pos)?
+            let dst = read_u16(raw, mut pos)?
+            let arg_off = read_u32(raw, mut pos)?
+            let arg_cnt = read_u32(raw, mut pos)?
+            let target1 = read_u32(raw, mut pos)?
+            let target2 = read_u32(raw, mut pos)?
+            insns.push(LimpleInsn {
+                op: op,
+                flags: flags,
+                dst: dst,
+                arg_off: arg_off,
+                arg_cnt: arg_cnt,
+                target1: target1,
+                target2: target2,
+            })
+        }
+        if c_name == "top_level_run" { top_idx = fi.to_i32() }
+        if c_name == "late_top_level_run" { late_idx = fi.to_i32() }
+        func_by_cname.insert(c_name.clone(), fi.to_u32())
+        funcs.push(LimpleFunc {
+            c_name: c_name,
+            frame_size: frame_size,
+            is_lex: (fflags & 1u8) != 0,
+            is_nargs: (fflags & 2u8) != 0,
+            min_args: min_args,
+            max_args: max_args,
+            speed: speed,
+            safety: safety,
+            insns: insns,
+            args: args,
+        })
+    }
+    .Ok(CompUnitCode {
+        abi_hash: abi_hash,
+        optim_qly_text: optim_qly_text,
+        fdoc_text: fdoc_text,
+        data_def_text: data_def_text,
+        data_eph_text: data_eph_text,
+        sym_names: sym_names,
+        sym_ids: Vec.new(),
+        funcs: funcs,
+        func_by_cname: func_by_cname,
+        top_level_idx: top_idx,
+        late_top_level_idx: late_idx,
+    })
+}
+
+// =========================================================================
+// Static Object Serialization & Deserialization (`comp.c:emit_static_object`)
+// =========================================================================
+
+priv fn specbind_named(mut vm: runtime.gc.Vm, name: str, val: u64) {
+    if runtime.obarray.intern_str(mut vm, name) is .Ok(sym) {
+        if runtime.symbol.sym_id_of(sym) is .Some(sid) {
+            runtime.eval.spec_bind_dyn(mut vm, sid, val)
+        }
+    }
+}
+
+priv fn get_global_val(vm: runtime.gc.Vm, name: str) -> u64 {
+    if runtime.obarray.intern_soft_str(vm, name) is .Some(sym) {
+        if runtime.obarray.symbol_value(vm, sym) is .Ok(v) {
+            return v
+        }
+    }
+    runtime.value.V_NIL
+}
+
+priv fn call_elisp_1(
+    mut vm: runtime.gc.Vm,
+    fn_name: str,
+    a0: u64
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let fn_sym = match runtime.obarray.intern_str(mut vm, fn_name) {
+        .Ok(s) => s,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let args: [u64; 1] = [a0]
+    runtime.eval.funcall(mut vm, fn_sym, args)
+}
+
+priv fn call_elisp_2(
+    mut vm: runtime.gc.Vm,
+    fn_name: str,
+    a0: u64,
+    a1: u64
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let fn_sym = match runtime.obarray.intern_str(mut vm, fn_name) {
+        .Ok(s) => s,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let args: [u64; 2] = [a0, a1]
+    runtime.eval.funcall(mut vm, fn_sym, args)
+}
+
+priv fn serialize_static_obj(
+    mut vm: runtime.gc.Vm,
+    obj: u64
+) -> Result<Vec<u8>, runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let spec_mark = vm.specpdl.len().to_u32()
+    specbind_named(mut vm, "print-escape-newlines", runtime.value.V_T)
+    specbind_named(mut vm, "print-length", runtime.value.V_NIL)
+    specbind_named(mut vm, "print-level", runtime.value.V_NIL)
+    specbind_named(mut vm, "print-quoted", runtime.value.V_T)
+    specbind_named(mut vm, "print-gensym", runtime.value.V_T)
+    specbind_named(mut vm, "print-circle", runtime.value.V_T)
+    let pnt = match runtime.tables.make_hash_table(mut vm, .Eq, .None, 16) {
+        .Ok(ht) => ht,
+        .Err(he) => {
+            runtime.eval.spec_unwind_to(mut vm, spec_mark)
+            return .Err(runtime.control.sig_of_heap_err(he))
+        },
+    }
+    let hd_val = get_global_val(vm, "comp--#$$")
+    if hd_val != runtime.value.V_NIL {
+        let hd_bs: [u8; 2] = [35u8, 36u8]
+        if vm.alloc_bytes(hd_bs, false) is .Ok(hd_s) {
+            let _ = runtime.tables.puthash(mut vm, pnt, hd_val, hd_s)
+        }
+    }
+    specbind_named(mut vm, "print-number-table", pnt)
+    specbind_named(mut vm, "print-continuous-numbering", runtime.value.V_T)
+
+    let str_res = call_elisp_1(mut vm, "prin1-to-string", obj)
+    runtime.eval.spec_unwind_to(mut vm, spec_mark)
+    let sv = match str_res {
+        .Ok(v) => v,
+        other => return .Err(other),
+    }
+    match vm.str_bytes(sv) {
+        .Ok(bs) => .Ok(bs),
+        .Err(he) => .Err(runtime.control.sig_of_heap_err(he)),
+    }
+}
+
+pub fn load_static_obj(
+    mut vm: runtime.gc.Vm,
+    text: [u8]
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let spec_mark = vm.specpdl.len().to_u32()
+    let hd_val = get_global_val(vm, "comp--#$$")
+    specbind_named(mut vm, "load-file-name", hd_val)
+    let res = match runtime.reader.read_from_bytes(mut vm, text, 0) {
+        .Ok(pair) => .Ok(pair.0),
+        .Err(he) => runtime.control.sig_of_heap_err(he),
+    }
+    runtime.eval.spec_unwind_to(mut vm, spec_mark)
+    res
+}
+
+// =========================================================================
+// LIMPLE Lowering (`comp--compile-ctxt-to-file0` Backend)
+// =========================================================================
+
+priv fn is_integer_val(vm: runtime.gc.Vm, v: u64) -> bool {
+    if runtime.value.is_fix(v) { return true }
+    core.host.is_vl_kind(vm, v, .Bignum)
+}
+
+/// 1:1 `comp-cstr-imm-vld-p` + `comp-cstr-imm` from `comp-cstr.el:880-916`.
+priv fn mvar_imm_value(vm: runtime.gc.Vm, mvar: u64) -> Option<u64> {
+    if !runtime.value.is_veclike(mvar) { return .None }
+    let vi = runtime.value.as_idx(mvar)
+    if vi >= vm.veclikes.len() { return .None }
+    let fields: Option<(u64, u64, u64, u64)> = match vm.veclikes[vi] {
+        .Record(elems) => {
+            if elems.len() > MVAR_SLOT && is_sym_named(vm, elems[0], "comp-mvar") {
+                .Some((elems[MVAR_TYPESET], elems[MVAR_VALSET], elems[MVAR_RANGE], elems[MVAR_NEG]))
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+    let .Some(f) = fields else { return .None }
+    let typeset = f.0
+    let valset = f.1
+    let range = f.2
+    let neg = f.3
+    if typeset != runtime.value.V_NIL || neg != runtime.value.V_NIL {
+        return .None
+    }
+    if runtime.value.is_cons(valset) && vm.cdr_fast(valset) == runtime.value.V_NIL && range == runtime.value.V_NIL {
+        return .Some(vm.car_fast(valset))
+    }
+    if valset == runtime.value.V_NIL && runtime.value.is_cons(range) && vm.cdr_fast(range) == runtime.value.V_NIL {
+        let pair = vm.car_fast(range)
+        if runtime.value.is_cons(pair) {
+            let low = vm.car_fast(pair)
+            let high = vm.cdr_fast(pair)
+            if is_integer_val(vm, low) && is_integer_val(vm, high) && vm.eql(low, high) {
+                return .Some(low)
+            }
+        }
+    }
+    .None
+}
+
+priv fn is_comp_mvar(vm: runtime.gc.Vm, v: u64) -> bool {
+    if !runtime.value.is_veclike(v) { return false }
+    let vi = runtime.value.as_idx(v)
+    if vi >= vm.veclikes.len() { return false }
+    match vm.veclikes[vi] {
+        .Record(elems) => elems.len() > MVAR_SLOT && is_sym_named(vm, elems[0], "comp-mvar"),
+        _ => false,
+    }
+}
+
+priv fn mvar_slot_idx(vm: runtime.gc.Vm, mvar: u64, frame_size: u32) -> u16 {
+    let sv = rec_get_slot(vm, mvar, MVAR_SLOT) ?? runtime.value.V_NIL
+    if runtime.value.is_fix(sv) {
+        let n = runtime.value.as_fix(sv)
+        if n >= 0 && n < 65535 { return n.to_u16() }
+    }
+    if is_sym_named(vm, sv, "scratch") {
+        return frame_size.to_u16()
+    }
+    0u16
+}
+
+priv fn lookup_reloc(
+    mut vm: runtime.gc.Vm,
+    obj: u64,
+    d_def_idx: u64,
+    d_eph_idx: u64
+) -> Result<(bool, u64), runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    // Use Lisp `gethash` so custom `'comp-imm-equal-test` (`equal-including-properties`) is respected!
+    let r1 = call_elisp_2(mut vm, "gethash", obj, d_def_idx)
+    match r1 {
+        .Ok(v) => {
+            if runtime.value.is_fix(v) {
+                let idx = runtime.value.as_fix(v)
+                if idx >= 0 { return .Ok((false, idx.to_u64())) }
+            }
+        },
+        other => return .Err(other),
+    }
+    let r2 = call_elisp_2(mut vm, "gethash", obj, d_eph_idx)
+    match r2 {
+        .Ok(v) => {
+            if runtime.value.is_fix(v) {
+                let idx = runtime.value.as_fix(v)
+                if idx >= 0 { return .Ok((true, idx.to_u64())) }
+            }
+        },
+        other => return .Err(other),
+    }
+    // Fallback: if nil/t wasn't found in relocs, represent as immediate or signal native-ice
+    let sym = match runtime.obarray.intern_str(mut vm, "native-ice") {
+        .Ok(s) => match runtime.symbol.sym_id_of(s) {
+            .Some(id) => id,
+            .None => runtime.symbol.SYM_ERROR,
+        },
+        .Err(_) => runtime.symbol.SYM_ERROR,
+    }
+    let msg = match vm.alloc_bytes(b"object not found in relocation table", false) {
+        .Ok(s) => s,
+        .Err(_) => runtime.value.V_NIL,
+    }
+    let cell = match vm.alloc_cons(msg, runtime.value.V_NIL) {
+        .Ok(c) => c,
+        .Err(_) => runtime.value.V_NIL,
+    }
+    .Err(.Signal { sym: sym, data: cell })
+}
+
+priv fn lower_mvar_rval(
+    mut vm: runtime.gc.Vm,
+    mvar: u64,
+    frame_size: u32,
+    non_mat_h: u64,
+    d_def_idx: u64,
+    d_eph_idx: u64
+) -> Result<LimpleArg, runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if mvar_imm_value(vm, mvar) is .Some(val) {
+        let is_non_mat = if non_mat_h != runtime.value.V_NIL {
+            match call_elisp_2(mut vm, "gethash", val, non_mat_h) {
+                .Ok(v) => v != runtime.value.V_NIL,
+                other => return .Err(other),
+            }
+        } else {
+            false
+        }
+        if !is_non_mat {
+            if val == runtime.value.V_NIL {
+                return .Ok(LimpleArg { kind: ARG_NIL, val: 0 })
+            }
+            if val == runtime.value.V_T {
+                return .Ok(LimpleArg { kind: ARG_T, val: 0 })
+            }
+            if runtime.value.is_fix(val) {
+                return .Ok(LimpleArg { kind: ARG_FIX, val: val })
+            }
+            let rel = lookup_reloc(mut vm, val, d_def_idx, d_eph_idx)?
+            let kind = if rel.0 { ARG_RELOC_EPH } else { ARG_RELOC_DEF }
+            return .Ok(LimpleArg { kind: kind, val: rel.1 })
+        }
+    }
+    let slot = mvar_slot_idx(vm, mvar, frame_size)
+    .Ok(LimpleArg { kind: ARG_SLOT, val: slot.to_u64() })
+}
+
+priv fn intern_cu_sym(mut sym_names: Vec<str>, mut sym_map: Map<str, u32>, name: str) -> u32 {
+    if sym_map.lookup(name) is .Some(idx) {
+        return idx
+    }
+    let idx = sym_names.len().to_u32()
+    sym_names.push(name.clone())
+    sym_map.insert(name.clone(), idx)
+    idx
+}
+
+priv fn extract_ht_str_keys(vm: runtime.gc.Vm, ht_val: u64) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = Vec.new()
+    if !runtime.value.is_veclike(ht_val) { return out }
+    let vi = runtime.value.as_idx(ht_val)
+    if vi >= vm.veclikes.len() { return out }
+    let hi_opt: Option<u32> = match vm.veclikes[vi] {
+        .HashTable(hi) => .Some(hi),
+        _ => .None,
+    }
+    let .Some(hi32) = hi_opt else { return out }
+    let hi = hi32.to_u64()
+    if hi >= vm.hash_tables.len() { return out }
+    let n = vm.hash_tables[hi].ctrl.len()
+    out.reserve(vm.hash_tables[hi].count)
+    for slot in 0..n {
+        if vm.hash_tables[hi].ctrl[slot] >= 2 {
+            let k = vm.hash_tables[hi].keys[slot]
+            let v = vm.hash_tables[hi].vals[slot]
+            if core.host.extract_str(vm, k) is .Some(ks) {
+                out.push((ks, v))
+            } else if runtime.symbol.sym_id_of(k) is .Some(sid) {
+                let si = sid.to_u64()
+                if si < vm.syms.len() {
+                    out.push((vm.sym_names[si].clone(), v))
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn sort_str_val_pairs(mut pairs: Vec<(str, u64)>) {
+    let n = pairs.len()
+    let i: u64 = 1
+    while i < n {
+        let k = pairs[i].0.clone()
+        let v = pairs[i].1
+        let j = i
+        while j > 0 && pairs[j - 1].0 > k {
+            pairs[j] = (pairs[j - 1].0.clone(), pairs[j - 1].1)
+            j -= 1
+        }
+        pairs[j] = (k, v)
+        i += 1
+    }
+}
+
+priv fn sym_name_of(vm: runtime.gc.Vm, v: u64) -> str {
+    if runtime.symbol.sym_id_of(v) is .Some(sid) {
+        let si = sid.to_u64()
+        if si < vm.syms.len() { return vm.sym_names[si].clone() }
+    }
+    ""
+}
+
+priv fn list_len_and_items(vm: runtime.gc.Vm, head: u64) -> Vec<u64> {
+    let cur = head
+    let out: Vec<u64> = Vec.with_capacity(8)
+    let steps: u32 = 0
+    while runtime.value.is_cons(cur) && steps < 4096 {
+        out.push(vm.car_fast(cur))
+        cur = vm.cdr_fast(cur)
+        steps += 1
+    }
+    out
+}
+
+priv fn lower_call_insn(
+    mut vm: runtime.gc.Vm,
+    call_op: str,
+    call_args_list: u64,
+    has_dst: bool,
+    dst_slot: u16,
+    frame_size: u32,
+    non_mat_h: u64,
+    d_def_idx: u64,
+    d_eph_idx: u64,
+    func_by_cname: Map<str, u32>,
+    mut sym_names: Vec<str>,
+    mut sym_map: Map<str, u32>,
+    mut fn_args: Vec<LimpleArg>,
+    mut fn_insns: Vec<LimpleInsn>
+) -> Result<(), runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let items = list_len_and_items(vm, call_args_list)
+    if items.is_empty() { return .Ok(()) }
+    let callee = items[0]
+    let nargs = items.len() - 1
+    let arg_off = fn_args.len().to_u32()
+    fn_args.reserve(nargs)
+    for k in 1..items.len() {
+        let la = lower_mvar_rval(mut vm, items[k], frame_size, non_mat_h, d_def_idx, d_eph_idx)?
+        fn_args.push(la)
+    }
+    let fl: u8 = if has_dst { INSN_FLAG_HAS_DST } else { 0u8 }
+
+    if call_op == "direct-call" || call_op == "direct-callref" {
+        let cname = core.host.extract_str(vm, callee) ?? sym_name_of(vm, callee)
+        let target_fn = func_by_cname.lookup(cname) ?? 0u32
+        let op = if call_op == "direct-call" { OP_DIRECT_CALL } else { OP_DIRECT_CALLREF }
+        fn_insns.push(LimpleInsn {
+            op: op,
+            flags: fl,
+            dst: dst_slot,
+            arg_off: arg_off,
+            arg_cnt: nargs.to_u32(),
+            target1: target_fn,
+            target2: 0,
+        })
+        return .Ok(())
+    }
+
+    let cname = sym_name_of(vm, callee)
+    if call_op == "call" {
+        if cname == "set_internal" {
+            fn_insns.push(LimpleInsn { op: OP_SET_INTERNAL, flags: fl, dst: dst_slot, arg_off: arg_off, arg_cnt: nargs.to_u32(), target1: 0, target2: 0 })
+            return .Ok(())
+        }
+        if cname == "specbind" {
+            fn_insns.push(LimpleInsn { op: OP_SPECBIND, flags: fl, dst: dst_slot, arg_off: arg_off, arg_cnt: nargs.to_u32(), target1: 0, target2: 0 })
+            return .Ok(())
+        }
+        if cname == "helper_unbind_n" {
+            fn_insns.push(LimpleInsn { op: OP_UNBIND_N, flags: fl, dst: dst_slot, arg_off: arg_off, arg_cnt: nargs.to_u32(), target1: 0, target2: 0 })
+            return .Ok(())
+        }
+        if cname == "helper_unwind_protect" {
+            fn_insns.push(LimpleInsn { op: OP_UNWIND_PROTECT, flags: fl, dst: dst_slot, arg_off: arg_off, arg_cnt: nargs.to_u32(), target1: 0, target2: 0 })
+            return .Ok(())
+        }
+        if cname == "record_unwind_current_buffer" {
+            fn_insns.push(LimpleInsn { op: OP_SAVE_CURRENT_BUF, flags: fl, dst: dst_slot, arg_off: arg_off, arg_cnt: nargs.to_u32(), target1: 0, target2: 0 })
+            return .Ok(())
+        }
+        if cname == "record_unwind_protect_excursion" {
+            fn_insns.push(LimpleInsn { op: OP_SAVE_EXCURSION, flags: fl, dst: dst_slot, arg_off: arg_off, arg_cnt: nargs.to_u32(), target1: 0, target2: 0 })
+            return .Ok(())
+        }
+        if cname == "helper_save_restriction" {
+            fn_insns.push(LimpleInsn { op: OP_SAVE_RESTRICTION, flags: fl, dst: dst_slot, arg_off: arg_off, arg_cnt: nargs.to_u32(), target1: 0, target2: 0 })
+            return .Ok(())
+        }
+        if cname == "helper_sanitizer_assert" {
+            fn_insns.push(LimpleInsn { op: OP_SANITIZER_ASSERT, flags: fl, dst: dst_slot, arg_off: arg_off, arg_cnt: nargs.to_u32(), target1: 0, target2: 0 })
+            return .Ok(())
+        }
+        if cname == "comp-maybe-gc-or-quit" {
+            fn_insns.push(LimpleInsn { op: OP_MAYBE_GC_QUIT, flags: fl, dst: dst_slot, arg_off: arg_off, arg_cnt: 0, target1: 0, target2: 0 })
+            return .Ok(())
+        }
+        if cname == "negate" {
+            let minus_idx = intern_cu_sym(mut sym_names, mut sym_map, "-")
+            fn_insns.push(LimpleInsn { op: OP_NEGATE, flags: fl, dst: dst_slot, arg_off: arg_off, arg_cnt: nargs.to_u32(), target1: minus_idx, target2: 0 })
+            return .Ok(())
+        }
+    }
+
+    let sym_idx = intern_cu_sym(mut sym_names, mut sym_map, cname)
+    let op = if call_op == "callref" { OP_CALLREF } else { OP_CALL }
+    fn_insns.push(LimpleInsn {
+        op: op,
+        flags: fl,
+        dst: dst_slot,
+        arg_off: arg_off,
+        arg_cnt: nargs.to_u32(),
+        target1: sym_idx,
+        target2: 0,
+    })
+    .Ok(())
+}
+
+priv fn compile_single_func(
+    mut vm: runtime.gc.Vm,
+    c_name: str,
+    func_val: u64,
+    non_mat_h: u64,
+    d_def_idx: u64,
+    d_eph_idx: u64,
+    func_by_cname: Map<str, u32>,
+    mut sym_names: Vec<str>,
+    mut sym_map: Map<str, u32>
+) -> Result<LimpleFunc, runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let is_lex = is_sym_named(vm, rec_get_slot(vm, func_val, 0) ?? runtime.value.V_NIL, "comp-func-l")
+    let fs_v = match call_elisp_1(mut vm, "comp-func-frame-size", func_val) {
+        .Ok(v) => v,
+        other => return .Err(other),
+    }
+    let frame_size: u32 = if runtime.value.is_fix(fs_v) && runtime.value.as_fix(fs_v) >= 0 {
+        runtime.value.as_fix(fs_v).to_u32()
+    } else {
+        0u32
+    }
+    let sp_v = match call_elisp_1(mut vm, "comp-func-speed", func_val) {
+        .Ok(v) => v,
+        other => return .Err(other),
+    }
+    let speed: i32 = if runtime.value.is_fix(sp_v) { runtime.value.as_fix(sp_v).to_i32() } else { 2 }
+    let sf_v = match call_elisp_1(mut vm, "comp-func-safety", func_val) {
+        .Ok(v) => v,
+        other => return .Err(other),
+    }
+    let safety: i32 = if runtime.value.is_fix(sf_v) { runtime.value.as_fix(sf_v).to_i32() } else { 1 }
+
+    let is_nargs = false
+    let min_args: i32 = 0
+    let max_args: i32 = 0
+    if is_lex {
+        let args_obj = match call_elisp_1(mut vm, "comp-func-l-args", func_val) {
+            .Ok(v) => v,
+            other => return .Err(other),
+        }
+        let a_tag = rec_get_slot(vm, args_obj, 0) ?? runtime.value.V_NIL
+        let a_min = rec_get_slot(vm, args_obj, 1) ?? runtime.value.mk_fix(0)
+        min_args = if runtime.value.is_fix(a_min) { runtime.value.as_fix(a_min).to_i32() } else { 0 }
+        if is_sym_named(vm, a_tag, "comp-nargs") {
+            is_nargs = true
+            let nonrest_v = rec_get_slot(vm, args_obj, 2) ?? runtime.value.mk_fix(0)
+            let rest_v = rec_get_slot(vm, args_obj, 3) ?? runtime.value.V_NIL
+            if rest_v != runtime.value.V_NIL {
+                max_args = -1
+            } else if runtime.value.is_fix(nonrest_v) {
+                max_args = runtime.value.as_fix(nonrest_v).to_i32()
+            } else {
+                max_args = -1
+            }
+        } else {
+            let a_max = rec_get_slot(vm, args_obj, 2) ?? runtime.value.mk_fix(0)
+            max_args = if runtime.value.is_fix(a_max) { runtime.value.as_fix(a_max).to_i32() } else { min_args }
+        }
+    }
+
+    let blocks_h = match call_elisp_1(mut vm, "comp-func-blocks", func_val) {
+        .Ok(v) => v,
+        other => return .Err(other),
+    }
+    let raw_blocks = extract_ht_str_keys(vm, blocks_h)
+    // Deterministic ordering: `"entry"` first, then remaining basic blocks sorted lexicographically!
+    let other_blocks: Vec<(str, u64)> = Vec.with_capacity(raw_blocks.len())
+    let entry_block_opt: Option<u64> = .None
+    for bi in 0..raw_blocks.len() {
+        if raw_blocks[bi].0 == "entry" {
+            entry_block_opt = .Some(raw_blocks[bi].1)
+        } else {
+            other_blocks.push((raw_blocks[bi].0.clone(), raw_blocks[bi].1))
+        }
+    }
+    sort_str_val_pairs(mut other_blocks)
+    let ordered_blocks: Vec<(str, u64)> = Vec.with_capacity(raw_blocks.len())
+    if entry_block_opt is .Some(eb) {
+        ordered_blocks.push(("entry", eb))
+    }
+    for bi in 0..other_blocks.len() {
+        ordered_blocks.push((other_blocks[bi].0.clone(), other_blocks[bi].1))
+    }
+
+    let fn_insns: Vec<LimpleInsn> = Vec.with_capacity(64)
+    let fn_args: Vec<LimpleArg> = Vec.with_capacity(128)
+    let bb_pc: Map<str, u32> = Map.new()
+    // Pending jump fixups: (insn_idx, which_target: 1 or 2, target_bb_name)
+    let fixups: Vec<(u64, u8, str)> = Vec.with_capacity(32)
+    let max_slot_seen: u32 = frame_size
+
+    for bi in 0..ordered_blocks.len() {
+        let bb_name = ordered_blocks[bi].0.clone()
+        let bb_val = ordered_blocks[bi].1
+        bb_pc.insert(bb_name, fn_insns.len().to_u32())
+
+        let insns_cur = rec_get_slot(vm, bb_val, BLOCK_INSNS) ?? runtime.value.V_NIL
+        let steps: u32 = 0
+        while runtime.value.is_cons(insns_cur) && steps < 1000000 {
+            let insn = vm.car_fast(insns_cur)
+            insns_cur = vm.cdr_fast(insns_cur)
+            steps += 1
+            if !runtime.value.is_cons(insn) { continue }
+            let op_sym = vm.car_fast(insn)
+            let op_name = sym_name_of(vm, op_sym)
+            let rest = vm.cdr_fast(insn)
+
+            if op_name == "comment" || op_name == "phi" || op_name == "assume" {
+                continue
+            }
+            if op_name == "jump" {
+                let tgt = sym_name_of(vm, if runtime.value.is_cons(rest) { vm.car_fast(rest) } else { runtime.value.V_NIL })
+                let idx = fn_insns.len()
+                fn_insns.push(LimpleInsn { op: OP_JUMP, flags: 0, dst: 0, arg_off: 0, arg_cnt: 0, target1: 0, target2: 0 })
+                fixups.push((idx, 1u8, tgt))
+                continue
+            }
+            if op_name == "cond-jump" {
+                let items = list_len_and_items(vm, rest)
+                if items.len() >= 4 {
+                    let a_mv = items[0]
+                    let b_mv = items[1]
+                    let t1_nm = sym_name_of(vm, items[2])
+                    let t2_nm = sym_name_of(vm, items[3])
+                    let a_is_nil = if mvar_imm_value(vm, a_mv) is .Some(v) { v == runtime.value.V_NIL } else { false }
+                    let b_is_nil = if mvar_imm_value(vm, b_mv) is .Some(v) { v == runtime.value.V_NIL } else { false }
+                    let a_arg = lower_mvar_rval(mut vm, a_mv, frame_size, non_mat_h, d_def_idx, d_eph_idx)?
+                    let b_arg = lower_mvar_rval(mut vm, b_mv, frame_size, non_mat_h, d_def_idx, d_eph_idx)?
+                    let aoff = fn_args.len().to_u32()
+                    fn_args.push(a_arg)
+                    fn_args.push(b_arg)
+                    let op = if a_is_nil || b_is_nil { OP_COND_JUMP_BASE_EQ } else { OP_COND_JUMP_EQ }
+                    let idx = fn_insns.len()
+                    fn_insns.push(LimpleInsn { op: op, flags: 0, dst: 0, arg_off: aoff, arg_cnt: 2, target1: 0, target2: 0 })
+                    fixups.push((idx, 1u8, t1_nm))
+                    fixups.push((idx, 2u8, t2_nm))
+                }
+                continue
+            }
+            if op_name == "cond-jump-narg-leq" {
+                let items = list_len_and_items(vm, rest)
+                if items.len() >= 3 {
+                    let n_val: u32 = if runtime.value.is_fix(items[0]) && runtime.value.as_fix(items[0]) >= 0 {
+                        runtime.value.as_fix(items[0]).to_u32()
+                    } else {
+                        0u32
+                    }
+                    let t1_nm = sym_name_of(vm, items[1])
+                    let t2_nm = sym_name_of(vm, items[2])
+                    let idx = fn_insns.len()
+                    fn_insns.push(LimpleInsn { op: OP_COND_JUMP_NARG_LEQ, flags: 0, dst: 0, arg_off: n_val, arg_cnt: 0, target1: 0, target2: 0 })
+                    fixups.push((idx, 1u8, t1_nm))
+                    fixups.push((idx, 2u8, t2_nm))
+                }
+                continue
+            }
+            if op_name == "push-handler" {
+                let items = list_len_and_items(vm, rest)
+                if items.len() >= 4 {
+                    let htype = sym_name_of(vm, items[0])
+                    let h_arg = lower_mvar_rval(mut vm, items[1], frame_size, non_mat_h, d_def_idx, d_eph_idx)?
+                    let hbb_nm = sym_name_of(vm, items[2])
+                    let gbb_nm = sym_name_of(vm, items[3])
+                    let aoff = fn_args.len().to_u32()
+                    fn_args.push(h_arg)
+                    let op = if htype == "catcher" { OP_PUSH_HANDLER_CATCH } else { OP_PUSH_HANDLER_CC }
+                    let idx = fn_insns.len()
+                    fn_insns.push(LimpleInsn { op: op, flags: 0, dst: 0, arg_off: aoff, arg_cnt: 1, target1: 0, target2: 0 })
+                    fixups.push((idx, 1u8, hbb_nm))
+                    fixups.push((idx, 2u8, gbb_nm))
+                }
+                continue
+            }
+            if op_name == "pop-handler" {
+                fn_insns.push(LimpleInsn { op: OP_POP_HANDLER, flags: 0, dst: 0, arg_off: 0, arg_cnt: 0, target1: 0, target2: 0 })
+                continue
+            }
+            if op_name == "fetch-handler" {
+                let dst_mv = if runtime.value.is_cons(rest) { vm.car_fast(rest) } else { runtime.value.V_NIL }
+                let dst_s = mvar_slot_idx(vm, dst_mv, frame_size)
+                if dst_s.to_u32() > max_slot_seen { max_slot_seen = dst_s.to_u32() }
+                fn_insns.push(LimpleInsn { op: OP_FETCH_HANDLER, flags: INSN_FLAG_HAS_DST, dst: dst_s, arg_off: 0, arg_cnt: 0, target1: 0, target2: 0 })
+                continue
+            }
+            if op_name == "set" {
+                let items = list_len_and_items(vm, rest)
+                if items.len() >= 2 {
+                    let dst_s = mvar_slot_idx(vm, items[0], frame_size)
+                    if dst_s.to_u32() > max_slot_seen { max_slot_seen = dst_s.to_u32() }
+                    let rhs = items[1]
+                    if is_comp_mvar(vm, rhs) {
+                        let r_arg = lower_mvar_rval(mut vm, rhs, frame_size, non_mat_h, d_def_idx, d_eph_idx)?
+                        let aoff = fn_args.len().to_u32()
+                        fn_args.push(r_arg)
+                        fn_insns.push(LimpleInsn { op: OP_MOVE, flags: INSN_FLAG_HAS_DST, dst: dst_s, arg_off: aoff, arg_cnt: 1, target1: 0, target2: 0 })
+                    } else if runtime.value.is_cons(rhs) {
+                        let rop = sym_name_of(vm, vm.car_fast(rhs))
+                        lower_call_insn(
+                            mut vm, rop, vm.cdr_fast(rhs), true, dst_s, frame_size,
+                            non_mat_h, d_def_idx, d_eph_idx, func_by_cname,
+                            mut sym_names, mut sym_map, mut fn_args, mut fn_insns,
+                        )?
+                    }
+                }
+                continue
+            }
+            if op_name == "call" || op_name == "callref" || op_name == "direct-call" || op_name == "direct-callref" {
+                lower_call_insn(
+                    mut vm, op_name, rest, false, 0u16, frame_size,
+                    non_mat_h, d_def_idx, d_eph_idx, func_by_cname,
+                    mut sym_names, mut sym_map, mut fn_args, mut fn_insns,
+                )?
+                continue
+            }
+            if op_name == "set-par-to-local" {
+                let items = list_len_and_items(vm, rest)
+                if items.len() >= 2 {
+                    let dst_s = mvar_slot_idx(vm, items[0], frame_size)
+                    if dst_s.to_u32() > max_slot_seen { max_slot_seen = dst_s.to_u32() }
+                    let p_idx: u32 = if runtime.value.is_fix(items[1]) && runtime.value.as_fix(items[1]) >= 0 {
+                        runtime.value.as_fix(items[1]).to_u32()
+                    } else {
+                        0u32
+                    }
+                    fn_insns.push(LimpleInsn { op: OP_SET_PAR, flags: INSN_FLAG_HAS_DST, dst: dst_s, arg_off: p_idx, arg_cnt: 0, target1: 0, target2: 0 })
+                }
+                continue
+            }
+            if op_name == "set-args-to-local" {
+                if runtime.value.is_cons(rest) {
+                    let dst_s = mvar_slot_idx(vm, vm.car_fast(rest), frame_size)
+                    if dst_s.to_u32() > max_slot_seen { max_slot_seen = dst_s.to_u32() }
+                    fn_insns.push(LimpleInsn { op: OP_SET_ARGS, flags: INSN_FLAG_HAS_DST, dst: dst_s, arg_off: 0, arg_cnt: 0, target1: 0, target2: 0 })
+                }
+                continue
+            }
+            if op_name == "set-rest-args-to-local" {
+                if runtime.value.is_cons(rest) {
+                    let dst_s = mvar_slot_idx(vm, vm.car_fast(rest), frame_size)
+                    if dst_s.to_u32() > max_slot_seen { max_slot_seen = dst_s.to_u32() }
+                    fn_insns.push(LimpleInsn { op: OP_SET_REST_ARGS, flags: INSN_FLAG_HAS_DST, dst: dst_s, arg_off: dst_s.to_u32(), arg_cnt: 0, target1: 0, target2: 0 })
+                }
+                continue
+            }
+            if op_name == "inc-args" {
+                fn_insns.push(LimpleInsn { op: OP_INC_ARGS, flags: 0, dst: 0, arg_off: 0, arg_cnt: 0, target1: 0, target2: 0 })
+                continue
+            }
+            if op_name == "setimm" {
+                let items = list_len_and_items(vm, rest)
+                if items.len() >= 2 {
+                    let dst_s = mvar_slot_idx(vm, items[0], frame_size)
+                    if dst_s.to_u32() > max_slot_seen { max_slot_seen = dst_s.to_u32() }
+                    let imm = items[1]
+                    if imm == runtime.value.V_NIL {
+                        let aoff = fn_args.len().to_u32()
+                        fn_args.push(LimpleArg { kind: ARG_NIL, val: 0 })
+                        fn_insns.push(LimpleInsn { op: OP_MOVE, flags: INSN_FLAG_HAS_DST, dst: dst_s, arg_off: aoff, arg_cnt: 1, target1: 0, target2: 0 })
+                    } else if imm == runtime.value.V_T {
+                        let aoff = fn_args.len().to_u32()
+                        fn_args.push(LimpleArg { kind: ARG_T, val: 0 })
+                        fn_insns.push(LimpleInsn { op: OP_MOVE, flags: INSN_FLAG_HAS_DST, dst: dst_s, arg_off: aoff, arg_cnt: 1, target1: 0, target2: 0 })
+                    } else if runtime.value.is_fix(imm) {
+                        let aoff = fn_args.len().to_u32()
+                        fn_args.push(LimpleArg { kind: ARG_FIX, val: imm })
+                        fn_insns.push(LimpleInsn { op: OP_MOVE, flags: INSN_FLAG_HAS_DST, dst: dst_s, arg_off: aoff, arg_cnt: 1, target1: 0, target2: 0 })
+                    } else {
+                        let rel = lookup_reloc(mut vm, imm, d_def_idx, d_eph_idx)?
+                        let op = if rel.0 { OP_SETIMM_EPH } else { OP_SETIMM_DEF }
+                        fn_insns.push(LimpleInsn { op: op, flags: INSN_FLAG_HAS_DST, dst: dst_s, arg_off: rel.1.to_u32(), arg_cnt: 0, target1: 0, target2: 0 })
+                    }
+                }
+                continue
+            }
+            if op_name == "return" {
+                let rv_mv = if runtime.value.is_cons(rest) { vm.car_fast(rest) } else { runtime.value.V_NIL }
+                let rv_arg = lower_mvar_rval(mut vm, rv_mv, frame_size, non_mat_h, d_def_idx, d_eph_idx)?
+                let aoff = fn_args.len().to_u32()
+                fn_args.push(rv_arg)
+                fn_insns.push(LimpleInsn { op: OP_RETURN, flags: 0, dst: 0, arg_off: aoff, arg_cnt: 1, target1: 0, target2: 0 })
+                continue
+            }
+            if op_name == "unreachable" {
+                fn_insns.push(LimpleInsn { op: OP_UNREACHABLE, flags: 0, dst: 0, arg_off: 0, arg_cnt: 0, target1: 0, target2: 0 })
+                continue
+            }
+        }
+    }
+
+    // Resolve all basic-block jump fixups
+    for fi in 0..fixups.len() {
+        let insn_idx = fixups[fi].0
+        let which = fixups[fi].1
+        let target_nm = fixups[fi].2.clone()
+        let pc = bb_pc.lookup(target_nm) ?? fn_insns.len().to_u32()
+        if which == 1u8 {
+            fn_insns[insn_idx].target1 = pc
+        } else {
+            fn_insns[insn_idx].target2 = pc
+        }
+    }
+
+    // Ensure scratch slot (`frame_size`) never aliases any numbered local slot
+    let final_fs = if max_slot_seen >= frame_size { max_slot_seen + 1 } else { frame_size }
+    .Ok(LimpleFunc {
+        c_name: c_name.clone(),
+        frame_size: final_fs,
+        is_lex: is_lex,
+        is_nargs: is_nargs,
+        min_args: min_args,
+        max_args: max_args,
+        speed: speed,
+        safety: safety,
+        insns: fn_insns,
+        args: fn_args,
+    })
+}
+
+pub fn compile_ctxt_to_eln_bytes(
+    mut vm: runtime.gc.Vm,
+    comp_ctxt: u64,
+    abi_hash: str
+) -> Result<Vec<u8>, runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let speed_v = match call_elisp_1(mut vm, "comp-ctxt-speed", comp_ctxt) {
+        .Ok(v) => v,
+        other => return .Err(other),
+    }
+    let debug_v = match call_elisp_1(mut vm, "comp-ctxt-debug", comp_ctxt) {
+        .Ok(v) => v,
+        other => return .Err(other),
+    }
+    let d_default = match call_elisp_1(mut vm, "comp-ctxt-d-default", comp_ctxt) {
+        .Ok(v) => v,
+        other => return .Err(other),
+    }
+    let d_ephemeral = match call_elisp_1(mut vm, "comp-ctxt-d-ephemeral", comp_ctxt) {
+        .Ok(v) => v,
+        other => return .Err(other),
+    }
+    let d_def_idx = match call_elisp_1(mut vm, "comp-data-container-idx", d_default) {
+        .Ok(v) => v,
+        other => return .Err(other),
+    }
+    let d_def_l = match call_elisp_1(mut vm, "comp-data-container-l", d_default) {
+        .Ok(v) => v,
+        other => return .Err(other),
+    }
+    let d_eph_idx = match call_elisp_1(mut vm, "comp-data-container-idx", d_ephemeral) {
+        .Ok(v) => v,
+        other => return .Err(other),
+    }
+    let d_eph_l = match call_elisp_1(mut vm, "comp-data-container-l", d_ephemeral) {
+        .Ok(v) => v,
+        other => return .Err(other),
+    }
+    let fdocs_v = match call_elisp_1(mut vm, "comp-ctxt-function-docs", comp_ctxt) {
+        .Ok(v) => v,
+        other => return .Err(other),
+    }
+    let non_mat_h = match call_elisp_1(mut vm, "comp-ctxt-non-materializable-objs-h", comp_ctxt) {
+        .Ok(v) => v,
+        other => return .Err(other),
+    }
+    let funcs_h = match call_elisp_1(mut vm, "comp-ctxt-funcs-h", comp_ctxt) {
+        .Ok(v) => v,
+        other => return .Err(other),
+    }
+
+    // Build `optimize_qualities` alist: `((native-comp-speed . SPEED) (native-comp-debug . DEBUG) (gccjit . (16 2 1)))`
+    let optim_qly = match build_optim_qualities(mut vm, speed_v, debug_v) {
+        .Ok(v) => v,
+        .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
+    }
+    let def_vec = match call_elisp_1(mut vm, "vconcat", d_def_l) {
+        .Ok(v) => v,
+        other => return .Err(other),
+    }
+    let eph_vec = match call_elisp_1(mut vm, "vconcat", d_eph_l) {
+        .Ok(v) => v,
+        other => return .Err(other),
+    }
+
+    let optim_qly_text = serialize_static_obj(mut vm, optim_qly)?
+    let fdoc_text = serialize_static_obj(mut vm, fdocs_v)?
+    let data_def_text = serialize_static_obj(mut vm, def_vec)?
+    let data_eph_text = serialize_static_obj(mut vm, eph_vec)?
+
+    // Sort functions deterministically by `c_name` before lowering so direct-call indices & binary output are bit-exact!
+    let fn_pairs = extract_ht_str_keys(vm, funcs_h)
+    sort_str_val_pairs(mut fn_pairs)
+    let func_by_cname: Map<str, u32> = Map.new()
+    for fi in 0..fn_pairs.len() {
+        func_by_cname.insert(fn_pairs[fi].0.clone(), fi.to_u32())
+    }
+
+    let sym_names: Vec<str> = Vec.with_capacity(64)
+    let sym_map: Map<str, u32> = Map.new()
+    let funcs: Vec<LimpleFunc> = Vec.with_capacity(fn_pairs.len())
+    let top_idx: i32 = -1
+    let late_idx: i32 = -1
+    for fi in 0..fn_pairs.len() {
+        let cname = fn_pairs[fi].0.clone()
+        let fval = fn_pairs[fi].1
+        if cname == "top_level_run" { top_idx = fi.to_i32() }
+        if cname == "late_top_level_run" { late_idx = fi.to_i32() }
+        let lf = compile_single_func(
+            mut vm, cname, fval, non_mat_h, d_def_idx, d_eph_idx,
+            func_by_cname, mut sym_names, mut sym_map,
+        )?
+        funcs.push(move lf)
+    }
+
+    let cu = CompUnitCode {
+        abi_hash: abi_hash.clone(),
+        optim_qly_text: optim_qly_text,
+        fdoc_text: fdoc_text,
+        data_def_text: data_def_text,
+        data_eph_text: data_eph_text,
+        sym_names: sym_names,
+        sym_ids: Vec.new(),
+        funcs: funcs,
+        func_by_cname: func_by_cname,
+        top_level_idx: top_idx,
+        late_top_level_idx: late_idx,
+    }
+    .Ok(encode_eln_bytes(cu))
+}
+
+priv fn build_optim_qualities(
+    mut vm: runtime.gc.Vm,
+    speed_v: u64,
+    debug_v: u64
+) -> Result<u64, runtime.pool.HeapError> {
+    let s_spd = runtime.obarray.intern_str(mut vm, "native-comp-speed")?
+    let s_dbg = runtime.obarray.intern_str(mut vm, "native-comp-debug")?
+    let s_gcc = runtime.obarray.intern_str(mut vm, "gccjit")?
+    let v3 = vm.alloc_cons(runtime.value.mk_fix(1), runtime.value.V_NIL)?
+    let v2 = vm.alloc_cons(runtime.value.mk_fix(2), v3)?
+    let v1 = vm.alloc_cons(runtime.value.mk_fix(16), v2)?
+    let p3 = vm.alloc_cons(s_gcc, v1)?
+    let p2 = vm.alloc_cons(s_dbg, debug_v)?
+    let p1 = vm.alloc_cons(s_spd, speed_v)?
+    let l3 = vm.alloc_cons(p3, runtime.value.V_NIL)?
+    let l2 = vm.alloc_cons(p2, l3)?
+    vm.alloc_cons(p1, l2)
+}
+
+// =========================================================================
+// LIMPLE Runtime Execution Engine (Zero-Alloc Frame on `vm.arg_stack`!)
+// =========================================================================
+
+pub fn intern_unit_syms(mut vm: runtime.gc.Vm, cu_id: u32) {
+    let ui = cu_id.to_u64()
+    if vm.host.is_empty() || ui >= vm.host[0].native_comp.units.len() { return }
+    let n = vm.host[0].native_comp.units[ui].sym_names.len()
+    let ids: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let nm = vm.host[0].native_comp.units[ui].sym_names[i].clone()
+        let sid: u32 = match runtime.obarray.intern_str(mut vm, nm) {
+            .Ok(sv) => runtime.symbol.sym_id_of(sv) ?? 0u32,
+            .Err(_) => 0u32,
+        }
+        ids.push(sid)
+    }
+    vm.host[0].native_comp.units[ui].sym_ids = ids
+}
+
+@inline(always)
+priv fn eval_limple_arg(
+    vm: runtime.gc.Vm,
+    arg: LimpleArg,
+    frame_base: u64,
+    frame_len: u64,
+    data_vec: u64,
+    data_eph: u64
+) -> u64 {
+    if arg.kind == ARG_SLOT {
+        if arg.val < frame_len { return vm.arg_stack[frame_base + arg.val] }
+        return runtime.value.V_NIL
+    }
+    if arg.kind == ARG_FIX { return arg.val }
+    if arg.kind == ARG_NIL { return runtime.value.V_NIL }
+    if arg.kind == ARG_T { return runtime.value.V_T }
+    if arg.kind == ARG_RELOC_DEF {
+        if runtime.value.is_veclike(data_vec) {
+            if vm.vec_get(data_vec, arg.val) is .Ok(v) { return v }
+        }
+        return runtime.value.V_NIL
+    }
+    if arg.kind == ARG_RELOC_EPH {
+        if runtime.value.is_veclike(data_eph) {
+            if vm.vec_get(data_eph, arg.val) is .Ok(v) { return v }
+        }
+        return runtime.value.V_NIL
+    }
+    runtime.value.V_NIL
+}
+
+priv fn cond_spec_matches(vm: runtime.gc.Vm, cond_spec: u64, sig_sym: u32) -> bool {
+    if cond_spec == runtime.value.V_NIL { return false }
+    if cond_spec == runtime.value.V_T { return true }
+    if runtime.symbol.sym_id_of(cond_spec) is .Some(hid) {
+        return runtime.control.condition_matches(vm, sig_sym, hid)
+    }
+    if runtime.value.is_cons(cond_spec) {
+        let cur = cond_spec
+        let steps: u32 = 0
+        while runtime.value.is_cons(cur) && steps < 256 {
+            let item = vm.car_fast(cur)
+            if runtime.symbol.sym_id_of(item) is .Some(hid) {
+                if runtime.control.condition_matches(vm, sig_sym, hid) {
+                    return true
+                }
+            }
+            cur = vm.cdr_fast(cur)
+            steps += 1
+        }
+    }
+    false
+}
+
+priv fn unwind_limple_to(
+    mut vm: runtime.gc.Vm,
+    mut unwinds: Vec<LimpleUnwind>,
+    target_len: u64
+) -> Option<runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let err_override: Option<runtime.control.Control> = .None
+    while unwinds.len() > target_len {
+        let u = unwinds.pop() ?? break
+        if u.kind == UW_SPECBIND {
+            runtime.eval.spec_unwind_to(mut vm, u.spec_mark)
+        } else if u.kind == UW_UNWIND_PROTECT {
+            let hfn = vm.root_get(.Stack, u.root_idx)
+            vm.root_set(.Stack, u.root_idx, runtime.value.V_NIL)
+            if hfn != runtime.value.V_NIL {
+                let empty_a: Vec<u64> = Vec.new()
+                let is_fn = match call_elisp_1(mut vm, "functionp", hfn) {
+                    .Ok(v) => v != runtime.value.V_NIL,
+                    _ => false,
+                }
+                if is_fn {
+                    match runtime.eval.funcall(mut vm, hfn, empty_a.view_of()) {
+                        .Ok(_) => (),
+                        other => {
+                            if err_override is .None { err_override = .Some(other) }
+                        },
+                    }
+                }
+            }
+        } else if u.kind == UW_SAVE_CURRENT_BUF {
+            core.host.ensure_host(mut vm)
+            if u.buf_id != editor.buffer.BUF_NONE && vm.host[0].buffers.is_alive(u.buf_id) {
+                let old_b = vm.host[0].buffers.current_buffer()
+                if old_b != u.buf_id {
+                    let _ = vm.host[0].buffers.set_buffer(u.buf_id)
+                    core.host_editor.switch_buffer_locals(mut vm, old_b, u.buf_id)
+                }
+            }
+        } else if u.kind == UW_SAVE_EXCURSION {
+            core.host.ensure_host(mut vm)
+            let old_b = vm.host[0].buffers.current_buffer()
+            let st = editor.buffer.SaveExcursionState {
+                marker_id: u.exc_marker_id,
+                saved_buf: u.exc_saved_buf,
+            }
+            vm.host[0].buffers.save_excursion_restore(st)
+            let new_b = vm.host[0].buffers.current_buffer()
+            core.host_editor.switch_buffer_locals(mut vm, old_b, new_b)
+        } else if u.kind == UW_SAVE_RESTRICTION {
+            core.host.ensure_host(mut vm)
+            let st = editor.buffer.SaveRestrictionState {
+                buf_id: u.res_buf,
+                was_widened: u.res_was_widened,
+                beg_marker: u.res_beg_marker,
+                end_marker: u.res_end_marker,
+                labeled_stamp: u.res_labeled_stamp,
+            }
+            vm.host[0].buffers.save_restriction_restore(st)
+        }
+    }
+    err_override
+}
+
+/// Fast-path inline dispatch for unadvised hot primitives (respects `advice-add` / `cl-letf` redefinition!).
+priv fn dispatch_limple_call(
+    mut vm: runtime.gc.Vm,
+    sym_id: u32,
+    args: [u64]
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let si = sym_id.to_u64()
+    if si >= vm.syms.len() || (vm.syms[si].flags & runtime.symbol.SYM_FBOUND) == 0 {
+        return .Signal { sym: runtime.symbol.SYM_VOID_FUNCTION, data: runtime.symbol.sym_val_of(sym_id) }
+    }
+    let fn_v = vm.syms[si].func
+    let n = args.len()
+    // Fast inline paths ONLY when the symbol is still bound to a raw C primitive (`is_subr`)!
+    // If redefined or advised (`advice-add`, `cl-letf`), fall through to full `funcall`!
+    if runtime.value.is_subr(fn_v) {
+        let nm = vm.sym_names[si].clone()
+        if n == 1 {
+            let a0 = args[0]
+            if nm == "consp" { return .Ok(core.host.bool_val(runtime.value.is_cons(a0))) }
+            if nm == "null" || nm == "not" { return .Ok(core.host.bool_val(a0 == runtime.value.V_NIL)) }
+            if nm == "listp" { return .Ok(core.host.bool_val(a0 == runtime.value.V_NIL || runtime.value.is_cons(a0))) }
+            if nm == "symbolp" { return .Ok(core.host.bool_val(runtime.subr_data.unwrap_sym_id(vm, a0) is .Some(_))) }
+            if nm == "stringp" { return .Ok(core.host.bool_val(runtime.value.is_str(a0))) }
+            if nm == "integerp" { return .Ok(core.host.bool_val(is_integer_val(vm, a0))) }
+            if nm == "numberp" { return .Ok(core.host.bool_val(is_integer_val(vm, a0) || runtime.value.is_float(a0))) }
+            if nm == "car" {
+                if runtime.value.is_cons(a0) { return .Ok(vm.car_fast(a0)) }
+                if a0 == runtime.value.V_NIL { return .Ok(runtime.value.V_NIL) }
+                return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: a0 }
+            }
+            if nm == "cdr" {
+                if runtime.value.is_cons(a0) { return .Ok(vm.cdr_fast(a0)) }
+                if a0 == runtime.value.V_NIL { return .Ok(runtime.value.V_NIL) }
+                return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: a0 }
+            }
+            if nm == "car-safe" {
+                return .Ok(if runtime.value.is_cons(a0) { vm.car_fast(a0) } else { runtime.value.V_NIL })
+            }
+            if nm == "cdr-safe" {
+                return .Ok(if runtime.value.is_cons(a0) { vm.cdr_fast(a0) } else { runtime.value.V_NIL })
+            }
+            if nm == "1+" && runtime.value.is_fix(a0) {
+                let x = runtime.value.as_fix(a0)
+                if x < runtime.value.MOST_POSITIVE_FIXNUM {
+                    return .Ok(runtime.value.mk_fix(x + 1))
+                }
+            }
+            if nm == "1-" && runtime.value.is_fix(a0) {
+                let x = runtime.value.as_fix(a0)
+                if x > runtime.value.MOST_NEGATIVE_FIXNUM {
+                    return .Ok(runtime.value.mk_fix(x - 1))
+                }
+            }
+        } else if n == 2 {
+            let a0 = args[0]
+            let a1 = args[1]
+            if nm == "eq" { return .Ok(core.host.bool_val(vm.eq_val(a0, a1))) }
+            if nm == "cons" {
+                return match vm.alloc_cons(a0, a1) {
+                    .Ok(c) => .Ok(c),
+                    .Err(he) => runtime.control.sig_of_heap_err(he),
+                }
+            }
+            if nm == "setcar" {
+                if !runtime.value.is_cons(a0) {
+                    return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: a0 }
+                }
+                return match vm.setcar(a0, a1) {
+                    .Ok(()) => .Ok(a1),
+                    .Err(he) => runtime.control.sig_of_heap_err(he),
+                }
+            }
+            if nm == "setcdr" {
+                if !runtime.value.is_cons(a0) {
+                    return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: a0 }
+                }
+                return match vm.setcdr(a0, a1) {
+                    .Ok(()) => .Ok(a1),
+                    .Err(he) => runtime.control.sig_of_heap_err(he),
+                }
+            }
+            if runtime.value.is_fix(a0) && runtime.value.is_fix(a1) {
+                let x = runtime.value.as_fix(a0)
+                let y = runtime.value.as_fix(a1)
+                if nm == "+" {
+                    if runtime.value.fix_add_checked(a0, a1) is .Some(r) { return .Ok(r) }
+                } else if nm == "-" {
+                    if runtime.value.fix_sub_checked(a0, a1) is .Some(r) { return .Ok(r) }
+                } else if nm == "*" {
+                    if runtime.value.fix_mul_checked(a0, a1) is .Some(r) { return .Ok(r) }
+                } else if nm == "<" {
+                    return .Ok(core.host.bool_val(x < y))
+                } else if nm == ">" {
+                    return .Ok(core.host.bool_val(x > y))
+                } else if nm == "<=" {
+                    return .Ok(core.host.bool_val(x <= y))
+                } else if nm == ">=" {
+                    return .Ok(core.host.bool_val(x >= y))
+                } else if nm == "=" {
+                    return .Ok(core.host.bool_val(x == y))
+                }
+            }
+        }
+    }
+    runtime.eval.funcall(mut vm, fn_v, args)
+}
+
+priv fn exec_limple_func(
+    mut vm: runtime.gc.Vm,
+    cu_val: u64,
+    cu_id: u32,
+    fn_idx: u32,
+    call_args: [u64]
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let ui = cu_id.to_u64()
+    let fi = fn_idx.to_u64()
+    if vm.host.is_empty() || ui >= vm.host[0].native_comp.units.len() {
+        return .Signal { sym: runtime.symbol.SYM_ERROR, data: runtime.value.V_NIL }
+    }
+    if fi >= vm.host[0].native_comp.units[ui].funcs.len() {
+        return .Signal { sym: runtime.symbol.SYM_ERROR, data: runtime.value.V_NIL }
+    }
+
+    let frame_size = vm.host[0].native_comp.units[ui].funcs[fi].frame_size.to_u64()
+    let frame_len = frame_size + 1 // extra slot `frame_size` for `'scratch`
+    let is_nargs = vm.host[0].native_comp.units[ui].funcs[fi].is_nargs
+    let max_args_i = vm.host[0].native_comp.units[ui].funcs[fi].max_args
+    let n_insns = vm.host[0].native_comp.units[ui].funcs[fi].insns.len()
+
+    // Allocate GC-rooted & cons-compacted frame directly on `vm.arg_stack`!
+    // Layout: [cu_val_slot] [param_args...] [local_frame[0..frame_len]]
+    let stack_save = vm.arg_stack.len()
+    let nargs = call_args.len()
+    let par_count: u64 = if !is_nargs && max_args_i > 0 && max_args_i.to_u64() > nargs {
+        max_args_i.to_u64()
+    } else {
+        nargs
+    }
+    vm.arg_stack.reserve(1 + par_count + frame_len)
+    let cu_slot = stack_save
+    vm.arg_stack.push(cu_val)
+    let par_base = stack_save + 1
+    for i in 0..nargs { vm.arg_stack.push(call_args[i]) }
+    for _ in nargs..par_count { vm.arg_stack.push(runtime.value.V_NIL) }
+    let frame_base = par_base + par_count
+    for _ in 0..frame_len { vm.arg_stack.push(runtime.value.V_NIL) }
+
+    let root_save = vm.root_len(.Stack)
+    let handler_save = vm.handlers.len()
+    let unwinds: Vec<LimpleUnwind> = Vec.new()
+    let handlers: Vec<LimpleHandler> = Vec.new()
+    let arg_cursor: u64 = 0
+    let pc: u64 = 0
+    let result: runtime.control.Control = .Ok(runtime.value.V_NIL)
+
+    while pc < n_insns {
+        let insn = vm.host[0].native_comp.units[ui].funcs[fi].insns[pc]
+        let cur_cu = vm.arg_stack[cu_slot]
+        let data_vec = rec_get_slot(vm, cur_cu, CU_SLOT_DATA_VEC) ?? runtime.value.V_NIL
+        let data_eph = rec_get_slot(vm, cur_cu, CU_SLOT_DATA_EPH_VEC) ?? runtime.value.V_NIL
+        let op = insn.op
+
+        if op == OP_JUMP {
+            pc = insn.target1.to_u64()
+            continue
+        }
+        if op == OP_COND_JUMP_BASE_EQ || op == OP_COND_JUMP_EQ {
+            let aoff = insn.arg_off.to_u64()
+            let a_arg = vm.host[0].native_comp.units[ui].funcs[fi].args[aoff]
+            let b_arg = vm.host[0].native_comp.units[ui].funcs[fi].args[aoff + 1]
+            let av = eval_limple_arg(vm, a_arg, frame_base, frame_len, data_vec, data_eph)
+            let bv = eval_limple_arg(vm, b_arg, frame_base, frame_len, data_vec, data_eph)
+            let eq = if op == OP_COND_JUMP_BASE_EQ { av == bv } else { vm.eq_val(av, bv) }
+            pc = if eq { insn.target1.to_u64() } else { insn.target2.to_u64() }
+            continue
+        }
+        if op == OP_COND_JUMP_NARG_LEQ {
+            let cmp_n = insn.arg_off.to_u64()
+            pc = if nargs <= cmp_n { insn.target1.to_u64() } else { insn.target2.to_u64() }
+            continue
+        }
+        if op == OP_MOVE {
+            let aoff = insn.arg_off.to_u64()
+            let src_arg = vm.host[0].native_comp.units[ui].funcs[fi].args[aoff]
+            let v = eval_limple_arg(vm, src_arg, frame_base, frame_len, data_vec, data_eph)
+            let dst = insn.dst.to_u64()
+            if dst < frame_len { vm.arg_stack[frame_base + dst] = v }
+            pc += 1
+            continue
+        }
+        if op == OP_SETIMM_DEF || op == OP_SETIMM_EPH {
+            let vec = if op == OP_SETIMM_DEF { data_vec } else { data_eph }
+            let v = if runtime.value.is_veclike(vec) {
+                match vm.vec_get(vec, insn.arg_off.to_u64()) {
+                    .Ok(x) => x,
+                    .Err(_) => runtime.value.V_NIL,
+                }
+            } else {
+                runtime.value.V_NIL
+            }
+            let dst = insn.dst.to_u64()
+            if dst < frame_len { vm.arg_stack[frame_base + dst] = v }
+            pc += 1
+            continue
+        }
+        if op == OP_SET_PAR {
+            let pidx = insn.arg_off.to_u64()
+            let v = if pidx < par_count { vm.arg_stack[par_base + pidx] } else { runtime.value.V_NIL }
+            let dst = insn.dst.to_u64()
+            if dst < frame_len { vm.arg_stack[frame_base + dst] = v }
+            pc += 1
+            continue
+        }
+        if op == OP_SET_ARGS {
+            let v = if arg_cursor < nargs { vm.arg_stack[par_base + arg_cursor] } else { runtime.value.V_NIL }
+            let dst = insn.dst.to_u64()
+            if dst < frame_len { vm.arg_stack[frame_base + dst] = v }
+            pc += 1
+            continue
+        }
+        if op == OP_INC_ARGS {
+            arg_cursor += 1
+            pc += 1
+            continue
+        }
+        if op == OP_SET_REST_ARGS {
+            let slot_n = insn.arg_off.to_u64()
+            let list_v = runtime.value.V_NIL
+            if nargs > slot_n && arg_cursor < nargs {
+                let rem = nargs - slot_n
+                let end_i = if arg_cursor + rem <= nargs { arg_cursor + rem } else { nargs }
+                let j = end_i
+                while j > arg_cursor {
+                    j -= 1
+                    let item = vm.arg_stack[par_base + j]
+                    match vm.alloc_cons(item, list_v) {
+                        .Ok(c) => { list_v = c },
+                        .Err(he) => {
+                            result = runtime.control.sig_of_heap_err(he)
+                            break
+                        },
+                    }
+                }
+            }
+            if !(result is .Ok(_)) { break }
+            let dst = insn.dst.to_u64()
+            if dst < frame_len { vm.arg_stack[frame_base + dst] = list_v }
+            pc += 1
+            continue
+        }
+        if op == OP_PUSH_HANDLER_CATCH || op == OP_PUSH_HANDLER_CC {
+            let aoff = insn.arg_off.to_u64()
+            let h_arg = vm.host[0].native_comp.units[ui].funcs[fi].args[aoff]
+            let hv = eval_limple_arg(vm, h_arg, frame_base, frame_len, data_vec, data_eph)
+            let c_ridx = vm.root_len(.Stack)
+            vm.root_push(.Stack, hv)
+            let v_ridx = vm.root_len(.Stack)
+            vm.root_push(.Stack, runtime.value.V_NIL)
+            let vm_hmark = vm.handlers.len()
+            let hkind = if op == OP_PUSH_HANDLER_CATCH {
+                runtime.control.HandlerKind.Catch
+            } else {
+                runtime.control.HandlerKind.ConditionCase
+            }
+            vm.handlers.push(runtime.control.Handler {
+                tag_or_clauses: hv,
+                specpdl_top: vm.specpdl.len().to_u32(),
+                lex_top: vm.lex_stack.len().to_u32(),
+                arg_top: vm.arg_stack.len().to_u32(),
+                eval_depth: 0u32,
+                kind: hkind,
+            })
+            handlers.push(LimpleHandler {
+                is_catch: op == OP_PUSH_HANDLER_CATCH,
+                cond_root_idx: c_ridx,
+                caught_root_idx: v_ridx,
+                handler_pc: insn.target1,
+                unwind_mark: unwinds.len().to_u32(),
+                spec_mark: vm.specpdl.len().to_u32(),
+                arg_mark: vm.arg_stack.len(),
+                vm_handler_mark: vm_hmark,
+                active: true,
+            })
+            pc = insn.target2.to_u64()
+            continue
+        }
+        if op == OP_POP_HANDLER {
+            if !handlers.is_empty() {
+                let top_i = handlers.len() - 1
+                let hmark = handlers[top_i].vm_handler_mark
+                if vm.handlers.len() > hmark {
+                    vm.handlers.truncate(hmark)
+                }
+                handlers.truncate(top_i)
+            }
+            pc += 1
+            continue
+        }
+        if op == OP_FETCH_HANDLER {
+            let v = runtime.value.V_NIL
+            if !handlers.is_empty() {
+                match try handlers.pop() {
+                    .Ok(h) => {
+                        if vm.handlers.len() > h.vm_handler_mark {
+                            vm.handlers.truncate(h.vm_handler_mark)
+                        }
+                        v = vm.root_get(.Stack, h.caught_root_idx)
+                        vm.root_set(.Stack, h.caught_root_idx, runtime.value.V_NIL)
+                    },
+                    .Err(_) => (),
+                }
+            }
+            let dst = insn.dst.to_u64()
+            if dst < frame_len { vm.arg_stack[frame_base + dst] = v }
+            pc += 1
+            continue
+        }
+        if op == OP_RETURN {
+            let aoff = insn.arg_off.to_u64()
+            let r_arg = vm.host[0].native_comp.units[ui].funcs[fi].args[aoff]
+            let rv = eval_limple_arg(vm, r_arg, frame_base, frame_len, data_vec, data_eph)
+            result = .Ok(rv)
+            break
+        }
+        if op == OP_UNREACHABLE {
+            result = .Ok(runtime.value.V_NIL)
+            break
+        }
+        if op == OP_MAYBE_GC_QUIT {
+            vm.host[0].native_comp.quit_counter += 1
+            if vm.host[0].native_comp.quit_counter >= 512 {
+                vm.host[0].native_comp.quit_counter = 0
+                let qf_i = runtime.symbol.SYM_QUIT_FLAG.to_u64()
+                let iq_i = runtime.symbol.SYM_INHIBIT_QUIT.to_u64()
+                if vm.syms[qf_i].val != runtime.value.V_NIL
+                    && vm.syms[iq_i].val == runtime.value.V_NIL
+                {
+                    result = .Quit
+                    break
+                }
+                if vm.live_count() * 4 >= vm.capacity() * 3 {
+                    let _ = vm.gc_collect()
+                }
+            }
+            pc += 1
+            continue
+        }
+
+        // Calls and runtime helpers that may produce non-local `Control`
+        let step_ctrl: runtime.control.Control = if op == OP_SET_INTERNAL {
+            let aoff = insn.arg_off.to_u64()
+            let s_arg = vm.host[0].native_comp.units[ui].funcs[fi].args[aoff]
+            let v_arg = vm.host[0].native_comp.units[ui].funcs[fi].args[aoff + 1]
+            let sv = eval_limple_arg(vm, s_arg, frame_base, frame_len, data_vec, data_eph)
+            let vv = eval_limple_arg(vm, v_arg, frame_base, frame_len, data_vec, data_eph)
+            match runtime.subr_data.unwrap_sym_id(vm, sv) {
+                .Some(sid) => runtime.eval.set_dynamic_var(mut vm, sid, vv),
+                .None => .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: sv },
+            }
+        } else if op == OP_SPECBIND {
+            let aoff = insn.arg_off.to_u64()
+            let s_arg = vm.host[0].native_comp.units[ui].funcs[fi].args[aoff]
+            let v_arg = vm.host[0].native_comp.units[ui].funcs[fi].args[aoff + 1]
+            let sv = eval_limple_arg(vm, s_arg, frame_base, frame_len, data_vec, data_eph)
+            let vv = eval_limple_arg(vm, v_arg, frame_base, frame_len, data_vec, data_eph)
+            match runtime.subr_data.unwrap_sym_id(vm, sv) {
+                .Some(sid) => {
+                    let sm = vm.specpdl.len().to_u32()
+                    runtime.eval.spec_bind_dyn(mut vm, sid, vv)
+                    unwinds.push(LimpleUnwind {
+                        kind: UW_SPECBIND,
+                        spec_mark: sm,
+                        root_idx: 0,
+                        buf_id: 0,
+                        exc_marker_id: 0,
+                        exc_saved_buf: 0,
+                        res_buf: 0,
+                        res_beg_marker: 0,
+                        res_end_marker: 0,
+                        res_labeled_stamp: 0,
+                        res_was_widened: false,
+                    })
+                    .Ok(runtime.value.V_NIL)
+                },
+                .None => .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: sv },
+            }
+        } else if op == OP_UNBIND_N {
+            let aoff = insn.arg_off.to_u64()
+            let n_arg = vm.host[0].native_comp.units[ui].funcs[fi].args[aoff]
+            let nv = eval_limple_arg(vm, n_arg, frame_base, frame_len, data_vec, data_eph)
+            let cnt: u64 = if runtime.value.is_fix(nv) && runtime.value.as_fix(nv) > 0 {
+                runtime.value.as_fix(nv).to_u64()
+            } else {
+                0
+            }
+            let target = if unwinds.len() > cnt { unwinds.len() - cnt } else { 0 }
+            match unwind_limple_to(mut vm, mut unwinds, target) {
+                .Some(err_c) => err_c,
+                .None => .Ok(runtime.value.V_NIL),
+            }
+        } else if op == OP_UNWIND_PROTECT {
+            let aoff = insn.arg_off.to_u64()
+            let h_arg = vm.host[0].native_comp.units[ui].funcs[fi].args[aoff]
+            let hv = eval_limple_arg(vm, h_arg, frame_base, frame_len, data_vec, data_eph)
+            let ridx = vm.root_len(.Stack)
+            vm.root_push(.Stack, hv)
+            unwinds.push(LimpleUnwind {
+                kind: UW_UNWIND_PROTECT,
+                spec_mark: 0,
+                root_idx: ridx,
+                buf_id: 0,
+                exc_marker_id: 0,
+                exc_saved_buf: 0,
+                res_buf: 0,
+                res_beg_marker: 0,
+                res_end_marker: 0,
+                res_labeled_stamp: 0,
+                res_was_widened: false,
+            })
+            .Ok(runtime.value.V_NIL)
+        } else if op == OP_SAVE_CURRENT_BUF {
+            core.host.ensure_host(mut vm)
+            let cur_b = vm.host[0].buffers.current_buffer()
+            unwinds.push(LimpleUnwind {
+                kind: UW_SAVE_CURRENT_BUF,
+                spec_mark: 0,
+                root_idx: 0,
+                buf_id: cur_b,
+                exc_marker_id: 0,
+                exc_saved_buf: 0,
+                res_buf: 0,
+                res_beg_marker: 0,
+                res_end_marker: 0,
+                res_labeled_stamp: 0,
+                res_was_widened: false,
+            })
+            .Ok(runtime.value.V_NIL)
+        } else if op == OP_SAVE_EXCURSION {
+            core.host.ensure_host(mut vm)
+            let se = vm.host[0].buffers.save_excursion_save()
+            unwinds.push(LimpleUnwind {
+                kind: UW_SAVE_EXCURSION,
+                spec_mark: 0,
+                root_idx: 0,
+                buf_id: 0,
+                exc_marker_id: se.marker_id,
+                exc_saved_buf: se.saved_buf,
+                res_buf: 0,
+                res_beg_marker: 0,
+                res_end_marker: 0,
+                res_labeled_stamp: 0,
+                res_was_widened: false,
+            })
+            .Ok(runtime.value.V_NIL)
+        } else if op == OP_SAVE_RESTRICTION {
+            core.host.ensure_host(mut vm)
+            let sr = vm.host[0].buffers.save_restriction_save()
+            unwinds.push(LimpleUnwind {
+                kind: UW_SAVE_RESTRICTION,
+                spec_mark: 0,
+                root_idx: 0,
+                buf_id: 0,
+                exc_marker_id: 0,
+                exc_saved_buf: 0,
+                res_buf: sr.buf_id,
+                res_beg_marker: sr.beg_marker,
+                res_end_marker: sr.end_marker,
+                res_labeled_stamp: sr.labeled_stamp,
+                res_was_widened: sr.was_widened,
+            })
+            .Ok(runtime.value.V_NIL)
+        } else if op == OP_SANITIZER_ASSERT {
+            let aoff = insn.arg_off.to_u64()
+            let v_arg = vm.host[0].native_comp.units[ui].funcs[fi].args[aoff]
+            let vv = eval_limple_arg(vm, v_arg, frame_base, frame_len, data_vec, data_eph)
+            .Ok(vv)
+        } else if op == OP_NEGATE {
+            let aoff = insn.arg_off.to_u64()
+            let x_arg = vm.host[0].native_comp.units[ui].funcs[fi].args[aoff]
+            let xv = eval_limple_arg(vm, x_arg, frame_base, frame_len, data_vec, data_eph)
+            let m_idx = insn.target1.to_u64()
+            let m_sid = if m_idx < vm.host[0].native_comp.units[ui].sym_ids.len() {
+                vm.host[0].native_comp.units[ui].sym_ids[m_idx]
+            } else {
+                0u32
+            }
+            let m_si = m_sid.to_u64()
+            let m_is_raw = m_sid != 0 && m_si < vm.syms.len()
+                && runtime.value.is_subr(vm.syms[m_si].func)
+            if m_is_raw && runtime.value.is_fix(xv) {
+                if runtime.value.fix_neg_checked(xv) is .Some(neg_v) {
+                    .Ok(neg_v)
+                } else {
+                    let cargs: [u64; 1] = [xv]
+                    dispatch_limple_call(mut vm, m_sid, cargs)
+                }
+            } else {
+                let cargs: [u64; 1] = [xv]
+                dispatch_limple_call(mut vm, m_sid, cargs)
+            }
+        } else if op == OP_DIRECT_CALL || op == OP_DIRECT_CALLREF {
+            let acnt = insn.arg_cnt.to_u64()
+            let aoff = insn.arg_off.to_u64()
+            let cargs: Vec<u64> = Vec.with_capacity(acnt)
+            for k in 0..acnt {
+                let la = vm.host[0].native_comp.units[ui].funcs[fi].args[aoff + k]
+                cargs.push(eval_limple_arg(vm, la, frame_base, frame_len, data_vec, data_eph))
+            }
+            exec_limple_func(mut vm, cur_cu, cu_id, insn.target1, cargs.view_of())
+        } else {
+            // OP_CALL / OP_CALLREF
+            let acnt = insn.arg_cnt.to_u64()
+            let aoff = insn.arg_off.to_u64()
+            let cargs: Vec<u64> = Vec.with_capacity(acnt)
+            for k in 0..acnt {
+                let la = vm.host[0].native_comp.units[ui].funcs[fi].args[aoff + k]
+                cargs.push(eval_limple_arg(vm, la, frame_base, frame_len, data_vec, data_eph))
+            }
+            let s_idx = insn.target1.to_u64()
+            let c_sid = if s_idx < vm.host[0].native_comp.units[ui].sym_ids.len() {
+                vm.host[0].native_comp.units[ui].sym_ids[s_idx]
+            } else {
+                0u32
+            }
+            dispatch_limple_call(mut vm, c_sid, cargs.view_of())
+        }
+
+        match step_ctrl {
+            .Ok(rv) => {
+                if (insn.flags & INSN_FLAG_HAS_DST) != 0 {
+                    let dst = insn.dst.to_u64()
+                    if dst < frame_len { vm.arg_stack[frame_base + dst] = rv }
+                }
+                pc += 1
+            },
+            .Signal { sym, data } => {
+                let caught = false
+                let hi = handlers.len()
+                while hi > 0 {
+                    hi -= 1
+                    if !handlers[hi].active || handlers[hi].is_catch { continue }
+                    let cond_spec = vm.root_get(.Stack, handlers[hi].cond_root_idx)
+                    if cond_spec_matches(vm, cond_spec, sym) {
+                        let target_pc = handlers[hi].handler_pc.to_u64()
+                        let uw_mark = handlers[hi].unwind_mark.to_u64()
+                        let sp_mark = handlers[hi].spec_mark
+                        let err_cell = match runtime.eval.take_or_alloc_error_cell(mut vm, sym, data) {
+                            .Ok(c) => c,
+                            .Err(he) => {
+                                result = runtime.control.sig_of_heap_err(he)
+                                break
+                            },
+                        }
+                        handlers[hi].active = false
+                        let hmark = handlers[hi].vm_handler_mark
+                        if vm.handlers.len() > hmark { vm.handlers.truncate(hmark) }
+                        let c_ridx = handlers[hi].caught_root_idx
+                        vm.root_set(.Stack, c_ridx, err_cell)
+                        handlers.truncate(hi + 1)
+                        let _ = unwind_limple_to(mut vm, mut unwinds, uw_mark)
+                        runtime.eval.spec_unwind_to(mut vm, sp_mark)
+                        pc = target_pc
+                        caught = true
+                        break
+                    }
+                }
+                if !caught {
+                    result = .Signal { sym: sym, data: data }
+                    break
+                }
+            },
+            .Throw { tag, val } => {
+                let caught = false
+                let hi = handlers.len()
+                while hi > 0 {
+                    hi -= 1
+                    if !handlers[hi].active || !handlers[hi].is_catch { continue }
+                    let htag = vm.root_get(.Stack, handlers[hi].cond_root_idx)
+                    if vm.eq_val(tag, htag) {
+                        let target_pc = handlers[hi].handler_pc.to_u64()
+                        let uw_mark = handlers[hi].unwind_mark.to_u64()
+                        let sp_mark = handlers[hi].spec_mark
+                        handlers[hi].active = false
+                        let hmark = handlers[hi].vm_handler_mark
+                        if vm.handlers.len() > hmark { vm.handlers.truncate(hmark) }
+                        let c_ridx = handlers[hi].caught_root_idx
+                        vm.root_set(.Stack, c_ridx, val)
+                        handlers.truncate(hi + 1)
+                        let _ = unwind_limple_to(mut vm, mut unwinds, uw_mark)
+                        runtime.eval.spec_unwind_to(mut vm, sp_mark)
+                        pc = target_pc
+                        caught = true
+                        break
+                    }
+                }
+                if !caught {
+                    result = .Throw { tag: tag, val: val }
+                    break
+                }
+            },
+            .Quit => {
+                let caught = false
+                let hi = handlers.len()
+                while hi > 0 {
+                    hi -= 1
+                    if !handlers[hi].active || handlers[hi].is_catch { continue }
+                    let cond_spec = vm.root_get(.Stack, handlers[hi].cond_root_idx)
+                    if cond_spec_matches(vm, cond_spec, runtime.symbol.SYM_QUIT) {
+                        let target_pc = handlers[hi].handler_pc.to_u64()
+                        let uw_mark = handlers[hi].unwind_mark.to_u64()
+                        let sp_mark = handlers[hi].spec_mark
+                        let qcell = match vm.alloc_cons(runtime.symbol.sym_val_of(runtime.symbol.SYM_QUIT), runtime.value.V_NIL) {
+                            .Ok(c) => c,
+                            .Err(he) => {
+                                result = runtime.control.sig_of_heap_err(he)
+                                break
+                            },
+                        }
+                        handlers[hi].active = false
+                        let hmark = handlers[hi].vm_handler_mark
+                        if vm.handlers.len() > hmark { vm.handlers.truncate(hmark) }
+                        let c_ridx = handlers[hi].caught_root_idx
+                        vm.root_set(.Stack, c_ridx, qcell)
+                        handlers.truncate(hi + 1)
+                        let _ = unwind_limple_to(mut vm, mut unwinds, uw_mark)
+                        runtime.eval.spec_unwind_to(mut vm, sp_mark)
+                        pc = target_pc
+                        caught = true
+                        break
+                    }
+                }
+                if !caught {
+                    result = .Quit
+                    break
+                }
+            },
+            .Exit(code) => {
+                result = .Exit(code)
+                break
+            },
+        }
+    }
+
+    // Unwind any remaining frame unwind entries on exit (non-local exit or cleanup)
+    if !unwinds.is_empty() {
+        let _ = unwind_limple_to(mut vm, mut unwinds, 0)
+    }
+    if vm.handlers.len() > handler_save {
+        vm.handlers.truncate(handler_save)
+    }
+    while vm.root_len(.Stack) > root_save {
+        let _ = vm.root_pop(.Stack)
+    }
+    vm.arg_stack.truncate(stack_save)
+    result
+}
+
+/// Calls a `native-comp-function` Record (handles BOTH lexical and dynamic-scope `lisp/d` functions!).
+pub fn call_native_comp_function(
+    mut vm: runtime.gc.Vm,
+    fn_val: u64,
+    args: [u64]
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if !is_native_comp_function(vm, fn_val) {
+        return .Signal { sym: runtime.symbol.SYM_INVALID_FUNCTION, data: fn_val }
+    }
+    let cu_id_v = rec_get_slot(vm, fn_val, NF_SLOT_CU_ID) ?? runtime.value.mk_fix(0)
+    let fn_idx_v = rec_get_slot(vm, fn_val, NF_SLOT_FN_IDX) ?? runtime.value.mk_fix(0)
+    let min_v = rec_get_slot(vm, fn_val, NF_SLOT_MIN_ARGS) ?? runtime.value.mk_fix(0)
+    let max_v = rec_get_slot(vm, fn_val, NF_SLOT_MAX_ARGS) ?? runtime.value.mk_fix(-1)
+    let is_dyn = (rec_get_slot(vm, fn_val, NF_SLOT_IS_DYN) ?? runtime.value.V_NIL) != runtime.value.V_NIL
+    let cu_val = rec_get_slot(vm, fn_val, NF_SLOT_COMP_UNIT) ?? runtime.value.V_NIL
+
+    let cu_id = runtime.value.as_fix(cu_id_v).to_u32()
+    let fn_idx = runtime.value.as_fix(fn_idx_v).to_u32()
+    let min_a = runtime.value.as_fix(min_v)
+    let max_a = runtime.value.as_fix(max_v)
+    let nargs = args.len().to_i64()
+
+    if nargs < min_a || (max_a >= 0 && nargs > max_a) {
+        let d2 = match vm.alloc_cons(runtime.value.mk_fix(nargs), runtime.value.V_NIL) {
+            .Ok(c) => c,
+            .Err(_) => runtime.value.V_NIL,
+        }
+        let d1 = match vm.alloc_cons(fn_val, d2) {
+            .Ok(c) => c,
+            .Err(_) => fn_val,
+        }
+        return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: d1 }
+    }
+
+    if !is_dyn {
+        return exec_limple_func(mut vm, cu_val, cu_id, fn_idx, args)
+    }
+
+    // Dynamic-scope `lisp/d` function (`eval.c:3403-3494`): bind `lambda-list` dynamically, then call with 0 args!
+    let llist = rec_get_slot(vm, fn_val, NF_SLOT_LAMBDA_LIST) ?? runtime.value.V_NIL
+    let spec_mark = vm.specpdl.len().to_u32()
+    let cur = llist
+    let arg_i: u64 = 0
+    let optional = false
+    let rest = false
+    let steps: u32 = 0
+    while runtime.value.is_cons(cur) && steps < 4096 {
+        let sym_v = vm.strip_sym_pos_if_enabled(vm.car_fast(cur))
+        cur = vm.cdr_fast(cur)
+        steps += 1
+        let .Some(sid) = runtime.symbol.sym_id_of(sym_v) else {
+            runtime.eval.spec_unwind_to(mut vm, spec_mark)
+            return .Signal { sym: runtime.symbol.SYM_INVALID_FUNCTION, data: fn_val }
+        }
+        if sid == runtime.symbol.SYM_AMP_OPTIONAL {
+            optional = true
+            continue
+        }
+        if sid == runtime.symbol.SYM_AMP_REST {
+            rest = true
+            continue
+        }
+        if rest {
+            let rlist = runtime.value.V_NIL
+            let j = args.len()
+            while j > arg_i {
+                j -= 1
+                match vm.alloc_cons(args[j], rlist) {
+                    .Ok(c) => { rlist = c },
+                    .Err(he) => {
+                        runtime.eval.spec_unwind_to(mut vm, spec_mark)
+                        return runtime.control.sig_of_heap_err(he)
+                    },
+                }
+            }
+            runtime.eval.spec_bind_dyn(mut vm, sid, rlist)
+            arg_i = args.len()
+            rest = false
+        } else if arg_i < args.len() {
+            runtime.eval.spec_bind_dyn(mut vm, sid, args[arg_i])
+            arg_i += 1
+        } else if optional {
+            runtime.eval.spec_bind_dyn(mut vm, sid, runtime.value.V_NIL)
+        } else {
+            runtime.eval.spec_unwind_to(mut vm, spec_mark)
+            return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: fn_val }
+        }
+    }
+    let empty_a: Vec<u64> = Vec.new()
+    let res = exec_limple_func(mut vm, cu_val, cu_id, fn_idx, empty_a.view_of())
+    runtime.eval.spec_unwind_to(mut vm, spec_mark)
+    res
+}
+
+pub fn run_unit_top_level(
+    mut vm: runtime.gc.Vm,
+    cu_val: u64,
+    cu_id: u32,
+    late_load: bool
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let ui = cu_id.to_u64()
+    if vm.host.is_empty() || ui >= vm.host[0].native_comp.units.len() {
+        return .Ok(runtime.value.V_NIL)
+    }
+    let idx = if late_load {
+        vm.host[0].native_comp.units[ui].late_top_level_idx
+    } else {
+        vm.host[0].native_comp.units[ui].top_level_idx
+    }
+    if idx < 0 {
+        return .Ok(runtime.value.V_NIL)
+    }
+    let args: [u64; 1] = [cu_val]
+    exec_limple_func(mut vm, cu_val, cu_id, idx.to_u32(), args)
+}

@@ -491,7 +491,7 @@ priv fn sym_name_eq(vm: runtime.gc.Vm, v: u64, expected: str) -> bool {
     if runtime.symbol.sym_id_of(v) is .Some(sid) {
         let si = sid.to_u64()
         if si < vm.syms.len() {
-            return vm.syms[si].name == expected
+            return vm.sym_names[si] == expected
         }
     }
     false
@@ -703,6 +703,33 @@ pub fn read_elc_form(
                     return .Err(.InvalidSyntax { detail: "invalid-propertized-string", offset: pos })
                 }
                 val = elems[0]
+                if elems.len() > 1 {
+                    if ((elems.len() - 1) % 3) != 0 {
+                        return .Err(.InvalidSyntax { detail: "invalid-propertized-string-runs", offset: pos })
+                    }
+                    let runs: Vec<runtime.pool.StrPropRun> = Vec.with_capacity((elems.len() - 1) / 3)
+                    let ri: u64 = 1
+                    while ri + 2 < elems.len() {
+                        let bv = elems[ri]
+                        let ev = elems[ri + 1]
+                        let pv = elems[ri + 2]
+                        if !runtime.value.is_fix(bv) || !runtime.value.is_fix(ev) {
+                            return .Err(.InvalidSyntax { detail: "invalid-propertized-string-bounds", offset: pos })
+                        }
+                        let b_i = runtime.value.as_fix(bv)
+                        let e_i = runtime.value.as_fix(ev)
+                        if b_i < 0 || e_i < b_i {
+                            return .Err(.InvalidSyntax { detail: "invalid-propertized-string-bounds", offset: pos })
+                        }
+                        if b_i < e_i && pv != runtime.value.V_NIL {
+                            runs.push(runtime.pool.StrPropRun { beg: b_i.to_u64(), end: e_i.to_u64(), plist: pv })
+                        }
+                        ri += 3
+                    }
+                    if !runs.is_empty() {
+                        vm.set_str_props(runtime.value.as_idx(val).to_u32(), move runs)
+                    }
+                }
                 let pbase = f.state.to_u64()
                 if prop_pending.len() > pbase {
                     labels.reserve(prop_pending.len() - pbase)
@@ -948,7 +975,8 @@ pub fn read_elc_form(
                         .Err(he) => return .Err(.Heap { err: he }),
                     }
                 } else if c == '&' {
-                    // Bool-vector `#&N"..."` (requires at least 1 digit for N)
+                    // Bool-vector `#&N"..."` (requires at least 1 digit for N; pass `bstart` at `#&` to reader!)
+                    let bstart = pos
                     pos += 2
                     let dstart = pos
                     while pos < n && is_digit_byte(src[pos]) {
@@ -957,7 +985,7 @@ pub fn read_elc_form(
                     if pos == dstart || pos >= n || src[pos] != '"' {
                         return .Err(.InvalidSyntax { detail: "invalid-bool-vector", offset: pos })
                     }
-                    match runtime.reader.read_from_bytes(mut vm, src, pos) {
+                    match runtime.reader.read_from_bytes(mut vm, src, bstart) {
                         .Ok(sr) => { val = sr.0; pos = sr.1 },
                         .Err(he) => return .Err(.Heap { err: he }),
                     }

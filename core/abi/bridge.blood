@@ -92,6 +92,38 @@ pub fn BmRpcState.zero() -> BmRpcState {
     }
 }
 
+/// Exact `@repr(C)` mirror of `BmJitCtx` in `abi/c_bridge/abi_trampoline.c`.
+@repr(C)
+pub struct BmJitCtx {
+    pub stack_ptr: u64
+    pub sp: u64
+    pub consts_ptr: u64
+    pub cons_ptr: u64
+    pub cons_len: u64
+    pub syms_ptr: u64
+    pub syms_len: u64
+    pub exit_pc: u64
+    pub ret_val: u64
+    pub override_plist_id: u64
+    pub flags: u64
+}
+
+pub fn BmJitCtx.zero() -> BmJitCtx {
+    BmJitCtx {
+        stack_ptr: 0,
+        sp: 0,
+        consts_ptr: 0,
+        cons_ptr: 0,
+        cons_len: 0,
+        syms_ptr: 0,
+        syms_len: 0,
+        exit_pc: 0,
+        ret_val: 0,
+        override_plist_id: 0,
+        flags: 0,
+    }
+}
+
 pub extern service AbiBridge {
     fn get_env_template(mut out: abi.env.EmacsEnvRaw, priv_members: u64) = "bm_abi_get_env_template"
     fn get_runtime_template(mut out: abi.env.EmacsRuntimeRaw, priv_members: u64) = "bm_abi_get_runtime_template"
@@ -124,6 +156,16 @@ pub extern service AbiBridge {
         mut rpc: BmRpcState,
         @ptr mut locals: [abi.env.LocalSlot]
     ) -> i32 = "bm_abi_fiber_call_start"
+
+    fn fiber_call_imm(
+        depth: u32,
+        fn_ptr: u64,
+        data_ptr: u64,
+        @ptr raw_vals: [u64],
+        nargs: i64,
+        mut rpc: BmRpcState,
+        @ptr mut locals: [abi.env.LocalSlot]
+    ) -> i32 = "bm_abi_fiber_call_imm"
 
     fn fiber_resume(
         depth: u32,
@@ -228,6 +270,17 @@ pub extern service AbiBridge {
         mut out_local: [u8],
         mut out_remote: [u8]
     ) -> i32 = "bm_abi_net_tcp_accept"
+    fn net_udp_recvfrom(
+        fd: i32,
+        timeout_ms: i32,
+        mut out_buf: [u8],
+        mut out_remote: [u8]
+    ) -> i32 = "bm_abi_net_udp_recvfrom"
+    fn net_udp_sendto(
+        fd: i32,
+        data: [u8],
+        remote: [u8]
+    ) -> i32 = "bm_abi_net_udp_sendto"
     fn net_unix_listen(
         path: [u8],
         is_dgram: i32,
@@ -260,6 +313,7 @@ pub extern service AbiBridge {
     fn write_file_slices(path: [u8], head: [u8], tail: [u8]) -> i32 = "bm_abi_write_file_slices"
     fn set_nonblock(fd: i32) -> i32 = "bm_abi_set_nonblock"
     fn write_fd_nb(fd: i32, buf: [u8]) -> i32 = "bm_abi_write_fd_nb"
+    fn set_child_env(env_blob: [u8]) = "bm_abi_set_child_env"
     fn spawn_callproc(
         argv_blob: [u8],
         argc: i32,
@@ -354,4 +408,254 @@ pub extern service AbiBridge {
     fn tty_enter_raw(fd: i32) -> i32 = "bm_abi_tty_enter_raw"
     fn tty_restore() = "bm_abi_tty_restore"
     fn tty_get_size(fd: i32, mut out_cols: u16, mut out_rows: u16) -> i32 = "bm_abi_tty_get_size"
+    fn zlib_inflate_into(src: [u8], mut dst: [u8], mut out_written: u64) -> i32 = "bm_abi_zlib_inflate_into"
+    fn zlib_inflate_alloc(src: [u8], max_output: u64, mut out_ptr: u64, mut out_len: u64) -> i32 = "bm_abi_zlib_inflate_alloc"
+    fn free_raw(ptr: u64) = "bm_abi_free_raw"
+    fn jit_probe_layouts(
+        cons_pair: [runtime.pool.Cons],
+        mut out_info: [u64]
+    ) -> i32 = "bm_abi_jit_probe_layouts"
+    fn jit_probe_syms(
+        syms_pair: [runtime.symbol.SymbolCell],
+        mut out_info: [u64]
+    ) -> i32 = "bm_abi_jit_probe_syms"
+    fn jit_alloc(code: [u8]) -> u64 = "bm_abi_jit_alloc"
+    fn jit_free(ptr: u64, len: u64) = "bm_abi_jit_free"
+    fn jit_exec(
+        entry_ptr: u64,
+        mut ctx: BmJitCtx,
+        @ptr mut stack: [u64],
+        @ptr consts: [u64],
+        const_base: u64,
+        mut cons: [runtime.pool.Cons],
+        mut syms: [runtime.symbol.SymbolCell]
+    ) -> u64 = "bm_abi_jit_exec"
+    fn jit_exec_fast(
+        entry_ptr: u64,
+        mut ctx: BmJitCtx,
+        @ptr mut stack: [u64],
+        @ptr consts: [u64],
+        @ptr mut cons: [runtime.pool.Cons],
+        @ptr mut syms: [runtime.symbol.SymbolCell]
+    ) -> u64 = "bm_abi_jit_exec_fast"
+    fn inotify_add_watch(ifd: i32, path: [u8], mask: u32) -> i32 = "bm_abi_inotify_add_watch"
+
+    // System & daemon helpers (`cli/daemon.blood`)
+    fn getuid() -> u32 = "bm_abi_getuid"
+    fn getpid() -> i32 = "bm_abi_getpid"
+    fn chmod_path(path: [u8], mode: u32) -> i32 = "bm_abi_chmod_path"
+    fn set_umask(mask: u32) -> u32 = "bm_abi_set_umask"
+    fn daemon_fork() -> i32 = "bm_abi_daemon_fork"
+
+    // Dynamic `libtree-sitter` C ABI bridge (`treesit.c`)
+    fn ts_available() -> i32 = "bm_abi_ts_available"
+    fn ts_abi_version(min_compat: i32) -> u32 = "bm_abi_ts_abi_version"
+    fn ts_load_language(
+        lib_path: [u8],
+        sym_name: [u8],
+        mut out_lang: u64,
+        mut out_abi: u32,
+        mut real_buf: [u8],
+        mut real_len: u64,
+        mut err_buf: [u8],
+        mut err_len: u64
+    ) -> i32 = "bm_abi_ts_load_language"
+    fn ts_parser_new(lang_ptr: u64) -> u64 = "bm_abi_ts_parser_new"
+    fn ts_parser_delete(parser_ptr: u64) = "bm_abi_ts_parser_delete"
+    fn ts_parser_language(parser_ptr: u64) -> u64 = "bm_abi_ts_parser_language"
+    fn ts_parser_set_ranges(parser_ptr: u64, ranges_buf: [u8], count: u32) -> i32 = "bm_abi_ts_parser_set_ranges"
+    fn ts_parser_parse_string(parser_ptr: u64, old_tree: u64, text: [u8]) -> u64 = "bm_abi_ts_parser_parse_string"
+    fn ts_tree_delete(tree_ptr: u64) = "bm_abi_ts_tree_delete"
+    fn ts_tree_edit(
+        tree_ptr: u64,
+        start_byte: u32,
+        old_end_byte: u32,
+        new_end_byte: u32,
+        start_row: u32,
+        start_col: u32,
+        old_end_row: u32,
+        old_end_col: u32,
+        new_end_row: u32,
+        new_end_col: u32
+    ) = "bm_abi_ts_tree_edit"
+    fn ts_tree_root_node(tree_ptr: u64, mut out_node: [u8]) -> i32 = "bm_abi_ts_tree_root_node"
+    fn ts_tree_changed_ranges(
+        old_tree: u64,
+        new_tree: u64,
+        mut out_buf: [u8],
+        mut out_cnt: u32
+    ) -> i32 = "bm_abi_ts_tree_changed_ranges"
+    fn ts_node_info(
+        node_buf: [u8],
+        mut out_sb: u32,
+        mut out_eb: u32,
+        mut out_flags: u32,
+        mut out_cc: u32,
+        mut out_ncc: u32
+    ) -> i32 = "bm_abi_ts_node_info"
+    fn ts_node_type(node_buf: [u8], mut out_buf: [u8], mut out_len: u64) -> i32 = "bm_abi_ts_node_type"
+    fn ts_node_string(node_buf: [u8], mut out_buf: [u8], mut out_len: u64) -> i32 = "bm_abi_ts_node_string"
+    fn ts_node_eq(a_buf: [u8], b_buf: [u8]) -> i32 = "bm_abi_ts_node_eq"
+    fn ts_node_nav(
+        node_buf: [u8],
+        op: i32,
+        arg0: u32,
+        arg1: u32,
+        field_name: [u8],
+        mut out_node: [u8]
+    ) -> i32 = "bm_abi_ts_node_nav"
+    fn ts_node_field_name_for_child(
+        node_buf: [u8],
+        idx: u32,
+        mut out_buf: [u8],
+        mut out_len: u64
+    ) -> i32 = "bm_abi_ts_node_field_name_for_child"
+    fn ts_cursor_new(node_buf: [u8]) -> u64 = "bm_abi_ts_cursor_new"
+    fn ts_cursor_delete(cur_ptr: u64) = "bm_abi_ts_cursor_delete"
+    fn ts_cursor_op(cur_ptr: u64, op: i32, arg: u32, mut out_node: [u8]) -> i32 = "bm_abi_ts_cursor_op"
+    fn ts_query_new(lang_ptr: u64, src: [u8], mut err_off: u32, mut err_typ: u32) -> u64 = "bm_abi_ts_query_new"
+    fn ts_query_delete(query_ptr: u64) = "bm_abi_ts_query_delete"
+    fn ts_query_pattern_count(query_ptr: u64) -> u32 = "bm_abi_ts_query_pattern_count"
+    fn ts_query_predicates(
+        query_ptr: u64,
+        pattern_idx: u32,
+        mut out_buf: [u8],
+        mut out_len: u64
+    ) -> i32 = "bm_abi_ts_query_predicates"
+    fn ts_qcursor_new() -> u64 = "bm_abi_ts_qcursor_new"
+    fn ts_qcursor_delete(qc_ptr: u64) = "bm_abi_ts_qcursor_delete"
+    fn ts_qcursor_exec(
+        qc_ptr: u64,
+        query_ptr: u64,
+        node_buf: [u8],
+        has_range: i32,
+        start_byte: u32,
+        end_byte: u32
+    ) = "bm_abi_ts_qcursor_exec"
+    fn ts_qcursor_next_match(
+        qc_ptr: u64,
+        query_ptr: u64,
+        mut pat_idx: u32,
+        mut cap_cnt: u32,
+        mut nodes_buf: [u8],
+        mut names_buf: [u8],
+        mut names_len: u64
+    ) -> i32 = "bm_abi_ts_qcursor_next_match"
+
+    // Dynamic `libdbus-1` C ABI bridge (`dbusbind.c`)
+    fn dbus_available(mut out_buf: [u8], mut out_len: u64) -> i32 = "bm_abi_dbus_available"
+    fn dbus_parse_address(addr: [u8], mut err_buf: [u8], mut err_len: u64) -> i32 = "bm_abi_dbus_parse_address"
+    fn dbus_validate(kind: i32, s: [u8], mut err_buf: [u8], mut err_len: u64) -> i32 = "bm_abi_dbus_validate"
+    fn dbus_open_bus(
+        bus_kind: i32,
+        addr: [u8],
+        is_priv: i32,
+        mut out_conn: u64,
+        mut out_refc: i64,
+        mut err_buf: [u8],
+        mut err_len: u64
+    ) -> i32 = "bm_abi_dbus_open_bus"
+    fn dbus_close_bus(conn: u64, is_priv: i32) = "bm_abi_dbus_close_bus"
+    fn dbus_get_unique_name(conn: u64, mut out_buf: [u8], mut out_len: u64) -> i32 = "bm_abi_dbus_get_unique_name"
+    fn dbus_is_connected(conn: u64) -> i32 = "bm_abi_dbus_is_connected"
+    fn dbus_fd_open(path: [u8]) -> i32 = "bm_abi_dbus_fd_open"
+    fn dbus_fd_close(fd: i32) -> i32 = "bm_abi_dbus_fd_close"
+    fn dbus_send_message(
+        conn: u64,
+        mtype: i32,
+        dest: [u8],
+        path: [u8],
+        iface: [u8],
+        member: [u8],
+        reply_serial: u32,
+        err_name: [u8],
+        timeout_ms: i32,
+        auth_flag: i32,
+        has_handler: i32,
+        arg_blob: [u8],
+        mut out_serial: u32,
+        mut err_buf: [u8],
+        mut err_len: u64
+    ) -> i32 = "bm_abi_dbus_send_message"
+    fn dbus_pop_message(
+        conn: u64,
+        timeout_ms: i32,
+        mut out_mtype: i32,
+        mut out_serial: u32,
+        mut out_reply_serial: u32,
+        mut out_blob: [u8],
+        mut out_len: u64
+    ) -> i32 = "bm_abi_dbus_pop_message"
+
+    // Native Linux PGTK GUI bridge (`pgtk_bridge.c`: GTK3/GDK3/Cairo/PangoCairo/HarfBuzz/GdkPixbuf)
+    fn pgtk_init() -> i32 = "bm_abi_pgtk_init"
+    fn pgtk_display_info(
+        mut out_w: i32,
+        mut out_h: i32,
+        mut out_scale: i32,
+        mut out_wayland: i32
+    ) -> i32 = "bm_abi_pgtk_display_info"
+    fn pgtk_create_frame(
+        parent_id: i32,
+        width_px: i32,
+        height_px: i32,
+        title: [u8],
+        undecorated: i32,
+        no_accept_focus: i32
+    ) -> i32 = "bm_abi_pgtk_create_frame"
+    fn pgtk_destroy_frame(win_id: i32) -> i32 = "bm_abi_pgtk_destroy_frame"
+    fn pgtk_shutdown() = "bm_abi_pgtk_shutdown"
+    fn pgtk_set_title(win_id: i32, title: [u8]) -> i32 = "bm_abi_pgtk_set_title"
+    fn pgtk_set_font(win_id: i32, font_desc: [u8]) -> i32 = "bm_abi_pgtk_set_font"
+    fn pgtk_resize_frame(win_id: i32, width_px: i32, height_px: i32) -> i32 = "bm_abi_pgtk_resize_frame"
+    fn pgtk_move_frame(win_id: i32, x: i32, y: i32) -> i32 = "bm_abi_pgtk_move_frame"
+    fn pgtk_raise_frame(win_id: i32) -> i32 = "bm_abi_pgtk_raise_frame"
+    fn pgtk_set_visible(win_id: i32, visible: i32) -> i32 = "bm_abi_pgtk_set_visible"
+    fn pgtk_get_geometry(
+        win_id: i32,
+        mut out_w_px: i32,
+        mut out_h_px: i32,
+        mut out_cw: i32,
+        mut out_ch: i32,
+        mut out_scale: i32,
+        mut out_focused: i32
+    ) -> i32 = "bm_abi_pgtk_get_geometry"
+    fn pgtk_begin_frame(win_id: i32, bg_rgb: u32) -> i32 = "bm_abi_pgtk_begin_frame"
+    fn pgtk_fill_rect(win_id: i32, x: i32, y: i32, w: i32, h: i32, rgb: u32) -> i32 = "bm_abi_pgtk_fill_rect"
+    fn pgtk_draw_text(
+        win_id: i32,
+        x: i32,
+        y: i32,
+        utf8: [u8],
+        fg_rgb: u32,
+        bg_rgb: u32,
+        style_flags: u32
+    ) -> i32 = "bm_abi_pgtk_draw_text"
+    fn pgtk_draw_cursor(win_id: i32, x: i32, y: i32, w: i32, h: i32, rgb: u32, style: i32) -> i32 = "bm_abi_pgtk_draw_cursor"
+    fn pgtk_draw_image_bytes(
+        win_id: i32,
+        x: i32,
+        y: i32,
+        max_w: i32,
+        max_h: i32,
+        data: [u8],
+        mut out_w: i32,
+        mut out_h: i32
+    ) -> i32 = "bm_abi_pgtk_draw_image_bytes"
+    fn pgtk_end_frame(win_id: i32) -> i32 = "bm_abi_pgtk_end_frame"
+    fn pgtk_poll_event(
+        timeout_ms: i32,
+        mut out_kind: i32,
+        mut out_win_id: i32,
+        mut out_a: i64,
+        mut out_b: i64,
+        mut out_c: i64,
+        mut out_d: i64,
+        mut out_text: [u8],
+        mut out_text_len: u64
+    ) -> i32 = "bm_abi_pgtk_poll_event"
+    fn pgtk_set_clipboard(sel_kind: i32, data: [u8]) -> i32 = "bm_abi_pgtk_set_clipboard"
+    fn pgtk_get_clipboard(sel_kind: i32, mut out_buf: [u8], mut out_len: u64) -> i32 = "bm_abi_pgtk_get_clipboard"
+    fn pgtk_clear_clipboard(sel_kind: i32) -> i32 = "bm_abi_pgtk_clear_clipboard"
+    fn pgtk_set_im_enabled(enabled: i32) -> i32 = "bm_abi_pgtk_set_im_enabled"
 }

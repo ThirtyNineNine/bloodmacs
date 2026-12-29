@@ -291,7 +291,7 @@ priv fn print_batch_backtrace_if_enabled(
         return
     }
     let sym_name = if sig_sym.to_u64() < vm.syms.len() {
-        vm.syms[sig_sym.to_u64()].name.clone()
+        vm.sym_names[sig_sym.to_u64()].clone()
     } else {
         "error"
     }
@@ -530,13 +530,40 @@ priv fn parse_nonneg_env_i64(s: str, fallback: i64) -> i64 {
 }
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
-    provide { abi.bridge.AbiBridge } {
+    provide { abi.bridge.AbiBridge, std.os.Libc } {
         run_cli_main()?
     }
 }
 
-priv fn run_cli_main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, abi.bridge.AbiBridge } fails { std.sys.IoError } {
+priv fn is_invoked_as_emacsclient() -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.read("/proc/self/cmdline") {
+        .Ok(bs) => {
+            let end: u64 = 0
+            while end < bs.len() && bs[end] != 0u8 {
+                end += 1
+            }
+            if end == 0 { return false }
+            let arg0 = std.text.from_utf8_lossy(bs.view_of()[0..end])
+            arg0 == "emacsclient" || arg0.ends_with("/emacsclient")
+        },
+        .Err(_) => false,
+    }
+}
+
+priv fn run_cli_main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, abi.bridge.AbiBridge, std.os.Libc } fails { std.sys.IoError } {
     let raw_args = std.os.args()
+    if is_invoked_as_emacsclient() {
+        let rc = cli.daemon.run_emacsclient(raw_args)
+        return if rc == 0 { 0u8 } else { 1u8 }
+    }
+    if !raw_args.is_empty() && raw_args[0] == "--emacsclient" {
+        let sub: Vec<str> = Vec.with_capacity(raw_args.len() - 1)
+        for j in 1..raw_args.len() {
+            sub.push(raw_args[j].clone())
+        }
+        let rc = cli.daemon.run_emacsclient(sub.view_of())
+        return if rc == 0 { 0u8 } else { 1u8 }
+    }
     let opts = match cli.args.parse_args(raw_args) {
         .Ok(o) => o,
         .Err(msg) => {
@@ -642,8 +669,12 @@ priv fn run_cli_main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std
     } else {
         core.host.init_session_vars(mut vm)
     }
+    core.host_ui_treesit_dbus.init_session_vars(mut vm)
     if opts.module_assertions {
         core.host.enable_module_assertions(mut vm)
+    }
+    if opts.no_comp_spawn {
+        bind_special_var(mut vm, "comp-no-spawn", runtime.value.V_T)
     }
     bind_special_var(mut vm, "init-file-debug", if opts.debug_init { runtime.value.V_T } else { runtime.value.V_NIL })
     bind_special_var(mut vm, "noninteractive", if opts.batch { runtime.value.V_T } else { runtime.value.V_NIL })
@@ -673,6 +704,22 @@ priv fn run_cli_main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std
     if make_command_line_args(mut vm, raw_args) is .Ok(cla_v) {
         bind_special_var(mut vm, "command-line-args", cla_v)
     }
+    // Ensure live global `obarray` record `#s(obarray t)` and `" *Minibuf-0*"` attached to
+    // `(minibuffer-window)` (1:1 GNU Emacs 32.0.50, even when restoring from a `.bdmp` dump).
+    if runtime.obarray.intern_soft_str(vm, "obarray") is .Some(ob_s) {
+        let cur_ob = match runtime.obarray.symbol_value(vm, ob_s) {
+            .Ok(v) => v,
+            .Err(_) => runtime.value.V_NIL,
+        }
+        if cur_ob == runtime.value.V_NIL {
+            let gob = core.host.make_global_obarray_val(mut vm)
+            bind_special_var(mut vm, "obarray", gob)
+        }
+    }
+    core.host.ensure_host(mut vm)
+    let mb_win_id = vm.host[0].frame.windows.minibuf_id
+    let mb0_id = vm.host[0].buffers.get_buffer_create(" *Minibuf-0*")
+    vm.host[0].frame.windows.set_window_buffer(mb_win_id, mb0_id)
     // Hydrate `invocation-name`, `invocation-directory`, `user-login-name`, `user-real-login-name`,
     // `user-full-name`, and `system-name` from host OS at runtime (1:1 GNU Emacs `emacs.c` / `editfns.c`).
     match try std.sys.Fs.read_link("/proc/self/exe") {
@@ -707,29 +754,39 @@ priv fn run_cli_main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std
     let full_nm: str = ""
     let pw_opt: Option<str> = try std.sys.Fs.read_text("/etc/passwd")
     if pw_opt is .Some(pw_txt) {
-        let pw_lines = pw_txt.lines()
-        let pfx = "${login_nm}:"
-        for pi in 0..pw_lines.len() {
-            if pw_lines[pi].starts_with(pfx) {
-                let lbs: [u8] = pw_lines[pi]
-                let ccnt: u32 = 0
-                let g_start: u64 = 0
-                let g_end: u64 = 0
-                for bi in 0..lbs.len() {
-                    if lbs[bi] == ':' {
-                        ccnt += 1
-                        if ccnt == 4 { g_start = bi + 1 }
-                        if ccnt == 5 { g_end = bi; break }
+        let pbs: [u8] = pw_txt
+        let pn = pbs.len()
+        let lbs_nm: [u8] = login_nm
+        let ln = lbs_nm.len()
+        let ls: u64 = 0
+        while ls < pn {
+            let le = std.bytes.find_byte(pbs, ls, pn, '\n')
+            if le - ls > ln && pbs[ls + ln] == ':' {
+                let matched = true
+                for mi in 0..ln {
+                    if pbs[ls + mi] != lbs_nm[mi] { matched = false; break }
+                }
+                if matched {
+                    let ccnt: u32 = 0
+                    let g_start: u64 = 0
+                    let g_end: u64 = 0
+                    for bi in ls..le {
+                        if pbs[bi] == ':' {
+                            ccnt += 1
+                            if ccnt == 4 { g_start = bi + 1 }
+                            if ccnt == 5 { g_end = bi; break }
+                        }
                     }
+                    if g_start > 0 && g_end >= g_start {
+                        let comma = std.bytes.find_byte(pbs, g_start, g_end, ',')
+                        let cut = if comma < g_end { comma } else { g_end }
+                        let gv: view str = pw_txt[g_start..cut]
+                        full_nm = gv.to_owned()
+                    }
+                    break
                 }
-                if g_start > 0 && g_end >= g_start {
-                    let comma = std.bytes.find_byte(lbs, g_start, g_end, ',')
-                    let cut = if comma < g_end { comma } else { g_end }
-                    let gv: view str = pw_lines[pi][g_start..cut]
-                    full_nm = gv.to_owned()
-                }
-                break
             }
+            ls = if le < pn { le + 1 } else { pn }
         }
     }
     core.host.ensure_host(mut vm)
@@ -788,18 +845,28 @@ priv fn run_cli_main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std
     // (`auto-save-file-name-transforms`, `temporary-file-directory`, `user-emacs-directory`, etc.)
     // in load order, then mark `custom-delayed-init-variables` = `t`.
     if loaded_from_dump {
-        let delayed_expr: [u8] = b"(let ((user-emacs-directory-warning nil)) (when (and (boundp 'custom-delayed-init-variables) (listp custom-delayed-init-variables) (fboundp 'custom-reevaluate-setting)) (mapc #'custom-reevaluate-setting (reverse custom-delayed-init-variables))) (setq custom-delayed-init-variables t))"
-        let _ = eval_one_expr(mut vm, delayed_expr)?
-        // Re-apply explicit CLI `--init-directory` / `TMPDIR` overrides after delayed re-evaluation.
-        if std.sys.Env.var("TMPDIR") is .Some(_) {
-            if vm.alloc_bytes(tmp_bs, true) is .Ok(tmp_v2) {
-                bind_special_var(mut vm, "temporary-file-directory", tmp_v2)
+        let need_delayed = false
+        if runtime.obarray.intern_soft_str(vm, "custom-delayed-init-variables") is .Some(cdv_sym) {
+            if runtime.obarray.symbol_value(vm, cdv_sym) is .Ok(cdv_val) {
+                if runtime.value.is_cons(cdv_val) { need_delayed = true }
             }
         }
-        if opts.init_directory is .Some(_) {
-            if vm.alloc_bytes(ued_bs, true) is .Ok(ued_v2) {
-                bind_special_var(mut vm, "user-emacs-directory", ued_v2)
+        if need_delayed {
+            let delayed_expr: [u8] = b"(let ((user-emacs-directory-warning nil)) (when (fboundp 'custom-reevaluate-setting) (mapc #'custom-reevaluate-setting (reverse custom-delayed-init-variables))) (setq custom-delayed-init-variables t))"
+            let _ = eval_one_expr(mut vm, delayed_expr)?
+            // Re-apply explicit CLI `--init-directory` / `TMPDIR` overrides after delayed re-evaluation.
+            if std.sys.Env.var("TMPDIR") is .Some(_) {
+                if vm.alloc_bytes(tmp_bs, true) is .Ok(tmp_v2) {
+                    bind_special_var(mut vm, "temporary-file-directory", tmp_v2)
+                }
             }
+            if opts.init_directory is .Some(_) {
+                if vm.alloc_bytes(ued_bs, true) is .Ok(ued_v2) {
+                    bind_special_var(mut vm, "user-emacs-directory", ued_v2)
+                }
+            }
+        } else {
+            bind_special_var(mut vm, "custom-delayed-init-variables", runtime.value.V_T)
         }
     }
 
@@ -807,7 +874,12 @@ priv fn run_cli_main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std
     // run `before-init-hook`, load `init.el`, set `after-init-time`, run `after-init-hook`
     // (skipped under `--batch`/`-Q`/`-q`/`--script`: `-batch` implies `-q`).
     if loaded_from_dump {
-        let _ = eval_one_expr(mut vm, b"(setq before-init-time (current-time))")?
+        if runtime.obarray.intern_soft_str(vm, "current-time") is .Some(ct_sym) {
+            let ct_empty: [u64; 0] = []
+            if runtime.eval.funcall(mut vm, ct_sym, ct_empty) is .Ok(ct_v) {
+                bind_special_var(mut vm, "before-init-time", ct_v)
+            }
+        }
     }
     let init_warn_for_tty: Option<str> = .None
     if !opts.no_init && !opts.batch {
@@ -869,8 +941,62 @@ priv fn run_cli_main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std
     // are absolute paths (preferring a sibling built `etc/` containing `DOC` when present)
     // and set `after-init-time` once startup initialization completes.
     if loaded_from_dump {
-        let post_init_expr: [u8] = b"(progn (let ((etc-with-doc (expand-file-name \"artifacts/oracle/install/share/emacs/32.0.50/etc/\"))) (when (and (boundp 'data-directory) (stringp data-directory) (not (file-name-absolute-p data-directory))) (setq data-directory (if (file-exists-p (expand-file-name \"DOC\" etc-with-doc)) etc-with-doc (file-name-as-directory (expand-file-name data-directory))))) (when (and (boundp 'doc-directory) (stringp doc-directory) (not (file-name-absolute-p doc-directory))) (setq doc-directory (if (file-exists-p (expand-file-name \"DOC\" etc-with-doc)) etc-with-doc data-directory)))) (setq after-init-time (current-time)))"
-        let _ = eval_one_expr(mut vm, post_init_expr)?
+        let dump_post_ready = false
+        if runtime.obarray.intern_soft_str(vm, "bloodmacs--dump-post-inited") is .Some(dp_sym) {
+            if runtime.obarray.symbol_value(vm, dp_sym) is .Ok(dp_v) {
+                if dp_v != runtime.value.V_NIL { dump_post_ready = true }
+            }
+        }
+        if dump_post_ready {
+            // Fast path: static coding-system-alist, prefer-coding-system, and data/doc/source dirs
+            // are already baked into `.bdmp`; only abbreviate live CWD and stamp `after-init-time`.
+            if std.sys.Env.var("HOME") is .Some(home_s) && !home_s.is_empty() {
+                let h_trim = if home_s.ends_with("/") && home_s.len() > 1 {
+                    let hv: view str = home_s[0..(home_s.len() - 1)]
+                    hv.to_owned()
+                } else {
+                    home_s.clone()
+                }
+                if cwd_dir == "${h_trim}/" || cwd_dir.starts_with("${h_trim}/") {
+                    let tail_v: view str = cwd_dir[h_trim.len()..cwd_dir.len()]
+                    let abbr = "~${tail_v}"
+                    let abbr_bs: [u8] = abbr
+                    if vm.alloc_bytes(abbr_bs, cwd_mb) is .Ok(ab_v) {
+                        bind_special_var(mut vm, "default-directory", ab_v)
+                    }
+                }
+            }
+            if runtime.obarray.intern_soft_str(vm, "trusted-content") is .Some(tc_sym) {
+                if runtime.obarray.intern_str(mut vm, ":all") is .Ok(all_kw) {
+                    if runtime.symbol.sym_id_of(tc_sym) is .Some(tc_id) {
+                        let tci = tc_id.to_u64()
+                        if tci < vm.syms.len() {
+                            let def_val = if (vm.syms[tci].flags & runtime.symbol.SYM_BOUND) != 0 {
+                                vm.syms[tci].val
+                            } else {
+                                runtime.value.V_NIL
+                            }
+                            if vm.host[0].buffers.default_value(tc_id) is .None {
+                                vm.host[0].buffers.setq_default(tc_id, def_val)
+                            }
+                            let _ = vm.host[0].buffers.make_local_variable(tc_id, def_val)
+                            let _ = vm.host[0].buffers.setq_local(tc_id, all_kw)
+                            vm.syms[tci].val = all_kw
+                            vm.syms[tci].flags = vm.syms[tci].flags | runtime.symbol.SYM_BOUND | runtime.symbol.SYM_LOCALIZED
+                        }
+                    }
+                }
+            }
+            if runtime.obarray.intern_soft_str(vm, "current-time") is .Some(ct_sym2) {
+                let ct_empty2: [u64; 0] = []
+                if runtime.eval.funcall(mut vm, ct_sym2, ct_empty2) is .Ok(ct_v2) {
+                    bind_special_var(mut vm, "after-init-time", ct_v2)
+                }
+            }
+        } else {
+            let post_init_expr: [u8] = b"(progn (let ((etc-with-doc (expand-file-name \"artifacts/oracle/install/share/emacs/32.0.50/etc/\"))) (when (and (boundp 'data-directory) (stringp data-directory) (not (file-name-absolute-p data-directory))) (setq data-directory (if (file-exists-p (expand-file-name \"DOC\" etc-with-doc)) etc-with-doc (file-name-as-directory (expand-file-name data-directory))))) (when (and (boundp 'doc-directory) (stringp doc-directory) (not (file-name-absolute-p doc-directory))) (setq doc-directory (if (file-exists-p (expand-file-name \"DOC\" etc-with-doc)) etc-with-doc data-directory))) (when (and (boundp 'source-directory) (stringp source-directory) (not (file-name-absolute-p source-directory))) (setq source-directory (file-name-as-directory (expand-file-name source-directory))))) (when (and (boundp 'coding-system-alist) (fboundp 'coding-system-list)) (dolist (cs (coding-system-list)) (let ((nm (symbol-name cs))) (unless (assoc nm coding-system-alist) (push (list nm) coding-system-alist))))) (when (fboundp 'prefer-coding-system) (prefer-coding-system 'utf-8)) (unless (and (boundp 'locale-coding-system) locale-coding-system) (setq locale-coding-system 'utf-8)) (unless (and (boundp 'overlay-arrow-string) overlay-arrow-string) (setq overlay-arrow-string \"=>\")) (setq-default buffer-file-coding-system 'utf-8-unix) (when (and (boundp 'default-directory) (stringp default-directory) (fboundp 'abbreviate-file-name)) (setq default-directory (abbreviate-file-name default-directory))) (let ((sb (get-buffer \"*scratch*\"))) (when sb (with-current-buffer sb (when (fboundp 'abbreviate-file-name) (setq default-directory (abbreviate-file-name default-directory))) (unless (local-variable-p 'trusted-content) (setq-local trusted-content :all))))) (setq after-init-time (current-time)))"
+            let _ = eval_one_expr(mut vm, post_init_expr)?
+        }
         if !opts.no_init && !opts.batch {
             if eval_one_expr(mut vm, b"(run-hooks 'after-init-hook)")? is .Some(code) {
                 return code
@@ -1043,10 +1169,25 @@ priv fn run_cli_main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std
 
     flush_stdio(mut vm)?
 
-    // Live interactive TTY command-loop driven by `Vm` (`bloodmacs -nw [file]`)
+    // Daemon server mode (`--daemon[=NAME]`, `--bg-daemon[=NAME]`, `--fg-daemon[=NAME]`)
+    if opts.daemon_mode is .Some(dname) {
+        return cli.daemon.run_daemon(mut vm, dname, opts.daemon_fg)?
+    }
+
+    // Live interactive native Linux PGTK GUI (`bloodmacs [file]`, without `-nw` and without `--batch`)
+    // Opens a real GTK3/Cairo/Pango/HarfBuzz Wayland/X11 window; falls back cleanly to TTY (`-nw`) if headless.
+    let gui_fell_back = false
+    if !opts.no_window_system && !opts.batch && opts.dump_out is .None {
+        if cli.gui_loop.try_run_gui(mut vm, opts, raw_args, init_warn_for_tty) is .Some(code) {
+            return code
+        }
+        gui_fell_back = true
+    }
+
+    // Live interactive TTY command-loop driven by `Vm` (`bloodmacs -nw [file]`, or headless fallback)
     // Runs after CLI actions (`--eval`/`-l`/`-f`) and fires `emacs-startup-hook` +
     // `window-setup-hook` 1:1 with GNU Emacs `startup.el:command-line`.
-    if opts.no_window_system && !opts.batch {
+    if (opts.no_window_system || gui_fell_back) && !opts.batch && opts.dump_out is .None {
         if loaded_from_dump {
             if eval_one_expr(mut vm, b"(run-hooks 'emacs-startup-hook)")? is .Some(code) {
                 return code
@@ -1067,6 +1208,7 @@ priv fn run_cli_main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std
             std.sys.Stdio.eprintln("bloodmacs: failed to write dump file \"${outp}\"")
             return 1
         }
+        return 0
     } else if !vm.host.is_empty() && !vm.host[0].pending_dump_path.is_empty() {
         let outp = vm.host[0].pending_dump_path.clone()
         vm.host[0].pending_dump_path = ""
@@ -1076,6 +1218,13 @@ priv fn run_cli_main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std
             std.sys.Stdio.eprintln("bloodmacs: failed to write dump file \"${outp}\"")
             return 1
         }
+        return 0
+    }
+    // 1:1 GNU Emacs `emacs.c:Fkill_emacs`: exit directly via `_exit(0)` (skips pointless
+    // 100k-object `Vm` teardown right before OS address-space reclamation), EXCEPT when
+    // `LLVM_PROFILE_FILE` is set during PGO training so LLVM's `atexit` flushes `.profraw`!
+    if std.sys.Env.var("LLVM_PROFILE_FILE") is .None {
+        std.os.exit(0u8)
     }
     0
 }

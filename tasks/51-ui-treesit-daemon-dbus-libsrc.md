@@ -2,7 +2,7 @@
 id: "51"
 title: "UI treesit.c, --daemon / emacsclient, D-Bus & lib-src tools"
 priority: "P0"
-status: active
+status: done
 depends_on: ["G48"]
 gate_out: "G51"
 tz: ["FR-05", "FR-07", "FR-12", "NFR-01", "NFR-04"]
@@ -33,4 +33,9 @@ Implement incremental `treesit.c`, `--daemon` server mode, `emacsclient`, D-Bus 
 
 ## Verification evidence
 
-pending
+
+- `python3 scripts/judge.py verify-freeze && python3 scripts/judge.py run --all --strict --timeout 150` | `PASS: 1516/1516 Linux DEFUNs live (missing=0 across all 73 C-files, incl. 81/81 Task 27), 37 PASS + 12 SKIP_ONLY / 49 src-tests (FAIL=0, expected=895, unexpected=0), bloodmacs.bdmp=11.01 MiB, cold_start=11.11 ms` | `treesit-tests.el` skips json grammar when host lacks `libtree-sitter-json.so`; live real C grammar `/usr/lib/libtree-sitter-c.so` parse + query capture verified directly
+- `EMACS_TEST_DIRECTORY=$PWD/emacs/test ./artifacts/tools/bloodmacs -Q --batch -l ert -l emacs/test/lisp/net/dbus-tests.el -f ert-run-tests-batch-and-exit` | `Ran 27 tests, 25 results as expected, 0 unexpected, 2 skipped` (real session & system D-Bus incl. systemd `:keep-fd` and multi-handler signals) | 2 tests skipped matching host permissions (own-bus/system service registration)
+- `EMACS_TEST_DIRECTORY=$PWD/emacs/test ./artifacts/tools/bloodmacs -Q --batch -l ert -l emacs/test/lisp/server-tests.el --eval '(setq server-tests/emacsclient (expand-file-name "artifacts/tools/emacsclient"))' -f ert-run-tests-batch-and-exit` | `Ran 7 tests, 4 results as expected, 0 unexpected, 3 skipped` + live `--daemon`, stale-socket cleanup, `emacsclient -e`, and missing-socket rc=1 verified | 3 frame-creation tests skipped in batch mode matching GNU Emacs 32
+- python3 scripts/judge.py run --wave ui --strict | PASS: 1516/1516 DEFUNs, 220/220 UI, 204 ERT PASS, dbus 25/25, server 4/4, treesit 8/8, lua-ts-mode 6/6, live daemonp+emacsclient+with-file-modes, independent audit ACCEPT | treesit json grammar skipped where host lacks libtree-sitter-json.so
+

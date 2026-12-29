@@ -98,6 +98,12 @@ pub fn register(mut vm: runtime.gc.Vm) {
     runtime.obarray.register_subr(mut vm, "call-interactively", 1779)
     runtime.obarray.register_subr(mut vm, "forward-line", 1780)
     runtime.obarray.register_subr(mut vm, "self-insert-command", 1781)
+    // 5 `macros.c` DEFUNs (1782..=1786)
+    runtime.obarray.register_subr(mut vm, "start-kbd-macro", 1782)
+    runtime.obarray.register_subr(mut vm, "end-kbd-macro", 1783)
+    runtime.obarray.register_subr(mut vm, "cancel-kbd-macro-events", 1784)
+    runtime.obarray.register_subr(mut vm, "store-kbd-macro-event", 1785)
+    runtime.obarray.register_subr(mut vm, "call-last-kbd-macro", 1786)
 }
 
 // =========================================================================
@@ -153,6 +159,11 @@ pub fn dispatch(
         1779 => subr_call_interactively(mut vm, arg_base, arg_len),
         1780 => subr_forward_line(mut vm, arg_base, arg_len),
         1781 => subr_self_insert_command(mut vm, arg_base, arg_len),
+        1782 => subr_start_kbd_macro(mut vm, arg_base, arg_len),
+        1783 => subr_end_kbd_macro(mut vm, arg_base, arg_len),
+        1784 => subr_cancel_kbd_macro_events(mut vm, arg_len),
+        1785 => subr_store_kbd_macro_event(mut vm, arg_base, arg_len),
+        1786 => subr_call_last_kbd_macro(mut vm, arg_base, arg_len),
         _ => .Signal { sym: runtime.symbol.SYM_VOID_FUNCTION, data: runtime.symbol.sym_val_of(sid.to_u32()) },
     }
 }
@@ -204,7 +215,7 @@ priv fn get_sym_fix(vm: runtime.gc.Vm, name: str, def: i64) -> i64 {
 priv fn is_sym_named(vm: runtime.gc.Vm, v: u64, target: str) -> bool {
     if runtime.symbol.sym_id_of(v) is .Some(sid) {
         let si = sid.to_u64()
-        return si < vm.syms.len() && vm.syms[si].name == target
+        return si < vm.syms.len() && vm.sym_names[si] == target
     }
     false
 }
@@ -656,7 +667,7 @@ priv fn parse_modifiers_val(mut vm: runtime.gc.Vm, sym: u64) -> Result<u64, runt
         }
     }
     let si = sid.to_u64()
-    let name = vm.syms[si].name.clone()
+    let name = vm.sym_names[si].clone()
     let parsed = parse_modifiers_uncached(name)
     let mods = parsed.0
     let end_off = parsed.1
@@ -693,7 +704,7 @@ priv fn apply_modifiers_val(mut vm: runtime.gc.Vm, mods: u32, base: u64) -> Resu
         return .Err(core.host.wrong_type(base))
     }
     let si = sid.to_u64()
-    let base_name = vm.syms[si].name.clone()
+    let base_name = vm.sym_names[si].clone()
     let out = std.bytes.Bytes.with_capacity(base_name.len() + 32)
     if (mods & MOD_ALT) != 0u32 { out.push_str("A-") }
     if (mods & MOD_CTRL) != 0u32 { out.push_str("C-") }
@@ -728,7 +739,7 @@ priv fn parse_solitary_modifier(vm: runtime.gc.Vm, sym: u64) -> u32 {
     let .Some(sid) = runtime.symbol.sym_id_of(sym) else { return 0u32 }
     let si = sid.to_u64()
     if si >= vm.syms.len() { return 0u32 }
-    let nm = vm.syms[si].name.clone()
+    let nm = vm.sym_names[si].clone()
     if nm == "A" || nm == "alt" { return MOD_ALT }
     if nm == "C" || nm == "ctrl" || nm == "control" { return MOD_CTRL }
     if nm == "H" || nm == "hyper" { return MOD_HYPER }
@@ -792,7 +803,7 @@ priv fn subr_event_convert_list(
     // Single-character symbol base -> character code (e.g. `(control a)` -> `?\C-a`)
     if runtime.symbol.sym_id_of(base) is .Some(bsid) {
         let bsi = bsid.to_u64()
-        let bname = vm.syms[bsi].name.clone()
+        let bname = vm.sym_names[bsi].clone()
         let bbs: [u8] = bname
         if bbs.len() == 1 && bbs[0] < 128u8 {
             base = runtime.value.mk_fix(bbs[0].to_i64())
@@ -1069,7 +1080,11 @@ priv fn subr_set_this_command_keys(
         }
         idx += 1
     }
+    let last_k = if !out.is_empty() { out[out.len() - 1] } else { runtime.value.V_NIL }
     if set_cmd_keys_vec(mut vm, move out) is .Err(sig) { return sig }
+    if last_k != runtime.value.V_NIL {
+        set_sym_val(mut vm, "last-command-event", last_k)
+    }
     set_sym_val(mut vm, SYM_SINGLE_START, runtime.value.mk_fix(0))
     .Ok(runtime.value.V_NIL)
 }
@@ -1184,6 +1199,13 @@ priv fn subr_recursive_edit(
     if arg_len != 0 { return core.host.wrong_arity() }
     let old_depth = get_sym_fix(vm, SYM_RECURSION_DEPTH, 0)
     set_sym_val(mut vm, SYM_RECURSION_DEPTH, runtime.value.mk_fix(old_depth + 1))
+    // 1:1 GNU Emacs `keyboard.c:747`: isolate undo-boundary tracking per recursive-edit level.
+    let rec_spec_mark = vm.specpdl.len().to_u32()
+    if runtime.obarray.intern_str(mut vm, "undo-auto--undoably-changed-buffers") is .Ok(uacb_sym) {
+        if runtime.symbol.sym_id_of(uacb_sym) is .Some(uacb_sid) {
+            runtime.eval.spec_bind_dyn(mut vm, uacb_sid, runtime.value.V_NIL)
+        }
+    }
     let in_kbd_macro = get_sym_or_nil(vm, "executing-kbd-macro") != runtime.value.V_NIL
     let has_kbd_input = !at_end_of_kbd_macro(vm) || requeued_events_pending(vm)
     let res = if in_kbd_macro || has_kbd_input {
@@ -1197,6 +1219,7 @@ priv fn subr_recursive_edit(
     } else {
         core.host_ui.dispatch_ext(mut vm, 1684, 0, 0)
     }
+    runtime.eval.spec_unwind_to(mut vm, rec_spec_mark)
     set_sym_val(mut vm, SYM_RECURSION_DEPTH, runtime.value.mk_fix(old_depth))
     res
 }
@@ -1638,7 +1661,8 @@ priv fn subr_posn_at_x_y(
     if x < -1 { return signal_wta(mut vm, "wholenump", xv) }
     if y < -1 { return signal_wta(mut vm, "wholenump", yv) }
     let fw = if arg_len >= 3 { vm.arg_stack[arg_base + 2] } else { runtime.value.V_NIL }
-    let win_h = if fw == runtime.value.V_NIL || core.host.is_vl_kind(vm, fw, .Frame) {
+    let is_frame_coords = fw == runtime.value.V_NIL || core.host.is_vl_kind(vm, fw, .Frame)
+    let win_h = if is_frame_coords {
         match core.host_ui.dispatch(mut vm, 1026, 0, 0) {
             .Ok(w) => w,
             other => return other,
@@ -1648,11 +1672,26 @@ priv fn subr_posn_at_x_y(
     } else {
         return signal_wta(mut vm, "frame-live-p", fw)
     }
+    // 1:1 GNU Emacs `keyboard.c` / `dispnew.c`: frame-relative `y` includes the top menu-bar line
+    // (1 row when `menu-bar-mode` is active on a TTY frame), so window-relative `y` subtracts it.
+    let eff_y = y
+    if is_frame_coords && y > 0 {
+        let mb_active = match runtime.obarray.intern_soft_str(vm, "menu-bar-mode") {
+            .Some(ms) => match runtime.obarray.symbol_value(vm, ms) {
+                .Ok(mv) => mv != runtime.value.V_NIL,
+                .Err(_) => true,
+            },
+            .None => true,
+        }
+        if mb_active {
+            eff_y = y - 1
+        }
+    }
     core.host.ensure_host(mut vm)
     let cur = core.host_editor.ensure_live_current_buf(mut vm)
     let ci = cur.to_u64()
     let pt = vm.host[0].buffers.bufs[ci].pt_char.to_i64()
-    build_posn_list(mut vm, win_h, runtime.value.mk_fix(pt), x, y)
+    build_posn_list(mut vm, win_h, runtime.value.mk_fix(pt), x, eff_y)
 }
 
 priv fn subr_posn_at_point(
@@ -1852,15 +1891,39 @@ priv fn subr_read_event(
     }
     if pop_unread_command_event_local(mut vm) is .Some(ev) {
         record_lossage_event(mut vm, ev)
+        store_kbd_macro_char(mut vm, ev)
         return .Ok(ev)
     }
     if pop_kbd_macro_event(mut vm) is .Some(ev) {
+        store_kbd_macro_char(mut vm, ev)
         return .Ok(ev)
+    }
+    // Poll live registered D-Bus connections for incoming replies/signals (`dbusbind.c`)
+    let dbus_tmo: i32 = if arg_len >= 3 {
+        let tv = vm.arg_stack[arg_base + 2]
+        if runtime.value.is_fix(tv) {
+            let ms = runtime.value.as_fix(tv) * 1000
+            if ms > 50 { 50i32 } else if ms < 0 { 0i32 } else { ms.to_i32() }
+        } else if runtime.value.is_float(tv) {
+            let fi = runtime.value.as_idx(tv)
+            let secs = if fi < vm.floats.len() { vm.floats[fi] } else { 0.0 }
+            let ms = (secs * 1000.0).to_i64()
+            if ms > 50 { 50i32 } else if ms < 0 { 0i32 } else { ms.to_i32() }
+        } else { 0i32 }
+    } else { 0i32 }
+    if core.host_ui_treesit_dbus.poll_dbus_event(mut vm, dbus_tmo) is .Some(dev) {
+        set_sym_val(mut vm, "last-input-event", dev)
+        if runtime.obarray.intern_soft_str(vm, "dbus-handle-event") is .Some(hsym) {
+            let hargs: [u64; 1] = [dev]
+            let _ = runtime.eval.funcall(mut vm, hsym, hargs)
+        }
+        return .Ok(dev)
     }
     let res = core.host_ui.dispatch_ext(mut vm, 1683, arg_base, arg_len)
     if res is .Ok(ev) {
         if ev != runtime.value.V_NIL {
             record_lossage_event(mut vm, ev)
+            store_kbd_macro_char(mut vm, ev)
         }
     }
     res
@@ -2004,7 +2067,7 @@ priv fn sleep_watching_sigint(
                 out_ctrl
             },
             .Err(_) => {
-                match core.host_os.poll_processes_for_ms(mut vm, total_ms) {
+                match core.host_os.sleep_processes_for_ms(mut vm, total_ms) {
                     .Ok(_) => .Ok(runtime.value.V_NIL),
                     .Err(sig) => sig,
                 }
@@ -2039,13 +2102,33 @@ priv fn subr_sleep_for(
     } else {
         0.0
     }
+    if get_sym_or_nil(vm, "quit-flag") != runtime.value.V_NIL {
+        set_sym_val(mut vm, "quit-flag", runtime.value.V_NIL)
+        return .Quit
+    }
     let total_ms = secs * 1000.0 + extra_ms
     let ms: i32 = if total_ms <= 0.0 { 0i32 } else if total_ms > 60000.0 { 60000i32 } else { total_ms.to_i32() }
+    if get_sym_or_nil(vm, "internal--pgtk-active") != runtime.value.V_NIL && ms > 0 {
+        let rem = ms
+        while rem > 0 {
+            let sl = if rem > 16 { 16i32 } else { rem }
+            if core.host_ui.poll_pgtk_event_to_lisp(mut vm, sl) is .Some(ev) {
+                if ev == runtime.value.mk_fix(7) {
+                    return .Quit
+                }
+                let one: [u64; 1] = [ev]
+                core.host_ui.push_unread_events_front(mut vm, one, 0)
+            }
+            if core.host_os.poll_processes_for_ms(mut vm, 0i32) is .Err(sig) { return sig }
+            rem -= sl
+        }
+        return .Ok(runtime.value.V_NIL)
+    }
     if get_sym_or_nil(vm, "kill-emacs-on-sigint") == runtime.value.V_NIL && ms > 0 {
         return sleep_watching_sigint(mut vm, ms)
     }
     flush_stdio_bufs(mut vm)
-    match core.host_os.poll_processes_for_ms(mut vm, ms) {
+    match core.host_os.sleep_processes_for_ms(mut vm, ms) {
         .Ok(_) => .Ok(runtime.value.V_NIL),
         .Err(sig) => sig,
     }
@@ -2549,7 +2632,14 @@ priv fn read_key_sequence_core(
         end: 0,
     }
     let lfkm = get_sym_or_nil(vm, "local-function-key-map")
-    let fkey_parent = if lfkm != runtime.value.V_NIL { lfkm } else { get_sym_or_nil(vm, "function-key-map") }
+    let fkm = get_sym_or_nil(vm, "function-key-map")
+    let fkey_parent = if runtime.value.is_cons(lfkm) && vm.cdr_fast(lfkm) != runtime.value.V_NIL {
+        lfkm
+    } else if fkm != runtime.value.V_NIL {
+        fkm
+    } else {
+        lfkm
+    }
     let fkey = KeyRemapState {
         parent: fkey_parent,
         map: fkey_parent,
@@ -3233,6 +3323,7 @@ pub fn run_kbd_macro_command_loop(
     let out_ctrl: runtime.control.Control = .Ok(runtime.value.V_NIL)
     while cmd_guard < 10000 {
         cmd_guard += 1
+        finalize_kbd_macro_chars(mut vm)
         if at_end_of_kbd_macro(vm) && !requeued_events_pending(vm) {
             break
         }
@@ -3248,14 +3339,25 @@ pub fn run_kbd_macro_command_loop(
         }
         let last_ev = rks.keys[rks.keys.len() - 1]
         set_sym_val(mut vm, "last-command-event", last_ev)
+        let nik = get_sym_fix(vm, "num-input-keys", 0)
+        set_sym_val(mut vm, "num-input-keys", runtime.value.mk_fix(nik + 1))
         let cmd0 = if rks.remapped != runtime.value.V_NIL { rks.remapped } else { rks.cmd }
+        // 1:1 GNU Emacs `keyboard.c:command_loop_1`: unbound key sequences dispatch as
+        // `undefined` so `pre-command-hook` (e.g. `kmacro-step-edit-pre-command` on
+        // `dummy-event`) always runs before command execution!
         if cmd0 == runtime.value.V_NIL {
-            continue
+            cmd0 = match runtime.obarray.intern_soft_str(vm, "undefined") {
+                .Some(us) => us,
+                .None => runtime.value.V_NIL,
+            }
+            if cmd0 == runtime.value.V_NIL {
+                continue
+            }
         }
-        // Transfer prefix-arg -> current-prefix-arg
-        let pa = get_sym_or_nil(vm, "prefix-arg")
-        set_sym_val(mut vm, "current-prefix-arg", pa)
-        set_sym_val(mut vm, "prefix-arg", runtime.value.V_NIL)
+        // 1:1 GNU Emacs `keyboard.c:command_loop_1` (lines 1506-1565):
+        // Do NOT transfer `prefix-arg` -> `current-prefix-arg` here; `command-execute`
+        // (`simple.el:2811`) transfers it AFTER `pre-command-hook` (so `repeat-pre-hook`
+        // sees the previous command's `current-prefix-arg` and can preserve it into `prefix-arg`).
         set_sym_val(mut vm, "this-command", cmd0)
         set_sym_val(mut vm, "real-this-command", cmd0)
 
@@ -3278,12 +3380,21 @@ pub fn run_kbd_macro_command_loop(
         let cmd = get_sym_or_nil(vm, "this-command")
         if cmd == runtime.value.V_NIL {
             set_sym_val(mut vm, "last-command", runtime.value.V_NIL)
-            set_sym_val(mut vm, "current-prefix-arg", runtime.value.V_NIL)
             continue
         }
 
-        let ci_sym = match intern_sym(mut vm, "call-interactively") {
-            .Ok(s) => s,
+        let exec_sym = match intern_sym(mut vm, "command-execute") {
+            .Ok(s) => if is_fbound_sym(vm, s) {
+                s
+            } else {
+                match intern_sym(mut vm, "call-interactively") {
+                    .Ok(ci) => ci,
+                    .Err(sig) => {
+                        out_ctrl = sig
+                        break
+                    },
+                }
+            },
             .Err(sig) => {
                 out_ctrl = sig
                 break
@@ -3296,7 +3407,7 @@ pub fn run_kbd_macro_command_loop(
             let cef0 = get_sym_or_nil(vm, "command-error-function")
             let is_def0 = if runtime.symbol.sym_id_of(cef0) is .Some(csid0) {
                 let csi0 = csid0.to_u64()
-                csi0 < vm.syms.len() && vm.syms[csi0].name == "command-error-default-function"
+                csi0 < vm.syms.len() && vm.sym_names[csi0] == "command-error-default-function"
             } else { false }
             cef0 != runtime.value.V_NIL && !is_def0
         } else { false }
@@ -3306,12 +3417,44 @@ pub fn run_kbd_macro_command_loop(
             vm.handlers.len().to_u32()
         }
         let cargs: [u64; 1] = [cmd]
-        let cres = runtime.eval.funcall(mut vm, ci_sym, cargs)
+        // 1:1 GNU Emacs `keyboard.c:1532-1537`: add undo boundary, then record point & buffer
+        // before executing each command so `undo.c:record_point` uses the current command's point.
+        if runtime.obarray.intern_soft_str(vm, "undo-auto--add-boundary") is .Some(uab_sym) {
+            if is_fbound_sym(vm, uab_sym) {
+                let no_args: [u64; 0] = []
+                let _ = runtime.eval.funcall(mut vm, uab_sym, no_args)
+            }
+        }
+        core.host.ensure_sym_cache(mut vm)
+        let cur_u = vm.host[0].buffers.current_buf
+        if cur_u != editor.buffer.BUF_NONE {
+            let ci_u = cur_u.to_u64()
+            if ci_u < vm.host[0].buffers.bufs.len() && vm.host[0].buffers.bufs[ci_u].alive {
+                let pt_u = vm.host[0].buffers.bufs[ci_u].pt_char
+                core.host.fast_set_sym_id(mut vm, vm.host[0].sym_cache.undo_last_pt, runtime.value.mk_fix(pt_u.to_i64()))
+                core.host.fast_set_sym_id(mut vm, vm.host[0].sym_cache.undo_last_buf, runtime.value.mk_fix(cur_u.to_u64().to_i64()))
+            }
+        }
+        // 1:1 GNU Emacs `keyboard.c:1544`: call `undefined` directly (no `commandp` check!)
+        // so tests that mock `(symbol-function 'undefined)` with a plain lambda work 1:1.
+        let is_undef_cmd = match runtime.symbol.sym_id_of(cmd) {
+            .Some(csid) => {
+                let csi = csid.to_u64()
+                csi < vm.syms.len() && vm.sym_names[csi] == "undefined"
+            },
+            .None => false,
+        }
+        let cres = if is_undef_cmd {
+            let no_args_u: [u64; 0] = []
+            runtime.eval.funcall(mut vm, cmd, no_args_u)
+        } else {
+            runtime.eval.funcall(mut vm, exec_sym, cargs)
+        }
         if use_cef_guard {
             runtime.control.handler_pop_to(mut vm, err_hmark)
         }
+        set_sym_val(mut vm, "last-prefix-arg", get_sym_or_nil(vm, "current-prefix-arg"))
         set_sym_val(mut vm, "last-command", get_sym_or_nil(vm, "this-command"))
-        set_sym_val(mut vm, "current-prefix-arg", runtime.value.V_NIL)
         if !(cres is .Ok(_)) {
             if catch_exit {
                 if cres is .Throw { tag, val } {
@@ -3330,7 +3473,7 @@ pub fn run_kbd_macro_command_loop(
                         let cef = get_sym_or_nil(vm, "command-error-function")
                         let is_default_cef = if runtime.symbol.sym_id_of(cef) is .Some(csid) {
                             let csi = csid.to_u64()
-                            csi < vm.syms.len() && vm.syms[csi].name == "command-error-default-function"
+                            csi < vm.syms.len() && vm.sym_names[csi] == "command-error-default-function"
                         } else { false }
                         if cef != runtime.value.V_NIL && !is_default_cef {
                             let err_obj = match vm.alloc_cons(runtime.symbol.sym_val_of(sym), data) {
@@ -3369,14 +3512,31 @@ pub fn run_kbd_macro_command_loop(
             // 1:1 `keyboard.c:safe_run_hooks`: trap non-quit errors inside `post-command-hook`
             if post_ctrl is .Signal { sym, .. } {
                 if sym != runtime.symbol.SYM_QUIT {
+                    set_sym_val(mut vm, "last-command", get_sym_or_nil(vm, "this-command"))
+                    set_sym_val(mut vm, "this-command", runtime.value.V_NIL)
                     continue
                 }
             }
             out_ctrl = post_ctrl
             break
         }
+        // 1:1 GNU Emacs `keyboard.c:command_loop_1`: after `post-command-hook`, transfer
+        // `this-command` -> `last-command`, reset `this-command` to `nil`, and sync
+        // `current-buffer` to `window-buffer(selected-window)`.
+        set_sym_val(mut vm, "last-command", get_sym_or_nil(vm, "this-command"))
+        set_sym_val(mut vm, "this-command", runtime.value.V_NIL)
+        let sw_id = vm.host[0].frame.windows.selected_window
+        if vm.host[0].frame.windows.get_window(sw_id) is .Some(sw_win) {
+            let target_b = sw_win.buf_id
+            let cur_b = vm.host[0].buffers.current_buf
+            if target_b != cur_b && vm.host[0].buffers.is_alive(target_b) {
+                core.host_editor.switch_buffer_locals(mut vm, cur_b, target_b)
+                let _ = vm.host[0].buffers.set_buffer(target_b)
+            }
+        }
     }
 
+    set_sym_val(mut vm, "this-command", runtime.value.V_NIL)
     if catch_exit && exit_tag != runtime.value.V_NIL {
         runtime.control.handler_pop_to(mut vm, exit_hmark)
     }
@@ -3472,7 +3632,198 @@ priv fn subr_execute_kbd_macro(
 }
 
 // =========================================================================
-// 1779: `call-interactively` (1:1 GNU Emacs 32 `callint.c`)
+// 1782..=1786: `macros.c` (`start-kbd-macro`, `end-kbd-macro`,
+//   `cancel-kbd-macro-events`, `store-kbd-macro-event`, `call-last-kbd-macro`)
+// =========================================================================
+
+priv fn store_kbd_macro_char(mut vm: runtime.gc.Vm, ev: u64) {
+    if get_sym_or_nil(vm, "defining-kbd-macro") != runtime.value.V_NIL {
+        core.host.ensure_host(mut vm)
+        vm.host[0].kbd_macro_buf.push(ev)
+    }
+}
+
+priv fn finalize_kbd_macro_chars(mut vm: runtime.gc.Vm) {
+    if !vm.host.is_empty() {
+        vm.host[0].kbd_macro_end = vm.host[0].kbd_macro_buf.len()
+    }
+}
+
+priv fn do_execute_kbd_macro(
+    mut vm: runtime.gc.Vm,
+    macro_arg: u64,
+    count_arg: u64,
+    loopfunc: u64
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let ab = vm.arg_stack.len()
+    vm.arg_stack.push(macro_arg)
+    vm.arg_stack.push(count_arg)
+    vm.arg_stack.push(loopfunc)
+    let r = subr_execute_kbd_macro(mut vm, ab, 3)
+    vm.arg_stack.truncate(ab)
+    r
+}
+
+// 1782: (start-kbd-macro APPEND &optional NO-EXEC)
+priv fn subr_start_kbd_macro(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if arg_len < 1 || arg_len > 2 { return core.host.wrong_arity() }
+    if get_sym_or_nil(vm, "defining-kbd-macro") != runtime.value.V_NIL {
+        return signal_error_msg(mut vm, "Already defining kbd macro")
+    }
+    let append_v = vm.arg_stack[arg_base]
+    let no_exec = arg_len >= 2 && vm.arg_stack[arg_base + 1] != runtime.value.V_NIL
+    core.host.ensure_host(mut vm)
+    if append_v == runtime.value.V_NIL {
+        vm.host[0].kbd_macro_buf.clear()
+        vm.host[0].kbd_macro_end = 0
+    } else {
+        let last_mac = get_sym_or_nil(vm, "last-kbd-macro")
+        let copied: Vec<u64> = Vec.new()
+        if is_vec_val(vm, last_mac) {
+            let vi = runtime.value.as_idx(last_mac)
+            if vi < vm.veclikes.len() {
+                match vm.veclikes[vi] {
+                    .Vector(elems) => {
+                        copied.reserve(elems.len())
+                        for i in 0..elems.len() { copied.push(elems[i]) }
+                    },
+                    _ => return signal_wta(mut vm, "arrayp", last_mac),
+                }
+            }
+        } else if runtime.value.is_str(last_mac) {
+            let si = runtime.value.as_idx(last_mac)
+            if si < vm.strings.len() && vm.strings[si].alive {
+                let is_mb = vm.strings[si].multibyte
+                let bs = vm.strings[si].bytes.view_of()
+                let pos: u64 = 0
+                while pos < bs.len() {
+                    let cp: u32 = if is_mb {
+                        let dec = decode_emacs_utf8_at(bs, pos)
+                        pos += dec.1
+                        dec.0
+                    } else {
+                        let b = bs[pos].to_u32()
+                        pos += 1
+                        b
+                    }
+                    let ev_i: i64 = if !is_mb && (cp & 0x80u32) != 0 {
+                        ((cp & 0x7Fu32) | MOD_META).to_i64()
+                    } else {
+                        cp.to_i64()
+                    }
+                    copied.push(runtime.value.mk_fix(ev_i))
+                }
+            }
+        } else {
+            return signal_wta(mut vm, "arrayp", last_mac)
+        }
+        let clen = copied.len()
+        vm.host[0].kbd_macro_buf = move copied
+        vm.host[0].kbd_macro_end = clen
+        if !no_exec {
+            match do_execute_kbd_macro(mut vm, last_mac, runtime.value.mk_fix(1), runtime.value.V_NIL) {
+                .Ok(_) => (),
+                other => return other,
+            }
+        }
+    }
+    set_sym_val(mut vm, "defining-kbd-macro", runtime.value.V_T)
+    .Ok(runtime.value.V_NIL)
+}
+
+// 1783: (end-kbd-macro &optional REPEAT LOOPFUNC)
+priv fn subr_end_kbd_macro(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if arg_len > 2 { return core.host.wrong_arity() }
+    if get_sym_or_nil(vm, "defining-kbd-macro") == runtime.value.V_NIL {
+        return signal_error_msg(mut vm, "Not defining kbd macro")
+    }
+    let repeat: i64 = if arg_len >= 1 && vm.arg_stack[arg_base] != runtime.value.V_NIL {
+        let rv = vm.arg_stack[arg_base]
+        if !runtime.value.is_fix(rv) {
+            return signal_wta(mut vm, "fixnump", rv)
+        }
+        runtime.value.as_fix(rv)
+    } else {
+        1
+    }
+    let loopfunc = if arg_len >= 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
+
+    set_sym_val(mut vm, "defining-kbd-macro", runtime.value.V_NIL)
+    core.host.ensure_host(mut vm)
+    let end_n = vm.host[0].kbd_macro_end
+    let buf_n = vm.host[0].kbd_macro_buf.len()
+    let take_n = if end_n <= buf_n { end_n } else { buf_n }
+    let elems: Vec<u64> = Vec.with_capacity(take_n)
+    for i in 0..take_n {
+        elems.push(vm.host[0].kbd_macro_buf[i])
+    }
+    let vec_v = match vm.alloc_vector(move elems) {
+        .Ok(v) => v,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    set_sym_val(mut vm, "last-kbd-macro", vec_v)
+
+    if repeat == 0 {
+        return do_execute_kbd_macro(mut vm, vec_v, runtime.value.mk_fix(0), loopfunc)
+    } else if repeat > 1 {
+        return do_execute_kbd_macro(mut vm, vec_v, runtime.value.mk_fix(repeat - 1), loopfunc)
+    }
+    .Ok(runtime.value.V_NIL)
+}
+
+// 1784: (cancel-kbd-macro-events)
+priv fn subr_cancel_kbd_macro_events(mut vm: runtime.gc.Vm, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 0 { return core.host.wrong_arity() }
+    if !vm.host.is_empty() {
+        let end_n = vm.host[0].kbd_macro_end
+        if vm.host[0].kbd_macro_buf.len() > end_n {
+            vm.host[0].kbd_macro_buf.truncate(end_n)
+        }
+    }
+    .Ok(runtime.value.V_NIL)
+}
+
+// 1785: (store-kbd-macro-event EVENT)
+priv fn subr_store_kbd_macro_event(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let ev = vm.arg_stack[arg_base]
+    store_kbd_macro_char(mut vm, ev)
+    .Ok(runtime.value.V_NIL)
+}
+
+// 1786: (call-last-kbd-macro &optional PREFIX LOOPFUNC)
+priv fn subr_call_last_kbd_macro(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if arg_len > 2 { return core.host.wrong_arity() }
+    let prefix_v = if arg_len >= 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
+    let loopfunc = if arg_len >= 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
+
+    let last_cmd = get_sym_or_nil(vm, "last-command")
+    let last_mac = get_sym_or_nil(vm, "last-kbd-macro")
+    set_sym_val(mut vm, "this-command", last_cmd)
+    set_sym_val(mut vm, "real-this-command", last_mac)
+
+    if get_sym_or_nil(vm, "defining-kbd-macro") != runtime.value.V_NIL {
+        return signal_error_msg(mut vm, "Can't execute anonymous macro while defining one")
+    }
+    if last_mac == runtime.value.V_NIL {
+        return signal_error_msg(mut vm, "No kbd macro has been defined")
+    }
+    let res = do_execute_kbd_macro(mut vm, last_mac, prefix_v, loopfunc)
+    set_sym_val(mut vm, "this-command", get_sym_or_nil(vm, "last-command"))
+    res
+}
 // =========================================================================
 
 @overflow(wrap)
@@ -3684,7 +4035,9 @@ priv fn subr_call_interactively(
     }
     let bt_args: [u64; 1] = [orig_fun]
     let btm = runtime.eval.bt_push(mut vm, fi_sym, bt_args, true)
+    vm.in_interactive_call += 1
     let res = subr_call_interactively_body(mut vm, orig_fun, record_flag, keys_arg)
+    vm.in_interactive_call -= 1
     runtime.eval.bt_pop(mut vm, btm)
     res
 }
@@ -4438,6 +4791,58 @@ priv fn subr_self_insert_command(
 
     if n > 0 {
         core.host.ensure_host(mut vm)
+        let cur0 = core.host_editor.ensure_live_current_buf(mut vm)
+        let c0i = cur0.to_u64()
+        // 1:1 GNU Emacs `cmds.c:412-442`: expand abbrev before inserting non-word character when `abbrev-mode` is on!
+        if get_sym_or_nil(vm, "abbrev-mode") != runtime.value.V_NIL
+            && !vm.host[0].buffers.bufs[c0i].read_only
+            && get_sym_or_nil(vm, "inhibit-modification-hooks") == runtime.value.V_NIL
+        {
+            let ch_syn = core.host_editor.cur_buf_syntax_class(mut vm, ch.to_u32())
+            if ch_syn != editor.syntax.SYNTAX_WORD {
+                if runtime.obarray.intern_soft_str(vm, "expand-abbrev") is .Some(ea_sym) {
+                    if is_fbound_sym(vm, ea_sym) {
+                        match runtime.eval.funcall(mut vm, ea_sym, []) {
+                            .Ok(sym_v) => {
+                                if sym_v != runtime.value.V_NIL {
+                                    if runtime.symbol.sym_id_of(sym_v) is .Some(asid) {
+                                        let asi = asid.to_u64()
+                                        if asi < vm.syms.len() && (vm.syms[asi].flags & runtime.symbol.SYM_FBOUND) != 0 {
+                                            let hook_fn = vm.syms[asi].func
+                                            if runtime.symbol.sym_id_of(hook_fn) is .Some(hsid) {
+                                                if runtime.obarray.intern_soft_str(vm, "no-self-insert") is .Some(nsi_k) {
+                                                    let hsi = hsid.to_u64()
+                                                    if hsi < vm.syms.len() {
+                                                        let plist = vm.syms[hsi].plist
+                                                        let pcur = plist
+                                                        let psteps: u32 = 0
+                                                        while runtime.value.is_cons(pcur) && psteps < 128 {
+                                                            let pk = vm.car_fast(pcur)
+                                                            let prest = vm.cdr_fast(pcur)
+                                                            if !runtime.value.is_cons(prest) { break }
+                                                            if pk == nsi_k {
+                                                                if vm.car_fast(prest) != runtime.value.V_NIL {
+                                                                    return .Ok(runtime.value.V_NIL)
+                                                                }
+                                                                break
+                                                            }
+                                                            pcur = vm.cdr_fast(prest)
+                                                            psteps += 1
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                            other => return other,
+                        }
+                    }
+                }
+            }
+        }
+
         let cur = core.host_editor.ensure_live_current_buf(mut vm)
         let ti = vm.host[0].buffers.text_buf_id(cur).to_u64()
         let is_mb = vm.host[0].buffers.bufs[ti].gap.multibyte

@@ -84,7 +84,7 @@ priv fn is_sym_named(vm: runtime.gc.Vm, v: u64, name: str) -> bool {
     if opt is .Some(sid) {
         let i: u64 = sid.to_u64()
         if i < vm.syms.len() {
-            return vm.syms[i].name == name
+            return vm.sym_names[i] == name
         }
     }
     false
@@ -110,7 +110,9 @@ priv fn is_real(vm: runtime.gc.Vm, idx: u64) -> bool {
     vm.host[0].processes[idx].proc_type == "real"
 }
 
-// Index of the entry whose id is PID, or V_UNBOUND.
+priv const PROC_IDX_NONE: u64 = std.u64.MAX
+
+// Index of the entry whose id is PID, or PROC_IDX_NONE.
 priv fn idx_of_pid(vm: runtime.gc.Vm, pid: u32) -> u64 {
     let i: u64 = 0
     while i < vm.host[0].processes.len() {
@@ -119,31 +121,35 @@ priv fn idx_of_pid(vm: runtime.gc.Vm, pid: u32) -> u64 {
         }
         i += 1
     }
-    runtime.value.V_UNBOUND
+    PROC_IDX_NONE
 }
 
-// Index of the live entry named NAME, or V_UNBOUND.
+priv fn is_live_proc_status_ext(st: str) -> bool {
+    st == "run" || st == "open" || st == "listen" || st == "stop" || st == "connect"
+}
+
+// Index of the live entry named NAME, or PROC_IDX_NONE.
 priv fn idx_of_name(vm: runtime.gc.Vm, name: str) -> u64 {
-    let i: u64 = 0
-    while i < vm.host[0].processes.len() {
-        if vm.host[0].processes[i].name == name {
+    let i: u64 = vm.host[0].processes.len()
+    while i > 0 {
+        i -= 1
+        if vm.host[0].processes[i].name == name && is_live_proc_status_ext(vm.host[0].processes[i].status) {
             return i
         }
-        i += 1
     }
-    runtime.value.V_UNBOUND
+    PROC_IDX_NONE
 }
 
-// Index of the live entry whose buffer is BV, or V_UNBOUND.
+// Index of the live entry whose buffer is BV, or PROC_IDX_NONE.
 priv fn idx_of_buffer(vm: runtime.gc.Vm, bv: u64) -> u64 {
-    let i: u64 = 0
-    while i < vm.host[0].processes.len() {
-        if vm.host[0].processes[i].buffer == bv {
+    let i: u64 = vm.host[0].processes.len()
+    while i > 0 {
+        i -= 1
+        if vm.host[0].processes[i].buffer == bv && is_live_proc_status_ext(vm.host[0].processes[i].status) {
             return i
         }
-        i += 1
     }
-    runtime.value.V_UNBOUND
+    PROC_IDX_NONE
 }
 
 // get_process (process.c:1080): a process object, a buffer, the name of a
@@ -176,21 +182,21 @@ priv fn find_proc(
             }
         }
         let idx: u64 = idx_of_buffer(vm, bv)
-        if idx != runtime.value.V_UNBOUND {
+        if idx != PROC_IDX_NONE {
             return .Ok(idx)
         }
         return .Err(error_str(mut vm, "Buffer ${bname} has no process"))
     }
     if core.host.is_vl_kind(vm, v, .Process) {
         let idx: u64 = idx_of_pid(vm, handle_pid(vm, v))
-        if idx != runtime.value.V_UNBOUND {
+        if idx != PROC_IDX_NONE {
             return .Ok(idx)
         }
         return .Err(error_str(mut vm, "Process #<process> does not exist"))
     }
     if core.host.extract_str(vm, v) is .Some(nm) {
         let idx: u64 = idx_of_name(vm, nm)
-        if idx != runtime.value.V_UNBOUND {
+        if idx != PROC_IDX_NONE {
             return .Ok(idx)
         }
         return .Err(error_str(mut vm, "Process ${nm} does not exist"))
@@ -204,7 +210,7 @@ priv fn check_proc(mut vm: runtime.gc.Vm, v: u64) -> Result<u64, runtime.control
         return .Err(core.host.wrong_type(v))
     }
     let idx: u64 = idx_of_pid(vm, handle_pid(vm, v))
-    if idx == runtime.value.V_UNBOUND {
+    if idx == PROC_IDX_NONE {
         let nm: str = "Process #<process> does not exist"
         return .Err(error_str(mut vm, nm))
     }
@@ -1478,7 +1484,7 @@ priv fn p_internal_default_signal_process(
         if ssi >= vm.syms.len() {
             return core.host.wrong_type(sig_v)
         }
-        let sname = vm.syms[ssi].name.clone()
+        let sname = vm.sym_names[ssi].clone()
         match os_layer.process.abbr_to_signal_num(sname) {
             .Some(n) => n,
             .None => return core.host.wrong_type(sig_v),
@@ -1491,7 +1497,7 @@ priv fn p_internal_default_signal_process(
         runtime.value.as_fix(proc_v).to_i32()
     } else if core.host.extract_str(vm, proc_v) is .Some(pn) {
         let pidx = idx_of_name(vm, pn)
-        if pidx != runtime.value.V_UNBOUND {
+        if pidx != PROC_IDX_NONE {
             vm.host[0].processes[pidx].os_pid
         } else if parse_decimal_pid_str(pn) is .Some(dpid) {
             dpid
@@ -1733,6 +1739,7 @@ priv fn p_make_network_process(
     let has_plist = kw_member(vm, arg_base, arg_len, ":plist")
     let coding_v = kw_get(vm, arg_base, arg_len, ":coding")
     let has_coding = kw_member(vm, arg_base, arg_len, ":coding")
+    let tls_params_v = kw_get(vm, arg_base, arg_len, ":tls-parameters")
 
     // Detect Unix domain (`'local`) socket:
     let is_local_sock: bool = fam_hint == 1
@@ -1982,6 +1989,7 @@ priv fn p_make_network_process(
         },
     }
 
+    let is_open_now = out_status == "open"
     let pidx = vm.host[0].processes.len()
     vm.host[0].processes.push(core.host.HostProcessEntry {
         id: pid,
@@ -2011,6 +2019,25 @@ priv fn p_make_network_process(
     let _ = core.host_os.proc_internal_set(mut vm, pidx, ":host-proc-contact", contact_pl)
     if core.host_os.apply_process_coding_kw(mut vm, pidx, has_coding, coding_v) is .Err(sig) {
         return sig
+    }
+    // 1:1 GNU Emacs `process.c:Fmake_network_process`: wire `:tls-parameters (TYPE . PROPLIST)`!
+    if tls_params_v != runtime.value.V_NIL {
+        let _ = core.host_os.proc_internal_set(mut vm, pidx, ":host-proc-tls-params", tls_params_v)
+        let ab = vm.arg_stack.len()
+        vm.arg_stack.push(handle)
+        vm.arg_stack.push(tls_params_v)
+        let _ = core.host_libs_ext.dispatch_gnutls(mut vm, core.host_libs_ext.SUBR_GNUTLS_ASYNCHRONOUS_PARAMETERS, ab, 2)
+        vm.arg_stack.truncate(ab)
+        if is_open_now {
+            let gb = vm.arg_stack.len()
+            vm.arg_stack.push(handle)
+            vm.arg_stack.push(runtime.value.V_NIL)
+            vm.arg_stack.push(runtime.value.V_NIL)
+            match core.host_libs_ext.dispatch_gnutls(mut vm, core.host_libs_ext.SUBR_GNUTLS_BOOT, gb, 3) {
+                .Ok(_) => { vm.arg_stack.truncate(gb) },
+                other => { vm.arg_stack.truncate(gb); return other },
+            }
+        }
     }
     .Ok(handle)
 }

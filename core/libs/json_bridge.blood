@@ -684,34 +684,54 @@ priv fn parse_json_number(mut vm: runtime.gc.Vm, bs: [u8], pos: u64, multibyte: 
         return .Err(mk_parse_err(bs, pos, multibyte, "incomplete number"))
     }
     let int_start = i
+    let fast_acc: i64 = 0
     if bs[i] == '0' {
         i += 1
         if i < n && bs[i] >= '0' && bs[i] <= '9' {
             return .Err(mk_parse_err(bs, i, multibyte, "leading zero in number"))
         }
     } else if bs[i] >= '1' && bs[i] <= '9' {
+        fast_acc = (bs[i] - '0').to_i64()
         i += 1
-        while i < n && bs[i] >= '0' && bs[i] <= '9' {
-            i += 1
+        while i < n {
+            let b = bs[i]
+            if b >= '0' && b <= '9' {
+                fast_acc = fast_acc * 10 + (b - '0').to_i64()
+                i += 1
+            } else {
+                break
+            }
         }
     } else {
         return .Err(mk_parse_err(bs, i, multibyte, "invalid number"))
     }
     let int_end = i
     let is_float = false
+    let frac_start = i
+    let frac_end = i
+    let frac_acc: i64 = 0
+    let has_exp = false
     if i < n && bs[i] == '.' {
         is_float = true
         i += 1
-        let frac_start = i
-        while i < n && bs[i] >= '0' && bs[i] <= '9' {
-            i += 1
+        frac_start = i
+        while i < n {
+            let b = bs[i]
+            if b >= '0' && b <= '9' {
+                frac_acc = frac_acc * 10 + (b - '0').to_i64()
+                i += 1
+            } else {
+                break
+            }
         }
+        frac_end = i
         if i == frac_start {
             return .Err(mk_parse_err(bs, i, multibyte, "expected digit after decimal point"))
         }
     }
     if i < n && (bs[i] == 'e' || bs[i] == 'E') {
         is_float = true
+        has_exp = true
         i += 1
         if i < n && (bs[i] == '+' || bs[i] == '-') {
             i += 1
@@ -729,11 +749,7 @@ priv fn parse_json_number(mut vm: runtime.gc.Vm, bs: [u8], pos: u64, multibyte: 
         let digits = int_end - int_start
         // Fast path: <= 18 digits always fit safely in 62-bit fixnum (max 2305843009213693951 = 19 digits)
         if digits <= 18 {
-            let acc: i64 = 0
-            for k in int_start..int_end {
-                acc = acc * 10 + (bs[k] - '0').to_i64()
-            }
-            let signed = if neg { -acc } else { acc }
+            let signed = if neg { -fast_acc } else { fast_acc }
             return .Ok((runtime.value.mk_fix(signed), i))
         }
         // Arbitrary precision BigInt path (automatically narrows to fixnum if within [-2^61, 2^61-1])
@@ -764,7 +780,27 @@ priv fn parse_json_number(mut vm: runtime.gc.Vm, bs: [u8], pos: u64, multibyte: 
         return .Ok((v, i))
     }
 
-    // Float path
+    // Float path: exact IEEE-754 fast path for short decimals (`<= 15` significant digits, no exponent)
+    let int_digits = int_end - int_start
+    let frac_digits = frac_end - frac_start
+    if !has_exp && int_digits + frac_digits <= 15 && frac_digits <= 9 {
+        let p10: f64 = 1.0
+        for _ in 0..frac_digits {
+            p10 = p10 * 10.0
+        }
+        let scale_i: i64 = 1
+        for _ in 0..frac_digits {
+            scale_i = scale_i * 10
+        }
+        let combined = fast_acc * scale_i + frac_acc
+        let f_fast = combined.to_f64() / p10
+        let f_signed = if neg { -f_fast } else { f_fast }
+        let fv = match vm.alloc_float(f_signed) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(.Heap(e)),
+        }
+        return .Ok((fv, i))
+    }
     let num_str = try { std.text.from_utf8_slice(bs[pos..i])? } catch {
         std.Malformed { .. } => return .Err(mk_parse_err(bs, pos, multibyte, "invalid float")),
     }
@@ -1144,15 +1180,23 @@ pub fn json_parse_value(mut vm: runtime.gc.Vm, str_val: u64, opts: JsonParseOpts
         return .Err(.WrongTypeArgument { expected: "stringp", got: "dead-string" })
     }
     let multibyte = vm.strings[si].multibyte
-    // Copy raw bytes so `mut vm` can allocate freely without aliasing `vm.strings[si]`
-    let copy_buf = vm.strings[si].bytes.clone()
-    let raw = copy_buf.view_of()
-    let res = parse_one_value(mut vm, raw, 0, multibyte, opts)?
-    let tail = skip_ws(raw, res.1)
-    if tail < raw.len() {
-        return .Err(mk_trailing_err(raw, tail, multibyte))
+    // Zero-copy `std.mem.take` so `mut vm` can allocate freely without copying 10+ MiB JSON inputs!
+    let raw_buf = std.mem.take(mut vm.strings[si].bytes)
+    let raw = raw_buf.view_of()
+    let parse_res = parse_one_value(mut vm, raw, 0, multibyte, opts)
+    let out: Result<u64, JsonError> = match parse_res {
+        .Ok(res) => {
+            let tail = skip_ws(raw, res.1)
+            if tail < raw.len() {
+                .Err(mk_trailing_err(raw, tail, multibyte))
+            } else {
+                .Ok(res.0)
+            }
+        },
+        .Err(e) => .Err(e),
     }
-    .Ok(res.0)
+    vm.strings[si].bytes = raw_buf
+    out
 }
 
 /// Parses ONE JSON value from current buffer starting at `point`, within `[point-min, point-max]`.
@@ -1303,7 +1347,7 @@ priv fn collect_cons_object_pairs(
                 return .Err(.WrongTypeArgument { expected: "symbolp", got: "invalid-symbol" })
             }
             // First key wins (1:1 `json-serialize/object` duplicate keys test)
-            if seen.insert(vm.syms[si].name.clone()) {
+            if seen.insert(vm.sym_names[si].clone()) {
                 pair_keys.push(k)
                 pair_vals.push(v)
                 pair_strip_colon.push(0u8)
@@ -1439,7 +1483,7 @@ pub fn json_serialize_into(vm: runtime.gc.Vm, root: u64, opts: JsonSerializeOpts
                 }
                 write_json_escaped_bytes(vm.strings[si].bytes.view_of(), mut out)?
             } else if runtime.symbol.sym_id_of(k) is .Some(sid) {
-                let raw: [u8] = vm.syms[sid.to_u64()].name
+                let raw: [u8] = vm.sym_names[sid.to_u64()]
                 if strip != 0u8 && raw.len() > 1 && raw[0] == ':' {
                     write_json_escaped_bytes(raw[1..raw.len()], mut out)?
                 } else {

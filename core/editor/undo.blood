@@ -423,6 +423,16 @@ pub fn UndoLog.pop_undo_group(mut log: UndoLog, mut out: Vec<UndoEntry>) -> bool
 // (`emacs/src/undo.c`: consumed by the unmodified Lisp `primitive-undo` / `undo` / `undo-more`)
 // =========================================================================
 
+/// Fast register-returning cons allocation with slow-path fallback for undo recording.
+@inline(always)
+priv fn alloc_cons_u(mut vm: runtime.gc.Vm, car: u64, cdr: u64) -> Result<u64, runtime.pool.HeapError> {
+    let c = vm.alloc_cons_fast(car, cdr)
+    if c != runtime.value.V_UNBOUND {
+        return .Ok(c)
+    }
+    vm.alloc_cons(car, cdr)
+}
+
 /// `Fundo_boundary`: conses `nil` onto a Lisp `buffer-undo-list`. No-op when undo is disabled
 /// (`list_val == t`) or when the list is empty or already starts with a boundary.
 pub fn lisp_record_boundary(mut vm: runtime.gc.Vm, list_val: u64) -> Result<u64, runtime.pool.HeapError> {
@@ -432,7 +442,7 @@ pub fn lisp_record_boundary(mut vm: runtime.gc.Vm, list_val: u64) -> Result<u64,
     if runtime.value.is_cons(list_val) && vm.car_fast(list_val) == runtime.value.V_NIL {
         return .Ok(list_val)
     }
-    vm.alloc_cons(runtime.value.V_NIL, list_val)
+    alloc_cons_u(mut vm, runtime.value.V_NIL, list_val)
 }
 
 /// `undo.c:record_point`: records `last_cmd_pt` (`point_before_last_command_or_undo`) onto `list_val`
@@ -449,7 +459,7 @@ pub fn lisp_record_point(
     }
     let at_boundary = !runtime.value.is_cons(list_val) || vm.car_fast(list_val) == runtime.value.V_NIL
     if at_boundary && last_cmd_pt != beg {
-        return vm.alloc_cons(runtime.value.mk_fix(last_cmd_pt.to_i64()), list_val)
+        return alloc_cons_u(mut vm, runtime.value.mk_fix(last_cmd_pt.to_i64()), list_val)
     }
     .Ok(list_val)
 }
@@ -464,8 +474,8 @@ pub fn lisp_record_first_change(
     if list_val == runtime.value.V_T {
         return .Ok(list_val)
     }
-    let entry = vm.alloc_cons(runtime.value.V_T, modtime)?
-    vm.alloc_cons(entry, list_val)
+    let entry = alloc_cons_u(mut vm, runtime.value.V_T, modtime)?
+    alloc_cons_u(mut vm, entry, list_val)
 }
 
 /// `undo.c:record_marker_adjustments`: records `(MARKER . DELTA)` onto `list_val` for one marker.
@@ -478,8 +488,8 @@ pub fn lisp_record_marker_adj(
     if list_val == runtime.value.V_T {
         return .Ok(list_val)
     }
-    let entry = vm.alloc_cons(marker_val, runtime.value.mk_fix(delta))?
-    vm.alloc_cons(entry, list_val)
+    let entry = alloc_cons_u(mut vm, marker_val, runtime.value.mk_fix(delta))?
+    alloc_cons_u(mut vm, entry, list_val)
 }
 
 /// Coalescing tail of `undo.c:record_insert`: turns a leading `(prev_beg . beg)` entry into
@@ -502,8 +512,8 @@ pub fn lisp_record_insert(mut vm: runtime.gc.Vm, list_val: u64, beg: u64, end: u
             }
         }
     }
-    let pair = vm.alloc_cons(runtime.value.mk_fix(beg.to_i64()), runtime.value.mk_fix(end.to_i64()))?
-    vm.alloc_cons(pair, list_val)
+    let pair = alloc_cons_u(mut vm, runtime.value.mk_fix(beg.to_i64()), runtime.value.mk_fix(end.to_i64()))?
+    alloc_cons_u(mut vm, pair, list_val)
 }
 
 /// `undo.c:record_delete`: records the deletion of Lisp string `text` (with properties) at `pos`
@@ -520,8 +530,8 @@ pub fn lisp_record_delete(
         return .Ok(list_val)
     }
     let signed_pos: i64 = if before_pt { -(pos.to_i64()) } else { pos.to_i64() }
-    let entry = vm.alloc_cons(text, runtime.value.mk_fix(signed_pos))?
-    vm.alloc_cons(entry, list_val)
+    let entry = alloc_cons_u(mut vm, text, runtime.value.mk_fix(signed_pos))?
+    alloc_cons_u(mut vm, entry, list_val)
 }
 
 /// `undo.c:record_property_change`: records `(nil PROP OLD-VAL BEG . END)` onto `buffer-undo-list`.
@@ -536,9 +546,9 @@ pub fn lisp_record_prop_change(
     if list_val == runtime.value.V_T || beg >= end {
         return .Ok(list_val)
     }
-    let c3 = vm.alloc_cons(runtime.value.mk_fix(beg.to_i64()), runtime.value.mk_fix(end.to_i64()))?
-    let c2 = vm.alloc_cons(old_val, c3)?
-    let c1 = vm.alloc_cons(prop, c2)?
-    let entry = vm.alloc_cons(runtime.value.V_NIL, c1)?
-    vm.alloc_cons(entry, list_val)
+    let c3 = alloc_cons_u(mut vm, runtime.value.mk_fix(beg.to_i64()), runtime.value.mk_fix(end.to_i64()))?
+    let c2 = alloc_cons_u(mut vm, old_val, c3)?
+    let c1 = alloc_cons_u(mut vm, prop, c2)?
+    let entry = alloc_cons_u(mut vm, runtime.value.V_NIL, c1)?
+    alloc_cons_u(mut vm, entry, list_val)
 }

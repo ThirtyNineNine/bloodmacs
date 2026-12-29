@@ -4,7 +4,7 @@ namespace core.host_ui
 // - 1000..=1025: Real GNU Emacs Lisp `(keymap ...)` C-primitives
 // - 1026..=1065: Windows & Frames (backed by `vm.host[0].frame` / `ui.window.WindowTree`)
 // - 1066..=1090: Commands, Interactive, Completion (`ui.minibuf`) & Minibuffer/Input
-// - 1091..=1145: Core C-primitives for `subr.el`, `loadup.el`, and Doom Emacs
+// - 1091..=1145: Core C-primitives for `subr.el` and `loadup.el`
 
 priv const MAX_KEYMAP_STEPS: u32 = 1024
 priv const MAX_COPY_DEPTH: u32 = 100
@@ -106,7 +106,7 @@ pub fn register(mut vm: runtime.gc.Vm) {
     runtime.obarray.register_subr(mut vm, "minibuffer-prompt-end", 1084)
     runtime.obarray.register_subr(mut vm, "read-from-minibuffer", 1085)
 
-    // 4. Core Emacs C-Primitives for `subr.el`, `loadup.el`, Doom (1091..=1130)
+    // 4. Core Emacs C-Primitives for `subr.el` and `loadup.el` (1091..=1130)
     runtime.obarray.register_subr(mut vm, "defvaralias", 1091)
     runtime.obarray.register_subr(mut vm, "indirect-variable", 1092)
     runtime.obarray.register_subr(mut vm, "defalias", 1093)
@@ -444,7 +444,7 @@ priv fn indirect_fun_opt(vm: runtime.gc.Vm, obj: u64) -> Option<u64> {
 priv fn is_sym_named(vm: runtime.gc.Vm, v: u64, target: str) -> bool {
     if runtime.symbol.sym_id_of(v) is .Some(sid) {
         let si = sid.to_u64()
-        return si < vm.syms.len() && vm.syms[si].name == target
+        return si < vm.syms.len() && vm.sym_names[si] == target
     }
     false
 }
@@ -872,6 +872,7 @@ priv fn copy_char_table_val(mut vm: runtime.gc.Vm, ct_val: u64) -> Result<u64, r
         defalt: vm.char_tables[ci].defalt,
         parent: vm.char_tables[ci].parent,
         parent_cid: vm.char_tables[ci].parent_cid,
+        max_explicit_ch: vm.char_tables[ci].max_explicit_ch,
         extras: vm.char_tables[ci].extras.clone(),
         ascii: vm.char_tables[ci].ascii.clone(),
         super_vals: vm.char_tables[ci].super_vals.clone(),
@@ -1090,7 +1091,7 @@ priv fn format_single_key(vm: runtime.gc.Vm, key: u64, no_angles: bool, mut out:
         let si = sid.to_u64()
         if si < vm.syms.len() {
             if !no_angles { out.push_byte(60) } // '<'
-            let sname = vm.syms[si].name.clone()
+            let sname = vm.sym_names[si].clone()
             out.push_str(sname)
             if !no_angles { out.push_byte(62) } // '>'
             return true
@@ -1800,7 +1801,7 @@ pub fn get_or_alloc_window_handle(mut vm: runtime.gc.Vm, win_id: u32) -> Result<
     .Ok(handle)
 }
 
-priv fn get_or_alloc_frame_handle(mut vm: runtime.gc.Vm, frame_id: u32) -> Result<u64, runtime.control.Control> {
+pub fn get_or_alloc_frame_handle(mut vm: runtime.gc.Vm, frame_id: u32) -> Result<u64, runtime.control.Control> {
     let key = runtime.value.mk_fix(frame_id.to_i64())
     let alist = get_sym_val_opt(vm, "internal--frame-handles") ?? runtime.value.V_NIL
     if alist_get_eq(vm, alist, key) is .Some(h) {
@@ -1867,7 +1868,9 @@ priv fn validate_frame_opt(mut vm: runtime.gc.Vm, v: u64) -> Result<(), runtime.
         let vi = runtime.value.as_idx(v)
         if vi < vm.veclikes.len() {
             if vm.veclikes[vi] is .Frame(fid) {
-                if fid == vm.host[0].frame.id { return .Ok(()) }
+                if fid == vm.host[0].frame.id || core.host_tui_window_frame.frame_is_live(mut vm, fid) {
+                    return .Ok(())
+                }
             }
         }
     }
@@ -1884,6 +1887,9 @@ priv fn ensure_frame_params(mut vm: runtime.gc.Vm) -> Result<u64, runtime.contro
         let smb = intern_sym(mut vm, "minibuffer")?
         let sname = intern_sym(mut vm, "name")?
         let stty = intern_sym(mut vm, "tty-type")?
+        let sfg = intern_sym(mut vm, "foreground-color")?
+        let sbg = intern_sym(mut vm, "background-color")?
+        let sfont = intern_sym(mut vm, "font")?
         let fname = match vm.alloc_bytes("F1", true) {
             .Ok(v) => v,
             .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
@@ -1892,7 +1898,22 @@ priv fn ensure_frame_params(mut vm: runtime.gc.Vm) -> Result<u64, runtime.contro
             .Ok(v) => v,
             .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
         }
+        let unspec_fg = match vm.alloc_bytes("unspecified-fg", true) {
+            .Ok(v) => v,
+            .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
+        }
+        let unspec_bg = match vm.alloc_bytes("unspecified-bg", true) {
+            .Ok(v) => v,
+            .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
+        }
+        let tty_font = match vm.alloc_bytes("tty", true) {
+            .Ok(v) => v,
+            .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
+        }
         let alist = runtime.value.V_NIL
+        alist = alist_set_eq(mut vm, alist, sbg, unspec_bg)?
+        alist = alist_set_eq(mut vm, alist, sfont, tty_font)?
+        alist = alist_set_eq(mut vm, alist, sfg, unspec_fg)?
         alist = alist_set_eq(mut vm, alist, stty, ttyname)?
         alist = alist_set_eq(mut vm, alist, sname, fname)?
         alist = alist_set_eq(mut vm, alist, smb, runtime.value.V_T)?
@@ -1952,9 +1973,8 @@ priv fn subr_set_window_buffer(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u6
         return core.host.wrong_type(buf_arg)
     }
     vm.host[0].frame.windows.set_window_buffer(w.id, bid)
-    if w.id == vm.host[0].frame.windows.selected_window {
-        sync_current_buf_to(mut vm, bid)
-    }
+    // 1:1 GNU Emacs `window.c:Fset_window_buffer`: changing a window's buffer NEVER
+    // changes `current-buffer` (unlike `select-window` / `switch-to-buffer`).
     .Ok(runtime.value.V_NIL)
 }
 
@@ -2274,7 +2294,14 @@ pub fn subr_current_window_configuration(mut vm: runtime.gc.Vm, arg_base: u64, a
             .Ok(h) => h,
             .Err(sig) => { vm.roots_stack.truncate(rmark); return sig },
         }
-        let bv = if vm.host[0].buf_handles.lookup(w.buf_id) is .Some(b) { b } else { runtime.value.V_NIL }
+        let bv = if w.buf_id != editor.buffer.BUF_NONE && vm.host[0].buffers.is_alive(w.buf_id) {
+            match core.host.get_or_alloc_buf_handle(mut vm, w.buf_id) {
+                .Ok(bh) => bh,
+                .Err(he) => { vm.roots_stack.truncate(rmark); return runtime.control.sig_of_heap_err(he) },
+            }
+        } else {
+            runtime.value.V_NIL
+        }
         let start = runtime.value.mk_fix((w.window_start + 1).to_i64())
         let pt = runtime.value.mk_fix((w.window_point + 1).to_i64())
         let c4 = match vm.alloc_cons(pt, runtime.value.V_NIL) { .Ok(c) => c, .Err(he) => { vm.roots_stack.truncate(rmark); return runtime.control.sig_of_heap_err(he) } }
@@ -2399,24 +2426,67 @@ pub fn subr_set_window_configuration(mut vm: runtime.gc.Vm, arg_base: u64, arg_l
     .Ok(cfg)
 }
 
-priv fn subr_window_edges(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+priv fn pgtk_char_cell_dims(vm: runtime.gc.Vm) -> (i64, i64) needs { abi.bridge.AbiBridge } {
+    let pgtk_active = match get_sym_val_opt(vm, "internal--pgtk-active") {
+        .Some(v) => v != runtime.value.V_NIL,
+        .None => false,
+    }
+    if !pgtk_active { return (1, 1) }
+    let fid: u32 = match get_sym_val_opt(vm, "internal--selected-frame-id") {
+        .Some(fv) => if runtime.value.is_fix(fv) && runtime.value.as_fix(fv) >= 0 {
+            runtime.value.as_fix(fv).to_u32()
+        } else { 0u32 },
+        .None => 0u32,
+    }
+    let os_wid = core.host_tui_window_frame.pgtk_win_id_of(vm, fid)
+    if os_wid > 0 {
+        let w_px: i32 = 0
+        let h_px: i32 = 0
+        let cw: i32 = 0
+        let ch: i32 = 0
+        let sc: i32 = 1
+        let foc: i32 = 0
+        if abi.bridge.AbiBridge.pgtk_get_geometry(os_wid, mut w_px, mut h_px, mut cw, mut ch, mut sc, mut foc) == 0 {
+            let cw64 = if cw > 0 { cw.to_i64() } else { 9 }
+            let ch64 = if ch > 0 { ch.to_i64() } else { 18 }
+            return (cw64, ch64)
+        }
+    }
+    (9, 18)
+}
+
+priv fn subr_window_edges(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { abi.bridge.AbiBridge } {
     if arg_len > 4 { return core.host.wrong_arity() }
     let w_arg = if arg_len >= 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
+    let body = arg_len >= 2 && vm.arg_stack[arg_base + 1] != runtime.value.V_NIL
+    let pixelwise = arg_len >= 4 && vm.arg_stack[arg_base + 3] != runtime.value.V_NIL
     let w = match resolve_live_win(mut vm, w_arg) {
         .Ok(win) => win,
         .Err(sig) => return sig,
     }
-    let l = runtime.value.mk_fix(w.left.to_i64())
-    let t = runtime.value.mk_fix(w.top.to_i64())
-    let r = runtime.value.mk_fix((w.left.to_u64() + w.width.to_u64()).to_i64())
-    let b = runtime.value.mk_fix((w.top.to_u64() + w.height.to_u64()).to_i64())
-    let c4 = match vm.alloc_cons(b, runtime.value.V_NIL) { .Ok(c) => c, .Err(he) => return runtime.control.sig_of_heap_err(he) }
-    let c3 = match vm.alloc_cons(r, c4) { .Ok(c) => c, .Err(he) => return runtime.control.sig_of_heap_err(he) }
-    let c2 = match vm.alloc_cons(t, c3) { .Ok(c) => c, .Err(he) => return runtime.control.sig_of_heap_err(he) }
-    match vm.alloc_cons(l, c2) {
-        .Ok(c1) => .Ok(c1),
-        .Err(he) => runtime.control.sig_of_heap_err(he),
+    let eff_h: u64 = if body && !w.is_minibuf && w.height > 1 {
+        (w.height - 1).to_u64()
+    } else {
+        w.height.to_u64()
     }
+    let (cw, ch) = if pixelwise { pgtk_char_cell_dims(vm) } else { (1i64, 1i64) }
+    let l = runtime.value.mk_fix(w.left.to_i64() * cw)
+    let t = runtime.value.mk_fix(w.top.to_i64() * ch)
+    let r = runtime.value.mk_fix((w.left.to_u64() + w.width.to_u64()).to_i64() * cw)
+    let b = runtime.value.mk_fix((w.top.to_u64() + eff_h).to_i64() * ch)
+    let rmark = vm.roots_stack.len()
+    let c4 = match vm.alloc_cons(b, runtime.value.V_NIL) { .Ok(c) => c, .Err(he) => return runtime.control.sig_of_heap_err(he) }
+    vm.roots_stack.push(c4)
+    let c3 = match vm.alloc_cons(r, vm.roots_stack[rmark]) { .Ok(c) => c, .Err(he) => { vm.roots_stack.truncate(rmark); return runtime.control.sig_of_heap_err(he) } }
+    vm.roots_stack[rmark] = c3
+    let c2 = match vm.alloc_cons(t, vm.roots_stack[rmark]) { .Ok(c) => c, .Err(he) => { vm.roots_stack.truncate(rmark); return runtime.control.sig_of_heap_err(he) } }
+    vm.roots_stack[rmark] = c2
+    let c1 = match vm.alloc_cons(l, vm.roots_stack[rmark]) {
+        .Ok(c) => c,
+        .Err(he) => { vm.roots_stack.truncate(rmark); return runtime.control.sig_of_heap_err(he) },
+    }
+    vm.roots_stack.truncate(rmark)
+    .Ok(c1)
 }
 
 priv fn subr_split_window_internal(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
@@ -2743,11 +2813,47 @@ priv fn subr_interactive_form_from_spec(
     }
 }
 
+priv fn c_subr_interactive_spec_by_id(sid: u16) -> Option<str> {
+    match sid {
+        1781 => .Some("(list (prefix-numeric-value current-prefix-arg) last-command-event)"), // self-insert-command
+        632 => .Some("(list (read-char-by-name \"Insert character (Unicode name or hex): \") (prefix-numeric-value current-prefix-arg) t)"), // insert-char
+        634 | 645 => .Some("r"), // delete-region / narrow-to-region
+        635 => .Some("p\nP"), // delete-char
+        636 => .Some("*"), // erase-buffer
+        646 => .Some(""), // widen
+        647 => .Some("(goto-char--read-natnum-interactive \"Go to char: \")"), // goto-char
+        648 | 649 | 650 | 651 | 652 | 1406 => .Some("^p"), // forward-char/backward-char/forward-line/beginning-of-line/end-of-line/forward-word
+        712 => .Some("MSearch: "), // search-forward
+        713 => .Some("MSearch backward: "), // search-backward
+        714 => .Some("sRE search: "), // re-search-forward
+        715 => .Some("sRE search backward: "), // re-search-backward
+        1384 | 1386 | 1388 | 1389 => .Some("(list (region-beginning) (region-end) (region-noncontiguous-p))"),
+        1385 | 1387 | 1390 => .Some("p"),
+        1847 => .Some("P\np"), // recenter
+        1851 | 1852 => .Some("^P"), // scroll-up / scroll-down
+        2009 => .Some("NMove to column: "), // move-to-column
+        2010 => .Some("NIndent to column: "), // indent-to
+        _ => .None,
+    }
+}
+
 priv fn find_subr_interactive_spec_by_val(vm: runtime.gc.Vm, subr_val: u64) -> Option<str> {
     for i in 0..vm.syms.len() {
         if (vm.syms[i].flags & runtime.symbol.SYM_FBOUND) != 0 && vm.syms[i].func == subr_val {
-            if c_subr_interactive_spec(vm.syms[i].name.clone()) is .Some(spec) {
+            if c_subr_interactive_spec(vm.sym_names[i].clone()) is .Some(spec) {
                 return .Some(spec)
+            }
+        }
+    }
+    // Fallback when a C subr has been advised (`nadvice.el`) and no symbol directly points to it:
+    if runtime.value.is_subr(subr_val) {
+        return c_subr_interactive_spec_by_id(runtime.value.as_subr_id(subr_val))
+    }
+    if runtime.value.is_veclike(subr_val) {
+        let vi = runtime.value.as_idx(subr_val)
+        if vi < vm.veclikes.len() {
+            if vm.veclikes[vi] is .Subr(sid) {
+                return c_subr_interactive_spec_by_id(sid)
             }
         }
     }
@@ -2767,7 +2873,7 @@ priv fn extract_interactive_form(mut vm: runtime.gc.Vm, cmd: u64) -> Result<Opti
             if si >= vm.syms.len() || (vm.syms[si].flags & runtime.symbol.SYM_FBOUND) == 0 {
                 return .Ok(.None)
             }
-            last_sym_name = .Some(vm.syms[si].name.clone())
+            last_sym_name = .Some(vm.sym_names[si].clone())
             cur = vm.syms[si].func
             hops += 1
             continue
@@ -2822,6 +2928,26 @@ priv fn extract_interactive_form(mut vm: runtime.gc.Vm, cmd: u64) -> Result<Opti
         return .Ok(.None)
     }
     if runtime.value.is_veclike(cur) {
+        if compiler.native_comp.is_native_comp_function(vm, cur) {
+            return match compiler.native_comp.native_comp_function_intspec(vm, cur) {
+                .Some(spec_v) => {
+                    if spec_v == runtime.value.V_NIL { return .Ok(.None) }
+                    if runtime.value.is_cons(spec_v) && is_sym_named(vm, vm.car_fast(spec_v), "interactive") {
+                        return .Ok(.Some(spec_v))
+                    }
+                    let sym_int = runtime.symbol.sym_val_of(runtime.symbol.SYM_INTERACTIVE)
+                    let c2 = match vm.alloc_cons(spec_v, runtime.value.V_NIL) {
+                        .Ok(c) => c,
+                        .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
+                    }
+                    match vm.alloc_cons(sym_int, c2) {
+                        .Ok(c1) => .Ok(.Some(c1)),
+                        .Err(he) => .Err(runtime.control.sig_of_heap_err(he)),
+                    }
+                },
+                .None => .Ok(.None),
+            }
+        }
         if core.host.is_module_function(vm, cur) {
             return match core.host.module_function_interactive(vm, cur) {
                 .Some(iform) => if iform != runtime.value.V_NIL { .Ok(.Some(iform)) } else { .Ok(.None) },
@@ -3036,7 +3162,7 @@ priv fn subr_window_sibling(
 /// 1:1 GNU Emacs `window.c:Fwindow_list` (&optional FRAME MINIBUF WINDOW) / `Fwindow_list_1`: all live
 /// windows of the frame in cyclic order starting at the selected one (WINDOW ignored: one frame).
 priv fn subr_window_list(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64, inner: bool) -> runtime.control.Control {
-    let max_args: u64 = if inner { 3 } else { 3 }
+    let max_args: u64 = 3
     if arg_len > max_args { return core.host.wrong_arity() }
     if arg_len >= 1 && vm.arg_stack[arg_base] != runtime.value.V_NIL {
         if inner {
@@ -3048,12 +3174,63 @@ priv fn subr_window_list(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64, inn
         }
     }
     core.host.ensure_host(mut vm)
-    let ids = vm.host[0].frame.windows.live_leaf_ids()
+    let minibuf_arg = if !inner && arg_len >= 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
+    let start_arg = if !inner && arg_len >= 3 { vm.arg_stack[arg_base + 2] } else { runtime.value.V_NIL }
+    let raw_ids = vm.host[0].frame.windows.live_leaf_ids()
+    // 1:1 GNU Emacs `window.c:Fwindow_list`: include minibuffer window when MINIBUF is `t`,
+    // or when MINIBUF is `nil` and a minibuffer is currently active (`minibuf.depth > 0`).
+    let include_mb = if inner {
+        false
+    } else if minibuf_arg == runtime.value.V_T {
+        true
+    } else if minibuf_arg == runtime.value.V_NIL {
+        vm.host[0].minibuf.depth > 0
+    } else {
+        false
+    }
+    let ids: Vec<u32> = Vec.with_capacity(raw_ids.len() + 1)
+    for k in 0..raw_ids.len() {
+        ids.push(raw_ids[k])
+    }
+    if include_mb {
+        let mb_id = vm.host[0].frame.windows.minibuf_id
+        let has_mb = false
+        for k in 0..ids.len() {
+            if ids[k] == mb_id { has_mb = true; break }
+        }
+        if !has_mb && vm.host[0].frame.windows.get_window(mb_id) is .Some(_) {
+            ids.push(mb_id)
+        }
+    }
+    // Rotate list so WINDOW (default: selected-window) is first, 1:1 `Fwindow_list`.
+    let start_id: u32 = if !inner {
+        if start_arg != runtime.value.V_NIL {
+            match resolve_live_win(mut vm, start_arg) {
+                .Ok(sw) => sw.id,
+                .Err(sig) => return sig,
+            }
+        } else {
+            vm.host[0].frame.windows.selected_window
+        }
+    } else {
+        0xFFFFFFFFu32
+    }
+    let rot: u64 = 0
+    if !inner && !ids.is_empty() {
+        for k in 0..ids.len() {
+            if ids[k] == start_id { rot = k; break }
+        }
+    }
+    let ordered: Vec<u32> = Vec.with_capacity(ids.len())
+    let n = ids.len()
+    for k in 0..n {
+        ordered.push(ids[(rot + k) % n])
+    }
     let acc: u64 = runtime.value.V_NIL
-    let i = ids.len()
+    let i = ordered.len()
     while i > 0 {
         i -= 1
-        let h = match get_or_alloc_window_handle(mut vm, ids[i]) { .Ok(h) => h, .Err(sig) => return sig }
+        let h = match get_or_alloc_window_handle(mut vm, ordered[i]) { .Ok(h) => h, .Err(sig) => return sig }
         acc = match vm.alloc_cons(h, acc) { .Ok(c) => c, .Err(he) => return runtime.control.sig_of_heap_err(he) }
     }
     .Ok(acc)
@@ -3090,7 +3267,7 @@ priv fn subr_window_size(
     arg_base: u64,
     arg_len: u64,
     kind: u8
-) -> runtime.control.Control {
+) -> runtime.control.Control needs { abi.bridge.AbiBridge } {
     if arg_len > 2 { return core.host.wrong_arity() }
     let w_arg = if arg_len >= 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
     let w = match resolve_live_win(mut vm, w_arg) {
@@ -3099,19 +3276,24 @@ priv fn subr_window_size(
     }
     // The body excludes the mode line of a non-minibuffer window.
     let body_h: u16 = if !w.is_minibuf && w.height > 1 { w.height - 1 } else { w.height }
+    let (cw, ch) = if kind == 1 || kind == 2 || kind == 7 || kind == 8 {
+        pgtk_char_cell_dims(vm)
+    } else {
+        (1i64, 1i64)
+    }
     let v: i64 = match kind {
         0 => {
             let horiz = !(arg_len >= 2) || vm.arg_stack[arg_base + 1] != runtime.value.V_NIL
             if horiz { w.width.to_i64() } else { body_h.to_i64() }
         },
-        1 => w.width.to_i64(),
-        2 => w.height.to_i64(),
+        1 => w.width.to_i64() * cw,
+        2 => w.height.to_i64() * ch,
         3 => w.width.to_i64(),
         4 => w.height.to_i64(),
         5 => w.width.to_i64(),
         6 => body_h.to_i64(),
-        7 => w.width.to_i64(),
-        8 => body_h.to_i64(),
+        7 => w.width.to_i64() * cw,
+        8 => body_h.to_i64() * ch,
         9 => w.top.to_i64(),
         10 => w.left.to_i64(),
         11 => w.hscroll.to_i64(),
@@ -3392,9 +3574,11 @@ priv fn subr_commandp(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> run
     }
     // Check autoload `(autoload file doc interactive ...)`
     let cur = fun
+    let last_sym_for_cmd = fun
     let hops: u32 = 0
     while hops < 64 {
         if runtime.symbol.sym_id_of(cur) is .Some(sid) {
+            last_sym_for_cmd = cur
             if sym_plist_get(vm, cur, "interactive-form") is .Some(iform) {
                 if iform != runtime.value.V_NIL { return .Ok(runtime.value.V_T) }
             }
@@ -3424,7 +3608,7 @@ priv fn subr_commandp(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> run
         }
         return .Ok(runtime.value.V_NIL)
     }
-    match extract_interactive_form(mut vm, cur) {
+    match extract_interactive_form(mut vm, last_sym_for_cmd) {
         .Ok(.Some(_)) => .Ok(runtime.value.V_T),
         .Ok(.None) => .Ok(runtime.value.V_NIL),
         .Err(sig) => sig,
@@ -3536,7 +3720,7 @@ pub fn dispatch_ext(
         1672 => subr_window_size(mut vm, arg_base, arg_len, 13),
         1673 => subr_frame_selected_window(mut vm, arg_base, arg_len),
         1674 => subr_frame_selected_window(mut vm, arg_base, arg_len),
-        1675 => .Ok(runtime.value.V_NIL),
+        1675 => core.host_tui_window_frame.subr_minibuffer_selected_window(mut vm, arg_len),
         1676 => subr_window_old_buffer(mut vm, arg_base, arg_len),
         1677 => subr_window_at(mut vm, arg_base, arg_len),
         1678 => subr_window_combination_limit(mut vm, arg_base, arg_len),
@@ -3718,6 +3902,130 @@ priv fn tty_write_echo_prompt(vm: runtime.gc.Vm, prompt_v: u64) needs { abi.brid
     let _ = abi.bridge.AbiBridge.write_stdout_raw(out.view_of())
 }
 
+/// Translates a GDK keysym + modifier mask + Unicode codepoint into an Emacs Lisp input event.
+pub fn pgtk_gdk_key_to_lisp_event(mut vm: runtime.gc.Vm, keyval: u32, state: u32, uni: u32) -> Option<u64> {
+    let has_ctrl = (state & 4u32) != 0
+    let has_meta = (state & (8u32 | 268435456u32)) != 0
+    let has_shift = (state & 1u32) != 0
+    let has_super = (state & 67108864u32) != 0
+    let has_hyper = (state & 134217728u32) != 0
+
+    let sym_name: str = match keyval {
+        0xFF08u32 => "backspace",
+        0xFF09u32 => "tab",
+        0xFE20u32 => "backtab",
+        0xFF0Du32 => "return",
+        0xFF1Bu32 => "escape",
+        0xFFFFu32 => "delete",
+        0xFF50u32 => "home",
+        0xFF51u32 => "left",
+        0xFF52u32 => "up",
+        0xFF53u32 => "right",
+        0xFF54u32 => "down",
+        0xFF55u32 => "prior",
+        0xFF56u32 => "next",
+        0xFF57u32 => "end",
+        0xFF63u32 => "insert",
+        0xFFBEu32 => "f1",
+        0xFFBFu32 => "f2",
+        0xFFC0u32 => "f3",
+        0xFFC1u32 => "f4",
+        0xFFC2u32 => "f5",
+        0xFFC3u32 => "f6",
+        0xFFC4u32 => "f7",
+        0xFFC5u32 => "f8",
+        0xFFC6u32 => "f9",
+        0xFFC7u32 => "f10",
+        0xFFC8u32 => "f11",
+        0xFFC9u32 => "f12",
+        _ => "",
+    }
+    if !sym_name.is_empty() {
+        if !has_ctrl && !has_meta && !has_super && !has_hyper && !has_shift {
+            if keyval == 0xFF0Du32 { return .Some(runtime.value.mk_fix(13)) }
+            if keyval == 0xFF09u32 { return .Some(runtime.value.mk_fix(9)) }
+            if keyval == 0xFF1Bu32 { return .Some(runtime.value.mk_fix(27)) }
+            if keyval == 0xFF08u32 { return .Some(runtime.value.mk_fix(127)) }
+        }
+        let pref = std.bytes.Bytes.with_capacity(32)
+        if has_ctrl { pref.push_str("C-") }
+        if has_meta { pref.push_str("M-") }
+        if has_shift { pref.push_str("S-") }
+        if has_super { pref.push_str("s-") }
+        if has_hyper { pref.push_str("H-") }
+        pref.push_str(sym_name)
+        let full = std.bytes.Bytes.into_str(move pref) ?? sym_name
+        if runtime.obarray.intern_str(mut vm, full) is .Ok(sv) {
+            return .Some(sv)
+        }
+        return .None
+    }
+    let cp: u32 = if uni != 0 {
+        uni
+    } else if keyval >= 0x20u32 && keyval <= 0x7Eu32 {
+        keyval
+    } else {
+        return .None
+    }
+    let code: u32 = cp
+    if has_ctrl {
+        if cp >= 97u32 && cp <= 122u32 { code = cp - 96u32 }
+        else if cp >= 65u32 && cp <= 90u32 { code = cp - 64u32 }
+        else if cp == 32u32 || cp == 64u32 { code = 0u32 }
+        else if cp == 91u32 { code = 27u32 }
+        else if cp == 92u32 { code = 28u32 }
+        else if cp == 93u32 { code = 29u32 }
+        else if cp == 94u32 { code = 30u32 }
+        else if cp == 95u32 { code = 31u32 }
+        else { code = cp | 67108864u32 }
+    }
+    if has_meta { code = code | 134217728u32 }
+    if has_super { code = code | 8388608u32 }
+    if has_hyper { code = code | 16777216u32 }
+    if has_shift && (has_ctrl || has_meta || has_super || has_hyper) && (cp >= 65u32 && cp <= 90u32) {
+        code = code | 33554432u32
+    }
+    .Some(runtime.value.mk_fix(code.to_i64()))
+}
+
+/// Polls the live PGTK GTK3 event queue for up to `slice_ms` and translates key/IME events
+/// into Emacs Lisp input events. Used by `read-event`, `read-from-minibuffer`, `sit-for`,
+/// `sleep-for`, and `input-pending-p` so prefix keys (`C-x C-c`), `M-x`, and `C-g` work live in GUI mode!
+pub fn poll_pgtk_event_to_lisp(mut vm: runtime.gc.Vm, slice_ms: i32) -> Option<u64> needs { abi.bridge.AbiBridge } {
+    let ev_text: [u8; 64] = [0; 64]
+    let kind: i32 = 0
+    let ev_wid: i32 = 0
+    let ea: i64 = 0
+    let eb: i64 = 0
+    let ec: i64 = 0
+    let ed: i64 = 0
+    let tlen: u64 = 0
+    let has_ev = abi.bridge.AbiBridge.pgtk_poll_event(
+        slice_ms, mut kind, mut ev_wid, mut ea, mut eb, mut ec, mut ed, mut ev_text, mut tlen
+    )
+    if has_ev <= 0 { return .None }
+    if kind == 1 {
+        if pgtk_gdk_key_to_lisp_event(mut vm, ea.to_u32(), eb.to_u32(), ec.to_u32()) is .Some(lev) {
+            return .Some(lev)
+        }
+    } else if kind == 2 && tlen > 0 {
+        let evs: Vec<u64> = Vec.with_capacity(tlen)
+        let pos: u64 = 0
+        while pos < tlen {
+            let dec = editor.casefiddle.decode_utf8(ev_text[0..tlen], pos)
+            evs.push(runtime.value.mk_fix(dec.0.to_i64()))
+            pos += if dec.1 > 0 { dec.1 } else { 1 }
+        }
+        if !evs.is_empty() {
+            if evs.len() > 1 {
+                push_unread_events_front(mut vm, evs.view_of(), 1)
+            }
+            return .Some(evs[0])
+        }
+    }
+    .None
+}
+
 priv fn subr_read_event(
     mut vm: runtime.gc.Vm,
     arg_base: u64,
@@ -3758,6 +4066,54 @@ priv fn subr_read_event(
         50
     } else {
         0
+    }
+
+    // Live interactive PGTK GUI input path (polls GTK3/Wayland/X11 events so prefix keys
+    // `C-x C-c`, `M-x`, `read-event`, and `C-g` work 1:1 in GUI mode!)
+    let pgtk_active_in = !is_batch
+        && (get_sym_val_opt(vm, "internal--pgtk-active") ?? runtime.value.V_NIL) != runtime.value.V_NIL
+        && (get_sym_val_opt(vm, "executing-kbd-macro") ?? runtime.value.V_NIL) == runtime.value.V_NIL
+    if pgtk_active_in {
+        if arg_len >= 1 && runtime.value.is_str(vm.arg_stack[arg_base]) {
+            if core.host.extract_str(vm, vm.arg_stack[arg_base]) is .Some(ps) {
+                core.host.ensure_host(mut vm)
+                vm.host[0].frame.echo_area = ps
+            }
+        }
+        let deadline_ns = os_layer.timers.now_ns() + (total_ms.to_u64() * 1_000_000)
+        while true {
+            let dm1 = core.host_libs_ext.drain_main_thread_events(mut vm)
+            if !(dm1 is .Ok(_)) { return dm1 }
+            match run_due_lisp_timers(mut vm) {
+                .Ok(_) => (),
+                .Err(ctrl) => return ctrl,
+            }
+            if pop_unread_command_event(mut vm) is .Some(ev) {
+                return .Ok(ev)
+            }
+            let slice_ms: i32 = if has_timeout {
+                let now = os_layer.timers.now_ns()
+                if now >= deadline_ns { 0i32 } else {
+                    let diff_ms = ((deadline_ns - now) / 1_000_000).to_i64()
+                    if diff_ms > 20 { 20i32 } else { diff_ms.to_i32() }
+                }
+            } else {
+                20i32
+            }
+            if poll_pgtk_event_to_lisp(mut vm, slice_ms) is .Some(ev) {
+                if runtime.obarray.intern_soft_str(vm, "last-input-event") is .Some(lie) {
+                    let _ = runtime.obarray.set_sym(mut vm, lie, ev)
+                }
+                return .Ok(ev)
+            }
+            if has_timeout && os_layer.timers.now_ns() >= deadline_ns {
+                return .Ok(runtime.value.V_NIL)
+            }
+            match core.host_os.poll_processes_for_ms(mut vm, 0i32) {
+                .Ok(_) => (),
+                .Err(ctrl) => return ctrl,
+            }
+        }
     }
 
     // Live interactive `-nw` TTY input path (reads raw bytes from stdin fd 0 via `poll_read_fd`)
@@ -3935,7 +4291,9 @@ priv fn subr_call_interactively(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u
     }
     let ci_bt_args: [u64; 1] = [orig_fun]
     let ci_btm = runtime.eval.bt_push(mut vm, ci_sym, ci_bt_args, true)
+    vm.in_interactive_call += 1
     let ci_res = subr_call_interactively_inner(mut vm, arg_base, arg_len)
+    vm.in_interactive_call -= 1
     runtime.eval.bt_pop(mut vm, ci_btm)
     ci_res
 }
@@ -4101,7 +4459,9 @@ priv fn subr_funcall_interactively(mut vm: runtime.gc.Vm, arg_base: u64, arg_len
     for i in 0..nargs {
         args.push(vm.arg_stack[arg_base + 1 + i])
     }
+    vm.in_interactive_call += 1
     let res = runtime.eval.funcall(mut vm, fun, args.view_of())
+    vm.in_interactive_call -= 1
     runtime.eval.bt_pop(mut vm, fi_btm)
     res
 }
@@ -4113,7 +4473,7 @@ priv fn completion_key_str(vm: runtime.gc.Vm, v: u64) -> Option<str> {
     if runtime.symbol.sym_id_of(v) is .Some(sid) {
         let si = sid.to_u64()
         if si < vm.syms.len() {
-            return .Some(vm.syms[si].name.clone())
+            return .Some(vm.sym_names[si].clone())
         }
     }
     .None
@@ -4463,7 +4823,25 @@ priv fn subr_pos_visible_in_window_p(mut vm: runtime.gc.Vm, arg_base: u64, arg_l
     let start = w.window_start + 1
     let span = w.width.to_u64() * w.height.to_u64()
     let end = start + (if span > 0 { span } else { 1 })
-    .Ok(core.host.bool_val(pos >= start && pos <= end))
+    let vis = pos >= start && pos <= end
+    let partially = arg_len >= 3 && vm.arg_stack[arg_base + 2] != runtime.value.V_NIL
+    if !vis {
+        return .Ok(runtime.value.V_NIL)
+    }
+    if partially {
+        // 1:1 GNU Emacs `window.c:Fpos_visible_in_window_p`: when PARTIALLY is non-nil,
+        // return `(X Y)` list instead of `t`.
+        let z = runtime.value.mk_fix(0)
+        let c2 = match vm.alloc_cons(z, runtime.value.V_NIL) {
+            .Ok(c) => c,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+        return match vm.alloc_cons(z, c2) {
+            .Ok(c) => .Ok(c),
+            .Err(he) => runtime.control.sig_of_heap_err(he),
+        }
+    }
+    .Ok(runtime.value.V_T)
 }
 
 // =========================================================================
@@ -4682,7 +5060,7 @@ priv fn subr_subr_name(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> ru
     let target = runtime.value.mk_subr(id)
     for i in 0..vm.syms.len() {
         if (vm.syms[i].flags & runtime.symbol.SYM_FBOUND) != 0 && vm.syms[i].func == target {
-            let name = vm.syms[i].name.clone()
+            let name = vm.sym_names[i].clone()
             return core.host.alloc_str_ctrl(mut vm, name)
         }
     }
@@ -4722,14 +5100,50 @@ priv fn subr_define_hash_table_test(mut vm: runtime.gc.Vm, arg_base: u64, arg_le
     }
 }
 
+priv fn push_charset_pl(mut vm: runtime.gc.Vm, pl: u64, key: str, val: u64) -> Result<u64, runtime.control.Control> {
+    let k = intern_sym(mut vm, key)?
+    let c1 = match vm.alloc_cons(val, pl) {
+        .Ok(c) => c,
+        .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
+    }
+    match vm.alloc_cons(k, c1) {
+        .Ok(c) => .Ok(c),
+        .Err(he) => .Err(runtime.control.sig_of_heap_err(he)),
+    }
+}
+
 priv fn subr_define_charset_internal(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
     if arg_len >= 1 {
         let name = vm.arg_stack[arg_base]
         if runtime.symbol.sym_id_of(name) is .Some(csid) {
             core.host.ensure_host(mut vm)
-            if !vm.host[0].charset_plists.contains(csid) {
-                vm.host[0].charset_plists.insert(csid, runtime.value.V_NIL)
+            // Build charset plist from `define-charset-internal` positional args (`charset.h:37-57`):
+            // 0=name, 1=dim, 2=code-space, 8=ascii-compat, 11=code-offset, 12=map, 15=unify-map, 16=plist.
+            let p = if arg_len >= 17 && vm.arg_stack[arg_base + 16] != runtime.value.V_NIL {
+                vm.arg_stack[arg_base + 16]
+            } else {
+                runtime.value.V_NIL
             }
+            if arg_len >= 16 && vm.arg_stack[arg_base + 15] != runtime.value.V_NIL {
+                match push_charset_pl(mut vm, p, ":unify-map", vm.arg_stack[arg_base + 15]) { .Ok(v) => { p = v }, .Err(s) => return s }
+            }
+            if arg_len >= 13 && vm.arg_stack[arg_base + 12] != runtime.value.V_NIL {
+                match push_charset_pl(mut vm, p, ":map", vm.arg_stack[arg_base + 12]) { .Ok(v) => { p = v }, .Err(s) => return s }
+            }
+            if arg_len >= 12 && vm.arg_stack[arg_base + 11] != runtime.value.V_NIL {
+                match push_charset_pl(mut vm, p, ":code-offset", vm.arg_stack[arg_base + 11]) { .Ok(v) => { p = v }, .Err(s) => return s }
+            }
+            if arg_len >= 9 {
+                match push_charset_pl(mut vm, p, ":ascii-compatible-p", vm.arg_stack[arg_base + 8]) { .Ok(v) => { p = v }, .Err(s) => return s }
+            }
+            if arg_len >= 3 && vm.arg_stack[arg_base + 2] != runtime.value.V_NIL {
+                match push_charset_pl(mut vm, p, ":code-space", vm.arg_stack[arg_base + 2]) { .Ok(v) => { p = v }, .Err(s) => return s }
+            }
+            if arg_len >= 2 && vm.arg_stack[arg_base + 1] != runtime.value.V_NIL {
+                match push_charset_pl(mut vm, p, ":dimension", vm.arg_stack[arg_base + 1]) { .Ok(v) => { p = v }, .Err(s) => return s }
+            }
+            match push_charset_pl(mut vm, p, ":name", name) { .Ok(v) => { p = v }, .Err(s) => return s }
+            vm.host[0].charset_plists.insert(csid, p)
             if intern_sym(mut vm, "charset") is .Ok(ck) {
                 let _ = sym_plist_put(mut vm, name, ck, runtime.value.V_T)
             }
@@ -5231,18 +5645,24 @@ pub fn dispatch(
         1037 => {
             if arg_len > 2 { return core.host.wrong_arity() }
             let w_arg = if arg_len >= 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
+            let pixelwise = arg_len >= 2 && vm.arg_stack[arg_base + 1] != runtime.value.V_NIL
             match resolve_live_win(mut vm, w_arg) {
-                .Ok(w) => .Ok(runtime.value.mk_fix(w.width.to_i64())),
+                .Ok(w) => {
+                    let mult = if pixelwise { pgtk_char_cell_dims(vm).0 } else { 1i64 }
+                    .Ok(runtime.value.mk_fix(w.width.to_i64() * mult))
+                },
                 .Err(sig) => sig,
             }
         },
         1038 => {
             if arg_len > 2 { return core.host.wrong_arity() }
             let w_arg = if arg_len >= 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
+            let pixelwise = arg_len >= 2 && vm.arg_stack[arg_base + 1] != runtime.value.V_NIL
             match resolve_live_win(mut vm, w_arg) {
                 .Ok(w) => {
                     let bh: u16 = if !w.is_minibuf && w.height > 1 { w.height - 1 } else { w.height }
-                    .Ok(runtime.value.mk_fix(bh.to_i64()))
+                    let mult = if pixelwise { pgtk_char_cell_dims(vm).1 } else { 1i64 }
+                    .Ok(runtime.value.mk_fix(bh.to_i64() * mult))
                 },
                 .Err(sig) => sig,
             }
@@ -5265,11 +5685,30 @@ pub fn dispatch(
         1044 => subr_previous_window(mut vm, arg_base, arg_len),
         1045 => {
             if arg_len > 1 { return core.host.wrong_arity() }
-            if arg_len == 1 {
-                if validate_frame_opt(mut vm, vm.arg_stack[arg_base]) is .Err(sig) { return sig }
+            let target_fid: u32 = match get_sym_val_opt(vm, "internal--selected-frame-id") {
+                .Some(fv) => if runtime.value.is_fix(fv) && runtime.value.as_fix(fv) >= 0 {
+                    runtime.value.as_fix(fv).to_u32()
+                } else { 0u32 },
+                .None => 0u32,
+            }
+            if arg_len == 1 && vm.arg_stack[arg_base] != runtime.value.V_NIL {
+                let farg = vm.arg_stack[arg_base]
+                if validate_frame_opt(mut vm, farg) is .Err(sig) { return sig }
+                if core.host.is_vl_kind(vm, farg, .Frame) {
+                    if vm.veclikes[runtime.value.as_idx(farg)] is .Frame(fid0) {
+                        target_fid = fid0
+                    }
+                }
             }
             core.host.ensure_host(mut vm)
             let mb_id = vm.host[0].frame.windows.minibuf_id
+            if get_sym_val_opt(vm, "internal--frame-minibuf-map") is .Some(fm_map) {
+                if alist_get_eq(vm, fm_map, runtime.value.mk_fix(target_fid.to_i64())) is .Some(mw_v) {
+                    if runtime.value.is_fix(mw_v) && runtime.value.as_fix(mw_v) >= 0 {
+                        mb_id = runtime.value.as_fix(mw_v).to_u32()
+                    }
+                }
+            }
             match get_or_alloc_window_handle(mut vm, mb_id) { .Ok(h) => .Ok(h), .Err(sig) => sig }
         },
         1046 => {
@@ -5281,32 +5720,92 @@ pub fn dispatch(
         1047 => subr_get_buffer_window(mut vm, arg_base, arg_len),
         1048 => {
             if arg_len > 1 { return core.host.wrong_arity() }
+            let win_id_opt: Option<u32> = .None
             if arg_len == 1 && vm.arg_stack[arg_base] != runtime.value.V_NIL {
-                if resolve_live_win(mut vm, vm.arg_stack[arg_base]) is .Err(sig) { return sig }
+                let wres = match resolve_live_win(mut vm, vm.arg_stack[arg_base]) {
+                    .Ok(w) => w,
+                    .Err(sig) => return sig,
+                }
+                win_id_opt = .Some(wres.id)
             }
             core.host.ensure_host(mut vm)
-            let fid = vm.host[0].frame.id
+            let fid: u32 = match get_sym_val_opt(vm, "internal--selected-frame-id") {
+                .Some(fv) => if runtime.value.is_fix(fv) && runtime.value.as_fix(fv) >= 0 {
+                    runtime.value.as_fix(fv).to_u32()
+                } else {
+                    vm.host[0].frame.id
+                },
+                .None => vm.host[0].frame.id,
+            }
+            if win_id_opt is .Some(wid) {
+                if get_sym_val_opt(vm, "internal--win-frame-map") is .Some(wf_map) {
+                    if alist_get_eq(vm, wf_map, runtime.value.mk_fix(wid.to_i64())) is .Some(of_v) {
+                        if runtime.value.is_fix(of_v) && runtime.value.as_fix(of_v) >= 0 {
+                            fid = runtime.value.as_fix(of_v).to_u32()
+                        }
+                    }
+                }
+            }
             match get_or_alloc_frame_handle(mut vm, fid) { .Ok(h) => .Ok(h), .Err(sig) => sig }
         },
         1049 => {
             if arg_len != 0 { return core.host.wrong_arity() }
             core.host.ensure_host(mut vm)
-            let fid = vm.host[0].frame.id
+            let fid: u32 = match get_sym_val_opt(vm, "internal--selected-frame-id") {
+                .Some(fv) => if runtime.value.is_fix(fv) && runtime.value.as_fix(fv) >= 0 {
+                    runtime.value.as_fix(fv).to_u32()
+                } else {
+                    vm.host[0].frame.id
+                },
+                .None => vm.host[0].frame.id,
+            }
             match get_or_alloc_frame_handle(mut vm, fid) { .Ok(h) => .Ok(h), .Err(sig) => sig }
         },
         1063 => {
             if arg_len > 1 { return core.host.wrong_arity() }
             core.host.ensure_host(mut vm)
-            if arg_len == 1 && vm.arg_stack[arg_base] != runtime.value.V_NIL {
-                if validate_frame_opt(mut vm, vm.arg_stack[arg_base]) is .Err(sig) { return sig }
+            let fid: u32 = match get_sym_val_opt(vm, "internal--selected-frame-id") {
+                .Some(fv) => if runtime.value.is_fix(fv) && runtime.value.as_fix(fv) >= 0 {
+                    runtime.value.as_fix(fv).to_u32()
+                } else { vm.host[0].frame.id },
+                .None => vm.host[0].frame.id,
             }
-            let fid = vm.host[0].frame.id
+            if arg_len == 1 && vm.arg_stack[arg_base] != runtime.value.V_NIL {
+                let fa = vm.arg_stack[arg_base]
+                if runtime.value.is_veclike(fa) {
+                    let vi = runtime.value.as_idx(fa)
+                    if vi < vm.veclikes.len() {
+                        if vm.veclikes[vi] is .Frame(afid) { fid = afid }
+                    }
+                }
+            }
+            let os_wid = core.host_tui_window_frame.pgtk_win_id_of(vm, fid)
+            if os_wid > 0 {
+                let _ = abi.bridge.AbiBridge.pgtk_set_visible(os_wid, 1i32)
+            }
             match get_or_alloc_frame_handle(mut vm, fid) { .Ok(h) => .Ok(h), .Err(sig) => sig }
         },
         1064 => {
             if arg_len > 1 { return core.host.wrong_arity() }
+            core.host.ensure_host(mut vm)
+            let fid: u32 = match get_sym_val_opt(vm, "internal--selected-frame-id") {
+                .Some(fv) => if runtime.value.is_fix(fv) && runtime.value.as_fix(fv) >= 0 {
+                    runtime.value.as_fix(fv).to_u32()
+                } else { vm.host[0].frame.id },
+                .None => vm.host[0].frame.id,
+            }
             if arg_len == 1 && vm.arg_stack[arg_base] != runtime.value.V_NIL {
-                if validate_frame_opt(mut vm, vm.arg_stack[arg_base]) is .Err(sig) { return sig }
+                let fa = vm.arg_stack[arg_base]
+                if runtime.value.is_veclike(fa) {
+                    let vi = runtime.value.as_idx(fa)
+                    if vi < vm.veclikes.len() {
+                        if vm.veclikes[vi] is .Frame(afid) { fid = afid }
+                    }
+                }
+            }
+            let os_wid = core.host_tui_window_frame.pgtk_win_id_of(vm, fid)
+            if os_wid > 0 {
+                let _ = abi.bridge.AbiBridge.pgtk_raise_frame(os_wid)
             }
             .Ok(runtime.value.V_NIL)
         },
@@ -5365,11 +5864,50 @@ pub fn dispatch(
         1054 => subr_modify_frame_parameters(mut vm, arg_base, arg_len),
         1055 => {
             if arg_len > 1 { return core.host.wrong_arity() }
-            .Ok(runtime.value.V_NIL)
+            let pgtk_active = match get_sym_val_opt(vm, "internal--pgtk-active") {
+                .Some(v) => v != runtime.value.V_NIL,
+                .None => false,
+            }
+            if pgtk_active && arg_len == 1 && vm.arg_stack[arg_base] != runtime.value.V_NIL {
+                let fa = vm.arg_stack[arg_base]
+                if runtime.value.is_veclike(fa) {
+                    let vi = runtime.value.as_idx(fa)
+                    if vi < vm.veclikes.len() {
+                        if vm.veclikes[vi] is .Frame(fid) {
+                            return .Ok(core.host.bool_val(core.host_tui_window_frame.pgtk_win_id_of(vm, fid) > 0))
+                        }
+                    }
+                }
+            }
+            .Ok(core.host.bool_val(pgtk_active))
         },
         1056 => {
             if arg_len > 1 { return core.host.wrong_arity() }
-            .Ok(runtime.value.V_NIL)
+            let pgtk_active = match get_sym_val_opt(vm, "internal--pgtk-active") {
+                .Some(v) => v != runtime.value.V_NIL,
+                .None => false,
+            }
+            if pgtk_active && arg_len == 1 && vm.arg_stack[arg_base] != runtime.value.V_NIL {
+                let fa = vm.arg_stack[arg_base]
+                if runtime.value.is_veclike(fa) {
+                    let vi = runtime.value.as_idx(fa)
+                    if vi < vm.veclikes.len() {
+                        if vm.veclikes[vi] is .Frame(fid) {
+                            if core.host_tui_window_frame.pgtk_win_id_of(vm, fid) <= 0 {
+                                return .Ok(runtime.value.V_NIL)
+                            }
+                        }
+                    }
+                }
+            }
+            if pgtk_active {
+                match runtime.obarray.intern_str(mut vm, "pgtk") {
+                    .Ok(s) => .Ok(s),
+                    .Err(he) => runtime.control.sig_of_heap_err(he),
+                }
+            } else {
+                .Ok(runtime.value.V_NIL)
+            }
         },
         1057 => {
             if arg_len > 1 { return core.host.wrong_arity() }
@@ -5389,6 +5927,11 @@ pub fn dispatch(
         },
         1059 => {
             if arg_len != 0 { return core.host.wrong_arity() }
+            if get_sym_val_opt(vm, "daemon-mode") is .Some(dv) {
+                if dv != runtime.value.V_NIL {
+                    return .Ok(dv)
+                }
+            }
             .Ok(runtime.value.V_NIL)
         },
         1060 => {
@@ -5404,6 +5947,18 @@ pub fn dispatch(
                 obj == th
             } else {
                 false
+            }
+            if live {
+                let pgtk_active = match get_sym_val_opt(vm, "internal--pgtk-active") {
+                    .Some(v) => v != runtime.value.V_NIL,
+                    .None => false,
+                }
+                if pgtk_active {
+                    return match runtime.obarray.intern_str(mut vm, "pgtk") {
+                        .Ok(s) => .Ok(s),
+                        .Err(he) => runtime.control.sig_of_heap_err(he),
+                    }
+                }
             }
             .Ok(core.host.bool_val(live))
         },
@@ -5431,6 +5986,14 @@ pub fn dispatch(
         1074 => subr_minibufferp(mut vm, arg_base, arg_len),
         1075 => {
             if arg_len != 0 { return core.host.wrong_arity() }
+            // 1:1 GNU Emacs `editfns.c:Fcurrent_message`: returns nil when `noninteractive` is non-nil.
+            let is_ni = match get_sym_val_opt(vm, "noninteractive") {
+                .Some(nv) => nv != runtime.value.V_NIL,
+                .None => false,
+            }
+            if is_ni {
+                return .Ok(runtime.value.V_NIL)
+            }
             core.host.ensure_host(mut vm)
             if vm.host[0].frame.echo_area.is_empty() {
                 .Ok(runtime.value.V_NIL)
@@ -5453,10 +6016,37 @@ pub fn dispatch(
             } else {
                 return core.host.wrong_type(sv)
             }
+            if (get_sym_val_opt(vm, "quit-flag") ?? runtime.value.V_NIL) != runtime.value.V_NIL {
+                set_internal_sym(mut vm, "quit-flag", runtime.value.V_NIL)
+                return .Quit
+            }
             if run_due_lisp_timers(mut vm) is .Err(sig) { return sig }
             let ms: i32 = if secs <= 0.0 { 0 } else if secs > 60.0 { 60000 } else { (secs * 1000.0).to_i32() }
+            let pgtk_active = (get_sym_val_opt(vm, "internal--pgtk-active") ?? runtime.value.V_NIL) != runtime.value.V_NIL
+            if pgtk_active {
+                let uce = get_sym_val_opt(vm, "unread-command-events") ?? runtime.value.V_NIL
+                if runtime.value.is_cons(uce) {
+                    return .Ok(runtime.value.V_NIL)
+                }
+                let rem = ms
+                while rem > 0 {
+                    let sl = if rem > 16 { 16i32 } else { rem }
+                    if poll_pgtk_event_to_lisp(mut vm, sl) is .Some(ev) {
+                        if ev == runtime.value.mk_fix(7) {
+                            return .Quit
+                        }
+                        let one: [u64; 1] = [ev]
+                        push_unread_events_front(mut vm, one, 0)
+                        return .Ok(runtime.value.V_NIL)
+                    }
+                    if run_due_lisp_timers(mut vm) is .Err(sig) { return sig }
+                    if core.host_os.poll_processes_for_ms(mut vm, 0i32) is .Err(sig) { return sig }
+                    rem -= sl
+                }
+                return .Ok(runtime.value.V_T)
+            }
             if ms > 0 {
-                if core.host_os.poll_processes_for_ms(mut vm, ms) is .Err(sig) { return sig }
+                if core.host_os.sleep_processes_for_ms(mut vm, ms) is .Err(sig) { return sig }
                 if run_due_lisp_timers(mut vm) is .Err(sig) { return sig }
             }
             .Ok(runtime.value.V_T)
@@ -5483,9 +6073,30 @@ pub fn dispatch(
             } else {
                 0.0
             }
+            if (get_sym_val_opt(vm, "quit-flag") ?? runtime.value.V_NIL) != runtime.value.V_NIL {
+                set_internal_sym(mut vm, "quit-flag", runtime.value.V_NIL)
+                return .Quit
+            }
             let total_ms = secs * 1000.0 + extra_ms
             let ms: i32 = if total_ms <= 0.0 { 0 } else if total_ms > 60000.0 { 60000 } else { total_ms.to_i32() }
-            match core.host_os.poll_processes_for_ms(mut vm, ms) {
+            let pgtk_active = (get_sym_val_opt(vm, "internal--pgtk-active") ?? runtime.value.V_NIL) != runtime.value.V_NIL
+            if pgtk_active && ms > 0 {
+                let rem = ms
+                while rem > 0 {
+                    let sl = if rem > 16 { 16i32 } else { rem }
+                    if poll_pgtk_event_to_lisp(mut vm, sl) is .Some(ev) {
+                        if ev == runtime.value.mk_fix(7) {
+                            return .Quit
+                        }
+                        let one: [u64; 1] = [ev]
+                        push_unread_events_front(mut vm, one, 0)
+                    }
+                    if core.host_os.poll_processes_for_ms(mut vm, 0i32) is .Err(sig) { return sig }
+                    rem -= sl
+                }
+                return .Ok(runtime.value.V_NIL)
+            }
+            match core.host_os.sleep_processes_for_ms(mut vm, ms) {
                 .Ok(_) => .Ok(runtime.value.V_NIL),
                 .Err(sig) => sig,
             }
@@ -5494,6 +6105,18 @@ pub fn dispatch(
             if arg_len > 1 { return core.host.wrong_arity() }
             if arg_len == 1 && vm.arg_stack[arg_base] != runtime.value.V_NIL {
                 if run_due_lisp_timers(mut vm) is .Err(sig) { return sig }
+            }
+            let uce = get_sym_val_opt(vm, "unread-command-events") ?? runtime.value.V_NIL
+            if runtime.value.is_cons(uce) {
+                return .Ok(runtime.value.V_T)
+            }
+            let pgtk_active = (get_sym_val_opt(vm, "internal--pgtk-active") ?? runtime.value.V_NIL) != runtime.value.V_NIL
+            if pgtk_active {
+                if poll_pgtk_event_to_lisp(mut vm, 0i32) is .Some(ev) {
+                    let one: [u64; 1] = [ev]
+                    push_unread_events_front(mut vm, one, 0)
+                    return .Ok(runtime.value.V_T)
+                }
             }
             .Ok(runtime.value.V_NIL)
         },
@@ -5717,6 +6340,13 @@ pub fn dispatch(
             match vm.alloc_veclike(move runtime.pool.VecLikeData.SymWithPos { sym: bare, pos: pos_fix }) {
                 .Ok(v) => {
                     vm.has_sympos = true
+                    if vm.sym_swp_id == 0 {
+                        if runtime.obarray.intern_soft_str(vm, "symbols-with-pos-enabled") is .Some(swp_v) {
+                            if runtime.symbol.sym_id_of(swp_v) is .Some(swp_id) {
+                                vm.sym_swp_id = swp_id
+                            }
+                        }
+                    }
                     .Ok(v)
                 },
                 .Err(he) => runtime.control.sig_of_heap_err(he),
@@ -5813,7 +6443,7 @@ pub fn dispatch(
             let lres = runtime.load.dispatch(mut vm, 526, ab, 3)
             vm.arg_stack.truncate(ab)
             if !(lres is .Ok(_)) { return lres }
-            if arg_len >= 2 && runtime.symbol.sym_id_of(vm.arg_stack[arg_base + 1]) is .Some(fsid) {
+            if arg_len >= 2 && runtime.subr_data.unwrap_sym_id(vm, vm.arg_stack[arg_base + 1]) is .Some(fsid) {
                 let fsi = fsid.to_u64()
                 if fsi < vm.syms.len() && (vm.syms[fsi].flags & runtime.symbol.SYM_FBOUND) != 0 {
                     return .Ok(vm.syms[fsi].func)
@@ -6116,8 +6746,15 @@ pub fn dispatch(
         1175 => {
             // (obarray-make &optional SIZE) -> #s(obarray <ht>)
             if arg_len > 1 { return core.host.wrong_arity() }
-            let init_cap: u64 = if arg_len == 1 && runtime.value.is_fix(vm.arg_stack[arg_base]) {
-                let n = runtime.value.as_fix(vm.arg_stack[arg_base])
+            let init_cap: u64 = if arg_len == 1 && vm.arg_stack[arg_base] != runtime.value.V_NIL {
+                let sz_v = vm.arg_stack[arg_base]
+                if !runtime.value.is_fix(sz_v) {
+                    return core.host.wrong_type(sz_v)
+                }
+                let n = runtime.value.as_fix(sz_v)
+                if n < 0 {
+                    return core.host.wrong_type(sz_v)
+                }
                 if n > 8 { n.to_u64() } else { 8u64 }
             } else { 16u64 }
             let ht = match runtime.tables.make_hash_table(mut vm, .Equal, .None, init_cap) {
@@ -6137,14 +6774,13 @@ pub fn dispatch(
             }
         },
         1176 => {
-            // (obarrayp OBJECT)
+            // (obarrayp OBJECT) — 1:1 GNU Emacs 30+: true ONLY for `#s(obarray <ht>)`, NOT plain vectors!
             if arg_len != 1 { return core.host.wrong_arity() }
             let v = vm.arg_stack[arg_base]
             let ok = if runtime.value.is_veclike(v) {
                 let i = runtime.value.as_idx(v)
                 if i < vm.veclikes.len() {
                     match vm.veclikes[i] {
-                        .Vector(_) => true,
                         .Record(elems) => elems.len() >= 2 && is_sym_named(vm, elems[0], "obarray"),
                         _ => false,
                     }
@@ -6175,9 +6811,25 @@ pub fn dispatch(
             // (mapatoms FUNCTION &optional OBARRAY)
             if arg_len < 1 || arg_len > 2 { return core.host.wrong_arity() }
             let fun = vm.arg_stack[arg_base]
-            let ob = if arg_len == 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
+            let raw_ob = if arg_len == 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
+            let ob = if raw_ob != runtime.value.V_NIL {
+                raw_ob
+            } else {
+                get_sym_val_opt(vm, "obarray") ?? runtime.value.V_NIL
+            }
             let syms_to_call: Vec<u64> = Vec.new()
-            if ob == runtime.value.V_NIL {
+            let is_glob_ob = ob == runtime.value.V_NIL
+            if !is_glob_ob && runtime.value.is_veclike(ob) {
+                let oi = runtime.value.as_idx(ob)
+                if oi < vm.veclikes.len() {
+                    if vm.veclikes[oi] is .Record(elems) {
+                        if elems.len() >= 2 && is_sym_named(vm, elems[0], "obarray") && elems[1] == runtime.value.V_T {
+                            is_glob_ob = true
+                        }
+                    }
+                }
+            }
+            if is_glob_ob {
                 let n = vm.syms.len()
                 syms_to_call.reserve(n)
                 for i in 0..n {
@@ -6511,7 +7163,7 @@ pub fn dispatch(
             let key_s: str = if core.host.extract_str(vm, key_v) is .Some(s) {
                 s
             } else if runtime.symbol.sym_id_of(key_v) is .Some(ksid) {
-                vm.syms[ksid.to_u64()].name.clone()
+                vm.sym_names[ksid.to_u64()].clone()
             } else {
                 return core.host.wrong_type(key_v)
             }
@@ -6526,7 +7178,7 @@ pub fn dispatch(
                     let es_opt: Option<str> = if core.host.extract_str(vm, ek) is .Some(s) {
                         .Some(s)
                     } else if runtime.symbol.sym_id_of(ek) is .Some(esid) {
-                        .Some(vm.syms[esid.to_u64()].name.clone())
+                        .Some(vm.sym_names[esid.to_u64()].clone())
                     } else { .None }
                     if es_opt is .Some(es) {
                         let ebs: [u8] = es
@@ -6575,12 +7227,22 @@ priv fn resolve_lazy_doc_ref(mut vm: runtime.gc.Vm, doc_v: u64) -> runtime.contr
     let off_i = runtime.value.as_fix(off_v)
     let off = if off_i < 0 { (-off_i).to_u64() } else { off_i.to_u64() }
     match try std.sys.Fs.read(path) {
-        .Ok(bs) => match runtime.elc_loader.resolve_lazy_doc_bytes(bs.view_of(), off) {
-            .Ok(doc_bs) => match vm.alloc_bytes(doc_bs.view_of(), true) {
-                .Ok(sv) => .Ok(sv),
-                .Err(he) => runtime.control.sig_of_heap_err(he),
-            },
-            .Err(_) => .Ok(runtime.value.V_NIL),
+        .Ok(bs_disk) => {
+            let bs = if bs_disk.len() >= 2 && bs_disk[0] == 0x1Fu8 && bs_disk[1] == 0x8Bu8 {
+                match libs.zlib_bridge.zlib_decompress_bytes(bs_disk.view_of()) {
+                    .Ok(dec) => move dec,
+                    .Err(_) => move bs_disk,
+                }
+            } else {
+                move bs_disk
+            }
+            match runtime.elc_loader.resolve_lazy_doc_bytes(bs.view_of(), off) {
+                .Ok(doc_bs) => match vm.alloc_bytes(doc_bs.view_of(), true) {
+                    .Ok(sv) => .Ok(sv),
+                    .Err(he) => runtime.control.sig_of_heap_err(he),
+                },
+                .Err(_) => .Ok(runtime.value.V_NIL),
+            }
         },
         .Err(_) => .Ok(runtime.value.V_NIL),
     }
@@ -6675,7 +7337,7 @@ priv fn subr_documentation(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -
             fun = runtime.value.V_NIL
             break
         }
-        last_sym_name = .Some(vm.syms[si].name.clone())
+        last_sym_name = .Some(vm.sym_names[si].clone())
         if (vm.syms[si].flags & runtime.symbol.SYM_FBOUND) == 0 {
             fun = runtime.value.V_NIL
             break
@@ -6690,6 +7352,12 @@ priv fn subr_documentation(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -
     // 3. Unwrap `(macro . FN)`
     if runtime.value.is_cons(fun) && is_sym_named(vm, vm.car_fast(fun), "macro") {
         fun = vm.cdr_fast(fun)
+    }
+
+    // 3b. Native-comp function -> doc slot
+    if compiler.native_comp.is_native_comp_function(vm, fun) {
+        let ndoc = compiler.native_comp.native_comp_function_doc(vm, fun) ?? runtime.value.V_NIL
+        return finalize_doc_val(mut vm, ndoc, raw)
     }
 
     // 4. Built-in Subr -> non-empty docstring
@@ -6857,7 +7525,7 @@ priv fn subr_read_from_minibuffer(
     mut vm: runtime.gc.Vm,
     arg_base: u64,
     arg_len: u64
-) -> runtime.control.Control needs { abi.bridge.AbiBridge } {
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len < 1 || arg_len > 7 { return core.host.wrong_arity() }
     let prompt_v = vm.arg_stack[arg_base]
     if !runtime.value.is_str(prompt_v) { return core.host.wrong_type(prompt_v) }
@@ -6890,7 +7558,16 @@ priv fn subr_read_from_minibuffer(
     let slice = lbuf[0..lim]
     let read_flag = arg_len >= 4 && vm.arg_stack[arg_base + 3] != runtime.value.V_NIL
     if read_flag {
-        return match runtime.reader.read_from_bytes(mut vm, slice, 0) {
+        let rr = runtime.reader.read_from_bytes(mut vm, slice, 0)
+        if rr is .Err(.InvalidReadSyntax { detail }) {
+            if detail == "need-ucs-names" {
+                if runtime.obarray.intern_soft_str(vm, "ucs-names") is .Some(un_fn) {
+                    let _ = runtime.eval.funcall(mut vm, un_fn, [])
+                    rr = runtime.reader.read_from_bytes(mut vm, slice, 0)
+                }
+            }
+        }
+        return match rr {
             .Ok(pair) => .Ok(pair.0),
             .Err(he) => runtime.control.sig_of_heap_err(he),
         }
@@ -7071,17 +7748,18 @@ priv fn subr_compute_motion(
         .None => 8,
     }
 
+    let ti = vm.host[0].buffers.text_buf_id(bid).to_u64()
     let begv_b = vm.host[0].buffers.bufs[bi].begv_byte
-    let from_b = vm.host[0].buffers.bufs[bi].gap.charpos_to_bytepos(from_c)
-    let to_b = vm.host[0].buffers.bufs[bi].gap.charpos_to_bytepos(to_c)
-    let buf_mb = vm.host[0].buffers.bufs[bi].gap.multibyte
-    let is_ascii_buf = !buf_mb || vm.host[0].buffers.bufs[bi].gap.len_bytes() == vm.host[0].buffers.bufs[bi].gap.len_chars()
+    let from_b = vm.host[0].buffers.bufs[ti].gap.charpos_to_bytepos(from_c)
+    let to_b = vm.host[0].buffers.bufs[ti].gap.charpos_to_bytepos(to_c)
+    let buf_mb = vm.host[0].buffers.bufs[ti].gap.multibyte
+    let is_ascii_buf = !buf_mb || vm.host[0].buffers.bufs[ti].gap.len_bytes() == vm.host[0].buffers.bufs[ti].gap.len_chars()
 
     let span = core.host_editor.ensure_accessible_contiguous(mut vm, bi)
     let phys_base = span.0
     let bpos = phys_base + (from_b - begv_b)
     let end_phys = phys_base + (to_b - begv_b)
-    let raw_buf = vm.host[0].buffers.bufs[bi].gap.buf.view_of()
+    let raw_buf = vm.host[0].buffers.bufs[ti].gap.buf.view_of()
 
     let cpos = from_c
     let hpos = from_hpos
@@ -7148,7 +7826,7 @@ priv fn subr_compute_motion(
                     cpos += skipped_b
                 } else {
                     let log_b = begv_b + (bpos - phys_base)
-                    cpos = vm.host[0].buffers.bufs[bi].gap.bytepos_to_charpos(log_b)
+                    cpos = vm.host[0].buffers.bufs[ti].gap.bytepos_to_charpos(log_b)
                 }
                 continue
             }
@@ -7285,11 +7963,12 @@ priv fn subr_bidi_find_overridden_directionality(
     if lo_raw < begv_c.to_i64() || hi_raw > zv_c.to_i64() {
         return .Signal { sym: runtime.symbol.SYM_ARGS_OUT_OF_RANGE, data: from_v }
     }
-    if !vm.host[0].buffers.bufs[bi].gap.multibyte || inhibit_bidi || lo_raw >= zv_c.to_i64() {
+    let ti = vm.host[0].buffers.text_buf_id(bid).to_u64()
+    if !vm.host[0].buffers.bufs[ti].gap.multibyte || inhibit_bidi || lo_raw >= zv_c.to_i64() {
         return .Ok(runtime.value.V_NIL)
     }
     let span = core.host_editor.ensure_accessible_contiguous(mut vm, bi)
-    let raw_buf = vm.host[0].buffers.bufs[bi].gap.buf.view_of()
+    let raw_buf = vm.host[0].buffers.bufs[ti].gap.buf.view_of()
     let rel_from = lo_raw.to_u64() - begv_c
     let rel_to = hi_raw.to_u64() - begv_c
     match text.bidi.bidi_find_overridden_in_bytes(raw_buf[span.0..span.1], rel_from, rel_to, default_rtl) {

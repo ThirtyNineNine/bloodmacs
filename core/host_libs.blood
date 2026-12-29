@@ -222,7 +222,7 @@ pub fn dispatch(
             if arg_len != 1 { return core.host.wrong_arity() }
             let tag = core.host_libs_ext.slot(vm, vm.arg_stack[arg_base], 0)
             let ok = if runtime.symbol.sym_id_of(tag) is .Some(sid) {
-                sid.to_u64() < vm.syms.len() && vm.syms[sid.to_u64()].name == "thread"
+                sid.to_u64() < vm.syms.len() && vm.sym_names[sid.to_u64()] == "thread"
             } else { false }
             .Ok(core.host.bool_val(ok))
         },
@@ -230,7 +230,7 @@ pub fn dispatch(
             if arg_len != 1 { return core.host.wrong_arity() }
             let tag = core.host_libs_ext.slot(vm, vm.arg_stack[arg_base], 0)
             let ok = if runtime.symbol.sym_id_of(tag) is .Some(sid) {
-                sid.to_u64() < vm.syms.len() && vm.syms[sid.to_u64()].name == "mutex"
+                sid.to_u64() < vm.syms.len() && vm.sym_names[sid.to_u64()] == "mutex"
             } else { false }
             .Ok(core.host.bool_val(ok))
         },
@@ -238,7 +238,7 @@ pub fn dispatch(
             if arg_len != 1 { return core.host.wrong_arity() }
             let tag = core.host_libs_ext.slot(vm, vm.arg_stack[arg_base], 0)
             let ok = if runtime.symbol.sym_id_of(tag) is .Some(sid) {
-                sid.to_u64() < vm.syms.len() && vm.syms[sid.to_u64()].name == "condition-variable"
+                sid.to_u64() < vm.syms.len() && vm.sym_names[sid.to_u64()] == "condition-variable"
             } else { false }
             .Ok(core.host.bool_val(ok))
         },
@@ -452,6 +452,28 @@ priv fn sqlite_err_ctrl(mut vm: runtime.gc.Vm, err: libs.sqlite_bridge.SqliteErr
     match err {
         .Error { detail } => {
             let sid = intern_cond_sym(mut vm, "sqlite-error", ["sqlite-error", "error"])
+            let is_prepare_err = detail.starts_with("no such function:")
+                || detail.starts_with("no such table:")
+                || detail.starts_with("no such column:")
+                || detail.starts_with("near ")
+            if is_prepare_err {
+                let s_err = match vm.alloc_bytes(b"SQL logic error", false) {
+                    .Ok(v) => v,
+                    .Err(_) => runtime.value.V_NIL,
+                }
+                let dbs: [u8] = detail
+                let s_msg = match vm.alloc_bytes(dbs, true) {
+                    .Ok(v) => v,
+                    .Err(_) => runtime.value.V_NIL,
+                }
+                let one = runtime.value.mk_fix(1)
+                let l4 = match vm.alloc_cons(one, runtime.value.V_NIL) { .Ok(c) => c, .Err(_) => runtime.value.V_NIL }
+                let l3 = match vm.alloc_cons(one, l4) { .Ok(c) => c, .Err(_) => runtime.value.V_NIL }
+                let l2 = match vm.alloc_cons(s_msg, l3) { .Ok(c) => c, .Err(_) => runtime.value.V_NIL }
+                let l1 = match vm.alloc_cons(s_err, l2) { .Ok(c) => c, .Err(_) => runtime.value.V_NIL }
+                let data = match vm.alloc_cons(l1, runtime.value.V_NIL) { .Ok(c) => c, .Err(_) => runtime.value.V_NIL }
+                return .Signal { sym: sid, data: data }
+            }
             let data = make_str_list1(mut vm, detail)
             .Signal { sym: sid, data: data }
         },
@@ -634,7 +656,7 @@ priv fn subr_zlib_available_p(arg_len: u64) -> runtime.control.Control {
     .Ok(core.host.bool_val(libs.zlib_bridge.zlib_available_p()))
 }
 
-priv fn subr_zlib_decompress_region(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+priv fn subr_zlib_decompress_region(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { abi.bridge.AbiBridge } {
     if arg_len < 2 || arg_len > 3 { return core.host.wrong_arity() }
     core.host.ensure_host(mut vm)
     let start = match extract_pos(vm, vm.arg_stack[arg_base]) {
@@ -646,7 +668,7 @@ priv fn subr_zlib_decompress_region(mut vm: runtime.gc.Vm, arg_base: u64, arg_le
         .Err(c) => return c,
     }
     let allow_partial = arg_len == 3 && vm.arg_stack[arg_base + 2] != runtime.value.V_NIL
-    match libs.zlib_bridge.zlib_decompress_region(mut vm.host[0].buffers, start, end, allow_partial) {
+    match libs.zlib_bridge.zlib_decompress_region_fast(mut vm.host[0].buffers, start, end, allow_partial) {
         .Ok(.Ok) => .Ok(runtime.value.V_T),
         .Ok(.Failed) => .Ok(runtime.value.V_NIL),
         .Ok(.Partial { remaining_bytes }) => {
@@ -773,9 +795,9 @@ priv fn subr_sqlite_select(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -
         if runtime.symbol.sym_id_of(rt_v) is .Some(rsid) {
             let ri = rsid.to_u64()
             if ri < vm.syms.len() {
-                if vm.syms[ri].name == "full" {
+                if vm.sym_names[ri] == "full" {
                     .Full
-                } else if vm.syms[ri].name == "set" {
+                } else if vm.sym_names[ri] == "set" {
                     .Set
                 } else {
                     .Rows
@@ -1614,7 +1636,7 @@ priv fn subr_text_quoting_style(mut vm: runtime.gc.Vm, arg_len: u64) -> runtime.
         if runtime.symbol.sym_id_of(cur_val) is .Some(vsid) {
             let vi = vsid.to_u64()
             if vi < vm.syms.len() {
-                if vm.syms[vi].name == "grave" || vm.syms[vi].name == "straight" || vm.syms[vi].name == "curve" {
+                if vm.sym_names[vi] == "grave" || vm.sym_names[vi] == "straight" || vm.sym_names[vi] == "curve" {
                     return .Ok(cur_val)
                 }
             }
@@ -1717,7 +1739,7 @@ priv fn check_uniprop_table(vm: runtime.gc.Vm, ct: u64) -> Result<u64, bool> {
             if vm.char_tables[ci].extras.len() == 5 {
                 if runtime.symbol.sym_id_of(vm.char_tables[ci].purpose) is .Some(psid) {
                     let pi = psid.to_u64()
-                    if pi < vm.syms.len() && vm.syms[pi].name == "char-code-property-table" {
+                    if pi < vm.syms.len() && vm.sym_names[pi] == "char-code-property-table" {
                         return .Ok(ci)
                     }
                 }
@@ -1726,6 +1748,16 @@ priv fn check_uniprop_table(vm: runtime.gc.Vm, ct: u64) -> Result<u64, bool> {
         },
         _ => .Err(false),
     }
+}
+
+pub fn fast_get_unicode_property_internal(vm: runtime.gc.Vm, ct: u64, cv: u64) -> u64 {
+    if check_uniprop_table(vm, ct) is .Ok(_) {
+        if check_char_fixnum(cv) is .Some(ch) {
+            let raw_v = runtime.tables.char_table_ref_fast(vm, ct, ch.to_u64())
+            return runtime.tables.uniprop_decode_value(vm, ct, raw_v)
+        }
+    }
+    runtime.value.V_UNBOUND
 }
 
 priv fn subr_get_unicode_property_internal(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
@@ -2070,7 +2102,9 @@ priv fn subr_set_buffer_local_toplevel_value(mut vm: runtime.gc.Vm, arg_base: u6
             }
         }
         if !updated_loc {
+            let lidx = vm.host[0].buffers.bufs[bi].locals.len().to_u32()
             vm.host[0].buffers.bufs[bi].locals.push(editor.buffer.LocalBinding { sym_id: sid, val: val })
+            vm.host[0].buffers.bufs[bi].locals_idx.insert(sid, lidx)
         }
         vm.syms[si].val = val
         vm.syms[si].flags = vm.syms[si].flags | runtime.symbol.SYM_BOUND
@@ -2096,7 +2130,9 @@ priv fn subr_set_buffer_local_toplevel_value(mut vm: runtime.gc.Vm, arg_base: u6
         }
     }
     if !found {
+        let lidx = vm.host[0].buffers.bufs[bi].locals.len().to_u32()
         vm.host[0].buffers.bufs[bi].locals.push(editor.buffer.LocalBinding { sym_id: sid, val: val })
+        vm.host[0].buffers.bufs[bi].locals_idx.insert(sid, lidx)
     }
     .Ok(runtime.value.V_NIL)
 }
@@ -2165,7 +2201,7 @@ priv fn hl_is_obarray(vm: runtime.gc.Vm, v: u64) -> bool {
         .Record(elems) => {
             if elems.len() >= 2 {
                 if runtime.symbol.sym_id_of(elems[0]) is .Some(sid) {
-                    return sid.to_u64() < vm.syms.len() && vm.syms[sid.to_u64()].name == "obarray"
+                    return sid.to_u64() < vm.syms.len() && vm.sym_names[sid.to_u64()] == "obarray"
                 }
             }
             false
@@ -2341,7 +2377,7 @@ priv fn hl_sym_name_bytes(vm: runtime.gc.Vm, sid: u32) -> Vec<u8> {
             return raw
         }
     }
-    let bs: [u8] = vm.syms[si].name
+    let bs: [u8] = vm.sym_names[si]
     let out: Vec<u8> = Vec.with_capacity(bs.len())
     for i in 0..bs.len() { out.push(bs[i]) }
     out
@@ -2353,8 +2389,8 @@ priv fn hl_cmp_sym_ids(vm: runtime.gc.Vm, sia: u32, sib: u32) -> ValCmp {
     let ib = sib.to_u64()
     if ia >= vm.syms.len() || ib >= vm.syms.len() { return .Mismatch }
     if ((vm.syms[ia].flags | vm.syms[ib].flags) & runtime.symbol.SYM_UNIBYTE) == 0 {
-        let b1: [u8] = vm.syms[ia].name
-        let b2: [u8] = vm.syms[ib].name
+        let b1: [u8] = vm.sym_names[ia]
+        let b2: [u8] = vm.sym_names[ib]
         return hl_cmp_bytes_lex(b1, b2)
     }
     let va = hl_sym_name_bytes(vm, sia)
@@ -3178,7 +3214,7 @@ priv fn extract_hash_input(
     }
     if runtime.symbol.sym_id_of(obj) is .Some(osid) {
         let osi = osid.to_u64()
-        if osi < vm.syms.len() && vm.syms[osi].name == "iv-auto" {
+        if osi < vm.syms.len() && vm.sym_names[osi] == "iv-auto" {
             let nbytes: u64 = if runtime.value.is_fix(start_v) && runtime.value.as_fix(start_v) > 0 {
                 let n = runtime.value.as_fix(start_v).to_u64()
                 if n > 65536 { 65536u64 } else { n }
@@ -3278,7 +3314,7 @@ priv fn subr_secure_hash(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> 
     let .Some(alg_sid) = runtime.symbol.sym_id_of(alg_v) else { return core.host.wrong_type(alg_v) }
     let asi = alg_sid.to_u64()
     if asi >= vm.syms.len() { return core.host.wrong_type(alg_v) }
-    let alg_name = vm.syms[asi].name.clone()
+    let alg_name = vm.sym_names[asi].clone()
 
     let raw = match extract_hash_input(mut vm, obj_v, start_v, end_v) {
         .Ok(v) => v,
@@ -3593,9 +3629,10 @@ priv fn subr_set_default_toplevel_value(mut vm: runtime.gc.Vm, arg_base: u64, ar
 
 priv fn subr_fset_checked(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
     if arg_len != 2 { return core.host.wrong_arity() }
-    let sym = vm.arg_stack[arg_base]
+    let sym_arg = vm.arg_stack[arg_base]
     let def = vm.arg_stack[arg_base + 1]
-    if runtime.symbol.sym_id_of(sym) is .None { return core.host.wrong_type(sym) }
+    let .Some(fsid) = runtime.subr_data.unwrap_sym_id(vm, sym_arg) else { return core.host.wrong_type(sym_arg) }
+    let sym = runtime.symbol.sym_val_of(fsid)
     if runtime.subr_data.check_fset_cycle(mut vm, sym, def) is .Some(sig) {
         return sig
     }
@@ -3696,7 +3733,10 @@ priv fn subr_add_variable_watcher(mut vm: runtime.gc.Vm, arg_base: u64, arg_len:
         .Err(he) => return runtime.control.sig_of_heap_err(he),
     }
     match hl_sym_plist_put(mut vm, si, wkey, updated) {
-        .Ok(()) => .Ok(runtime.value.V_NIL),
+        .Ok(()) => {
+            vm.syms[si].flags = vm.syms[si].flags | runtime.symbol.SYM_HAS_WATCHERS
+            .Ok(runtime.value.V_NIL)
+        },
         .Err(he) => runtime.control.sig_of_heap_err(he),
     }
 }

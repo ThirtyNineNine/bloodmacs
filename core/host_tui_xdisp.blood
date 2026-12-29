@@ -709,6 +709,7 @@ priv fn lisp_string_col_width(vm: runtime.gc.Vm, sv: u64, tab_w: i64, ctl_arrow:
 
 /// Finds `(bol_char, bol_byte)` of the line containing `pt_char` in buffer `bi`.
 priv fn find_bol_for_indent(vm: runtime.gc.Vm, bi: u64, pt_char: u64, pt_byte: u64, sel_cr: bool) -> (u64, u64) {
+    let ti = vm.host[0].buffers.text_buf_id(bi.to_u32()).to_u64()
     let begv_c = vm.host[0].buffers.bufs[bi].begv_char
     let begv_b = vm.host[0].buffers.bufs[bi].begv_byte
     let nl_b: u8 = '\n'
@@ -716,10 +717,10 @@ priv fn find_bol_for_indent(vm: runtime.gc.Vm, bi: u64, pt_char: u64, pt_byte: u
 
     let bp = pt_byte
     let cp = pt_char
-    let buf_mb = vm.host[0].buffers.bufs[bi].gap.multibyte
+    let buf_mb = vm.host[0].buffers.bufs[ti].gap.multibyte
     while bp > begv_b {
         let prev_b = bp - 1
-        let ch = vm.host[0].buffers.bufs[bi].gap.byte_at(prev_b)
+        let ch = vm.host[0].buffers.bufs[ti].gap.byte_at(prev_b)
         if ch == nl_b || (sel_cr && ch == cr_b) {
             break
         }
@@ -729,7 +730,7 @@ priv fn find_bol_for_indent(vm: runtime.gc.Vm, bi: u64, pt_char: u64, pt_byte: u
         } else {
             // Walk back to UTF-8 lead byte
             let p = prev_b
-            while p > begv_b && (vm.host[0].buffers.bufs[bi].gap.byte_at(p) & 192u8) == 128u8 {
+            while p > begv_b && (vm.host[0].buffers.bufs[ti].gap.byte_at(p) & 192u8) == 128u8 {
                 p -= 1
             }
             bp = p
@@ -758,10 +759,11 @@ priv fn scan_for_column_impl(
     goal_col: i64,
 ) -> ColScanRes {
     let bi = bid.to_u64()
+    let ti = vm.host[0].buffers.text_buf_id(bid).to_u64()
     let pt_c = vm.host[0].buffers.bufs[bi].pt_char
     let pt_b = vm.host[0].buffers.bufs[bi].pt_byte
     let zv_c = vm.host[0].buffers.bufs[bi].zv_char
-    let buf_mb = vm.host[0].buffers.bufs[bi].gap.multibyte
+    let buf_mb = vm.host[0].buffers.bufs[ti].gap.multibyte
 
     let tab_w = read_tab_width(vm, bid)
     let ctl_arrow = match read_buf_local_or_global(vm, bid, "ctl-arrow") {
@@ -803,7 +805,7 @@ priv fn scan_for_column_impl(
                 next_boundary = sk.1
                 if sk.0 != scan {
                     scan = sk.0
-                    scan_byte = vm.host[0].buffers.bufs[bi].gap.charpos_to_bytepos(scan)
+                    scan_byte = vm.host[0].buffers.bufs[ti].gap.charpos_to_bytepos(scan)
                 }
                 if scan >= end_char { break }
             }
@@ -819,7 +821,7 @@ priv fn scan_for_column_impl(
         prev_pos = scan
         prev_bpos = scan_byte
 
-        // Check `display` string property (overlays + text props)
+        // Check `display` string or `(space :align-to N / :width W)` property (overlays + text props)
         if use_props {
             let dp_res = lookup_buf_char_prop_with_ov_end(vm, bid, scan, q_disp, q_prio)
             if is_live_str(vm, dp_res.0) {
@@ -835,14 +837,80 @@ priv fn scan_for_column_impl(
                 col += dw
                 if endp > scan {
                     scan = if endp > end_char { end_char } else { endp }
-                    scan_byte = vm.host[0].buffers.bufs[bi].gap.charpos_to_bytepos(scan)
+                    scan_byte = vm.host[0].buffers.bufs[ti].gap.charpos_to_bytepos(scan)
                     if scan > next_boundary { next_boundary = scan }
                     continue
+                }
+            } else if runtime.value.is_cons(dp_res.0) {
+                let head_sp = vm.car_fast(dp_res.0)
+                let is_space = match runtime.symbol.sym_id_of(head_sp) {
+                    .Some(hsid) => {
+                        let hsi = hsid.to_u64()
+                        hsi < vm.syms.len() && vm.sym_names[hsi] == "space"
+                    },
+                    .None => false,
+                }
+                if is_space {
+                    let endp: u64 = if dp_res.1 > 0 {
+                        dp_res.1
+                    } else {
+                        match vm.host[0].buf_intervals.get_view(bid) {
+                            .Some(tree) => editor.intervals.next_single_property_change(vm, tree, scan, q_disp, zv_c) ?? zv_c,
+                            .None => scan + 1,
+                        }
+                    }
+                    let new_col = col
+                    let cur_pl = vm.cdr_fast(dp_res.0)
+                    let psteps: u32 = 0
+                    while runtime.value.is_cons(cur_pl) && psteps < 32 {
+                        let pk = vm.car_fast(cur_pl)
+                        let prest = vm.cdr_fast(cur_pl)
+                        if !runtime.value.is_cons(prest) { break }
+                        let pv = vm.car_fast(prest)
+                        if runtime.symbol.sym_id_of(pk) is .Some(ksid) {
+                            let ksi = ksid.to_u64()
+                            if ksi < vm.syms.len() {
+                                let knm = vm.sym_names[ksi]
+                                if knm == ":align-to" {
+                                    if runtime.value.is_fix(pv) {
+                                        let tv = runtime.value.as_fix(pv)
+                                        if tv > new_col { new_col = tv }
+                                    } else if runtime.value.is_float(pv) {
+                                        let fi = runtime.value.as_idx(pv)
+                                        if fi < vm.floats.len() {
+                                            let tv = vm.floats[fi].to_i64()
+                                            if tv > new_col { new_col = tv }
+                                        }
+                                    }
+                                } else if knm == ":width" {
+                                    if runtime.value.is_fix(pv) {
+                                        let wv = runtime.value.as_fix(pv)
+                                        if wv > 0 { new_col = col + wv }
+                                    } else if runtime.value.is_float(pv) {
+                                        let fi = runtime.value.as_idx(pv)
+                                        if fi < vm.floats.len() {
+                                            let wv = vm.floats[fi].to_i64()
+                                            if wv > 0 { new_col = col + wv }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        cur_pl = vm.cdr_fast(prest)
+                        psteps += 1
+                    }
+                    col = new_col
+                    if endp > scan {
+                        scan = if endp > end_char { end_char } else { endp }
+                        scan_byte = vm.host[0].buffers.bufs[ti].gap.charpos_to_bytepos(scan)
+                        if scan > next_boundary { next_boundary = scan }
+                        continue
+                    }
                 }
             }
         }
 
-        let b = vm.host[0].buffers.bufs[bi].gap.byte_at(scan_byte)
+        let b = vm.host[0].buffers.bufs[ti].gap.byte_at(scan_byte)
         if b == nl_b { break }
         if sel_cr && b == cr_b { break }
 
@@ -868,7 +936,7 @@ priv fn scan_for_column_impl(
             let avail = if zv_b > scan_byte { zv_b - scan_byte } else { 0 }
             let take = if avail > 4 { 4 } else { avail }
             for k in 0..take {
-                tmp[k] = vm.host[0].buffers.bufs[bi].gap.byte_at(scan_byte + k)
+                tmp[k] = vm.host[0].buffers.bufs[ti].gap.byte_at(scan_byte + k)
             }
             let dec = text.unicode_props.decode_emacs_char(tmp[0..take], 0)
             let step = if dec.1 > 0 { dec.1 } else { 1 }
@@ -896,6 +964,7 @@ priv fn scan_for_column_impl(
 priv fn current_column_val(mut vm: runtime.gc.Vm) -> i64 {
     let cur = core.host_editor.ensure_live_current_buf(mut vm)
     let ci = cur.to_u64()
+    let ti = vm.host[0].buffers.text_buf_id(cur).to_u64()
     let pt_c = vm.host[0].buffers.bufs[ci].pt_char
     scan_for_column_impl(mut vm, cur, pt_c, 0x3FFFFFFFFFFFFFFFi64).col
 }
@@ -950,7 +1019,7 @@ priv fn indent_to_impl(
         }
     }
     if !out.is_empty() {
-        match core.host_editor.do_buf_insert_bytes_hooked(mut vm, out.view_of(), false, .None) {
+        match core.host_editor.do_buf_insert_bytes_hooked_no_inherit(mut vm, out.view_of(), false) {
             .Ok(_) => (),
             other => return other,
         }
@@ -1006,7 +1075,8 @@ priv fn subr_move_to_column(
         let cur_pt_byte = vm.host[0].buffers.bufs[ci].pt_byte
         let tab_b: u8 = '\t'
         if scan.prev_col < goal && scan.prev_bpos < cur_pt_byte {
-            let c_at_prev = vm.host[0].buffers.bufs[ci].gap.byte_at(scan.prev_bpos)
+            let ti_mc = vm.host[0].buffers.text_buf_id(cur).to_u64()
+            let c_at_prev = vm.host[0].buffers.bufs[ti_mc].gap.byte_at(scan.prev_bpos)
             if c_at_prev == tab_b {
                 let _ = vm.host[0].buffers.goto_char(scan.prev_pos)
                 let pad_n = (goal - scan.prev_col).to_u64()
@@ -1047,6 +1117,7 @@ priv fn subr_current_indentation(mut vm: runtime.gc.Vm, arg_len: u64) -> runtime
     if arg_len != 0 { return core.host.wrong_arity() }
     let cur = core.host_editor.ensure_live_current_buf(mut vm)
     let ci = cur.to_u64()
+    let ti = vm.host[0].buffers.text_buf_id(cur).to_u64()
     let pt_c = vm.host[0].buffers.bufs[ci].pt_char
     let pt_b = vm.host[0].buffers.bufs[ci].pt_byte
     let zv_c = vm.host[0].buffers.bufs[ci].zv_char
@@ -1074,13 +1145,13 @@ priv fn subr_current_indentation(mut vm: runtime.gc.Vm, arg_len: u64) -> runtime
                 next_b = sk.1
                 if sk.0 != pos {
                     pos = sk.0
-                    bpos = vm.host[0].buffers.bufs[ci].gap.charpos_to_bytepos(pos)
+                    bpos = vm.host[0].buffers.bufs[ti].gap.charpos_to_bytepos(pos)
                 }
                 if pos >= zv_c { break }
             }
             if pos >= zv_c { break }
         }
-        let b = vm.host[0].buffers.bufs[ci].gap.byte_at(bpos)
+        let b = vm.host[0].buffers.bufs[ti].gap.byte_at(bpos)
         if b == sp_b {
             col += 1
             pos += 1
@@ -1120,13 +1191,14 @@ priv fn subr_line_number_display_width(
     let char_w = frame_char_width_px(mut vm)
     if dln_on {
         let bi = bid.to_u64()
+        let ti = vm.host[0].buffers.text_buf_id(bid).to_u64()
         let begv_b = vm.host[0].buffers.bufs[bi].begv_byte
         let zv_b = vm.host[0].buffers.bufs[bi].zv_byte
         let lines: i64 = 1
         let nl_b: u8 = '\n'
         let p = begv_b
         while p < zv_b {
-            if vm.host[0].buffers.bufs[bi].gap.byte_at(p) == nl_b {
+            if vm.host[0].buffers.bufs[ti].gap.byte_at(p) == nl_b {
                 lines += 1
             }
             p += 1
@@ -1177,9 +1249,10 @@ priv fn measure_text_pixel_size(
     ignore_line_at_end: bool,
 ) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     let bi = bid.to_u64()
+    let ti = vm.host[0].buffers.text_buf_id(bid).to_u64()
     let begv_c = vm.host[0].buffers.bufs[bi].begv_char
     let zv_c = vm.host[0].buffers.bufs[bi].zv_char
-    let buf_mb = vm.host[0].buffers.bufs[bi].gap.multibyte
+    let buf_mb = vm.host[0].buffers.bufs[ti].gap.multibyte
 
     let char_w = frame_char_width_px(mut vm)
     let char_h = frame_char_height_px(mut vm)
@@ -1202,8 +1275,8 @@ priv fn measure_text_pixel_size(
         let p = begv_c
         let nl_b: u8 = '\n'
         while p < zv_c {
-            let bp = vm.host[0].buffers.bufs[bi].gap.charpos_to_bytepos(p)
-            if vm.host[0].buffers.bufs[bi].gap.byte_at(bp) != nl_b { break }
+            let bp = vm.host[0].buffers.bufs[ti].gap.charpos_to_bytepos(p)
+            if vm.host[0].buffers.bufs[ti].gap.byte_at(bp) != nl_b { break }
             p += 1
         }
         start_c = p
@@ -1229,8 +1302,8 @@ priv fn measure_text_pixel_size(
         let p = zv_c
         let nl_b: u8 = '\n'
         while p > start_c {
-            let bp = vm.host[0].buffers.bufs[bi].gap.charpos_to_bytepos(p - 1)
-            if vm.host[0].buffers.bufs[bi].gap.byte_at(bp) != nl_b { break }
+            let bp = vm.host[0].buffers.bufs[ti].gap.charpos_to_bytepos(p - 1)
+            if vm.host[0].buffers.bufs[ti].gap.byte_at(bp) != nl_b { break }
             p -= 1
         }
         end_c = p
@@ -1268,6 +1341,7 @@ priv fn measure_text_pixel_size(
     if start_c < end_c {
         let use_props = buf_has_props_or_overlays(vm, bid)
         let q_invis = if use_props { intern_or_nil(mut vm, "invisible") } else { runtime.value.V_NIL }
+        let q_disp = if use_props { intern_or_nil(mut vm, "display") } else { runtime.value.V_NIL }
         let q_prio = if use_props { intern_or_nil(mut vm, "priority") } else { runtime.value.V_NIL }
         let inv_spec = if use_props { read_invis_spec(vm, bid) } else { runtime.value.V_NIL }
 
@@ -1275,7 +1349,7 @@ priv fn measure_text_pixel_size(
         let cur_y: i64 = 0
         let line_has_content = false
         let pos = start_c
-        let bpos = vm.host[0].buffers.bufs[bi].gap.charpos_to_bytepos(pos)
+        let bpos = vm.host[0].buffers.bufs[ti].gap.charpos_to_bytepos(pos)
         let next_b: u64 = if use_props { pos } else { end_c + 1 }
         let nl_b: u8 = '\n'
         let tab_b: u8 = '\t'
@@ -1288,14 +1362,36 @@ priv fn measure_text_pixel_size(
                     next_b = sk.1
                     if sk.0 != pos {
                         pos = sk.0
-                        bpos = vm.host[0].buffers.bufs[bi].gap.charpos_to_bytepos(pos)
+                        bpos = vm.host[0].buffers.bufs[ti].gap.charpos_to_bytepos(pos)
                     }
                     if pos >= end_c { break }
                 }
                 if pos >= end_c { break }
+                // 1:1 GNU Emacs `xdisp.c`: honor `(display STRING)` property width (e.g. `erc-fill--wrap-measure`)
+                let dp_res = lookup_buf_char_prop_with_ov_end(vm, bid, pos, q_disp, q_prio)
+                if is_live_str(vm, dp_res.0) {
+                    let dw = lisp_string_col_width(vm, dp_res.0, tab_w, ctl_arrow)
+                    let endp: u64 = if dp_res.1 > 0 {
+                        dp_res.1
+                    } else {
+                        match vm.host[0].buf_intervals.get_view(bid) {
+                            .Some(tree) => editor.intervals.next_single_property_change(vm, tree, pos, q_disp, zv_c) ?? zv_c,
+                            .None => pos + 1,
+                        }
+                    }
+                    if dw > 0 { line_has_content = true }
+                    cur_x += dw * char_w
+                    if cur_x > res_x { res_x = cur_x }
+                    if endp > pos {
+                        pos = if endp > end_c { end_c } else { endp }
+                        bpos = vm.host[0].buffers.bufs[ti].gap.charpos_to_bytepos(pos)
+                        if pos > next_b { next_b = pos }
+                        continue
+                    }
+                }
             }
 
-            let b = vm.host[0].buffers.bufs[bi].gap.byte_at(bpos)
+            let b = vm.host[0].buffers.bufs[ti].gap.byte_at(bpos)
             if b == nl_b {
                 if cur_x > res_x { res_x = cur_x }
                 cur_y += char_h
@@ -1326,7 +1422,7 @@ priv fn measure_text_pixel_size(
                 let avail = if zv_b > bpos { zv_b - bpos } else { 0 }
                 let take = if avail > 4 { 4 } else { avail }
                 for k in 0..take {
-                    tmp[k] = vm.host[0].buffers.bufs[bi].gap.byte_at(bpos + k)
+                    tmp[k] = vm.host[0].buffers.bufs[ti].gap.byte_at(bpos + k)
                 }
                 let dec = text.unicode_props.decode_emacs_char(tmp[0..take], 0)
                 step_b = if dec.1 > 0 { dec.1 } else { 1 }
@@ -1346,7 +1442,7 @@ priv fn measure_text_pixel_size(
                     pos += 1
                     bpos += step_b
                     while pos < end_c {
-                        let nb = vm.host[0].buffers.bufs[bi].gap.byte_at(bpos)
+                        let nb = vm.host[0].buffers.bufs[ti].gap.byte_at(bpos)
                         if nb == nl_b { break }
                         if !buf_mb || nb < 128u8 {
                             bpos += 1
@@ -1355,7 +1451,7 @@ priv fn measure_text_pixel_size(
                             let av2 = if zv_b > bpos { zv_b - bpos } else { 0 }
                             let tk2 = if av2 > 4 { 4 } else { av2 }
                             for k in 0..tk2 {
-                                tmp2[k] = vm.host[0].buffers.bufs[bi].gap.byte_at(bpos + k)
+                                tmp2[k] = vm.host[0].buffers.bufs[ti].gap.byte_at(bpos + k)
                             }
                             let d2 = text.unicode_props.decode_emacs_char(tmp2[0..tk2], 0)
                             bpos += if d2.1 > 0 { d2.1 } else { 1 }
@@ -1563,13 +1659,14 @@ priv fn subr_long_line_optimizations_p(mut vm: runtime.gc.Vm, arg_len: u64) -> r
         return .Ok(runtime.value.V_NIL)
     }
     let ci = cur.to_u64()
+    let ti = vm.host[0].buffers.text_buf_id(cur).to_u64()
     let begv_b = vm.host[0].buffers.bufs[ci].begv_byte
     let zv_b = vm.host[0].buffers.bufs[ci].zv_byte
     if zv_b <= begv_b || (zv_b - begv_b).to_i64() <= thresh {
         return .Ok(runtime.value.V_NIL)
     }
     let span = core.host_editor.ensure_accessible_contiguous(mut vm, ci)
-    let raw = vm.host[0].buffers.bufs[ci].gap.buf.view_of()
+    let raw = vm.host[0].buffers.bufs[ti].gap.buf.view_of()
     let p = span.0
     let end = span.1
     let nl_b: u8 = '\n'
@@ -1619,7 +1716,8 @@ priv fn subr_display_line_is_continued_p(mut vm: runtime.gc.Vm, arg_len: u64) ->
 
 priv fn compute_bidi_para_dir_rtl(mut vm: runtime.gc.Vm, bid: u32) -> bool {
     let bi = bid.to_u64()
-    if !vm.host[0].buffers.bufs[bi].gap.multibyte {
+    let ti = vm.host[0].buffers.text_buf_id(bid).to_u64()
+    if !vm.host[0].buffers.bufs[ti].gap.multibyte {
         return false
     }
     if get_sym_val_opt(vm, "redisplay--inhibit-bidi") is .Some(v) {
@@ -1650,7 +1748,7 @@ priv fn compute_bidi_para_dir_rtl(mut vm: runtime.gc.Vm, bid: u32) -> bool {
 
     // Walk back past blank/whitespace-only lines to reach current or previous paragraph
     while p > begv_b {
-        let ch = vm.host[0].buffers.bufs[bi].gap.byte_at(p)
+        let ch = vm.host[0].buffers.bufs[ti].gap.byte_at(p)
         if ch != nl_b && ch != sp_b && ch != tab_b && ch != ff_b {
             break
         }
@@ -1660,8 +1758,8 @@ priv fn compute_bidi_para_dir_rtl(mut vm: runtime.gc.Vm, bid: u32) -> bool {
     let para_start = p
     while para_start > begv_b {
         let prev = para_start - 1
-        if vm.host[0].buffers.bufs[bi].gap.byte_at(prev) == nl_b {
-            if prev == begv_b || vm.host[0].buffers.bufs[bi].gap.byte_at(prev - 1) == nl_b {
+        if vm.host[0].buffers.bufs[ti].gap.byte_at(prev) == nl_b {
+            if prev == begv_b || vm.host[0].buffers.bufs[ti].gap.byte_at(prev - 1) == nl_b {
                 break
             }
         }
@@ -1671,15 +1769,15 @@ priv fn compute_bidi_para_dir_rtl(mut vm: runtime.gc.Vm, bid: u32) -> bool {
     let lim = if para_start + 4096 < zv_b { para_start + 4096 } else { zv_b }
     let para_end = para_start
     while para_end < lim {
-        if vm.host[0].buffers.bufs[bi].gap.byte_at(para_end) == nl_b {
-            if para_end + 1 < lim && vm.host[0].buffers.bufs[bi].gap.byte_at(para_end + 1) == nl_b {
+        if vm.host[0].buffers.bufs[ti].gap.byte_at(para_end) == nl_b {
+            if para_end + 1 < lim && vm.host[0].buffers.bufs[ti].gap.byte_at(para_end + 1) == nl_b {
                 break
             }
         }
         para_end += 1
     }
     let slice_bytes = std.bytes.Bytes.with_capacity(para_end - para_start)
-    vm.host[0].buffers.bufs[bi].gap.copy_range(para_start, para_end, mut slice_bytes)
+    vm.host[0].buffers.bufs[ti].gap.copy_range(para_start, para_end, mut slice_bytes)
     let base: text.bidi.BidiBaseDir = .Auto
     let lvl = text.bidi.bidi_paragraph_level(slice_bytes.view_of(), base)
     (lvl & 1u8) != 0u8
@@ -1735,7 +1833,8 @@ priv fn subr_move_point_visually(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: 
     }
 
     let step: i64 = if dir > 0 { 1 } else { -1 }
-    let buf_mb = vm.host[0].buffers.bufs[ci].gap.multibyte
+    let ti = vm.host[0].buffers.text_buf_id(cur).to_u64()
+    let buf_mb = vm.host[0].buffers.bufs[ti].gap.multibyte
     let reordering = match read_buf_local_or_global(vm, cur, "bidi-display-reordering") {
         .Some(v) => v != runtime.value.V_NIL,
         .None => true,
@@ -1749,11 +1848,11 @@ priv fn subr_move_point_visually(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: 
         let zv_b = vm.host[0].buffers.bufs[ci].zv_byte
         let eol_b = bol_b
         let nl_b: u8 = '\n'
-        while eol_b < zv_b && vm.host[0].buffers.bufs[ci].gap.byte_at(eol_b) != nl_b {
+        while eol_b < zv_b && vm.host[0].buffers.bufs[ti].gap.byte_at(eol_b) != nl_b {
             eol_b += 1
         }
         let line_bytes = std.bytes.Bytes.with_capacity(eol_b - bol_b)
-        vm.host[0].buffers.bufs[ci].gap.copy_range(bol_b, eol_b, mut line_bytes)
+        vm.host[0].buffers.bufs[ti].gap.copy_range(bol_b, eol_b, mut line_bytes)
         let lbs = line_bytes.view_of()
         if !text.unicode_props.is_all_ascii(lbs) && lbs.len() > 0 {
             let is_rtl = compute_bidi_para_dir_rtl(mut vm, cur)
@@ -2007,11 +2106,12 @@ priv fn expand_ml_percent(
         // %l: 1-based line number of point
         let begv_b = vm.host[0].buffers.bufs[bi].begv_byte
         let pt_b = vm.host[0].buffers.bufs[bi].pt_byte
+        let ti_ml = vm.host[0].buffers.text_buf_id(bi.to_u32()).to_u64()
         let ln: i64 = 1
         let nl_b: u8 = '\n'
         let p = begv_b
         while p < pt_b {
-            if vm.host[0].buffers.bufs[bi].gap.byte_at(p) == nl_b { ln += 1 }
+            if vm.host[0].buffers.bufs[ti_ml].gap.byte_at(p) == nl_b { ln += 1 }
             p += 1
         }
         push_i64_dec(mut out, ln)
@@ -2201,7 +2301,7 @@ priv fn emit_ml_string(
             if clen > 0 {
                 let runs: Vec<runtime.pool.StrPropRun> = Vec.with_capacity(1)
                 runs.push(runtime.pool.StrPropRun { beg: 0, end: clen, plist: eff_plist })
-                vm.str_props.insert(out_si.to_u32(), move runs)
+                vm.set_str_props(out_si.to_u32(), move runs)
             }
         }
     }
@@ -2513,7 +2613,7 @@ priv fn subr_format_mode_line(
     }
     if !no_props && !out_runs.is_empty() {
         let fsi = runtime.value.as_idx(final_sv).to_u32()
-        vm.str_props.insert(fsi, move out_runs)
+        vm.set_str_props(fsi, move out_runs)
     }
     vm.roots_stack.truncate(rmark)
     .Ok(final_sv)
@@ -2898,9 +2998,10 @@ priv fn subr_send_string_to_terminal(
 /// matches GNU Emacs `xdisp.c:resize_mini_window` + `xdisp-tests--minibuffer-resizing`).
 priv fn visual_rows_between(vm: runtime.gc.Vm, bi: u64, from_c: u64, to_c: u64, win_w: u64, tab_w: u64) -> u64 {
     if to_c <= from_c { return 0 }
+    let ti = vm.host[0].buffers.text_buf_id(bi.to_u32()).to_u64()
     let w = if win_w == 0 { 80 } else { win_w }
     let tw = if tab_w == 0 { 8 } else { tab_w }
-    let buf_mb = vm.host[0].buffers.bufs[bi].gap.multibyte
+    let buf_mb = vm.host[0].buffers.bufs[ti].gap.multibyte
     let zv_b = vm.host[0].buffers.bufs[bi].zv_byte
     let nl_b: u8 = '\n'
     let tab_b: u8 = '\t'
@@ -2908,9 +3009,9 @@ priv fn visual_rows_between(vm: runtime.gc.Vm, bi: u64, from_c: u64, to_c: u64, 
     let rows: u64 = 0
     let col: u64 = 0
     let pos = from_c
-    let bpos = vm.host[0].buffers.bufs[bi].gap.charpos_to_bytepos(pos)
+    let bpos = vm.host[0].buffers.bufs[ti].gap.charpos_to_bytepos(pos)
     while pos < to_c && bpos < zv_b {
-        let b = vm.host[0].buffers.bufs[bi].gap.byte_at(bpos)
+        let b = vm.host[0].buffers.bufs[ti].gap.byte_at(bpos)
         if b == nl_b {
             rows += 1
             col = 0
@@ -2931,7 +3032,7 @@ priv fn visual_rows_between(vm: runtime.gc.Vm, bi: u64, from_c: u64, to_c: u64, 
             let avail = zv_b - bpos
             let take = if avail > 4 { 4 } else { avail }
             for k in 0..take {
-                tmp[k] = vm.host[0].buffers.bufs[bi].gap.byte_at(bpos + k)
+                tmp[k] = vm.host[0].buffers.bufs[ti].gap.byte_at(bpos + k)
             }
             let dec = text.unicode_props.decode_emacs_char(tmp[0..take], 0)
             step_b = if dec.1 > 0 { dec.1 } else { 1 }
@@ -2951,8 +3052,9 @@ priv fn visual_rows_between(vm: runtime.gc.Vm, bi: u64, from_c: u64, to_c: u64, 
 
 /// Walks backward `back_lines` buffer lines from the BOL of `pt_c` in `bi`.
 priv fn walk_back_lines_from_pt(vm: runtime.gc.Vm, bi: u64, pt_c: u64, back_lines: u64) -> u64 {
+    let ti = vm.host[0].buffers.text_buf_id(bi.to_u32()).to_u64()
     let begv_c = vm.host[0].buffers.bufs[bi].begv_char
-    let pt_b = vm.host[0].buffers.bufs[bi].gap.charpos_to_bytepos(pt_c)
+    let pt_b = vm.host[0].buffers.bufs[ti].gap.charpos_to_bytepos(pt_c)
     let bol = find_bol_for_indent(vm, bi, pt_c, pt_b, false)
     let cur_c = bol.0
     let cur_b = bol.1
@@ -3031,7 +3133,8 @@ priv fn redisplay_update_windows(mut vm: runtime.gc.Vm) {
 
         if pt_c < ws {
             // Point moved above window-start: scroll up to BOL of point
-            let pt_b = vm.host[0].buffers.bufs[bi].gap.charpos_to_bytepos(pt_c)
+            let ti_w = vm.host[0].buffers.text_buf_id(bid).to_u64()
+            let pt_b = vm.host[0].buffers.bufs[ti_w].gap.charpos_to_bytepos(pt_c)
             ws = find_bol_for_indent(vm, bi, pt_c, pt_b, false).0
         } else {
             // Check if point is still visible within `[ws, ws + vis_lines)`
@@ -3049,9 +3152,9 @@ priv fn redisplay_update_windows(mut vm: runtime.gc.Vm) {
 // 2012: (redisplay &optional FORCE)
 priv fn subr_redisplay(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
     if arg_len > 1 { return core.host.wrong_arity() }
-    let force = arg_len == 1 && vm.arg_stack[arg_base] != runtime.value.V_NIL
+    let _ = arg_base
     redisplay_update_windows(mut vm)
-    .Ok(core.host.bool_val(force))
+    .Ok(runtime.value.V_T)
 }
 
 // =========================================================================
@@ -3273,6 +3376,7 @@ priv fn enter_real_minibuffer(
     ensure_in_minibuffer_list_at(mut vm, new_depth, mb_h)
 
     let old_sel_win = vm.host[0].frame.windows.selected_window
+    let old_mb_sel_win = vm.host[0].minibuf_selected_win
     let old_cur_buf = vm.host[0].buffers.current_buf
     let mb_win_id = vm.host[0].frame.windows.minibuf_id
     let mb_wi = mb_win_id.to_u64()
@@ -3303,6 +3407,24 @@ priv fn enter_real_minibuffer(
             if runtime.symbol.sym_id_of(mct) is .Some(sid) {
                 runtime.eval.spec_bind_dyn(mut vm, sid, runtime.value.V_NIL)
             }
+        }
+    }
+    // 1:1 GNU Emacs `keyboard.c:747`: isolate undo-boundary tracking per minibuffer recursive edit.
+    if runtime.obarray.intern_str(mut vm, "undo-auto--undoably-changed-buffers") is .Ok(uacb) {
+        if runtime.symbol.sym_id_of(uacb) is .Some(usid) {
+            runtime.eval.spec_bind_dyn(mut vm, usid, runtime.value.V_NIL)
+        }
+    }
+    // 1:1 GNU Emacs `minibuf.c:745,1165`: save/reset `current-prefix-arg` and `prefix-arg`
+    // across `read_minibuf` so outer commands (e.g. `erc-select-read-args`) keep their prefix arg!
+    if runtime.obarray.intern_str(mut vm, "current-prefix-arg") is .Ok(cpa) {
+        if runtime.symbol.sym_id_of(cpa) is .Some(csid) {
+            runtime.eval.spec_bind_dyn(mut vm, csid, runtime.value.V_NIL)
+        }
+    }
+    if runtime.obarray.intern_str(mut vm, "prefix-arg") is .Ok(pa) {
+        if runtime.symbol.sym_id_of(pa) is .Some(psid) {
+            runtime.eval.spec_bind_dyn(mut vm, psid, runtime.value.V_NIL)
         }
     }
 
@@ -3348,16 +3470,26 @@ priv fn enter_real_minibuffer(
                     }
                 }
                 if !updated_dd {
+                    let lidx = vm.host[0].buffers.bufs[mbi_dd].locals.len().to_u32()
                     vm.host[0].buffers.bufs[mbi_dd].locals.push(editor.buffer.LocalBinding { sym_id: dd_sid, val: caller_dd })
+                    vm.host[0].buffers.bufs[mbi_dd].locals_idx.insert(dd_sid, lidx)
                 }
             }
         }
     }
 
-    // Switch to minibuffer window and buffer
+    // Switch to minibuffer window and buffer (1:1 `minibuf.c:read_minibuf` + `window.c:Fselect_window`)
+    if vm.host[0].frame.windows.get_window(old_sel_win) is .Some(osw) {
+        if !osw.is_minibuf {
+            vm.host[0].minibuf_selected_win = old_sel_win
+        }
+    }
     vm.host[0].frame.windows.selected_window = mb_win_id
     vm.host[0].frame.windows.windows[mb_wi].buf_id = mb_bid
     vm.host[0].frame.windows.windows[mb_wi].window_start = 0
+    // Bump MRU clock on minibuffer window so `(get-mru-window)` during `(delete-window *Completions*)`
+    // re-selects the active minibuffer window instead of `*scratch*`!
+    core.host_tui_window_frame.bump_window_use_clock_pub(mut vm, mb_win_id)
     if old_cur_buf != mb_bid {
         core.host_editor.switch_buffer_locals(mut vm, old_cur_buf, mb_bid)
         let _ = vm.host[0].buffers.set_buffer(mb_bid)
@@ -3452,6 +3584,37 @@ priv fn enter_real_minibuffer(
         _ => .None,
     }
 
+    // 1:1 GNU Emacs `minibuf.c:1095` (`read_minibuf_unwind`): run `minibuffer-exit-hook`
+    // unconditionally before restoring old window/buffer (e.g. hides `*Completions*`),
+    // keeping `fallback_out` and any Throw/Signal payload GC-rooted across the hook!
+    let rc_rmark = vm.roots_stack.len()
+    vm.roots_stack.push(fallback_out ?? runtime.value.V_NIL)
+    match run_ctrl {
+        .Throw { tag, val } => {
+            vm.roots_stack.push(tag)
+            vm.roots_stack.push(val)
+        },
+        .Signal { data, .. } => {
+            vm.roots_stack.push(data)
+        },
+        _ => (),
+    }
+    let exit_cur_buf = vm.host[0].buffers.current_buf
+    if exit_cur_buf != mb_bid && vm.host[0].buffers.is_alive(mb_bid) {
+        core.host_editor.switch_buffer_locals(mut vm, exit_cur_buf, mb_bid)
+        let _ = vm.host[0].buffers.set_buffer(mb_bid)
+    }
+    if runtime.obarray.intern_soft_str(vm, "run-hooks") is .Some(rh_exit) {
+        let meh_sym = intern_or_nil(mut vm, "minibuffer-exit-hook")
+        let eh_args: [u64; 1] = [meh_sym]
+        let _ = runtime.eval.funcall(mut vm, rh_exit, eh_args)
+    }
+    let rooted_out = vm.roots_stack[rc_rmark]
+    if fallback_out is .Some(_) {
+        fallback_out = .Some(rooted_out)
+    }
+    vm.roots_stack.truncate(rc_rmark)
+
     let live_def = vm.roots_stack[rmark + 2]
     let live_read = vm.roots_stack[rmark + 5]
     let saved_old_prompt = vm.roots_stack[rmark + 3]
@@ -3460,6 +3623,7 @@ priv fn enter_real_minibuffer(
     // UNCONDITIONAL CLEANUP (zero heap allocations — preserves any Throw/Signal payload!)
     vm.roots_stack.truncate(rmark)
     vm.host[0].minibuf.depth = old_depth
+    vm.host[0].minibuf_selected_win = old_mb_sel_win
     set_internal_sym(mut vm, "bloodmacs--minibuf-cmd-loop-levels", saved_old_cll)
     set_internal_sym(mut vm, "bloodmacs--minibuf-prompt", saved_old_prompt)
     vm.host[0].frame.windows.selected_window = old_sel_win
@@ -3494,6 +3658,13 @@ priv fn enter_real_minibuffer(
                         other => other,
                     }
                 }
+            }
+            // 1:1 GNU Emacs `minibuf.c:Fread_string`: empty input returns DEFAULT-VALUE (or car if cons).
+            if bind_comp_table_nil && is_live_str(vm, out_s) && vm.strings[runtime.value.as_idx(out_s)].bytes.is_empty() && live_def != runtime.value.V_NIL {
+                if runtime.value.is_cons(live_def) {
+                    return .Ok(vm.car_fast(live_def))
+                }
+                return .Ok(live_def)
             }
             .Ok(out_s)
         },
@@ -3551,13 +3722,13 @@ priv fn is_face_unspecified_val(vm: runtime.gc.Vm, v: u64) -> bool {
     let .Some(sid) = runtime.symbol.sym_id_of(v) else { return false }
     let si = sid.to_u64()
     if si >= vm.syms.len() { return false }
-    vm.syms[si].name == "unspecified" || vm.syms[si].name == ":ignore-defface"
+    vm.sym_names[si] == "unspecified" || vm.sym_names[si] == ":ignore-defface"
 }
 
 priv fn is_height_attr(vm: runtime.gc.Vm, attr: u64) -> bool {
     let .Some(sid) = runtime.symbol.sym_id_of(attr) else { return false }
     let si = sid.to_u64()
-    si < vm.syms.len() && vm.syms[si].name == ":height"
+    si < vm.syms.len() && vm.sym_names[si] == ":height"
 }
 
 // 2016: (face-attribute-relative-p ATTRIBUTE VALUE)

@@ -36,6 +36,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#ifdef __linux__
+#include <sys/inotify.h>
+#endif
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -1004,6 +1008,62 @@ int32_t bm_abi_fiber_call_start(
     return 0;
 }
 
+int32_t bm_abi_fiber_call_imm(
+    uint32_t depth,
+    uint64_t fn_ptr,
+    uint64_t data_ptr,
+    const uint64_t *raw_vals,
+    int64_t nargs,
+    BmRpcState *rpc,
+    BmFastSlot *locals
+) {
+    BmFiber *f = NULL;
+    if (ensure_fiber_ready(depth, &f) != 0) return -1;
+    uint64_t base = rpc->locals_len;
+    uint64_t stack_args[8];
+    for (int64_t i = 0; i < nargs; i++) {
+        uint64_t idx = base + (uint64_t)i;
+        BmFastSlot *s = &locals[idx];
+        uint32_t g = s->gen;
+        if (g == 0) { g = 1; s->gen = 1; }
+        s->val = raw_vals[i];
+        s->alive = 1;
+        stack_args[i] = (((uint64_t)g & BM_HANDLE_GEN_MASK) << 32) | (idx & BM_HANDLE_IDX_MASK);
+    }
+    rpc->locals_len = base + (uint64_t)nargs;
+    rpc->op = 0;
+    rpc->pending_exit = 0;
+    rpc->quit_pending = 0;
+    f->job_kind = 2;
+    f->fn_ptr = fn_ptr;
+    f->data_ptr = data_ptr;
+    f->call_args = stack_args;
+    f->call_nargs = (ptrdiff_t)nargs;
+    f->rpc = rpc;
+    f->locals = locals;
+    bm_entering_fiber = f;
+    bm_enter_fiber(f);
+    if (rpc->op == BM_RPC_DONE && rpc->pending_exit == 0) {
+        uint64_t raw = rpc->r0;
+        if (raw != 0 && (raw & BM_HANDLE_GLOBAL_BIT) == 0) {
+            uint64_t idx = raw & BM_HANDLE_IDX_MASK;
+            uint32_t gen = (uint32_t)((raw >> 32) & BM_HANDLE_GEN_MASK);
+            if (idx < rpc->locals_len && locals[idx].alive != 0 && locals[idx].gen == gen) {
+                rpc->r1 = locals[idx].val;
+                for (uint64_t k = base; k < rpc->locals_len; k++) {
+                    locals[k].alive = 0;
+                    uint32_t ng = locals[k].gen + 1;
+                    if (ng == 0 || ng > BM_HANDLE_GEN_MASK) ng = 1;
+                    locals[k].gen = ng;
+                }
+                rpc->locals_len = base;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
 int32_t bm_abi_fiber_resume(
     uint32_t depth,
     BmRpcState *rpc,
@@ -1189,6 +1249,66 @@ int32_t bm_abi_open_serial(
  * `stderr_mode`: 0 = mix with stdout, 1 = separate pipe ( ignored if existing_err_wfd >= 0 ), 2 = use existing_err_wfd.
  * Returns: 0 on success, -errno on parent resource error (e.g. -EMFILE), -(10000 + child_errno) on child execvp failure.
  */
+static char *g_child_env_blob = NULL;
+static size_t g_child_env_len = 0;
+static char **g_child_envp = NULL;
+
+void bm_abi_set_child_env(const uint8_t *blob, size_t len) {
+    if (g_child_envp) {
+        free(g_child_envp);
+        g_child_envp = NULL;
+    }
+    if (g_child_env_blob) {
+        free(g_child_env_blob);
+        g_child_env_blob = NULL;
+        g_child_env_len = 0;
+    }
+    if (blob && len > 0) {
+        g_child_env_blob = (char *)malloc(len + 1);
+        if (g_child_env_blob) {
+            memcpy(g_child_env_blob, blob, len);
+            g_child_env_blob[len] = '\0';
+            g_child_env_len = len;
+            size_t cnt = 0;
+            size_t off = 0;
+            while (off < len) {
+                char *entry = g_child_env_blob + off;
+                size_t sl = strlen(entry);
+                if (sl > 0 && strchr(entry, '=') != NULL) cnt++;
+                off += sl + 1;
+            }
+            g_child_envp = (char **)malloc((cnt + 1) * sizeof(char *));
+            if (g_child_envp) {
+                size_t idx = 0;
+                off = 0;
+                while (off < len) {
+                    char *entry = g_child_env_blob + off;
+                    size_t sl = strlen(entry);
+                    if (sl > 0 && strchr(entry, '=') != NULL) {
+                        g_child_envp[idx++] = entry;
+                    }
+                    off += sl + 1;
+                }
+                g_child_envp[idx] = NULL;
+            }
+        }
+    }
+}
+
+static void bm_apply_child_env(void) {
+    if (!g_child_env_blob || g_child_env_len == 0) return;
+    clearenv();
+    size_t off = 0;
+    while (off < g_child_env_len) {
+        char *entry = g_child_env_blob + off;
+        size_t sl = strlen(entry);
+        if (sl > 0 && strchr(entry, '=') != NULL) {
+            putenv(entry);
+        }
+        off += sl + 1;
+    }
+}
+
 int32_t bm_abi_spawn_process(
     const uint8_t *argv_blob,
     size_t argv_blob_len,
@@ -1336,6 +1456,7 @@ int32_t bm_abi_spawn_process(
         if (ccwd && ccwd[0] != '\0') {
             (void)chdir(ccwd);
         }
+        bm_apply_child_env();
         execvp(argv[0], argv);
         int ce = errno;
         (void)write(exec_pipe[1], &ce, sizeof(ce));
@@ -2028,6 +2149,72 @@ int32_t bm_abi_net_tcp_accept(
     return 1;
 }
 
+int32_t bm_abi_net_udp_recvfrom(
+    int32_t fd,
+    int32_t timeout_ms,
+    uint8_t *out_buf,
+    size_t out_cap,
+    uint8_t *out_remote,
+    size_t out_remote_cap
+) {
+    if (fd < 0 || out_buf == NULL || out_cap == 0) return -EINVAL;
+    if (timeout_ms > 0) {
+        struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
+        int pr = poll(&pfd, 1, timeout_ms);
+        if (pr <= 0) return 0;
+    }
+    struct sockaddr_storage peer;
+    socklen_t plen = (socklen_t)sizeof(peer);
+    memset(&peer, 0, sizeof(peer));
+    ssize_t n = recvfrom(fd, out_buf, out_cap, 0, (struct sockaddr *)&peer, &plen);
+    if (n < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return 0;
+        int e = errno;
+        return e > 0 ? -e : -1;
+    }
+    if (out_remote != NULL && out_remote_cap >= 20) {
+        memset(out_remote, 0, 20);
+        if (plen > 0) {
+            bm_pack_sockaddr((const struct sockaddr *)&peer, out_remote, out_remote_cap);
+        }
+    }
+    return (int32_t)n;
+}
+
+int32_t bm_abi_net_udp_sendto(
+    int32_t fd,
+    const uint8_t *data,
+    size_t data_len,
+    const uint8_t *remote,
+    size_t remote_len
+) {
+    if (fd < 0 || remote == NULL || remote_len < 20) return -EINVAL;
+    uint16_t port = (uint16_t)(((uint16_t)remote[2] << 8) | (uint16_t)remote[3]);
+    ssize_t n = -1;
+    if (remote[0] == 4) {
+        struct sockaddr_in s4;
+        memset(&s4, 0, sizeof(s4));
+        s4.sin_family = AF_INET;
+        s4.sin_port = htons(port);
+        memcpy(&s4.sin_addr, remote + 4, 4);
+        n = sendto(fd, data, data_len, 0, (const struct sockaddr *)&s4, (socklen_t)sizeof(s4));
+    } else if (remote[0] == 6) {
+        struct sockaddr_in6 s6;
+        memset(&s6, 0, sizeof(s6));
+        s6.sin6_family = AF_INET6;
+        s6.sin6_port = htons(port);
+        memcpy(&s6.sin6_addr, remote + 4, 16);
+        n = sendto(fd, data, data_len, 0, (const struct sockaddr *)&s6, (socklen_t)sizeof(s6));
+    } else {
+        return -EAFNOSUPPORT;
+    }
+    if (n < 0) {
+        int e = errno;
+        return e > 0 ? -e : -1;
+    }
+    return (int32_t)n;
+}
+
 int32_t bm_abi_net_unix_listen(
     const uint8_t *path,
     size_t path_len,
@@ -2610,7 +2797,7 @@ int32_t bm_abi_spawn_callproc(
     if (!async_detach && stdin_mode == 0 && out_mode == 0 && err_mode == 0) {
         extern char **environ;
         posix_spawn_file_actions_t fa;
-        if (posix_spawn_file_actions_init(&fa) == 0) {
+        if ((g_child_env_len == 0 || g_child_envp != NULL) && posix_spawn_file_actions_init(&fa) == 0) {
             int fa_rc = 0;
             fa_rc |= posix_spawn_file_actions_addopen(&fa, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
             fa_rc |= posix_spawn_file_actions_addopen(&fa, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
@@ -2620,7 +2807,8 @@ int32_t bm_abi_spawn_callproc(
             }
             if (fa_rc == 0) {
                 pid_t spid = 0;
-                int prc = posix_spawnp(&spid, argv[0], &fa, NULL, argv, environ);
+                char **envp = (g_child_env_len > 0 && g_child_envp != NULL) ? g_child_envp : environ;
+                int prc = posix_spawnp(&spid, argv[0], &fa, NULL, argv, envp);
                 posix_spawn_file_actions_destroy(&fa);
                 if (prc == 0) {
                     if (out_pid) *out_pid = (int32_t)spid;
@@ -2703,6 +2891,7 @@ int32_t bm_abi_spawn_callproc(
                 _exit(126);
             }
         }
+        bm_apply_child_env();
         execvp(argv[0], argv);
         int ce = errno;
         (void)write(exec_pipe[1], &ce, sizeof(ce));
@@ -2853,4 +3042,1662 @@ int32_t bm_abi_tty_get_size(int32_t fd, uint16_t *out_cols, uint16_t *out_rows) 
         return 0;
     }
     return -1;
+}
+
+/* =========================================================================
+ * System `libz.so.1` inflate fast path (1:1 with GNU Emacs `decompress.c`)
+ * ========================================================================= */
+typedef struct {
+    const uint8_t *next_in;
+    unsigned int avail_in;
+    unsigned long total_in;
+    uint8_t *next_out;
+    unsigned int avail_out;
+    unsigned long total_out;
+    const char *msg;
+    void *state;
+    void *(*zalloc)(void *, unsigned int, unsigned int);
+    void (*zfree)(void *, void *);
+    void *opaque;
+    int data_type;
+    unsigned long adler;
+    unsigned long reserved;
+} BmZStream;
+
+typedef int (*bm_inflateInit2_fn)(BmZStream *, int, const char *, int);
+typedef int (*bm_inflate_fn)(BmZStream *, int);
+typedef int (*bm_inflateEnd_fn)(BmZStream *);
+typedef const char *(*bm_zlibVersion_fn)(void);
+
+static int bm_libz_state = 0; /* 0=uninit, 1=ok, -1=unavailable */
+static bm_inflateInit2_fn bm_z_init2 = NULL;
+static bm_inflate_fn bm_z_inflate = NULL;
+static bm_inflateEnd_fn bm_z_end = NULL;
+static const char *bm_z_ver = NULL;
+
+static int bm_libz_ensure(void) {
+    if (bm_libz_state != 0) return bm_libz_state == 1;
+    void *h = dlopen("libz.so.1", RTLD_LAZY | RTLD_LOCAL);
+    if (!h) { bm_libz_state = -1; return 0; }
+    bm_z_init2 = (bm_inflateInit2_fn)dlsym(h, "inflateInit2_");
+    bm_z_inflate = (bm_inflate_fn)dlsym(h, "inflate");
+    bm_z_end = (bm_inflateEnd_fn)dlsym(h, "inflateEnd");
+    bm_zlibVersion_fn vfn = (bm_zlibVersion_fn)dlsym(h, "zlibVersion");
+    if (!bm_z_init2 || !bm_z_inflate || !bm_z_end || !vfn) {
+        bm_libz_state = -1;
+        return 0;
+    }
+    bm_z_ver = vfn();
+    bm_libz_state = 1;
+    return 1;
+}
+
+/* Streaming single-pass libz inflate into a C malloc buffer (zero memset, zero restart!).
+ * Returns 0 on exact Z_STREAM_END with avail_in==0 (`*out_ptr`, `*out_len` set; caller frees
+ * via `bm_abi_free_raw`), or -1 to fall back cleanly to pure-Blood RFC 1950/1951/1952. */
+int32_t bm_abi_zlib_inflate_alloc(
+    const uint8_t *src,
+    uint64_t src_len,
+    uint64_t max_output,
+    uint64_t *out_ptr,
+    uint64_t *out_len
+) {
+    if (out_ptr) *out_ptr = 0;
+    if (out_len) *out_len = 0;
+    if (!src || src_len == 0 || src_len > 0x7FFFFFFFULL || max_output == 0) return -1;
+    if (!bm_libz_ensure()) return -1;
+
+    uint64_t cap = src_len * 8ULL;
+    if (src_len >= 18 && src[0] == 0x1F && src[1] == 0x8B) {
+        uint64_t isize = (uint64_t)src[src_len - 4]
+            | ((uint64_t)src[src_len - 3] << 8)
+            | ((uint64_t)src[src_len - 2] << 16)
+            | ((uint64_t)src[src_len - 1] << 24);
+        if (isize >= src_len && isize <= max_output) cap = isize;
+    }
+    if (cap < 65536ULL) cap = 65536ULL;
+    if (cap > max_output) cap = max_output;
+
+    uint8_t *buf = (uint8_t *)malloc((size_t)cap);
+    if (!buf) return -1;
+
+    BmZStream zs;
+    memset(&zs, 0, sizeof(zs));
+    zs.next_in = src;
+    zs.avail_in = (unsigned int)src_len;
+    if (bm_z_init2(&zs, 47, bm_z_ver, (int)sizeof(BmZStream)) != 0) {
+        free(buf);
+        return -1;
+    }
+
+    uint64_t total = 0;
+    for (;;) {
+        uint64_t space = cap - total;
+        if (space == 0) {
+            if (cap >= max_output) {
+                bm_z_end(&zs);
+                free(buf);
+                return -1;
+            }
+            uint64_t ncap = cap * 2ULL;
+            if (ncap > max_output) ncap = max_output;
+            uint8_t *nbuf = (uint8_t *)realloc(buf, (size_t)ncap);
+            if (!nbuf) {
+                bm_z_end(&zs);
+                free(buf);
+                return -1;
+            }
+            buf = nbuf;
+            cap = ncap;
+            space = cap - total;
+        }
+        if (space > 0x40000000ULL) space = 0x40000000ULL;
+        zs.next_out = buf + total;
+        zs.avail_out = (unsigned int)space;
+        int rc = bm_z_inflate(&zs, 0 /* Z_NO_FLUSH */);
+        total = (uint64_t)zs.total_out;
+        if (rc == 1 /* Z_STREAM_END */) {
+            unsigned int rem_in = zs.avail_in;
+            bm_z_end(&zs);
+            if (rem_in == 0 && total <= max_output) {
+                if (out_ptr) *out_ptr = (uint64_t)(uintptr_t)buf;
+                if (out_len) *out_len = total;
+                return 0;
+            }
+            free(buf);
+            return -1;
+        }
+        if (rc != 0 /* Z_OK */ && rc != -5 /* Z_BUF_ERROR */) {
+            bm_z_end(&zs);
+            free(buf);
+            return -1;
+        }
+        if (rc == -5 && zs.avail_out > 0) {
+            bm_z_end(&zs);
+            free(buf);
+            return -1;
+        }
+    }
+}
+
+/* Single-pass direct inflate into caller-owned pre-warmed buffer (zero malloc, zero memcpy!).
+ * Returns 0 on Z_STREAM_END with avail_in==0 (`*out_written` set), -2 if dst_cap too small, -1 otherwise. */
+int32_t bm_abi_zlib_inflate_into(
+    const uint8_t *src,
+    uint64_t src_len,
+    uint8_t *dst,
+    uint64_t dst_cap,
+    uint64_t *out_written
+) {
+    if (out_written) *out_written = 0;
+    if (!src || !dst || src_len == 0 || src_len > 0x7FFFFFFFULL || dst_cap == 0 || dst_cap > 0x7FFFFFFFULL) return -1;
+    if (!bm_libz_ensure()) return -1;
+    BmZStream zs;
+    memset(&zs, 0, sizeof(zs));
+    zs.next_in = src;
+    zs.avail_in = (unsigned int)src_len;
+    zs.next_out = dst;
+    zs.avail_out = (unsigned int)dst_cap;
+    if (bm_z_init2(&zs, 47, bm_z_ver, (int)sizeof(BmZStream)) != 0) return -1;
+    int rc = bm_z_inflate(&zs, 4 /* Z_FINISH */);
+    uint64_t written = (uint64_t)zs.total_out;
+    unsigned int rem_in = zs.avail_in;
+    unsigned int rem_out = zs.avail_out;
+    bm_z_end(&zs);
+    if (rc == 1 /* Z_STREAM_END */ && rem_in == 0) {
+        if (out_written) *out_written = written;
+        return 0;
+    }
+    if (rc == 0 || (rc == -5 && rem_out == 0)) return -2;
+    return -1;
+}
+
+void bm_abi_free_raw(uint64_t ptr) {
+    if (ptr != 0) free((void *)(uintptr_t)ptr);
+}
+
+/* =========================================================================
+ * W^X x86-64 Baseline JIT Memory & Layout-Probe Bridge
+ * ========================================================================= */
+typedef struct {
+    uint64_t *stack;
+    uint64_t sp;
+    uint64_t *consts;
+    uint8_t *cons;
+    uint64_t cons_len;
+    uint8_t *syms;
+    uint64_t syms_len;
+    uint64_t exit_pc;
+    uint64_t ret_val;
+    uint64_t override_plist_id;
+    uint64_t flags;
+} BmJitCtx;
+
+int32_t bm_abi_jit_probe_layouts(
+    const uint8_t *cons_pair,
+    uint64_t cons_len,
+    uint64_t *out_info,
+    uint64_t out_len
+) {
+#if !defined(__x86_64__)
+    (void)cons_pair; (void)cons_len; (void)out_info; (void)out_len;
+    return 0;
+#else
+    if (!cons_pair || cons_len < 2 || !out_info || out_len < 3) return 0;
+    const char *no_jit = getenv("BLOODMACS_NO_JIT");
+    if (no_jit && no_jit[0] == '1') return 0;
+    const uint64_t M_CAR = 0xCAFEBABE12345678ULL;
+    const uint64_t M_CDR = 0xFEEDFACE87654321ULL;
+    uint64_t c0_car = 0, c0_cdr = 0, c1_car = 0, c1_cdr = 0;
+    memcpy(&c0_car, cons_pair + 0, 8);
+    memcpy(&c0_cdr, cons_pair + 8, 8);
+    memcpy(&c1_car, cons_pair + 16, 8);
+    memcpy(&c1_cdr, cons_pair + 24, 8);
+    if (c0_car != M_CAR || c0_cdr != M_CDR || c1_car != M_CAR || c1_cdr != M_CDR) return 0;
+    out_info[0] = 16;
+    out_info[1] = 0;
+    out_info[2] = 8;
+    return 1;
+#endif
+}
+
+int32_t bm_abi_jit_probe_syms(
+    const uint8_t *syms_pair,
+    uint64_t syms_len,
+    uint64_t *out_info,
+    uint64_t out_len
+) {
+#if !defined(__x86_64__)
+    (void)syms_pair; (void)syms_len; (void)out_info; (void)out_len;
+    return 0;
+#else
+    if (!syms_pair || syms_len < 2 || !out_info || out_len < 5) return 0;
+    const uint64_t M_VAL   = 0x1122334455667788ULL;
+    const uint64_t M_FUNC  = 0x2233445566778899ULL;
+    const uint64_t M_PLIST = 0x33445566778899AAULL;
+    const uint32_t M_FLAGS = 0x13579BDFu;
+    int pos1 = -1, pos2 = -1;
+    for (int off = 0; off <= 248; off += 4) {
+        uint64_t v = 0;
+        memcpy(&v, syms_pair + off, 8);
+        if (v == M_VAL) {
+            if (pos1 < 0) pos1 = off;
+            else { pos2 = off; break; }
+        }
+    }
+    if (pos1 < 0 || pos2 <= pos1) return 0;
+    int stride = pos2 - pos1;
+    if (stride < 32 || stride > 128) return 0;
+    int off_val = pos1, off_func = -1, off_plist = -1, off_flags = -1;
+    for (int off = 0; off + 8 <= stride; off += 4) {
+        uint64_t v0 = 0, v1 = 0;
+        memcpy(&v0, syms_pair + off, 8);
+        memcpy(&v1, syms_pair + stride + off, 8);
+        if (v0 == M_FUNC && v1 == M_FUNC) off_func = off;
+        if (v0 == M_PLIST && v1 == M_PLIST) off_plist = off;
+    }
+    for (int off = 0; off + 4 <= stride; off += 4) {
+        uint32_t f0 = 0, f1 = 0;
+        memcpy(&f0, syms_pair + off, 4);
+        memcpy(&f1, syms_pair + stride + off, 4);
+        if (f0 == M_FLAGS && f1 == M_FLAGS) { off_flags = off; break; }
+    }
+    if (off_func < 0 || off_plist < 0 || off_flags < 0) return 0;
+    out_info[0] = (uint64_t)stride;
+    out_info[1] = (uint64_t)off_val;
+    out_info[2] = (uint64_t)off_func;
+    out_info[3] = (uint64_t)off_plist;
+    out_info[4] = (uint64_t)off_flags;
+    return 1;
+#endif
+}
+
+uint64_t bm_abi_jit_alloc(const uint8_t *code, uint64_t len) {
+    if (!code || len == 0 || len > (16ULL << 20)) return 0;
+    size_t sz = (size_t)((len + 4095ULL) & ~4095ULL);
+    void *p = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) return 0;
+    memcpy(p, code, (size_t)len);
+    if (mprotect(p, sz, PROT_READ | PROT_EXEC) != 0) {
+        munmap(p, sz);
+        return 0;
+    }
+    return (uint64_t)(uintptr_t)p;
+}
+
+void bm_abi_jit_free(uint64_t ptr, uint64_t len) {
+    if (ptr == 0 || len == 0) return;
+    size_t sz = (size_t)((len + 4095ULL) & ~4095ULL);
+    munmap((void *)(uintptr_t)ptr, sz);
+}
+
+uint64_t bm_abi_jit_exec(
+    uint64_t entry_ptr,
+    BmJitCtx *ctx,
+    uint64_t *stack,
+    uint64_t *consts,
+    uint64_t const_base,
+    uint8_t *cons,
+    uint64_t cons_len,
+    uint8_t *syms,
+    uint64_t syms_len
+) {
+    ctx->stack = stack;
+    ctx->consts = consts + const_base;
+    ctx->cons = cons;
+    ctx->cons_len = cons_len;
+    ctx->syms = syms;
+    ctx->syms_len = syms_len;
+    typedef uint64_t (*jit_fn_t)(BmJitCtx *);
+    jit_fn_t fn = (jit_fn_t)(uintptr_t)entry_ptr;
+    return fn(ctx);
+}
+
+uint64_t bm_abi_jit_exec_fast(
+    uint64_t entry_ptr,
+    BmJitCtx *ctx,
+    uint64_t *stack,
+    uint64_t *consts,
+    uint8_t *cons,
+    uint8_t *syms
+) {
+    ctx->stack = stack;
+    ctx->consts = consts + ctx->cons_len;
+    ctx->cons = cons;
+    ctx->syms = syms;
+    typedef uint64_t (*jit_fn_t)(BmJitCtx *);
+    return ((jit_fn_t)(uintptr_t)entry_ptr)(ctx);
+}
+
+int32_t bm_abi_inotify_add_watch(int32_t ifd, const uint8_t *path, uint64_t path_len, uint32_t mask) {
+#ifdef __linux__
+    if (ifd < 0 || !path || path_len == 0) return -1;
+    if (path_len < 4096) {
+        char buf[4096];
+        memcpy(buf, path, (size_t)path_len);
+        buf[path_len] = '\0';
+        return inotify_add_watch(ifd, buf, mask);
+    }
+    char *heap = (char *)malloc((size_t)path_len + 1);
+    if (!heap) return -1;
+    memcpy(heap, path, (size_t)path_len);
+    heap[path_len] = '\0';
+    int32_t wd = inotify_add_watch(ifd, heap, mask);
+    free(heap);
+    return wd;
+#else
+    (void)ifd; (void)path; (void)path_len; (void)mask;
+    return -1;
+#endif
+}
+
+/* =========================================================================
+ * System & Daemon Helpers (`cli/daemon.blood`)
+ * ========================================================================= */
+
+uint32_t bm_abi_getuid(void) {
+    return (uint32_t)getuid();
+}
+
+int32_t bm_abi_getpid(void) {
+    return (int32_t)getpid();
+}
+
+int32_t bm_abi_chmod_path(const uint8_t *path, uint64_t path_len, uint32_t mode) {
+    if (!path || path_len == 0 || path_len >= 4096) return -1;
+    char buf[4096];
+    memcpy(buf, path, (size_t)path_len);
+    buf[path_len] = '\0';
+    return chmod(buf, (mode_t)mode) == 0 ? 0 : -1;
+}
+
+uint32_t bm_abi_set_umask(uint32_t mask) {
+    return (uint32_t)umask((mode_t)(mask & 0777u));
+}
+
+int32_t bm_abi_daemon_fork(void) {
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid > 0) return (int32_t)pid;
+    (void)setsid();
+    int devnull = open("/dev/null", O_RDWR);
+    if (devnull >= 0) {
+        (void)dup2(devnull, STDIN_FILENO);
+        (void)dup2(devnull, STDOUT_FILENO);
+        (void)dup2(devnull, STDERR_FILENO);
+        if (devnull > 2) close(devnull);
+    }
+    return 0;
+}
+
+/* =========================================================================
+ * Dynamic `libtree-sitter` C Bridge (`treesit.c`, zero hard link dep)
+ * ========================================================================= */
+
+typedef struct { uint32_t row; uint32_t column; } BmTsPoint;
+typedef struct {
+    BmTsPoint start_point;
+    BmTsPoint end_point;
+    uint32_t start_byte;
+    uint32_t end_byte;
+} BmTsRange;
+typedef struct {
+    uint32_t start_byte;
+    uint32_t old_end_byte;
+    uint32_t new_end_byte;
+    BmTsPoint start_point;
+    BmTsPoint old_end_point;
+    BmTsPoint new_end_point;
+} BmTsInputEdit;
+typedef struct {
+    uint32_t context[4];
+    const void *id;
+    const void *tree;
+} BmTsNode;
+typedef struct {
+    const void *tree;
+    const void *id;
+    uint32_t context[3];
+} BmTsTreeCursor;
+typedef struct {
+    BmTsNode node;
+    uint32_t index;
+} BmTsQueryCapture;
+typedef struct {
+    uint32_t id;
+    uint16_t pattern_index;
+    uint16_t capture_count;
+    const BmTsQueryCapture *captures;
+} BmTsQueryMatch;
+typedef struct {
+    uint32_t type;
+    uint32_t value_id;
+} BmTsQueryPredicateStep;
+
+static int bm_ts_loaded = 0;
+static void *bm_ts_handle = NULL;
+static void *(*p_ts_parser_new)(void) = NULL;
+static void (*p_ts_parser_delete)(void *) = NULL;
+static bool (*p_ts_parser_set_language)(void *, const void *) = NULL;
+static const void *(*p_ts_parser_language)(const void *) = NULL;
+static bool (*p_ts_parser_set_included_ranges)(void *, const BmTsRange *, uint32_t) = NULL;
+static void *(*p_ts_parser_parse_string)(void *, const void *, const char *, uint32_t) = NULL;
+static void (*p_ts_tree_delete)(void *) = NULL;
+static void (*p_ts_tree_edit)(void *, const BmTsInputEdit *) = NULL;
+static BmTsNode (*p_ts_tree_root_node)(const void *) = NULL;
+static BmTsRange *(*p_ts_tree_get_changed_ranges)(const void *, const void *, uint32_t *) = NULL;
+static uint32_t (*p_ts_language_abi_version)(const void *) = NULL;
+static uint32_t (*p_ts_language_version)(const void *) = NULL;
+static uint32_t (*p_ts_node_start_byte)(BmTsNode) = NULL;
+static uint32_t (*p_ts_node_end_byte)(BmTsNode) = NULL;
+static bool (*p_ts_node_is_null)(BmTsNode) = NULL;
+static bool (*p_ts_node_is_named)(BmTsNode) = NULL;
+static bool (*p_ts_node_is_missing)(BmTsNode) = NULL;
+static bool (*p_ts_node_is_extra)(BmTsNode) = NULL;
+static bool (*p_ts_node_has_error)(BmTsNode) = NULL;
+static uint32_t (*p_ts_node_child_count)(BmTsNode) = NULL;
+static uint32_t (*p_ts_node_named_child_count)(BmTsNode) = NULL;
+static const char *(*p_ts_node_type)(BmTsNode) = NULL;
+static char *(*p_ts_node_string)(BmTsNode) = NULL;
+static bool (*p_ts_node_eq)(BmTsNode, BmTsNode) = NULL;
+static BmTsNode (*p_ts_node_parent)(BmTsNode) = NULL;
+static BmTsNode (*p_ts_node_child)(BmTsNode, uint32_t) = NULL;
+static BmTsNode (*p_ts_node_named_child)(BmTsNode, uint32_t) = NULL;
+static BmTsNode (*p_ts_node_next_sibling)(BmTsNode) = NULL;
+static BmTsNode (*p_ts_node_next_named_sibling)(BmTsNode) = NULL;
+static BmTsNode (*p_ts_node_prev_sibling)(BmTsNode) = NULL;
+static BmTsNode (*p_ts_node_prev_named_sibling)(BmTsNode) = NULL;
+static BmTsNode (*p_ts_node_child_by_field_name)(BmTsNode, const char *, uint32_t) = NULL;
+static BmTsNode (*p_ts_node_descendant_for_byte_range)(BmTsNode, uint32_t, uint32_t) = NULL;
+static BmTsNode (*p_ts_node_named_descendant_for_byte_range)(BmTsNode, uint32_t, uint32_t) = NULL;
+static BmTsNode (*p_ts_node_first_child_for_byte)(BmTsNode, uint32_t) = NULL;
+static const char *(*p_ts_node_field_name_for_child)(BmTsNode, uint32_t) = NULL;
+static BmTsTreeCursor (*p_ts_tree_cursor_new)(BmTsNode) = NULL;
+static void (*p_ts_tree_cursor_delete)(BmTsTreeCursor *) = NULL;
+static BmTsNode (*p_ts_tree_cursor_current_node)(const BmTsTreeCursor *) = NULL;
+static bool (*p_ts_tree_cursor_goto_parent)(BmTsTreeCursor *) = NULL;
+static bool (*p_ts_tree_cursor_goto_first_child)(BmTsTreeCursor *) = NULL;
+static bool (*p_ts_tree_cursor_goto_next_sibling)(BmTsTreeCursor *) = NULL;
+static bool (*p_ts_tree_cursor_goto_prev_sibling)(BmTsTreeCursor *) = NULL;
+static int64_t (*p_ts_tree_cursor_goto_first_child_for_byte)(BmTsTreeCursor *, uint32_t) = NULL;
+static bool (*p_ts_tree_cursor_goto_last_child)(BmTsTreeCursor *) = NULL;
+static void *(*p_ts_query_new)(const void *, const char *, uint32_t, uint32_t *, uint32_t *) = NULL;
+static void (*p_ts_query_delete)(void *) = NULL;
+static uint32_t (*p_ts_query_pattern_count)(const void *) = NULL;
+static const BmTsQueryPredicateStep *(*p_ts_query_predicates_for_pattern)(const void *, uint32_t, uint32_t *) = NULL;
+static const char *(*p_ts_query_capture_name_for_id)(const void *, uint32_t, uint32_t *) = NULL;
+static const char *(*p_ts_query_string_value_for_id)(const void *, uint32_t, uint32_t *) = NULL;
+static void *(*p_ts_query_cursor_new)(void) = NULL;
+static void (*p_ts_query_cursor_delete)(void *) = NULL;
+static void (*p_ts_query_cursor_exec)(void *, const void *, BmTsNode) = NULL;
+static void (*p_ts_query_cursor_set_byte_range)(void *, uint32_t, uint32_t) = NULL;
+static bool (*p_ts_query_cursor_next_match)(void *, BmTsQueryMatch *) = NULL;
+
+static int bm_ts_ensure(void) {
+    if (bm_ts_loaded != 0) return bm_ts_loaded > 0 ? 1 : 0;
+    const char *cands[] = {
+        "libtree-sitter.so.0.26",
+        "libtree-sitter.so.0.25",
+        "libtree-sitter.so.0",
+        "libtree-sitter.so",
+        NULL
+    };
+    for (int i = 0; cands[i]; i++) {
+        bm_ts_handle = dlopen(cands[i], RTLD_LAZY | RTLD_LOCAL);
+        if (bm_ts_handle) break;
+    }
+    if (!bm_ts_handle) {
+        bm_ts_loaded = -1;
+        return 0;
+    }
+#define TS_SYM(var, name) do { *(void **)(&(var)) = dlsym(bm_ts_handle, name); } while (0)
+    TS_SYM(p_ts_parser_new, "ts_parser_new");
+    TS_SYM(p_ts_parser_delete, "ts_parser_delete");
+    TS_SYM(p_ts_parser_set_language, "ts_parser_set_language");
+    TS_SYM(p_ts_parser_language, "ts_parser_language");
+    TS_SYM(p_ts_parser_set_included_ranges, "ts_parser_set_included_ranges");
+    TS_SYM(p_ts_parser_parse_string, "ts_parser_parse_string");
+    TS_SYM(p_ts_tree_delete, "ts_tree_delete");
+    TS_SYM(p_ts_tree_edit, "ts_tree_edit");
+    TS_SYM(p_ts_tree_root_node, "ts_tree_root_node");
+    TS_SYM(p_ts_tree_get_changed_ranges, "ts_tree_get_changed_ranges");
+    TS_SYM(p_ts_language_abi_version, "ts_language_abi_version");
+    TS_SYM(p_ts_language_version, "ts_language_version");
+    TS_SYM(p_ts_node_start_byte, "ts_node_start_byte");
+    TS_SYM(p_ts_node_end_byte, "ts_node_end_byte");
+    TS_SYM(p_ts_node_is_null, "ts_node_is_null");
+    TS_SYM(p_ts_node_is_named, "ts_node_is_named");
+    TS_SYM(p_ts_node_is_missing, "ts_node_is_missing");
+    TS_SYM(p_ts_node_is_extra, "ts_node_is_extra");
+    TS_SYM(p_ts_node_has_error, "ts_node_has_error");
+    TS_SYM(p_ts_node_child_count, "ts_node_child_count");
+    TS_SYM(p_ts_node_named_child_count, "ts_node_named_child_count");
+    TS_SYM(p_ts_node_type, "ts_node_type");
+    TS_SYM(p_ts_node_string, "ts_node_string");
+    TS_SYM(p_ts_node_eq, "ts_node_eq");
+    TS_SYM(p_ts_node_parent, "ts_node_parent");
+    TS_SYM(p_ts_node_child, "ts_node_child");
+    TS_SYM(p_ts_node_named_child, "ts_node_named_child");
+    TS_SYM(p_ts_node_next_sibling, "ts_node_next_sibling");
+    TS_SYM(p_ts_node_next_named_sibling, "ts_node_next_named_sibling");
+    TS_SYM(p_ts_node_prev_sibling, "ts_node_prev_sibling");
+    TS_SYM(p_ts_node_prev_named_sibling, "ts_node_prev_named_sibling");
+    TS_SYM(p_ts_node_child_by_field_name, "ts_node_child_by_field_name");
+    TS_SYM(p_ts_node_descendant_for_byte_range, "ts_node_descendant_for_byte_range");
+    TS_SYM(p_ts_node_named_descendant_for_byte_range, "ts_node_named_descendant_for_byte_range");
+    TS_SYM(p_ts_node_first_child_for_byte, "ts_node_first_child_for_byte");
+    TS_SYM(p_ts_node_field_name_for_child, "ts_node_field_name_for_child");
+    TS_SYM(p_ts_tree_cursor_new, "ts_tree_cursor_new");
+    TS_SYM(p_ts_tree_cursor_delete, "ts_tree_cursor_delete");
+    TS_SYM(p_ts_tree_cursor_current_node, "ts_tree_cursor_current_node");
+    TS_SYM(p_ts_tree_cursor_goto_parent, "ts_tree_cursor_goto_parent");
+    TS_SYM(p_ts_tree_cursor_goto_first_child, "ts_tree_cursor_goto_first_child");
+    TS_SYM(p_ts_tree_cursor_goto_next_sibling, "ts_tree_cursor_goto_next_sibling");
+    TS_SYM(p_ts_tree_cursor_goto_prev_sibling, "ts_tree_cursor_goto_previous_sibling");
+    TS_SYM(p_ts_tree_cursor_goto_first_child_for_byte, "ts_tree_cursor_goto_first_child_for_byte");
+    TS_SYM(p_ts_tree_cursor_goto_last_child, "ts_tree_cursor_goto_last_child");
+    TS_SYM(p_ts_query_new, "ts_query_new");
+    TS_SYM(p_ts_query_delete, "ts_query_delete");
+    TS_SYM(p_ts_query_pattern_count, "ts_query_pattern_count");
+    TS_SYM(p_ts_query_predicates_for_pattern, "ts_query_predicates_for_pattern");
+    TS_SYM(p_ts_query_capture_name_for_id, "ts_query_capture_name_for_id");
+    TS_SYM(p_ts_query_string_value_for_id, "ts_query_string_value_for_id");
+    TS_SYM(p_ts_query_cursor_new, "ts_query_cursor_new");
+    TS_SYM(p_ts_query_cursor_delete, "ts_query_cursor_delete");
+    TS_SYM(p_ts_query_cursor_exec, "ts_query_cursor_exec");
+    TS_SYM(p_ts_query_cursor_set_byte_range, "ts_query_cursor_set_byte_range");
+    TS_SYM(p_ts_query_cursor_next_match, "ts_query_cursor_next_match");
+#undef TS_SYM
+    if (!p_ts_parser_new || !p_ts_tree_root_node || !p_ts_query_new) {
+        bm_ts_loaded = -1;
+        return 0;
+    }
+    bm_ts_loaded = 1;
+    return 1;
+}
+
+static void bm_copy_cstr(const char *s, uint8_t *dst, uint64_t cap, uint64_t *out_len) {
+    if (!s) { if (out_len) *out_len = 0; return; }
+    uint64_t n = (uint64_t)strlen(s);
+    if (out_len) *out_len = n;
+    if (dst && cap > 0) {
+        uint64_t cp = n < cap ? n : cap;
+        memcpy(dst, s, (size_t)cp);
+    }
+}
+
+static BmTsNode bm_unpack_tsnode(const uint8_t *buf, uint64_t len) {
+    BmTsNode n;
+    memset(&n, 0, sizeof(n));
+    if (buf && len >= 32) {
+        memcpy(&n.context[0], buf + 0, 4);
+        memcpy(&n.context[1], buf + 4, 4);
+        memcpy(&n.context[2], buf + 8, 4);
+        memcpy(&n.context[3], buf + 12, 4);
+        uint64_t id_u = 0, tr_u = 0;
+        memcpy(&id_u, buf + 16, 8);
+        memcpy(&tr_u, buf + 24, 8);
+        n.id = (const void *)(uintptr_t)id_u;
+        n.tree = (const void *)(uintptr_t)tr_u;
+    }
+    return n;
+}
+
+static void bm_pack_tsnode(BmTsNode n, uint8_t *buf, uint64_t len) {
+    if (!buf || len < 32) return;
+    memcpy(buf + 0, &n.context[0], 4);
+    memcpy(buf + 4, &n.context[1], 4);
+    memcpy(buf + 8, &n.context[2], 4);
+    memcpy(buf + 12, &n.context[3], 4);
+    uint64_t id_u = (uint64_t)(uintptr_t)n.id;
+    uint64_t tr_u = (uint64_t)(uintptr_t)n.tree;
+    memcpy(buf + 16, &id_u, 8);
+    memcpy(buf + 24, &tr_u, 8);
+}
+
+int32_t bm_abi_ts_available(void) {
+    return bm_ts_ensure();
+}
+
+uint32_t bm_abi_ts_abi_version(int32_t min_compat) {
+    if (!bm_ts_ensure()) return 0;
+    if (min_compat) return 13u;
+    return p_ts_language_abi_version ? 15u : 14u;
+}
+
+int32_t bm_abi_ts_load_language(
+    const uint8_t *lib_path, uint64_t lib_len,
+    const uint8_t *sym_name, uint64_t sym_len,
+    uint64_t *out_lang, uint32_t *out_abi,
+    uint8_t *real_buf, uint64_t real_cap, uint64_t *real_len,
+    uint8_t *err_buf, uint64_t err_cap, uint64_t *err_len
+) {
+    if (out_lang) *out_lang = 0;
+    if (out_abi) *out_abi = 0;
+    if (real_len) *real_len = 0;
+    if (err_len) *err_len = 0;
+    if (!bm_ts_ensure()) return -4;
+    if (!lib_path || lib_len == 0 || lib_len >= 4096 || !sym_name || sym_len == 0 || sym_len >= 512) {
+        bm_copy_cstr("Invalid library or symbol name", err_buf, err_cap, err_len);
+        return -1;
+    }
+    char pbuf[4096], sbuf[512];
+    memcpy(pbuf, lib_path, (size_t)lib_len); pbuf[lib_len] = '\0';
+    memcpy(sbuf, sym_name, (size_t)sym_len); sbuf[sym_len] = '\0';
+    void *h = dlopen(pbuf, RTLD_LAZY | RTLD_LOCAL);
+    if (!h) {
+        const char *e = dlerror();
+        bm_copy_cstr(e ? e : "Cannot open shared object", err_buf, err_cap, err_len);
+        return -1;
+    }
+    typedef const void *(*lang_fn_t)(void);
+    lang_fn_t fn = NULL;
+    *(void **)(&fn) = dlsym(h, sbuf);
+    if (!fn) {
+        const char *e = dlerror();
+        bm_copy_cstr(e ? e : "Cannot find language symbol", err_buf, err_cap, err_len);
+        dlclose(h);
+        return -2;
+    }
+    const void *lang = fn();
+    if (!lang) {
+        bm_copy_cstr("Language function returned NULL", err_buf, err_cap, err_len);
+        return -2;
+    }
+    uint32_t abi = p_ts_language_abi_version ? p_ts_language_abi_version(lang)
+                 : (p_ts_language_version ? p_ts_language_version(lang) : 14u);
+    if (out_abi) *out_abi = abi;
+    Dl_info dli;
+    if (dladdr((void *)fn, &dli) && dli.dli_fname) {
+        bm_copy_cstr(dli.dli_fname, real_buf, real_cap, real_len);
+    } else {
+        bm_copy_cstr(pbuf, real_buf, real_cap, real_len);
+    }
+    uint32_t min_v = 13u;
+    uint32_t max_v = p_ts_language_abi_version ? 15u : 14u;
+    if (abi < min_v || abi > max_v) {
+        return -3;
+    }
+    if (out_lang) *out_lang = (uint64_t)(uintptr_t)lang;
+    return 0;
+}
+
+uint64_t bm_abi_ts_parser_new(uint64_t lang_ptr) {
+    if (!bm_ts_ensure() || lang_ptr == 0) return 0;
+    void *p = p_ts_parser_new();
+    if (!p) return 0;
+    if (!p_ts_parser_set_language(p, (const void *)(uintptr_t)lang_ptr)) {
+        p_ts_parser_delete(p);
+        return 0;
+    }
+    return (uint64_t)(uintptr_t)p;
+}
+
+void bm_abi_ts_parser_delete(uint64_t parser_ptr) {
+    if (bm_ts_ensure() && parser_ptr != 0) {
+        p_ts_parser_delete((void *)(uintptr_t)parser_ptr);
+    }
+}
+
+uint64_t bm_abi_ts_parser_language(uint64_t parser_ptr) {
+    if (!bm_ts_ensure() || parser_ptr == 0) return 0;
+    return (uint64_t)(uintptr_t)p_ts_parser_language((const void *)(uintptr_t)parser_ptr);
+}
+
+int32_t bm_abi_ts_parser_set_ranges(uint64_t parser_ptr, const uint8_t *buf, uint64_t buf_len, uint32_t count) {
+    if (!bm_ts_ensure() || parser_ptr == 0) return 0;
+    if (count == 0) {
+        return p_ts_parser_set_included_ranges((void *)(uintptr_t)parser_ptr, NULL, 0) ? 1 : 0;
+    }
+    if (!buf || (uint64_t)count * 8 > buf_len) return 0;
+    BmTsRange *rs = (BmTsRange *)calloc(count, sizeof(BmTsRange));
+    if (!rs) return 0;
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t s = 0, e = 0;
+        memcpy(&s, buf + (uint64_t)i * 8, 4);
+        memcpy(&e, buf + (uint64_t)i * 8 + 4, 4);
+        rs[i].start_byte = s;
+        rs[i].end_byte = e;
+        rs[i].start_point.row = 0;
+        rs[i].start_point.column = s;
+        rs[i].end_point.row = 0;
+        rs[i].end_point.column = e;
+    }
+    bool ok = p_ts_parser_set_included_ranges((void *)(uintptr_t)parser_ptr, rs, count);
+    free(rs);
+    return ok ? 1 : 0;
+}
+
+uint64_t bm_abi_ts_parser_parse_string(uint64_t parser_ptr, uint64_t old_tree, const uint8_t *text, uint64_t text_len) {
+    if (!bm_ts_ensure() || parser_ptr == 0) return 0;
+    const char *s = text ? (const char *)text : "";
+    void *t = p_ts_parser_parse_string(
+        (void *)(uintptr_t)parser_ptr,
+        (const void *)(uintptr_t)old_tree,
+        s,
+        (uint32_t)text_len
+    );
+    return (uint64_t)(uintptr_t)t;
+}
+
+void bm_abi_ts_tree_delete(uint64_t tree_ptr) {
+    if (bm_ts_ensure() && tree_ptr != 0) {
+        p_ts_tree_delete((void *)(uintptr_t)tree_ptr);
+    }
+}
+
+void bm_abi_ts_tree_edit(
+    uint64_t tree_ptr,
+    uint32_t start_byte, uint32_t old_end_byte, uint32_t new_end_byte,
+    uint32_t start_row, uint32_t start_col,
+    uint32_t old_end_row, uint32_t old_end_col,
+    uint32_t new_end_row, uint32_t new_end_col
+) {
+    if (!bm_ts_ensure() || tree_ptr == 0) return;
+    BmTsInputEdit ed;
+    ed.start_byte = start_byte;
+    ed.old_end_byte = old_end_byte;
+    ed.new_end_byte = new_end_byte;
+    ed.start_point.row = start_row; ed.start_point.column = start_col;
+    ed.old_end_point.row = old_end_row; ed.old_end_point.column = old_end_col;
+    ed.new_end_point.row = new_end_row; ed.new_end_point.column = new_end_col;
+    p_ts_tree_edit((void *)(uintptr_t)tree_ptr, &ed);
+}
+
+int32_t bm_abi_ts_tree_root_node(uint64_t tree_ptr, uint8_t *out_buf, uint64_t out_cap) {
+    if (!bm_ts_ensure() || tree_ptr == 0 || !out_buf || out_cap < 32) return 0;
+    BmTsNode r = p_ts_tree_root_node((const void *)(uintptr_t)tree_ptr);
+    if (p_ts_node_is_null(r)) return 0;
+    bm_pack_tsnode(r, out_buf, out_cap);
+    return 1;
+}
+
+int32_t bm_abi_ts_tree_changed_ranges(
+    uint64_t old_tree, uint64_t new_tree,
+    uint8_t *out_buf, uint64_t out_cap, uint32_t *out_cnt
+) {
+    if (out_cnt) *out_cnt = 0;
+    if (!bm_ts_ensure() || old_tree == 0 || new_tree == 0) return 0;
+    uint32_t len = 0;
+    BmTsRange *rs = p_ts_tree_get_changed_ranges((const void *)(uintptr_t)old_tree, (const void *)(uintptr_t)new_tree, &len);
+    if (out_cnt) *out_cnt = len;
+    if (!rs || len == 0) {
+        if (rs) free(rs);
+        return 0;
+    }
+    if ((uint64_t)len * 8 > out_cap) {
+        free(rs);
+        return -1;
+    }
+    for (uint32_t i = 0; i < len; i++) {
+        memcpy(out_buf + (uint64_t)i * 8, &rs[i].start_byte, 4);
+        memcpy(out_buf + (uint64_t)i * 8 + 4, &rs[i].end_byte, 4);
+    }
+    free(rs);
+    return 0;
+}
+
+int32_t bm_abi_ts_node_info(
+    const uint8_t *node_buf, uint64_t node_len,
+    uint32_t *out_sb, uint32_t *out_eb, uint32_t *out_flags,
+    uint32_t *out_cc, uint32_t *out_ncc
+) {
+    if (!bm_ts_ensure()) return -1;
+    BmTsNode n = bm_unpack_tsnode(node_buf, node_len);
+    if (p_ts_node_is_null(n)) {
+        if (out_sb) *out_sb = 0;
+        if (out_eb) *out_eb = 0;
+        if (out_flags) *out_flags = 1u;
+        if (out_cc) *out_cc = 0;
+        if (out_ncc) *out_ncc = 0;
+        return 0;
+    }
+    uint32_t fl = 0;
+    if (p_ts_node_is_named(n)) fl |= 2u;
+    if (p_ts_node_is_missing(n)) fl |= 4u;
+    if (p_ts_node_is_extra(n)) fl |= 8u;
+    if (p_ts_node_has_error(n)) fl |= 16u;
+    if (out_sb) *out_sb = p_ts_node_start_byte(n);
+    if (out_eb) *out_eb = p_ts_node_end_byte(n);
+    if (out_flags) *out_flags = fl;
+    if (out_cc) *out_cc = p_ts_node_child_count(n);
+    if (out_ncc) *out_ncc = p_ts_node_named_child_count(n);
+    return 0;
+}
+
+int32_t bm_abi_ts_node_type(const uint8_t *node_buf, uint64_t node_len, uint8_t *out_buf, uint64_t out_cap, uint64_t *out_len) {
+    if (out_len) *out_len = 0;
+    if (!bm_ts_ensure()) return -1;
+    BmTsNode n = bm_unpack_tsnode(node_buf, node_len);
+    if (p_ts_node_is_null(n)) return -1;
+    const char *s = p_ts_node_type(n);
+    if (!s) return -1;
+    bm_copy_cstr(s, out_buf, out_cap, out_len);
+    return 0;
+}
+
+int32_t bm_abi_ts_node_string(const uint8_t *node_buf, uint64_t node_len, uint8_t *out_buf, uint64_t out_cap, uint64_t *out_len) {
+    if (out_len) *out_len = 0;
+    if (!bm_ts_ensure()) return -1;
+    BmTsNode n = bm_unpack_tsnode(node_buf, node_len);
+    if (p_ts_node_is_null(n)) return -1;
+    char *s = p_ts_node_string(n);
+    if (!s) return -1;
+    bm_copy_cstr(s, out_buf, out_cap, out_len);
+    free(s);
+    return 0;
+}
+
+int32_t bm_abi_ts_node_eq(const uint8_t *a_buf, uint64_t a_len, const uint8_t *b_buf, uint64_t b_len) {
+    if (!bm_ts_ensure()) return 0;
+    BmTsNode a = bm_unpack_tsnode(a_buf, a_len);
+    BmTsNode b = bm_unpack_tsnode(b_buf, b_len);
+    return p_ts_node_eq(a, b) ? 1 : 0;
+}
+
+int32_t bm_abi_ts_node_nav(
+    const uint8_t *node_buf, uint64_t node_len,
+    int32_t op, uint32_t arg0, uint32_t arg1,
+    const uint8_t *field_buf, uint64_t field_len,
+    uint8_t *out_buf, uint64_t out_cap
+) {
+    if (!bm_ts_ensure() || !out_buf || out_cap < 32) return 0;
+    BmTsNode n = bm_unpack_tsnode(node_buf, node_len);
+    if (p_ts_node_is_null(n)) return 0;
+    BmTsNode r;
+    memset(&r, 0, sizeof(r));
+    switch (op) {
+        case 0: if (!p_ts_node_parent) return 0; r = p_ts_node_parent(n); break;
+        case 1: if (!p_ts_node_child) return 0; r = p_ts_node_child(n, arg0); break;
+        case 2: if (!p_ts_node_named_child) return 0; r = p_ts_node_named_child(n, arg0); break;
+        case 3: if (!p_ts_node_next_sibling) return 0; r = p_ts_node_next_sibling(n); break;
+        case 4: if (!p_ts_node_next_named_sibling) return 0; r = p_ts_node_next_named_sibling(n); break;
+        case 5: if (!p_ts_node_prev_sibling) return 0; r = p_ts_node_prev_sibling(n); break;
+        case 6: if (!p_ts_node_prev_named_sibling) return 0; r = p_ts_node_prev_named_sibling(n); break;
+        case 7: if (!p_ts_node_child_by_field_name) return 0; r = p_ts_node_child_by_field_name(n, (const char *)field_buf, (uint32_t)field_len); break;
+        case 8: if (!p_ts_node_descendant_for_byte_range) return 0; r = p_ts_node_descendant_for_byte_range(n, arg0, arg1); break;
+        case 9: if (!p_ts_node_named_descendant_for_byte_range) return 0; r = p_ts_node_named_descendant_for_byte_range(n, arg0, arg1); break;
+        case 10: if (!p_ts_node_first_child_for_byte) return 0; r = p_ts_node_first_child_for_byte(n, arg0); break;
+        default: return 0;
+    }
+    if (p_ts_node_is_null(r)) return 0;
+    bm_pack_tsnode(r, out_buf, out_cap);
+    return 1;
+}
+
+int32_t bm_abi_ts_node_field_name_for_child(
+    const uint8_t *node_buf, uint64_t node_len, uint32_t idx,
+    uint8_t *out_buf, uint64_t out_cap, uint64_t *out_len
+) {
+    if (out_len) *out_len = 0;
+    if (!bm_ts_ensure()) return -1;
+    BmTsNode n = bm_unpack_tsnode(node_buf, node_len);
+    if (p_ts_node_is_null(n)) return 0;
+    const char *s = p_ts_node_field_name_for_child(n, idx);
+    if (!s) return 0;
+    bm_copy_cstr(s, out_buf, out_cap, out_len);
+    return 1;
+}
+
+uint64_t bm_abi_ts_cursor_new(const uint8_t *node_buf, uint64_t node_len) {
+    if (!bm_ts_ensure()) return 0;
+    BmTsNode n = bm_unpack_tsnode(node_buf, node_len);
+    if (p_ts_node_is_null(n)) return 0;
+    BmTsTreeCursor *c = (BmTsTreeCursor *)malloc(sizeof(BmTsTreeCursor));
+    if (!c) return 0;
+    *c = p_ts_tree_cursor_new(n);
+    return (uint64_t)(uintptr_t)c;
+}
+
+void bm_abi_ts_cursor_delete(uint64_t cur_ptr) {
+    if (bm_ts_ensure() && cur_ptr != 0) {
+        BmTsTreeCursor *c = (BmTsTreeCursor *)(uintptr_t)cur_ptr;
+        p_ts_tree_cursor_delete(c);
+        free(c);
+    }
+}
+
+int32_t bm_abi_ts_cursor_op(uint64_t cur_ptr, int32_t op, uint32_t arg, uint8_t *out_buf, uint64_t out_cap) {
+    if (!bm_ts_ensure() || cur_ptr == 0) return 0;
+    BmTsTreeCursor *c = (BmTsTreeCursor *)(uintptr_t)cur_ptr;
+    switch (op) {
+        case 0: {
+            if (!p_ts_tree_cursor_current_node) return 0;
+            BmTsNode n = p_ts_tree_cursor_current_node(c);
+            bm_pack_tsnode(n, out_buf, out_cap);
+            return p_ts_node_is_null(n) ? 0 : 1;
+        }
+        case 1: return p_ts_tree_cursor_goto_parent ? (p_ts_tree_cursor_goto_parent(c) ? 1 : 0) : 0;
+        case 2: return p_ts_tree_cursor_goto_first_child ? (p_ts_tree_cursor_goto_first_child(c) ? 1 : 0) : 0;
+        case 3: return p_ts_tree_cursor_goto_next_sibling ? (p_ts_tree_cursor_goto_next_sibling(c) ? 1 : 0) : 0;
+        case 4: return p_ts_tree_cursor_goto_prev_sibling ? (p_ts_tree_cursor_goto_prev_sibling(c) ? 1 : 0) : 0;
+        case 5: return p_ts_tree_cursor_goto_first_child_for_byte ? (int32_t)p_ts_tree_cursor_goto_first_child_for_byte(c, arg) : -1;
+        case 6: return p_ts_tree_cursor_goto_last_child ? (p_ts_tree_cursor_goto_last_child(c) ? 1 : 0) : 0;
+        default: return 0;
+    }
+}
+
+uint64_t bm_abi_ts_query_new(uint64_t lang_ptr, const uint8_t *src, uint64_t src_len, uint32_t *out_err_off, uint32_t *out_err_typ) {
+    if (out_err_off) *out_err_off = 0;
+    if (out_err_typ) *out_err_typ = 0;
+    if (!bm_ts_ensure() || lang_ptr == 0) return 0;
+    uint32_t eo = 0, et = 0;
+    void *q = p_ts_query_new((const void *)(uintptr_t)lang_ptr, src ? (const char *)src : "", (uint32_t)src_len, &eo, &et);
+    if (out_err_off) *out_err_off = eo;
+    if (out_err_typ) *out_err_typ = et;
+    return (uint64_t)(uintptr_t)q;
+}
+
+void bm_abi_ts_query_delete(uint64_t query_ptr) {
+    if (bm_ts_ensure() && query_ptr != 0) {
+        p_ts_query_delete((void *)(uintptr_t)query_ptr);
+    }
+}
+
+uint32_t bm_abi_ts_query_pattern_count(uint64_t query_ptr) {
+    if (!bm_ts_ensure() || query_ptr == 0) return 0;
+    return p_ts_query_pattern_count((const void *)(uintptr_t)query_ptr);
+}
+
+int32_t bm_abi_ts_query_predicates(
+    uint64_t query_ptr, uint32_t pattern_idx,
+    uint8_t *out_buf, uint64_t out_cap, uint64_t *out_len
+) {
+    if (out_len) *out_len = 0;
+    if (!bm_ts_ensure() || query_ptr == 0) return -1;
+    uint32_t step_cnt = 0;
+    const BmTsQueryPredicateStep *steps = p_ts_query_predicates_for_pattern((const void *)(uintptr_t)query_ptr, pattern_idx, &step_cnt);
+    if (!steps || step_cnt == 0) return 0;
+    uint64_t need = 0;
+    for (uint32_t i = 0; i < step_cnt; i++) {
+        uint32_t sl = 0;
+        if (steps[i].type == 1) (void)p_ts_query_capture_name_for_id((const void *)(uintptr_t)query_ptr, steps[i].value_id, &sl);
+        else if (steps[i].type == 2) (void)p_ts_query_string_value_for_id((const void *)(uintptr_t)query_ptr, steps[i].value_id, &sl);
+        need += 5u + (uint64_t)sl;
+    }
+    if (out_len) *out_len = need;
+    if (need > out_cap) return 0;
+    uint64_t pos = 0;
+    for (uint32_t i = 0; i < step_cnt; i++) {
+        uint8_t kind = (uint8_t)steps[i].type;
+        const char *s = NULL;
+        uint32_t sl = 0;
+        if (kind == 1) s = p_ts_query_capture_name_for_id((const void *)(uintptr_t)query_ptr, steps[i].value_id, &sl);
+        else if (kind == 2) s = p_ts_query_string_value_for_id((const void *)(uintptr_t)query_ptr, steps[i].value_id, &sl);
+        out_buf[pos++] = kind;
+        memcpy(out_buf + pos, &sl, 4); pos += 4;
+        if (s && sl > 0) { memcpy(out_buf + pos, s, sl); pos += sl; }
+    }
+    return 0;
+}
+
+uint64_t bm_abi_ts_qcursor_new(void) {
+    if (!bm_ts_ensure()) return 0;
+    return (uint64_t)(uintptr_t)p_ts_query_cursor_new();
+}
+
+static uint64_t bm_ts_pending_qc = 0;
+static BmTsQueryMatch bm_ts_pending_match;
+
+void bm_abi_ts_qcursor_delete(uint64_t qc_ptr) {
+    if (bm_ts_pending_qc == qc_ptr) bm_ts_pending_qc = 0;
+    if (bm_ts_ensure() && qc_ptr != 0) {
+        p_ts_query_cursor_delete((void *)(uintptr_t)qc_ptr);
+    }
+}
+
+void bm_abi_ts_qcursor_exec(
+    uint64_t qc_ptr, uint64_t query_ptr,
+    const uint8_t *node_buf, uint64_t node_len,
+    int32_t has_range, uint32_t start_byte, uint32_t end_byte
+) {
+    if (bm_ts_pending_qc == qc_ptr) bm_ts_pending_qc = 0;
+    if (!bm_ts_ensure() || qc_ptr == 0 || query_ptr == 0) return;
+    BmTsNode n = bm_unpack_tsnode(node_buf, node_len);
+    if (has_range) {
+        p_ts_query_cursor_set_byte_range((void *)(uintptr_t)qc_ptr, start_byte, end_byte);
+    } else {
+        p_ts_query_cursor_set_byte_range((void *)(uintptr_t)qc_ptr, 0, UINT32_MAX);
+    }
+    p_ts_query_cursor_exec((void *)(uintptr_t)qc_ptr, (const void *)(uintptr_t)query_ptr, n);
+}
+
+int32_t bm_abi_ts_qcursor_next_match(
+    uint64_t qc_ptr, uint64_t query_ptr,
+    uint32_t *out_pat_idx, uint32_t *out_cap_cnt,
+    uint8_t *nodes_buf, uint64_t nodes_cap,
+    uint8_t *names_buf, uint64_t names_cap, uint64_t *out_names_len
+) {
+    if (out_pat_idx) *out_pat_idx = 0;
+    if (out_cap_cnt) *out_cap_cnt = 0;
+    if (out_names_len) *out_names_len = 0;
+    if (!bm_ts_ensure() || qc_ptr == 0 || query_ptr == 0) return 0;
+    BmTsQueryMatch m;
+    memset(&m, 0, sizeof(m));
+    if (bm_ts_pending_qc == qc_ptr) {
+        m = bm_ts_pending_match;
+        bm_ts_pending_qc = 0;
+    } else {
+        if (!p_ts_query_cursor_next_match((void *)(uintptr_t)qc_ptr, &m)) return 0;
+    }
+    uint32_t cnt = (uint32_t)m.capture_count;
+    uint64_t need_names = 0;
+    for (uint32_t i = 0; i < cnt; i++) {
+        uint32_t nl = 0;
+        (void)p_ts_query_capture_name_for_id((const void *)(uintptr_t)query_ptr, m.captures[i].index, &nl);
+        need_names += 4u + (uint64_t)nl;
+    }
+    if (out_pat_idx) *out_pat_idx = (uint32_t)m.pattern_index;
+    if (out_cap_cnt) *out_cap_cnt = cnt;
+    if (out_names_len) *out_names_len = need_names;
+    if ((uint64_t)cnt * 32 > nodes_cap || need_names > names_cap) {
+        bm_ts_pending_qc = qc_ptr;
+        bm_ts_pending_match = m;
+        return -2;
+    }
+    uint64_t npos = 0;
+    for (uint32_t i = 0; i < cnt; i++) {
+        bm_pack_tsnode(m.captures[i].node, nodes_buf + (uint64_t)i * 32, 32);
+        uint32_t nl = 0;
+        const char *nm = p_ts_query_capture_name_for_id((const void *)(uintptr_t)query_ptr, m.captures[i].index, &nl);
+        memcpy(names_buf + npos, &nl, 4); npos += 4;
+        if (nm && nl > 0) { memcpy(names_buf + npos, nm, nl); npos += nl; }
+    }
+    return 1;
+}
+
+/* =========================================================================
+ * Dynamic `libdbus-1` C Bridge (`dbusbind.c`, zero hard link dep)
+ * ========================================================================= */
+
+typedef struct {
+    const char *name;
+    const char *message;
+    unsigned int dummy1 : 1;
+    unsigned int dummy2 : 1;
+    unsigned int dummy3 : 1;
+    unsigned int dummy4 : 1;
+    unsigned int dummy5 : 1;
+    void *padding1;
+} BmDBusError;
+
+typedef struct {
+    void *dummy1;
+    void *dummy2;
+    uint32_t dummy3;
+    int dummy4;
+    int dummy5;
+    int dummy6;
+    int dummy7;
+    int dummy8;
+    int dummy9;
+    int dummy10;
+    int dummy11;
+    int pad1;
+    void *pad2;
+    void *pad3;
+} BmDBusMessageIter;
+
+static int bm_dbus_loaded = 0;
+static void *bm_dbus_handle = NULL;
+static void (*p_dbus_get_version)(int *, int *, int *) = NULL;
+static void (*p_dbus_error_init)(BmDBusError *) = NULL;
+static void (*p_dbus_error_free)(BmDBusError *) = NULL;
+static uint32_t (*p_dbus_parse_address)(const char *, void ***, int *, BmDBusError *) = NULL;
+static void (*p_dbus_address_entries_free)(void **) = NULL;
+static uint32_t (*p_dbus_validate_bus_name)(const char *, BmDBusError *) = NULL;
+static uint32_t (*p_dbus_validate_path)(const char *, BmDBusError *) = NULL;
+static uint32_t (*p_dbus_validate_interface)(const char *, BmDBusError *) = NULL;
+static uint32_t (*p_dbus_validate_member)(const char *, BmDBusError *) = NULL;
+static uint32_t (*p_dbus_signature_validate)(const char *, BmDBusError *) = NULL;
+static void *(*p_dbus_bus_get)(int, BmDBusError *) = NULL;
+static void *(*p_dbus_bus_get_private)(int, BmDBusError *) = NULL;
+static void *(*p_dbus_connection_open)(const char *, BmDBusError *) = NULL;
+static void *(*p_dbus_connection_open_private)(const char *, BmDBusError *) = NULL;
+static void (*p_dbus_connection_set_exit_on_disconnect)(void *, uint32_t) = NULL;
+static void (*p_dbus_connection_close)(void *) = NULL;
+static void (*p_dbus_connection_unref)(void *) = NULL;
+static const char *(*p_dbus_bus_get_unique_name)(void *) = NULL;
+static uint32_t (*p_dbus_connection_get_is_connected)(void *) = NULL;
+static void *(*p_dbus_message_new)(int) = NULL;
+static void *(*p_dbus_message_new_method_call)(const char *, const char *, const char *, const char *) = NULL;
+static void *(*p_dbus_message_new_signal)(const char *, const char *, const char *) = NULL;
+static uint32_t (*p_dbus_message_set_destination)(void *, const char *) = NULL;
+static uint32_t (*p_dbus_message_set_reply_serial)(void *, uint32_t) = NULL;
+static uint32_t (*p_dbus_message_set_error_name)(void *, const char *) = NULL;
+static void (*p_dbus_message_set_allow_interactive_authorization)(void *, uint32_t) = NULL;
+static void (*p_dbus_message_unref)(void *) = NULL;
+static void (*p_dbus_message_iter_init_append)(void *, BmDBusMessageIter *) = NULL;
+static uint32_t (*p_dbus_message_iter_append_basic)(BmDBusMessageIter *, int, const void *) = NULL;
+static uint32_t (*p_dbus_message_iter_open_container)(BmDBusMessageIter *, int, const char *, BmDBusMessageIter *) = NULL;
+static uint32_t (*p_dbus_message_iter_close_container)(BmDBusMessageIter *, BmDBusMessageIter *) = NULL;
+static uint32_t (*p_dbus_connection_send)(void *, void *, uint32_t *) = NULL;
+static void (*p_dbus_connection_flush)(void *) = NULL;
+static uint32_t (*p_dbus_connection_read_write)(void *, int) = NULL;
+static void *(*p_dbus_connection_pop_message)(void *) = NULL;
+static int (*p_dbus_message_get_type)(void *) = NULL;
+static uint32_t (*p_dbus_message_get_serial)(void *) = NULL;
+static uint32_t (*p_dbus_message_get_reply_serial)(void *) = NULL;
+static const char *(*p_dbus_message_get_sender)(void *) = NULL;
+static const char *(*p_dbus_message_get_destination)(void *) = NULL;
+static const char *(*p_dbus_message_get_path)(void *) = NULL;
+static const char *(*p_dbus_message_get_interface)(void *) = NULL;
+static const char *(*p_dbus_message_get_member)(void *) = NULL;
+static const char *(*p_dbus_message_get_error_name)(void *) = NULL;
+static uint32_t (*p_dbus_message_iter_init)(void *, BmDBusMessageIter *) = NULL;
+static int (*p_dbus_message_iter_get_arg_type)(BmDBusMessageIter *) = NULL;
+static void (*p_dbus_message_iter_get_basic)(BmDBusMessageIter *, void *) = NULL;
+static void (*p_dbus_message_iter_recurse)(BmDBusMessageIter *, BmDBusMessageIter *) = NULL;
+static uint32_t (*p_dbus_message_iter_next)(BmDBusMessageIter *) = NULL;
+
+static int bm_dbus_ensure(void) {
+    if (bm_dbus_loaded != 0) return bm_dbus_loaded > 0 ? 1 : 0;
+    const char *cands[] = { "libdbus-1.so.3", "libdbus-1.so", NULL };
+    for (int i = 0; cands[i]; i++) {
+        bm_dbus_handle = dlopen(cands[i], RTLD_LAZY | RTLD_LOCAL);
+        if (bm_dbus_handle) break;
+    }
+    if (!bm_dbus_handle) {
+        bm_dbus_loaded = -1;
+        return 0;
+    }
+#define DB_SYM(var, name) do { *(void **)(&(var)) = dlsym(bm_dbus_handle, name); } while (0)
+    DB_SYM(p_dbus_get_version, "dbus_get_version");
+    DB_SYM(p_dbus_error_init, "dbus_error_init");
+    DB_SYM(p_dbus_error_free, "dbus_error_free");
+    DB_SYM(p_dbus_parse_address, "dbus_parse_address");
+    DB_SYM(p_dbus_address_entries_free, "dbus_address_entries_free");
+    DB_SYM(p_dbus_validate_bus_name, "dbus_validate_bus_name");
+    DB_SYM(p_dbus_validate_path, "dbus_validate_path");
+    DB_SYM(p_dbus_validate_interface, "dbus_validate_interface");
+    DB_SYM(p_dbus_validate_member, "dbus_validate_member");
+    DB_SYM(p_dbus_signature_validate, "dbus_signature_validate");
+    DB_SYM(p_dbus_bus_get, "dbus_bus_get");
+    DB_SYM(p_dbus_bus_get_private, "dbus_bus_get_private");
+    DB_SYM(p_dbus_connection_open, "dbus_connection_open");
+    DB_SYM(p_dbus_connection_open_private, "dbus_connection_open_private");
+    DB_SYM(p_dbus_connection_set_exit_on_disconnect, "dbus_connection_set_exit_on_disconnect");
+    DB_SYM(p_dbus_connection_close, "dbus_connection_close");
+    DB_SYM(p_dbus_connection_unref, "dbus_connection_unref");
+    DB_SYM(p_dbus_bus_get_unique_name, "dbus_bus_get_unique_name");
+    DB_SYM(p_dbus_connection_get_is_connected, "dbus_connection_get_is_connected");
+    DB_SYM(p_dbus_message_new, "dbus_message_new");
+    DB_SYM(p_dbus_message_new_method_call, "dbus_message_new_method_call");
+    DB_SYM(p_dbus_message_new_signal, "dbus_message_new_signal");
+    DB_SYM(p_dbus_message_set_destination, "dbus_message_set_destination");
+    DB_SYM(p_dbus_message_set_reply_serial, "dbus_message_set_reply_serial");
+    DB_SYM(p_dbus_message_set_error_name, "dbus_message_set_error_name");
+    DB_SYM(p_dbus_message_set_allow_interactive_authorization, "dbus_message_set_allow_interactive_authorization");
+    DB_SYM(p_dbus_message_unref, "dbus_message_unref");
+    DB_SYM(p_dbus_message_iter_init_append, "dbus_message_iter_init_append");
+    DB_SYM(p_dbus_message_iter_append_basic, "dbus_message_iter_append_basic");
+    DB_SYM(p_dbus_message_iter_open_container, "dbus_message_iter_open_container");
+    DB_SYM(p_dbus_message_iter_close_container, "dbus_message_iter_close_container");
+    DB_SYM(p_dbus_connection_send, "dbus_connection_send");
+    DB_SYM(p_dbus_connection_flush, "dbus_connection_flush");
+    DB_SYM(p_dbus_connection_read_write, "dbus_connection_read_write");
+    DB_SYM(p_dbus_connection_pop_message, "dbus_connection_pop_message");
+    DB_SYM(p_dbus_message_get_type, "dbus_message_get_type");
+    DB_SYM(p_dbus_message_get_serial, "dbus_message_get_serial");
+    DB_SYM(p_dbus_message_get_reply_serial, "dbus_message_get_reply_serial");
+    DB_SYM(p_dbus_message_get_sender, "dbus_message_get_sender");
+    DB_SYM(p_dbus_message_get_destination, "dbus_message_get_destination");
+    DB_SYM(p_dbus_message_get_path, "dbus_message_get_path");
+    DB_SYM(p_dbus_message_get_interface, "dbus_message_get_interface");
+    DB_SYM(p_dbus_message_get_member, "dbus_message_get_member");
+    DB_SYM(p_dbus_message_get_error_name, "dbus_message_get_error_name");
+    DB_SYM(p_dbus_message_iter_init, "dbus_message_iter_init");
+    DB_SYM(p_dbus_message_iter_get_arg_type, "dbus_message_iter_get_arg_type");
+    DB_SYM(p_dbus_message_iter_get_basic, "dbus_message_iter_get_basic");
+    DB_SYM(p_dbus_message_iter_recurse, "dbus_message_iter_recurse");
+    DB_SYM(p_dbus_message_iter_next, "dbus_message_iter_next");
+#undef DB_SYM
+    if (!p_dbus_get_version || !p_dbus_error_init || !p_dbus_bus_get) {
+        bm_dbus_loaded = -1;
+        return 0;
+    }
+    bm_dbus_loaded = 1;
+    return 1;
+}
+
+int32_t bm_abi_dbus_available(uint8_t *out_buf, uint64_t out_cap, uint64_t *out_len) {
+    if (out_len) *out_len = 0;
+    if (!bm_dbus_ensure()) return 0;
+    int maj = 0, min = 0, mic = 0;
+    p_dbus_get_version(&maj, &min, &mic);
+    char vbuf[64];
+    snprintf(vbuf, sizeof(vbuf), "%d.%d.%d", maj, min, mic);
+    bm_copy_cstr(vbuf, out_buf, out_cap, out_len);
+    return 1;
+}
+
+int32_t bm_abi_dbus_parse_address(const uint8_t *addr, uint64_t addr_len, uint8_t *err_buf, uint64_t err_cap, uint64_t *err_len) {
+    if (err_len) *err_len = 0;
+    if (!bm_dbus_ensure() || !p_dbus_parse_address) return 0;
+    char *s = (char *)malloc((size_t)addr_len + 1);
+    if (!s) return 0;
+    if (addr && addr_len > 0) memcpy(s, addr, (size_t)addr_len);
+    s[addr_len] = '\0';
+    BmDBusError err; p_dbus_error_init(&err);
+    void **entries = NULL; int cnt = 0;
+    uint32_t ok = p_dbus_parse_address(s, &entries, &cnt, &err);
+    free(s);
+    if (ok) {
+        if (entries && p_dbus_address_entries_free) p_dbus_address_entries_free(entries);
+        p_dbus_error_free(&err);
+        return 1;
+    }
+    bm_copy_cstr(err.message ? err.message : "Invalid D-Bus address", err_buf, err_cap, err_len);
+    p_dbus_error_free(&err);
+    return 0;
+}
+
+int32_t bm_abi_dbus_validate(int32_t kind, const uint8_t *str_buf, uint64_t str_len, uint8_t *err_buf, uint64_t err_cap, uint64_t *err_len) {
+    if (err_len) *err_len = 0;
+    if (!bm_dbus_ensure()) return 0;
+    char *s = (char *)malloc((size_t)str_len + 1);
+    if (!s) return 0;
+    if (str_buf && str_len > 0) memcpy(s, str_buf, (size_t)str_len);
+    s[str_len] = '\0';
+    BmDBusError err; p_dbus_error_init(&err);
+    uint32_t ok = 0;
+    if (kind == 1 && p_dbus_validate_bus_name) ok = p_dbus_validate_bus_name(s, &err);
+    else if (kind == 2 && p_dbus_validate_path) ok = p_dbus_validate_path(s, &err);
+    else if (kind == 3 && p_dbus_validate_interface) ok = p_dbus_validate_interface(s, &err);
+    else if (kind == 4 && p_dbus_validate_member) ok = p_dbus_validate_member(s, &err);
+    else if (kind == 5 && p_dbus_signature_validate) ok = p_dbus_signature_validate(s, &err);
+    free(s);
+    if (!ok) {
+        bm_copy_cstr(err.message ? err.message : "Invalid D-Bus argument", err_buf, err_cap, err_len);
+    }
+    p_dbus_error_free(&err);
+    return ok ? 1 : 0;
+}
+
+int32_t bm_abi_dbus_open_bus(
+    int32_t bus_kind, const uint8_t *addr, uint64_t addr_len, int32_t is_priv,
+    uint64_t *out_conn, int64_t *out_refc,
+    uint8_t *err_buf, uint64_t err_cap, uint64_t *err_len
+) {
+    if (out_conn) *out_conn = 0;
+    if (out_refc) *out_refc = 1;
+    if (err_len) *err_len = 0;
+    if (!bm_dbus_ensure()) {
+        bm_copy_cstr("D-Bus library unavailable", err_buf, err_cap, err_len);
+        return -1;
+    }
+    BmDBusError err; p_dbus_error_init(&err);
+    void *conn = NULL;
+    if (bus_kind == 0) {
+        char *s = (char *)malloc((size_t)addr_len + 1);
+        if (!s) return -1;
+        if (addr && addr_len > 0) memcpy(s, addr, (size_t)addr_len);
+        s[addr_len] = '\0';
+        conn = is_priv ? p_dbus_connection_open_private(s, &err) : p_dbus_connection_open(s, &err);
+        free(s);
+    } else {
+        int c_type = (bus_kind == 1) ? 1 /* DBUS_BUS_SYSTEM */ : 0 /* DBUS_BUS_SESSION */;
+        conn = is_priv ? p_dbus_bus_get_private(c_type, &err) : p_dbus_bus_get(c_type, &err);
+    }
+    if (!conn) {
+        bm_copy_cstr(err.message ? err.message : "No connection to bus", err_buf, err_cap, err_len);
+        p_dbus_error_free(&err);
+        return -1;
+    }
+    p_dbus_error_free(&err);
+    if (p_dbus_connection_set_exit_on_disconnect) {
+        p_dbus_connection_set_exit_on_disconnect(conn, 0);
+    }
+    if (out_conn) *out_conn = (uint64_t)(uintptr_t)conn;
+    if (out_refc) *out_refc = 1;
+    return 0;
+}
+
+void bm_abi_dbus_close_bus(uint64_t conn, int32_t is_priv) {
+    if (!bm_dbus_ensure() || conn == 0) return;
+    void *c = (void *)(uintptr_t)conn;
+    if (is_priv && p_dbus_connection_close) p_dbus_connection_close(c);
+    if (p_dbus_connection_unref) p_dbus_connection_unref(c);
+}
+
+int32_t bm_abi_dbus_get_unique_name(uint64_t conn, uint8_t *out_buf, uint64_t out_cap, uint64_t *out_len) {
+    if (out_len) *out_len = 0;
+    if (!bm_dbus_ensure() || conn == 0 || !p_dbus_bus_get_unique_name) return 0;
+    const char *s = p_dbus_bus_get_unique_name((void *)(uintptr_t)conn);
+    if (!s) return 0;
+    bm_copy_cstr(s, out_buf, out_cap, out_len);
+    return 1;
+}
+
+int32_t bm_abi_dbus_is_connected(uint64_t conn) {
+    if (!bm_dbus_ensure() || conn == 0 || !p_dbus_connection_get_is_connected) return 0;
+    return p_dbus_connection_get_is_connected((void *)(uintptr_t)conn) ? 1 : 0;
+}
+
+int32_t bm_abi_dbus_fd_open(const uint8_t *path, uint64_t path_len) {
+    if (!path || path_len == 0 || path_len >= 4096) return -1;
+    char pbuf[4096];
+    memcpy(pbuf, path, (size_t)path_len); pbuf[path_len] = '\0';
+    return open(pbuf, O_RDONLY | O_CLOEXEC);
+}
+
+int32_t bm_abi_dbus_fd_close(int32_t fd) {
+    if (fd < 0) return -1;
+    return close(fd);
+}
+
+static int bm_dbus_append_blob_one(BmDBusMessageIter *iter, const uint8_t *blob, uint64_t blen, uint64_t *pos) {
+    if (*pos >= blen) return -1;
+    uint8_t dt = blob[(*pos)++];
+    switch (dt) {
+        case 'y': {
+            if (*pos + 1 > blen) return -1;
+            uint8_t v = blob[(*pos)++];
+            return p_dbus_message_iter_append_basic(iter, 'y', &v) ? 0 : -1;
+        }
+        case 'b': {
+            if (*pos + 1 > blen) return -1;
+            uint32_t v = blob[(*pos)++] ? 1u : 0u;
+            return p_dbus_message_iter_append_basic(iter, 'b', &v) ? 0 : -1;
+        }
+        case 'n': {
+            if (*pos + 4 > blen) return -1;
+            uint32_t raw = 0; memcpy(&raw, blob + *pos, 4); *pos += 4;
+            int16_t v = (int16_t)(int32_t)raw;
+            return p_dbus_message_iter_append_basic(iter, 'n', &v) ? 0 : -1;
+        }
+        case 'q': {
+            if (*pos + 4 > blen) return -1;
+            uint32_t raw = 0; memcpy(&raw, blob + *pos, 4); *pos += 4;
+            uint16_t v = (uint16_t)raw;
+            return p_dbus_message_iter_append_basic(iter, 'q', &v) ? 0 : -1;
+        }
+        case 'i': {
+            if (*pos + 4 > blen) return -1;
+            int32_t v = 0; memcpy(&v, blob + *pos, 4); *pos += 4;
+            return p_dbus_message_iter_append_basic(iter, 'i', &v) ? 0 : -1;
+        }
+        case 'u':
+        case 'h': {
+            if (*pos + 4 > blen) return -1;
+            uint32_t v = 0; memcpy(&v, blob + *pos, 4); *pos += 4;
+            return p_dbus_message_iter_append_basic(iter, (int)dt, &v) ? 0 : -1;
+        }
+        case 'x': {
+            if (*pos + 8 > blen) return -1;
+            int64_t v = 0; memcpy(&v, blob + *pos, 8); *pos += 8;
+            return p_dbus_message_iter_append_basic(iter, 'x', &v) ? 0 : -1;
+        }
+        case 't': {
+            if (*pos + 8 > blen) return -1;
+            uint64_t v = 0; memcpy(&v, blob + *pos, 8); *pos += 8;
+            return p_dbus_message_iter_append_basic(iter, 't', &v) ? 0 : -1;
+        }
+        case 'd': {
+            if (*pos + 8 > blen) return -1;
+            double v = 0.0; memcpy(&v, blob + *pos, 8); *pos += 8;
+            return p_dbus_message_iter_append_basic(iter, 'd', &v) ? 0 : -1;
+        }
+        case 's':
+        case 'o':
+        case 'g': {
+            if (*pos + 4 > blen) return -1;
+            uint32_t sl = 0; memcpy(&sl, blob + *pos, 4); *pos += 4;
+            if (*pos + sl > blen) return -1;
+            char *s = (char *)malloc((size_t)sl + 1);
+            if (!s) return -1;
+            if (sl > 0) memcpy(s, blob + *pos, sl);
+            s[sl] = '\0';
+            *pos += sl;
+            const char *cs = s;
+            uint32_t ok = p_dbus_message_iter_append_basic(iter, (int)dt, &cs);
+            free(s);
+            return ok ? 0 : -1;
+        }
+        case 'a':
+        case 'v':
+        case 'r':
+        case 'e': {
+            if (*pos + 4 > blen) return -1;
+            uint32_t sl = 0; memcpy(&sl, blob + *pos, 4); *pos += 4;
+            if (*pos + sl + 4 > blen) return -1;
+            char *sig = NULL;
+            if (sl > 0) {
+                sig = (char *)malloc((size_t)sl + 1);
+                if (!sig) return -1;
+                memcpy(sig, blob + *pos, sl);
+                sig[sl] = '\0';
+            }
+            *pos += sl;
+            uint32_t ecnt = 0; memcpy(&ecnt, blob + *pos, 4); *pos += 4;
+            BmDBusMessageIter sub;
+            const char *csig = (dt == 'r' || dt == 'e') ? NULL : (sig ? sig : "s");
+            uint32_t ok = p_dbus_message_iter_open_container(iter, (int)dt, csig, &sub);
+            if (sig) free(sig);
+            if (!ok) return -1;
+            for (uint32_t i = 0; i < ecnt; i++) {
+                if (bm_dbus_append_blob_one(&sub, blob, blen, pos) != 0) {
+                    p_dbus_message_iter_close_container(iter, &sub);
+                    return -1;
+                }
+            }
+            return p_dbus_message_iter_close_container(iter, &sub) ? 0 : -1;
+        }
+        default:
+            return -1;
+    }
+}
+
+int32_t bm_abi_dbus_send_message(
+    uint64_t conn, int32_t mtype,
+    const uint8_t *dest, uint64_t dest_len,
+    const uint8_t *path, uint64_t path_len,
+    const uint8_t *iface, uint64_t iface_len,
+    const uint8_t *member, uint64_t member_len,
+    uint32_t reply_serial,
+    const uint8_t *err_name, uint64_t err_name_len,
+    int32_t timeout_ms, int32_t auth_flag, int32_t has_handler,
+    const uint8_t *arg_blob, uint64_t arg_blob_len,
+    uint32_t *out_serial,
+    uint8_t *err_buf, uint64_t err_cap, uint64_t *err_len
+) {
+    (void)timeout_ms; (void)has_handler;
+    if (out_serial) *out_serial = 0;
+    if (err_len) *err_len = 0;
+    if (!bm_dbus_ensure() || conn == 0) {
+        bm_copy_cstr("No connection to bus", err_buf, err_cap, err_len);
+        return -1;
+    }
+    char *ds = dest_len > 0 ? strndup((const char *)dest, (size_t)dest_len) : NULL;
+    char *ps = path_len > 0 ? strndup((const char *)path, (size_t)path_len) : NULL;
+    char *is = iface_len > 0 ? strndup((const char *)iface, (size_t)iface_len) : NULL;
+    char *ms = member_len > 0 ? strndup((const char *)member, (size_t)member_len) : NULL;
+    char *es = err_name_len > 0 ? strndup((const char *)err_name, (size_t)err_name_len) : NULL;
+    void *msg = NULL;
+    if (mtype == 1) {
+        msg = p_dbus_message_new_method_call(ds, ps, is, ms);
+    } else if (mtype == 4) {
+        msg = p_dbus_message_new_signal(ps, is, ms);
+    } else {
+        msg = p_dbus_message_new(mtype);
+        if (msg && ds) p_dbus_message_set_destination(msg, ds);
+        if (msg && reply_serial != 0) p_dbus_message_set_reply_serial(msg, reply_serial);
+        if (msg && es) p_dbus_message_set_error_name(msg, es);
+    }
+    free(ds); free(ps); free(is); free(ms); free(es);
+    if (!msg) {
+        bm_copy_cstr("Cannot allocate D-Bus message", err_buf, err_cap, err_len);
+        return -1;
+    }
+    if (auth_flag && p_dbus_message_set_allow_interactive_authorization) {
+        p_dbus_message_set_allow_interactive_authorization(msg, 1);
+    }
+    if (arg_blob && arg_blob_len >= 4) {
+        uint32_t acnt = 0; memcpy(&acnt, arg_blob, 4);
+        uint64_t pos = 4;
+        BmDBusMessageIter iter;
+        p_dbus_message_iter_init_append(msg, &iter);
+        for (uint32_t i = 0; i < acnt; i++) {
+            if (bm_dbus_append_blob_one(&iter, arg_blob, arg_blob_len, &pos) != 0) {
+                p_dbus_message_unref(msg);
+                bm_copy_cstr("Failed to encode D-Bus argument", err_buf, err_cap, err_len);
+                return -1;
+            }
+        }
+    }
+    uint32_t serial = 0;
+    uint32_t ok = p_dbus_connection_send((void *)(uintptr_t)conn, msg, &serial);
+    if (ok && p_dbus_connection_flush) p_dbus_connection_flush((void *)(uintptr_t)conn);
+    p_dbus_message_unref(msg);
+    if (!ok) {
+        bm_copy_cstr("Cannot send D-Bus message", err_buf, err_cap, err_len);
+        return -1;
+    }
+    if (out_serial) *out_serial = serial;
+    return 0;
+}
+
+typedef struct {
+    uint8_t *buf;
+    uint64_t cap;
+    uint64_t pos;
+    int overflow;
+} BmDbusOut;
+
+static void bm_dout_u8(BmDbusOut *o, uint8_t v) {
+    if (o->pos + 1 <= o->cap && !o->overflow) o->buf[o->pos] = v;
+    else o->overflow = 1;
+    o->pos += 1;
+}
+static void bm_dout_u32(BmDbusOut *o, uint32_t v) {
+    if (o->pos + 4 <= o->cap && !o->overflow) memcpy(o->buf + o->pos, &v, 4);
+    else o->overflow = 1;
+    o->pos += 4;
+}
+static void bm_dout_u64(BmDbusOut *o, uint64_t v) {
+    if (o->pos + 8 <= o->cap && !o->overflow) memcpy(o->buf + o->pos, &v, 8);
+    else o->overflow = 1;
+    o->pos += 8;
+}
+static void bm_dout_cstr(BmDbusOut *o, const char *s) {
+    if (!s) { bm_dout_u32(o, 0xFFFFFFFFu); return; }
+    uint32_t n = (uint32_t)strlen(s);
+    bm_dout_u32(o, n);
+    if (o->pos + n <= o->cap && !o->overflow) {
+        if (n > 0) memcpy(o->buf + o->pos, s, n);
+    } else {
+        o->overflow = 1;
+    }
+    o->pos += n;
+}
+
+static void bm_dbus_encode_iter(BmDBusMessageIter *it, BmDbusOut *o, int depth) {
+    if (depth > 32) return;
+    int t = p_dbus_message_iter_get_arg_type(it);
+    if (t == 0) return;
+    bm_dout_u8(o, (uint8_t)t);
+    switch (t) {
+        case 'y': { uint8_t v = 0; p_dbus_message_iter_get_basic(it, &v); bm_dout_u8(o, v); break; }
+        case 'b': { uint32_t v = 0; p_dbus_message_iter_get_basic(it, &v); bm_dout_u8(o, v ? 1u : 0u); break; }
+        case 'n': { int16_t v = 0; p_dbus_message_iter_get_basic(it, &v); bm_dout_u32(o, (uint32_t)(int32_t)v); break; }
+        case 'q': { uint16_t v = 0; p_dbus_message_iter_get_basic(it, &v); bm_dout_u32(o, (uint32_t)v); break; }
+        case 'i': { int32_t v = 0; p_dbus_message_iter_get_basic(it, &v); bm_dout_u32(o, (uint32_t)v); break; }
+        case 'u':
+        case 'h': { uint32_t v = 0; p_dbus_message_iter_get_basic(it, &v); bm_dout_u32(o, v); break; }
+        case 'x': { int64_t v = 0; p_dbus_message_iter_get_basic(it, &v); bm_dout_u64(o, (uint64_t)v); break; }
+        case 't': { uint64_t v = 0; p_dbus_message_iter_get_basic(it, &v); bm_dout_u64(o, v); break; }
+        case 'd': { double v = 0.0; uint64_t b = 0; p_dbus_message_iter_get_basic(it, &v); memcpy(&b, &v, 8); bm_dout_u64(o, b); break; }
+        case 's':
+        case 'o':
+        case 'g': { const char *s = NULL; p_dbus_message_iter_get_basic(it, &s); bm_dout_cstr(o, s ? s : ""); break; }
+        case 'a':
+        case 'v':
+        case 'r':
+        case 'e': {
+            BmDBusMessageIter sub;
+            p_dbus_message_iter_recurse(it, &sub);
+            uint64_t cnt_pos = o->pos;
+            bm_dout_u32(o, 0);
+            uint32_t cnt = 0;
+            while (p_dbus_message_iter_get_arg_type(&sub) != 0) {
+                bm_dbus_encode_iter(&sub, o, depth + 1);
+                cnt++;
+                if (!p_dbus_message_iter_next(&sub)) break;
+            }
+            if (!o->overflow && cnt_pos + 4 <= o->cap) {
+                memcpy(o->buf + cnt_pos, &cnt, 4);
+            }
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+static uint64_t bm_dbus_pending_conn = 0;
+static void *bm_dbus_pending_msg = NULL;
+
+int32_t bm_abi_dbus_pop_message(
+    uint64_t conn, int32_t timeout_ms,
+    int32_t *out_mtype, uint32_t *out_serial, uint32_t *out_reply_serial,
+    uint8_t *out_blob, uint64_t out_cap, uint64_t *out_len
+) {
+    if (out_mtype) *out_mtype = 0;
+    if (out_serial) *out_serial = 0;
+    if (out_reply_serial) *out_reply_serial = 0;
+    if (out_len) *out_len = 0;
+    if (!bm_dbus_ensure() || conn == 0 || !p_dbus_connection_pop_message || !p_dbus_connection_read_write) return 0;
+    void *c = (void *)(uintptr_t)conn;
+    void *msg = NULL;
+    if (bm_dbus_pending_msg && bm_dbus_pending_conn == conn) {
+        msg = bm_dbus_pending_msg;
+        bm_dbus_pending_msg = NULL;
+        bm_dbus_pending_conn = 0;
+    } else {
+        msg = p_dbus_connection_pop_message(c);
+        if (!msg) {
+            (void)p_dbus_connection_read_write(c, timeout_ms);
+            msg = p_dbus_connection_pop_message(c);
+        }
+    }
+    if (!msg) return 0;
+    int mtype = p_dbus_message_get_type(msg);
+    uint32_t serial = p_dbus_message_get_serial(msg);
+    uint32_t rserial = p_dbus_message_get_reply_serial(msg);
+    if (out_mtype) *out_mtype = mtype;
+    if (out_serial) *out_serial = serial;
+    if (out_reply_serial) *out_reply_serial = rserial;
+
+    BmDbusOut o = { out_blob, out_cap, 0, 0 };
+    bm_dout_cstr(&o, p_dbus_message_get_sender ? p_dbus_message_get_sender(msg) : NULL);
+    bm_dout_cstr(&o, p_dbus_message_get_destination ? p_dbus_message_get_destination(msg) : NULL);
+    bm_dout_cstr(&o, p_dbus_message_get_path ? p_dbus_message_get_path(msg) : NULL);
+    bm_dout_cstr(&o, p_dbus_message_get_interface ? p_dbus_message_get_interface(msg) : NULL);
+    const char *mem = (mtype == 3 && p_dbus_message_get_error_name)
+        ? p_dbus_message_get_error_name(msg)
+        : (p_dbus_message_get_member ? p_dbus_message_get_member(msg) : NULL);
+    bm_dout_cstr(&o, mem);
+
+    uint64_t acnt_pos = o.pos;
+    bm_dout_u32(&o, 0);
+    uint32_t acnt = 0;
+    BmDBusMessageIter it;
+    if (p_dbus_message_iter_init && p_dbus_message_iter_init(msg, &it)) {
+        while (p_dbus_message_iter_get_arg_type(&it) != 0) {
+            bm_dbus_encode_iter(&it, &o, 0);
+            acnt++;
+            if (!p_dbus_message_iter_next(&it)) break;
+        }
+    }
+    if (!o.overflow && acnt_pos + 4 <= o.cap) {
+        memcpy(o.buf + acnt_pos, &acnt, 4);
+    }
+    if (out_len) *out_len = o.pos;
+    if (o.overflow) {
+        bm_dbus_pending_conn = conn;
+        bm_dbus_pending_msg = msg;
+        return -2;
+    }
+    p_dbus_message_unref(msg);
+    return 1;
 }

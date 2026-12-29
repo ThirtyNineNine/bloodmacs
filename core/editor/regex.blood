@@ -114,10 +114,14 @@ pub struct RegexProg {
     pub can_memoize: bool
     pub anchored_bol: bool
     pub anchored_buf_beg: bool
+    pub anchored_buf_end: bool
+    pub uses_syntax: bool
     pub prefix_byte: Option<u8>
     pub req_byte: Option<u8>
     pub fastmap: Vec<u8>
     pub has_fastmap: bool
+    pub end_fastmap: Vec<u8>
+    pub has_end_fastmap: bool
 }
 
 /// Match result with capture groups `0..num_groups` (group 0 = entire match, `1..9` = subgroups).
@@ -307,7 +311,7 @@ priv fn apply_posix_bits(mut cs: CharSetData, flag: u32) {
             b >= 33 && b <= 126
                 && !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9'))
         } else if flag == POSIX_CNTRL {
-            b < 32 || b == 127
+            b < 32
         } else if flag == POSIX_GRAPH {
             b >= 33 && b <= 126
         } else if flag == POSIX_PRINT {
@@ -332,13 +336,16 @@ priv fn is_unicode_letter_re(cp: u32, cat: text.unicode_props.GeneralCategory) -
 priv fn posix_matches_char(
     mask: u32,
     cp: u32,
+    pos: u64,
     case_fold: bool,
     tbl: editor.syntax.SyntaxTable,
+    runs: [editor.syntax.SyntaxPropRun],
+    override_tables: [editor.syntax.SyntaxTable],
     tgt_mb: bool,
 ) -> bool {
     if mask == 0 { return false }
-    if (mask & POSIX_WORD) != 0 && tbl.class_of(cp) == editor.syntax.SYNTAX_WORD { return true }
-    if (mask & POSIX_SPACE) != 0 && tbl.class_of(cp) == editor.syntax.SYNTAX_WHITESPACE { return true }
+    if (mask & POSIX_WORD) != 0 && syntax_class_at_props(cp, pos, tbl, runs, override_tables) == editor.syntax.SYNTAX_WORD { return true }
+    if (mask & POSIX_SPACE) != 0 && syntax_class_at_props(cp, pos, tbl, runs, override_tables) == editor.syntax.SYNTAX_WHITESPACE { return true }
     if (mask & POSIX_UNIBYTE) != 0 {
         if !tgt_mb || cp < 128 { return true }
     }
@@ -373,7 +380,7 @@ priv fn posix_matches_char(
     {
         return true
     }
-    if (mask & POSIX_PUNCT) != 0 && tbl.class_of(cp) == editor.syntax.SYNTAX_PUNCT { return true }
+    if (mask & POSIX_PUNCT) != 0 && syntax_class_at_props(cp, pos, tbl, runs, override_tables) == editor.syntax.SYNTAX_PUNCT { return true }
     if (mask & POSIX_GRAPH) != 0 && cat != .Cc && cat != .Zs && cat != .Zl && cat != .Zp { return true }
     if (mask & POSIX_PRINT) != 0 && cat != .Cc { return true }
     false
@@ -427,18 +434,104 @@ priv fn char_has_category(cp: u32, cat: u8) -> bool {
     if cat == ' ' {
         return cp == 32 || cp == 9
     }
+    if cat == '.' {
+        return !char_has_category(cp, '^')
+    }
+    if cat == 'v' {
+        // Vietnamese VISCII precomposed characters (`characters.el:465-481`, `MULE-{l,u}viscii.map`)
+        if cp >= 0x1EA0 && cp <= 0x1EF9 { return true }
+        return (cp >= 0x00C0 && cp <= 0x00C3) || (cp >= 0x00C8 && cp <= 0x00CA)
+            || cp == 0x00CC || cp == 0x00CD || (cp >= 0x00D2 && cp <= 0x00D5)
+            || cp == 0x00D9 || cp == 0x00DA || cp == 0x00DD
+            || (cp >= 0x00E0 && cp <= 0x00E3) || (cp >= 0x00E8 && cp <= 0x00EA)
+            || cp == 0x00EC || cp == 0x00ED || (cp >= 0x00F2 && cp <= 0x00F5)
+            || cp == 0x00F9 || cp == 0x00FA || cp == 0x00FD
+            || cp == 0x0102 || cp == 0x0103 || cp == 0x0110 || cp == 0x0111
+            || cp == 0x0128 || cp == 0x0129 || cp == 0x0168 || cp == 0x0169
+            || cp == 0x01A0 || cp == 0x01A1 || cp == 0x01AF || cp == 0x01B0
+    }
+    if cat == '|' {
+        // Line-breakable CJK / Hiragana / Katakana / Hangul / Thai / Lao / Tibetan (`characters.el`)
+        return (cp >= 0x2E80 && cp <= 0x9FFF)
+            || (cp >= 0xAC00 && cp <= 0xD7AF)
+            || (cp >= 0xF900 && cp <= 0xFAFF)
+            || (cp >= 0xFF00 && cp <= 0xFFEF)
+            || (cp >= 0x20000 && cp <= 0x2FA1F)
+            || (cp >= 0x0E00 && cp <= 0x0FFF)
+    }
+    if cat == '>' {
+        // Kinsoku not-at-bol closing / small kana / CJK punctuation (`kinsoku.el`)
+        return cp == 0x3001 || cp == 0x3002 || cp == 0x3009 || cp == 0x300B
+            || cp == 0x300D || cp == 0x300F || cp == 0x3011 || cp == 0x3015
+            || cp == 0x3041 || cp == 0x3043 || cp == 0x3045 || cp == 0x3047 || cp == 0x3049
+            || cp == 0x3063 || cp == 0x3083 || cp == 0x3085 || cp == 0x3087 || cp == 0x308E
+            || cp == 0x30A1 || cp == 0x30A3 || cp == 0x30A5 || cp == 0x30A7 || cp == 0x30A9
+            || cp == 0x30C3 || cp == 0x30E3 || cp == 0x30E5 || cp == 0x30E7 || cp == 0x30EE
+            || cp == 0x30FB || cp == 0x30FC
+            || cp == 0xFF01 || cp == 0xFF09 || cp == 0xFF0C || cp == 0xFF0E
+            || cp == 0xFF1A || cp == 0xFF1B || cp == 0xFF1F || cp == 0xFF3D || cp == 0xFF5D
+    }
+    if cat == '<' {
+        // Kinsoku not-at-eol opening brackets (`kinsoku.el`)
+        return cp == 0x3008 || cp == 0x300A || cp == 0x300C || cp == 0x300E
+            || cp == 0x3010 || cp == 0x3014 || cp == 0xFF08 || cp == 0xFF3B || cp == 0xFF5B
+    }
+    if cat == 'k' {
+        return cp >= 0xFF61 && cp <= 0xFF9F
+    }
+    if cat == 'A' {
+        return (cp >= 0xFF10 && cp <= 0xFF19) || (cp >= 0xFF21 && cp <= 0xFF3A) || (cp >= 0xFF41 && cp <= 0xFF5A)
+    }
+    if cat == 'e' {
+        return cp >= 0x1200 && cp <= 0x137F
+    }
+    if cat == 'o' {
+        return cp >= 0x0E80 && cp <= 0x0EFF
+    }
+    if cat == 'q' {
+        return cp >= 0x0F00 && cp <= 0x0FFF
+    }
+    if cat == 'L' {
+        return text.unicode_props.char_bidi_class_u8(cp) == 0u8
+    }
+    if cat == 'R' {
+        let bc = text.unicode_props.char_bidi_class_u8(cp)
+        return bc == 1u8 || bc == 2u8
+    }
     false
 }
 
+@inline(always)
+priv fn syntax_class_at_props(
+    cp: u32,
+    pos: u64,
+    tbl: editor.syntax.SyntaxTable,
+    runs: [editor.syntax.SyntaxPropRun],
+    override_tables: [editor.syntax.SyntaxTable],
+) -> u8 {
+    if runs.len() == 0 {
+        return tbl.class_of(cp)
+    }
+    editor.syntax.entry_class(editor.syntax.lookup_entry_props(cp, pos, tbl, runs, override_tables))
+}
+
 @overflow(wrap)
-priv fn charset_matches(cs: CharSetData, cp: u32, tbl: editor.syntax.SyntaxTable, tgt_mb: bool) -> bool {
+priv fn charset_matches(
+    cs: CharSetData,
+    cp: u32,
+    pos: u64,
+    tbl: editor.syntax.SyntaxTable,
+    runs: [editor.syntax.SyntaxPropRun],
+    override_tables: [editor.syntax.SyntaxTable],
+    tgt_mb: bool,
+) -> bool {
     let hit: bool = if cp < 128 {
         let b = cp.to_u8()
         let direct = ((cs.bits[(b >> 6).to_u64()] >> (b & 63)) & 1) != 0
         if direct {
             true
         } else if (cs.posix_mask & (POSIX_WORD | POSIX_SPACE | POSIX_UNIBYTE | POSIX_MULTIBYTE)) != 0 {
-            posix_matches_char(cs.posix_mask, cp, cs.case_fold, tbl, tgt_mb)
+            posix_matches_char(cs.posix_mask, cp, pos, cs.case_fold, tbl, runs, override_tables, tgt_mb)
         } else {
             false
         }
@@ -462,12 +555,12 @@ priv fn charset_matches(cs: CharSetData, cp: u32, tbl: editor.syntax.SyntaxTable
             } else {
                 false
             }
-            fhit || uhit || posix_matches_char(cs.posix_mask, cp, cs.case_fold, tbl, tgt_mb)
+            fhit || uhit || posix_matches_char(cs.posix_mask, cp, pos, cs.case_fold, tbl, runs, override_tables, tgt_mb)
         } else {
-            posix_matches_char(cs.posix_mask, cp, cs.case_fold, tbl, tgt_mb)
+            posix_matches_char(cs.posix_mask, cp, pos, cs.case_fold, tbl, runs, override_tables, tgt_mb)
         }
     } else {
-        let found: bool = posix_matches_char(cs.posix_mask, cp, cs.case_fold, tbl, tgt_mb)
+        let found: bool = posix_matches_char(cs.posix_mask, cp, pos, cs.case_fold, tbl, runs, override_tables, tgt_mb)
         if !found {
             let is_raw = cp >= RAW_BYTE_MIN
             let fcp = if cs.case_fold && !is_raw { editor.casefiddle.case_fold_char(cp) } else { cp }
@@ -1410,8 +1503,194 @@ pub fn compile_regex_opts(pattern: [u8], case_fold: bool, pat_multibyte: bool) -
     }
 
     let meta = build_fastmap(c.code, c.charsets, c.repeats, case_fold)
+
+    // Detect whether any instruction queries the active buffer syntax table.
+    let uses_syntax = false
+    for i in 0..clen {
+        match c.code[i].op {
+            .WordBound | .NotWordBound | .WordBeg | .WordEnd | .SymBeg | .SymEnd
+            | .WordChar | .NotWordChar | .SyntaxChar | .NotSyntaxChar => {
+                uses_syntax = true
+                break
+            },
+            .CharSet | .PossessiveCharSetStar => {
+                let csi = c.code[i].a.to_u64()
+                if csi < c.charsets.len() && (c.charsets[csi].posix_mask & (POSIX_WORD | POSIX_SPACE | POSIX_PUNCT)) != 0 {
+                    uses_syntax = true
+                    break
+                }
+            },
+            _ => (),
+        }
+    }
+
+    // Compute `anchored_buf_end` & `end_fastmap` (256-byte set of valid final bytes before `\'`).
+    let anchored_buf_end = false
+    let end_fastmap: Vec<u8> = Vec.new()
+    let has_end_fastmap = false
+    if clen >= 3 {
+        let ep = clen - 1
+        while ep > 0 && (c.code[ep].op == .Match || c.code[ep].op == .GroupEnd) {
+            ep -= 1
+        }
+        if c.code[ep].op == .BufEnd {
+            let end_bypassed = false
+            for j in 0..ep {
+                match c.code[j].op {
+                    .Jump => if c.code[j].a.to_u64() > ep { end_bypassed = true; break },
+                    .Split => if c.code[j].a.to_u64() > ep || c.code[j].b.to_u64() > ep { end_bypassed = true; break },
+                    .PossessiveLitStar | .PossessiveLitFoldStar | .PossessiveCharSetStar => {
+                        if c.code[j].b.to_u64() > ep { end_bypassed = true; break }
+                    },
+                    .RepeatInit => {
+                        let ri = c.code[j].a.to_u64()
+                        if ri < c.repeats.len() && c.repeats[ri].after_pc.to_u64() > ep { end_bypassed = true; break }
+                    },
+                    .RepeatNext => {
+                        let ri = c.code[j].a.to_u64()
+                        if ri < c.repeats.len() && c.repeats[ri].after_pc.to_u64() > ep { end_bypassed = true; break }
+                    },
+                    _ => (),
+                }
+            }
+            if !end_bypassed {
+                anchored_buf_end = true
+                let efm: Vec<u8> = Vec.filled(256, 0u8)
+                let evis: Vec<u8> = Vec.filled(ep + 1, 0u8)
+                let ework: Vec<u64> = Vec.with_capacity(32)
+                ework.push(ep)
+                evis[ep] = 1
+                let can_end = true
+                while ework.len() > 0 && can_end {
+                    let li = ework.len() - 1
+                    let tgt = ework[li]
+                    ework.truncate(li)
+                    if tgt == 0 {
+                        can_end = false
+                        break
+                    }
+                    for j in 0..ep {
+                        let op = c.code[j].op
+                        let steps_to = match op {
+                            .Jump => c.code[j].a.to_u64() == tgt,
+                            .Split => c.code[j].a.to_u64() == tgt || c.code[j].b.to_u64() == tgt,
+                            .PossessiveLitStar | .PossessiveLitFoldStar | .PossessiveCharSetStar => c.code[j].b.to_u64() == tgt,
+                            .RepeatInit => {
+                                let ri = c.code[j].a.to_u64()
+                                ri < c.repeats.len()
+                                    && (c.repeats[ri].body_pc.to_u64() == tgt
+                                        || (c.repeats[ri].min_rep == 0 && c.repeats[ri].after_pc.to_u64() == tgt))
+                            },
+                            .RepeatNext => {
+                                let ri = c.code[j].a.to_u64()
+                                j + 1 == tgt || (ri < c.repeats.len() && c.repeats[ri].body_pc.to_u64() == tgt)
+                            },
+                            .Match => false,
+                            _ => j + 1 == tgt,
+                        }
+                        if !steps_to { continue }
+                        match op {
+                            .GroupStart | .GroupEnd | .ProgressCheck | .Bol | .Eol | .BufBeg | .BufEnd
+                            | .AtPoint | .WordBound | .NotWordBound | .WordBeg | .WordEnd | .SymBeg
+                            | .SymEnd | .Jump | .Split | .RepeatInit | .RepeatNext => {
+                                if evis[j] == 0 {
+                                    evis[j] = 1
+                                    ework.push(j)
+                                }
+                            },
+                            .PossessiveLitStar => {
+                                let ch = c.code[j].a
+                                if ch < 128 { efm[ch.to_u64()] = 1 } else {
+                                    for b in 128..256u64 { efm[b] = 1 }
+                                }
+                                if evis[j] == 0 { evis[j] = 1; ework.push(j) }
+                            },
+                            .PossessiveLitFoldStar => {
+                                let ch = c.code[j].a
+                                if ch < 128 {
+                                    let lo = ch.to_u8()
+                                    efm[lo.to_u64()] = 1
+                                    if lo >= 'a' && lo <= 'z' { efm[(lo - 32).to_u64()] = 1 }
+                                } else {
+                                    for b in 128..256u64 { efm[b] = 1 }
+                                }
+                                if evis[j] == 0 { evis[j] = 1; ework.push(j) }
+                            },
+                            .PossessiveCharSetStar => {
+                                let csi = c.code[j].a.to_u64()
+                                let neg = c.charsets[csi].negated
+                                let pm = c.charsets[csi].posix_mask
+                                if (pm & (POSIX_WORD | POSIX_SPACE | POSIX_PUNCT | POSIX_UNIBYTE | POSIX_MULTIBYTE)) != 0 {
+                                    can_end = false
+                                    break
+                                }
+                                for b in 0..128u64 {
+                                    let hit = ((c.charsets[csi].bits[b >> 6] >> (b & 63)) & 1) != 0
+                                    if (if neg { !hit } else { hit }) { efm[b] = 1 }
+                                }
+                                let has_l1 = c.charsets[csi].bits[2] != 0 || c.charsets[csi].bits[3] != 0
+                                if neg || has_l1 || c.charsets[csi].ranges.len() > 0 || pm != 0 {
+                                    for b in 128..256u64 { efm[b] = 1 }
+                                }
+                                if evis[j] == 0 { evis[j] = 1; ework.push(j) }
+                            },
+                            .Literal => {
+                                let ch = c.code[j].a
+                                if ch < 128 {
+                                    efm[ch.to_u64()] = 1
+                                } else {
+                                    for b in 128..256u64 { efm[b] = 1 }
+                                }
+                            },
+                            .LiteralFold => {
+                                let ch = c.code[j].a
+                                if ch < 128 {
+                                    let lo = ch.to_u8()
+                                    efm[lo.to_u64()] = 1
+                                    if lo >= 'a' && lo <= 'z' { efm[(lo - 32).to_u64()] = 1 }
+                                } else {
+                                    for b in 128..256u64 { efm[b] = 1 }
+                                }
+                            },
+                            .AnyNonNl => {
+                                for b in 0..256u64 {
+                                    if b != 10 { efm[b] = 1 }
+                                }
+                            },
+                            .CharSet => {
+                                let csi = c.code[j].a.to_u64()
+                                let neg = c.charsets[csi].negated
+                                let pm = c.charsets[csi].posix_mask
+                                if (pm & (POSIX_WORD | POSIX_SPACE | POSIX_PUNCT | POSIX_UNIBYTE | POSIX_MULTIBYTE)) != 0 {
+                                    can_end = false
+                                    break
+                                }
+                                for b in 0..128u64 {
+                                    let hit = ((c.charsets[csi].bits[b >> 6] >> (b & 63)) & 1) != 0
+                                    if (if neg { !hit } else { hit }) { efm[b] = 1 }
+                                }
+                                let has_l1 = c.charsets[csi].bits[2] != 0 || c.charsets[csi].bits[3] != 0
+                                if neg || has_l1 || c.charsets[csi].ranges.len() > 0 || pm != 0 {
+                                    for b in 128..256u64 { efm[b] = 1 }
+                                }
+                            },
+                            _ => {
+                                can_end = false
+                                break
+                            },
+                        }
+                    }
+                }
+                if can_end {
+                    end_fastmap = efm
+                    has_end_fastmap = true
+                }
+            }
+        }
+    }
+
     let req_byte: Option<u8> = .None
-    if meta.3 && !case_fold && c.code.len() >= 2 {
+    if !case_fold && c.code.len() >= 2 {
         let p = c.code.len() - 1
         while p > 0 {
             let op = c.code[p].op
@@ -1461,10 +1740,14 @@ pub fn compile_regex_opts(pattern: [u8], case_fold: bool, pat_multibyte: bool) -
         can_memoize: can_memo,
         anchored_bol: meta.2,
         anchored_buf_beg: meta.3,
+        anchored_buf_end: anchored_buf_end,
+        uses_syntax: uses_syntax,
         prefix_byte: meta.4,
         req_byte: req_byte,
         fastmap: meta.0,
         has_fastmap: meta.1,
+        end_fastmap: end_fastmap,
+        has_end_fastmap: has_end_fastmap,
     })
 }
 
@@ -1494,32 +1777,60 @@ priv struct BtFrame {
 }
 
 @inline(always)
-priv fn is_word_at(buf: [u8], pos: u64, tbl: editor.syntax.SyntaxTable, tgt_mb: bool) -> bool {
+priv fn is_word_at(
+    buf: [u8],
+    pos: u64,
+    tbl: editor.syntax.SyntaxTable,
+    runs: [editor.syntax.SyntaxPropRun],
+    override_tables: [editor.syntax.SyntaxTable],
+    tgt_mb: bool,
+) -> bool {
     if pos >= buf.len() { return false }
     let cp = decode_char_mode(buf, pos, tgt_mb).0
-    tbl.class_of(cp) == editor.syntax.SYNTAX_WORD
+    syntax_class_at_props(cp, pos, tbl, runs, override_tables) == editor.syntax.SYNTAX_WORD
 }
 
 @inline(always)
-priv fn is_word_before(buf: [u8], pos: u64, tbl: editor.syntax.SyntaxTable, tgt_mb: bool) -> bool {
+priv fn is_word_before(
+    buf: [u8],
+    pos: u64,
+    tbl: editor.syntax.SyntaxTable,
+    runs: [editor.syntax.SyntaxPropRun],
+    override_tables: [editor.syntax.SyntaxTable],
+    tgt_mb: bool,
+) -> bool {
     if pos == 0 { return false }
     let prev = prev_char_pos_mode(buf, pos, tgt_mb)
-    is_word_at(buf, prev, tbl, tgt_mb)
+    is_word_at(buf, prev, tbl, runs, override_tables, tgt_mb)
 }
 
 @inline(always)
-priv fn is_sym_at(buf: [u8], pos: u64, tbl: editor.syntax.SyntaxTable, tgt_mb: bool) -> bool {
+priv fn is_sym_at(
+    buf: [u8],
+    pos: u64,
+    tbl: editor.syntax.SyntaxTable,
+    runs: [editor.syntax.SyntaxPropRun],
+    override_tables: [editor.syntax.SyntaxTable],
+    tgt_mb: bool,
+) -> bool {
     if pos >= buf.len() { return false }
     let cp = decode_char_mode(buf, pos, tgt_mb).0
-    let cls = tbl.class_of(cp)
+    let cls = syntax_class_at_props(cp, pos, tbl, runs, override_tables)
     cls == editor.syntax.SYNTAX_WORD || cls == editor.syntax.SYNTAX_SYMBOL
 }
 
 @inline(always)
-priv fn is_sym_before(buf: [u8], pos: u64, tbl: editor.syntax.SyntaxTable, tgt_mb: bool) -> bool {
+priv fn is_sym_before(
+    buf: [u8],
+    pos: u64,
+    tbl: editor.syntax.SyntaxTable,
+    runs: [editor.syntax.SyntaxPropRun],
+    override_tables: [editor.syntax.SyntaxTable],
+    tgt_mb: bool,
+) -> bool {
     if pos == 0 { return false }
     let prev = prev_char_pos_mode(buf, pos, tgt_mb)
-    is_sym_at(buf, prev, tbl, tgt_mb)
+    is_sym_at(buf, prev, tbl, runs, override_tables, tgt_mb)
 }
 
 /// Reusable VM scratchpad so `re_search_forward`/`backward` run with ZERO per-position allocations.
@@ -1604,35 +1915,42 @@ priv fn vm_scratch_prepare(mut vm: VmScratch, num_groups: u64, num_loops: u64, n
     }
     vm.best_starts.clear()
     vm.best_ends.clear()
-    vm.memo_active = false
+    if vm.memo_active {
+        vm.memo_active = false
+        for i in 0..vm.memo_table.len() {
+            vm.memo_table[i].clear()
+        }
+    }
     vm.memo_total_failures = 0
     vm.memo_max_off = 0
-    for i in 0..vm.memo_table.len() {
-        vm.memo_table[i].clear()
-    }
     vm.steps = 0
 }
 
 priv fn vm_scratch_reset(mut vm: VmScratch) {
-    vm.stack.clear()
-    vm.trail.clear()
-    for i in 0..vm.starts.len() {
+    if !vm.stack.is_empty() { vm.stack.clear() }
+    if !vm.trail.is_empty() { vm.trail.clear() }
+    let ng = vm.starts.len()
+    for i in 0..ng {
         vm.starts[i] = NO_MATCH
         vm.ends[i] = NO_MATCH
     }
-    for elem in mut vm.loop_pos {
-        elem = NO_LOOP_POS
+    let nl = vm.loop_pos.len()
+    for i in 0..nl {
+        vm.loop_pos[i] = NO_LOOP_POS
     }
-    for i in 0..vm.rep_count.len() {
+    let nr = vm.rep_count.len()
+    for i in 0..nr {
         vm.rep_count[i] = 0u32
         vm.rep_pos[i] = NO_LOOP_POS
     }
-    vm.memo_active = false
+    if vm.memo_active {
+        vm.memo_active = false
+        for i in 0..vm.memo_table.len() {
+            vm.memo_table[i].clear()
+        }
+    }
     vm.memo_total_failures = 0
     vm.memo_max_off = 0
-    for i in 0..vm.memo_table.len() {
-        vm.memo_table[i].clear()
-    }
 }
 
 priv fn memo_activate(mut vm: VmScratch, num_splits: u64) {
@@ -1699,6 +2017,8 @@ priv fn vm_exec_at(
     origin: u64,
     end_bound: u64,
     tbl: editor.syntax.SyntaxTable,
+    runs: [editor.syntax.SyntaxPropRun],
+    override_tables: [editor.syntax.SyntaxTable],
     limits: ExecLimits,
     quit_check: () -> bool,
     tgt_mb: bool,
@@ -1828,7 +2148,7 @@ priv fn vm_exec_at(
                         let cp = dec.0
                         let step = if dec.1 > 0 { dec.1 } else { 1 }
                         if pos + step <= end_bound
-                            && charset_matches(prog.charsets[ins.a.to_u64()], cp, tbl, tgt_mb)
+                            && charset_matches(prog.charsets[ins.a.to_u64()], cp, pos, tbl, runs, override_tables, tgt_mb)
                         {
                             pos += step
                             pc += 1
@@ -1855,38 +2175,46 @@ priv fn vm_exec_at(
                     if pos == origin { pc += 1 } else { failed = true }
                 },
                 .WordBound => {
-                    let bef = is_word_before(buf, pos, tbl, tgt_mb)
-                    let aft = is_word_at(buf, pos, tbl, tgt_mb)
-                    if bef != aft { pc += 1 } else { failed = true }
+                    if pos == 0 || pos == buf.len()
+                        || is_word_before(buf, pos, tbl, runs, override_tables, tgt_mb) != is_word_at(buf, pos, tbl, runs, override_tables, tgt_mb)
+                    {
+                        pc += 1
+                    } else {
+                        failed = true
+                    }
                 },
                 .NotWordBound => {
-                    let bef = is_word_before(buf, pos, tbl, tgt_mb)
-                    let aft = is_word_at(buf, pos, tbl, tgt_mb)
-                    if bef == aft { pc += 1 } else { failed = true }
+                    if pos > 0 && pos < buf.len()
+                        && is_word_before(buf, pos, tbl, runs, override_tables, tgt_mb) == is_word_at(buf, pos, tbl, runs, override_tables, tgt_mb)
+                    {
+                        pc += 1
+                    } else {
+                        failed = true
+                    }
                 },
                 .WordBeg => {
-                    if !is_word_before(buf, pos, tbl, tgt_mb) && is_word_at(buf, pos, tbl, tgt_mb) {
+                    if !is_word_before(buf, pos, tbl, runs, override_tables, tgt_mb) && is_word_at(buf, pos, tbl, runs, override_tables, tgt_mb) {
                         pc += 1
                     } else {
                         failed = true
                     }
                 },
                 .WordEnd => {
-                    if is_word_before(buf, pos, tbl, tgt_mb) && !is_word_at(buf, pos, tbl, tgt_mb) {
+                    if is_word_before(buf, pos, tbl, runs, override_tables, tgt_mb) && !is_word_at(buf, pos, tbl, runs, override_tables, tgt_mb) {
                         pc += 1
                     } else {
                         failed = true
                     }
                 },
                 .SymBeg => {
-                    if !is_sym_before(buf, pos, tbl, tgt_mb) && is_sym_at(buf, pos, tbl, tgt_mb) {
+                    if !is_sym_before(buf, pos, tbl, runs, override_tables, tgt_mb) && is_sym_at(buf, pos, tbl, runs, override_tables, tgt_mb) {
                         pc += 1
                     } else {
                         failed = true
                     }
                 },
                 .SymEnd => {
-                    if is_sym_before(buf, pos, tbl, tgt_mb) && !is_sym_at(buf, pos, tbl, tgt_mb) {
+                    if is_sym_before(buf, pos, tbl, runs, override_tables, tgt_mb) && !is_sym_at(buf, pos, tbl, runs, override_tables, tgt_mb) {
                         pc += 1
                     } else {
                         failed = true
@@ -1896,7 +2224,7 @@ priv fn vm_exec_at(
                     if pos < end_bound {
                         let dec = decode_char_mode(buf, pos, tgt_mb)
                         let step = if dec.1 > 0 { dec.1 } else { 1 }
-                        if pos + step <= end_bound && tbl.class_of(dec.0) == editor.syntax.SYNTAX_WORD {
+                        if pos + step <= end_bound && syntax_class_at_props(dec.0, pos, tbl, runs, override_tables) == editor.syntax.SYNTAX_WORD {
                             pos += step
                             pc += 1
                         } else {
@@ -1910,7 +2238,7 @@ priv fn vm_exec_at(
                     if pos < end_bound {
                         let dec = decode_char_mode(buf, pos, tgt_mb)
                         let step = if dec.1 > 0 { dec.1 } else { 1 }
-                        if pos + step <= end_bound && tbl.class_of(dec.0) != editor.syntax.SYNTAX_WORD {
+                        if pos + step <= end_bound && syntax_class_at_props(dec.0, pos, tbl, runs, override_tables) != editor.syntax.SYNTAX_WORD {
                             pos += step
                             pc += 1
                         } else {
@@ -1924,7 +2252,7 @@ priv fn vm_exec_at(
                     if pos < end_bound {
                         let dec = decode_char_mode(buf, pos, tgt_mb)
                         let step = if dec.1 > 0 { dec.1 } else { 1 }
-                        if pos + step <= end_bound && tbl.class_of(dec.0).to_u32() == ins.a {
+                        if pos + step <= end_bound && syntax_class_at_props(dec.0, pos, tbl, runs, override_tables).to_u32() == ins.a {
                             pos += step
                             pc += 1
                         } else {
@@ -1938,7 +2266,7 @@ priv fn vm_exec_at(
                     if pos < end_bound {
                         let dec = decode_char_mode(buf, pos, tgt_mb)
                         let step = if dec.1 > 0 { dec.1 } else { 1 }
-                        if pos + step <= end_bound && tbl.class_of(dec.0).to_u32() != ins.a {
+                        if pos + step <= end_bound && syntax_class_at_props(dec.0, pos, tbl, runs, override_tables).to_u32() != ins.a {
                             pos += step
                             pc += 1
                         } else {
@@ -2226,6 +2554,31 @@ priv fn snapshot_match_data(vm: VmScratch, num_groups: u64) -> MatchData {
 // Public Search, Match, Replace, and Bytecode Serialization APIs
 // =========================================================================
 
+/// Full-featured `looking-at` / `posix-looking-at` with `syntax-table` property overrides.
+pub fn looking_at_props(
+    prog: RegexProg,
+    buf: [u8],
+    pos: u64,
+    tbl: editor.syntax.SyntaxTable,
+    runs: [editor.syntax.SyntaxPropRun],
+    override_tables: [editor.syntax.SyntaxTable],
+    limits: ExecLimits,
+    quit_check: () -> bool,
+    tgt_mb: bool,
+    posix: bool,
+) -> Result<Option<MatchData>, str> {
+    let blen = buf.len()
+    let p = if pos > blen { blen } else { pos }
+    if limits.quit_flag || quit_check() { return .Err("quit") }
+    let ng = prog.num_groups.to_u64()
+    let vm = vm_scratch_new(ng, prog.num_loops.to_u64(), prog.repeats.len())
+    let hit = vm_exec_at(prog, buf, p, p, blen, tbl, runs, override_tables, limits, quit_check, tgt_mb, posix, mut vm)?
+    if hit {
+        return .Ok(.Some(snapshot_match_data(vm, ng)))
+    }
+    .Ok(.None)
+}
+
 /// Full-featured `looking-at` / `posix-looking-at` with target multibyte & POSIX flags.
 pub fn looking_at_opts(
     prog: RegexProg,
@@ -2237,16 +2590,9 @@ pub fn looking_at_opts(
     tgt_mb: bool,
     posix: bool,
 ) -> Result<Option<MatchData>, str> {
-    let blen = buf.len()
-    let p = if pos > blen { blen } else { pos }
-    if limits.quit_flag || quit_check() { return .Err("quit") }
-    let ng = prog.num_groups.to_u64()
-    let vm = vm_scratch_new(ng, prog.num_loops.to_u64(), prog.repeats.len())
-    let hit = vm_exec_at(prog, buf, p, p, blen, tbl, limits, quit_check, tgt_mb, posix, mut vm)?
-    if hit {
-        return .Ok(.Some(snapshot_match_data(vm, ng)))
-    }
-    .Ok(.None)
+    let empty_runs: Vec<editor.syntax.SyntaxPropRun> = Vec.new()
+    let empty_tbls: Vec<editor.syntax.SyntaxTable> = Vec.new()
+    looking_at_props(prog, buf, pos, tbl, empty_runs.view_of(), empty_tbls.view_of(), limits, quit_check, tgt_mb, posix)
 }
 
 /// Tests whether `prog` matches at exact position `pos` (`looking-at`).
@@ -2276,6 +2622,8 @@ priv fn re_search_forward_scratch(
     start: u64,
     bound: u64,
     tbl: editor.syntax.SyntaxTable,
+    runs: [editor.syntax.SyntaxPropRun],
+    override_tables: [editor.syntax.SyntaxTable],
     limits: ExecLimits,
     quit_check: () -> bool,
     tgt_mb: bool,
@@ -2287,6 +2635,7 @@ priv fn re_search_forward_scratch(
     let hi = if bound > blen { blen } else { bound }
     if s > hi { return .Ok(.None) }
     if limits.quit_flag || quit_check() { return .Err("quit") }
+    let use_fastmap = prog.has_fastmap && runs.len() == 0
 
     // Fast pre-checks BEFORE resetting scratch vectors!
     if prog.anchored_buf_beg && s > 0 {
@@ -2310,7 +2659,7 @@ priv fn re_search_forward_scratch(
 
     // Fast path 1: `\`` anchored to beginning of buffer
     if prog.anchored_buf_beg {
-        let hit = vm_exec_at(prog, buf, 0, s, hi, tbl, limits, quit_check, tgt_mb, posix, mut vm)?
+        let hit = vm_exec_at(prog, buf, 0, s, hi, tbl, runs, override_tables, limits, quit_check, tgt_mb, posix, mut vm)?
         if hit { return .Ok(.Some(snapshot_match_data(vm, ng))) }
         return .Ok(.None)
     }
@@ -2324,8 +2673,8 @@ priv fn re_search_forward_scratch(
             pos = nl + 1
         }
         while pos <= hi {
-            if !prog.has_fastmap || (pos < hi && prog.fastmap[buf[pos].to_u64()] != 0) {
-                let hit = vm_exec_at(prog, buf, pos, s, hi, tbl, limits, quit_check, tgt_mb, posix, mut vm)?
+            if !use_fastmap || (pos < hi && prog.fastmap[buf[pos].to_u64()] != 0) {
+                let hit = vm_exec_at(prog, buf, pos, s, hi, tbl, runs, override_tables, limits, quit_check, tgt_mb, posix, mut vm)?
                 if hit { return .Ok(.Some(snapshot_match_data(vm, ng))) }
             }
             if pos >= hi { break }
@@ -2340,7 +2689,7 @@ priv fn re_search_forward_scratch(
     if prog.prefix_byte is .Some(pb) {
         let pos = first_cand
         while pos < hi {
-            let hit = vm_exec_at(prog, buf, pos, s, hi, tbl, limits, quit_check, tgt_mb, posix, mut vm)?
+            let hit = vm_exec_at(prog, buf, pos, s, hi, tbl, runs, override_tables, limits, quit_check, tgt_mb, posix, mut vm)?
             if hit { return .Ok(.Some(snapshot_match_data(vm, ng))) }
             pos += 1
             if pos >= hi { break }
@@ -2352,8 +2701,8 @@ priv fn re_search_forward_scratch(
     // General path with 256-byte fastmap skip (note: `has_fastmap` implies empty string cannot match!)
     let pos = s
     while pos <= hi {
-        if !prog.has_fastmap || (pos < hi && prog.fastmap[buf[pos].to_u64()] != 0) {
-            let hit = vm_exec_at(prog, buf, pos, s, hi, tbl, limits, quit_check, tgt_mb, posix, mut vm)?
+        if !use_fastmap || (pos < hi && prog.fastmap[buf[pos].to_u64()] != 0) {
+            let hit = vm_exec_at(prog, buf, pos, s, hi, tbl, runs, override_tables, limits, quit_check, tgt_mb, posix, mut vm)?
             if hit { return .Ok(.Some(snapshot_match_data(vm, ng))) }
         }
         if pos >= hi { break }
@@ -2365,6 +2714,24 @@ priv fn re_search_forward_scratch(
         }
     }
     .Ok(.None)
+}
+
+/// Full-featured forward regex search supporting `syntax-table` text properties, unibyte/multibyte, and POSIX.
+pub fn re_search_forward_props(
+    prog: RegexProg,
+    buf: [u8],
+    start: u64,
+    bound: u64,
+    tbl: editor.syntax.SyntaxTable,
+    runs: [editor.syntax.SyntaxPropRun],
+    override_tables: [editor.syntax.SyntaxTable],
+    limits: ExecLimits,
+    quit_check: () -> bool,
+    tgt_mb: bool,
+    posix: bool,
+) -> Result<Option<MatchData>, str> {
+    let vm = vm_scratch_new(0, 0, 0)
+    re_search_forward_scratch(prog, buf, start, bound, tbl, runs, override_tables, limits, quit_check, tgt_mb, posix, mut vm)
 }
 
 /// Full-featured forward regex search supporting unibyte/multibyte target and POSIX leftmost-longest.
@@ -2379,8 +2746,10 @@ pub fn re_search_forward_opts(
     tgt_mb: bool,
     posix: bool,
 ) -> Result<Option<MatchData>, str> {
+    let empty_runs: Vec<editor.syntax.SyntaxPropRun> = Vec.new()
+    let empty_tbls: Vec<editor.syntax.SyntaxTable> = Vec.new()
     let vm = vm_scratch_new(0, 0, 0)
-    re_search_forward_scratch(prog, buf, start, bound, tbl, limits, quit_check, tgt_mb, posix, mut vm)
+    re_search_forward_scratch(prog, buf, start, bound, tbl, empty_runs.view_of(), empty_tbls.view_of(), limits, quit_check, tgt_mb, posix, mut vm)
 }
 
 /// Forward regex search over `buf[start..bound]` with explicit step/stack limits and `quit_check`.
@@ -2406,6 +2775,60 @@ pub fn re_search_forward(
     re_search_forward_opts(prog, buf, start, bound, tbl, ExecLimits.default(), { => false }, true, false)
 }
 
+/// Full-featured backward regex search supporting `syntax-table` text properties, unibyte/multibyte, and POSIX.
+pub fn re_search_backward_props(
+    prog: RegexProg,
+    buf: [u8],
+    start: u64,
+    bound: u64,
+    tbl: editor.syntax.SyntaxTable,
+    runs: [editor.syntax.SyntaxPropRun],
+    override_tables: [editor.syntax.SyntaxTable],
+    limits: ExecLimits,
+    quit_check: () -> bool,
+    tgt_mb: bool,
+    posix: bool,
+) -> Result<Option<MatchData>, str> {
+    let blen = buf.len()
+    let hi = if start > blen { blen } else { start }
+    let lo = if bound > blen { blen } else { bound }
+    if lo > hi { return .Ok(.None) }
+    if limits.quit_flag || quit_check() { return .Err("quit") }
+    let use_fastmap = prog.has_fastmap && runs.len() == 0
+
+    let ng = prog.num_groups.to_u64()
+    let vm = vm_scratch_new(ng, prog.num_loops.to_u64(), prog.repeats.len())
+
+    if prog.anchored_buf_beg {
+        if lo == 0 {
+            let hit = vm_exec_at(prog, buf, 0, hi, hi, tbl, runs, override_tables, limits, quit_check, tgt_mb, posix, mut vm)?
+            if hit { return .Ok(.Some(snapshot_match_data(vm, ng))) }
+        }
+        return .Ok(.None)
+    }
+
+    let pos = hi
+    while true {
+        let try_here = if prog.anchored_bol {
+            pos == 0 || buf[pos - 1] == '\n'
+        } else if prog.prefix_byte is .Some(pb) {
+            pos < hi && buf[pos] == pb
+        } else if use_fastmap {
+            pos == hi || prog.fastmap[buf[pos].to_u64()] != 0
+        } else {
+            true
+        }
+        if try_here {
+            let hit = vm_exec_at(prog, buf, pos, hi, hi, tbl, runs, override_tables, limits, quit_check, tgt_mb, posix, mut vm)?
+            if hit { return .Ok(.Some(snapshot_match_data(vm, ng))) }
+        }
+        if pos <= lo { break }
+        pos = prev_char_pos_mode(buf, pos, tgt_mb)
+        if pos < lo { break }
+    }
+    .Ok(.None)
+}
+
 /// Full-featured backward regex search supporting unibyte/multibyte target and POSIX leftmost-longest.
 pub fn re_search_backward_opts(
     prog: RegexProg,
@@ -2418,43 +2841,9 @@ pub fn re_search_backward_opts(
     tgt_mb: bool,
     posix: bool,
 ) -> Result<Option<MatchData>, str> {
-    let blen = buf.len()
-    let hi = if start > blen { blen } else { start }
-    let lo = if bound > blen { blen } else { bound }
-    if lo > hi { return .Ok(.None) }
-    if limits.quit_flag || quit_check() { return .Err("quit") }
-
-    let ng = prog.num_groups.to_u64()
-    let vm = vm_scratch_new(ng, prog.num_loops.to_u64(), prog.repeats.len())
-
-    if prog.anchored_buf_beg {
-        if lo == 0 {
-            let hit = vm_exec_at(prog, buf, 0, hi, hi, tbl, limits, quit_check, tgt_mb, posix, mut vm)?
-            if hit { return .Ok(.Some(snapshot_match_data(vm, ng))) }
-        }
-        return .Ok(.None)
-    }
-
-    let pos = hi
-    while true {
-        let try_here = if prog.anchored_bol {
-            pos == 0 || buf[pos - 1] == '\n'
-        } else if prog.prefix_byte is .Some(pb) {
-            pos < hi && buf[pos] == pb
-        } else if prog.has_fastmap {
-            pos == hi || prog.fastmap[buf[pos].to_u64()] != 0
-        } else {
-            true
-        }
-        if try_here {
-            let hit = vm_exec_at(prog, buf, pos, hi, hi, tbl, limits, quit_check, tgt_mb, posix, mut vm)?
-            if hit { return .Ok(.Some(snapshot_match_data(vm, ng))) }
-        }
-        if pos <= lo { break }
-        pos = prev_char_pos_mode(buf, pos, tgt_mb)
-        if pos < lo { break }
-    }
-    .Ok(.None)
+    let empty_runs: Vec<editor.syntax.SyntaxPropRun> = Vec.new()
+    let empty_tbls: Vec<editor.syntax.SyntaxTable> = Vec.new()
+    re_search_backward_props(prog, buf, start, bound, tbl, empty_runs.view_of(), empty_tbls.view_of(), limits, quit_check, tgt_mb, posix)
 }
 
 /// Backward regex search over `buf[bound..start]` with explicit step/stack limits and `quit_check`.
@@ -2550,10 +2939,12 @@ pub fn string_match(
 // =========================================================================
 
 priv fn classify_match_case(matched: [u8]) -> u8 {
+    // 1:1 GNU Emacs `search.c:2446-2510`:
     // Returns: 0 = leave as-is, 1 = ALL UPPER, 2 = Capitalized
-    let has_upper: bool = false
-    let has_lower: bool = false
-    let all_words_cap: bool = true
+    let some_upper: bool = false
+    let some_lower: bool = false
+    let some_multiletter_word: bool = false
+    let some_nonupper_initial: bool = false
     let in_word: bool = false
     let pos: u64 = 0
     while pos < matched.len() {
@@ -2563,21 +2954,24 @@ priv fn classify_match_case(matched: [u8]) -> u8 {
         if editor.casefiddle.is_word_char(cp) {
             let up = editor.casefiddle.is_upper_char(cp)
             let lo = editor.casefiddle.is_lower_char(cp)
-            if up { has_upper = true }
-            if lo { has_lower = true }
-            if !in_word {
-                if lo { all_words_cap = false }
-                in_word = true
+            if lo {
+                some_lower = true
+                if !in_word { some_nonupper_initial = true } else { some_multiletter_word = true }
+            } else if up {
+                some_upper = true
+                if in_word { some_multiletter_word = true }
             } else {
-                if up { all_words_cap = false }
+                if !in_word { some_nonupper_initial = true }
             }
+            in_word = true
         } else {
             in_word = false
         }
         pos += step
     }
-    if has_upper && !has_lower { return 1 }
-    if has_upper && has_lower && all_words_cap { return 2 }
+    if !some_lower && some_multiletter_word { return 1 }
+    if !some_nonupper_initial && some_multiletter_word { return 2 }
+    if !some_nonupper_initial && some_upper { return 1 }
     0
 }
 
@@ -2635,6 +3029,11 @@ pub fn expand_replacement_subexp(
                     i += 2
                 } else if nx == '\\' {
                     raw.push('\\')
+                    i += 2
+                } else if nx == '?' {
+                    // 1:1 GNU Emacs `search.c:2567`: `\?` in replacement text is valid and kept as `\?`
+                    raw.push('\\')
+                    raw.push('?')
                     i += 2
                 } else {
                     return .Err("Invalid use of '\\' in replacement text")
@@ -2710,6 +3109,8 @@ pub struct RegexCacheEntry {
 pub struct RegexCache {
     pub entries: Vec<RegexCacheEntry>
     pub clock: u64
+    pub last_slot: u64
+    pub prev_slot: u64
     priv scratch: VmScratch
 }
 
@@ -2726,10 +3127,14 @@ priv fn empty_prog() -> RegexProg {
         can_memoize: false,
         anchored_bol: false,
         anchored_buf_beg: false,
+        anchored_buf_end: false,
+        uses_syntax: false,
         prefix_byte: .None,
         req_byte: .None,
         fastmap: Vec.new(),
         has_fastmap: false,
+        end_fastmap: Vec.new(),
+        has_end_fastmap: false,
     }
 }
 
@@ -2747,7 +3152,7 @@ pub fn RegexCache.new() -> RegexCache {
             prog: empty_prog(),
         })
     }
-    RegexCache { entries: entries, clock: 0, scratch: vm_scratch_new(0, 0, 0) }
+    RegexCache { entries: entries, clock: 0, last_slot: 0, prev_slot: 1, scratch: vm_scratch_new(0, 0, 0) }
 }
 
 priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
@@ -2789,6 +3194,37 @@ pub fn RegexCache.get_or_compile_id(
     pat_mb: bool,
 ) -> Result<u64, str> {
     let n = cache.entries.len()
+    // O(1) 2-slot MRU fast hit (covers alternating 2-regex loops like `char-from-name` with 0 scans!)
+    let s0 = cache.last_slot
+    if s0 < n && cache.entries[s0].used && cache.entries[s0].case_fold == case_fold && cache.entries[s0].pat_mb == pat_mb {
+        if (pat_id != runtime.value.V_UNBOUND && cache.entries[s0].pat_id == pat_id && cache.entries[s0].pat_epoch == pat_epoch)
+            || bytes_eq(cache.entries[s0].pattern, pattern)
+        {
+            cache.clock += 1
+            cache.entries[s0].stamp = cache.clock
+            if pat_id != runtime.value.V_UNBOUND {
+                cache.entries[s0].pat_id = pat_id
+                cache.entries[s0].pat_epoch = pat_epoch
+            }
+            return .Ok(s0)
+        }
+    }
+    let s1 = cache.prev_slot
+    if s1 < n && s1 != s0 && cache.entries[s1].used && cache.entries[s1].case_fold == case_fold && cache.entries[s1].pat_mb == pat_mb {
+        if (pat_id != runtime.value.V_UNBOUND && cache.entries[s1].pat_id == pat_id && cache.entries[s1].pat_epoch == pat_epoch)
+            || bytes_eq(cache.entries[s1].pattern, pattern)
+        {
+            cache.clock += 1
+            cache.entries[s1].stamp = cache.clock
+            if pat_id != runtime.value.V_UNBOUND {
+                cache.entries[s1].pat_id = pat_id
+                cache.entries[s1].pat_epoch = pat_epoch
+            }
+            cache.prev_slot = s0
+            cache.last_slot = s1
+            return .Ok(s1)
+        }
+    }
     if pat_id != runtime.value.V_UNBOUND {
         for i in 0..n {
             if cache.entries[i].used
@@ -2799,6 +3235,10 @@ pub fn RegexCache.get_or_compile_id(
             {
                 cache.clock += 1
                 cache.entries[i].stamp = cache.clock
+                if i != cache.last_slot {
+                    cache.prev_slot = cache.last_slot
+                    cache.last_slot = i
+                }
                 return .Ok(i)
             }
         }
@@ -2816,6 +3256,10 @@ pub fn RegexCache.get_or_compile_id(
                 cache.entries[i].stamp = cache.clock
                 cache.entries[i].pat_id = pat_id
                 cache.entries[i].pat_epoch = pat_epoch
+                if i != cache.last_slot {
+                    cache.prev_slot = cache.last_slot
+                    cache.last_slot = i
+                }
                 return .Ok(i)
             }
             if !found_free && cache.entries[i].stamp < oldest_stamp {
@@ -2840,6 +3284,10 @@ pub fn RegexCache.get_or_compile_id(
         stamp: cache.clock,
         pattern: pat_copy,
         prog: prog,
+    }
+    if victim != cache.last_slot {
+        cache.prev_slot = cache.last_slot
+        cache.last_slot = victim
     }
     .Ok(victim)
 }
@@ -2869,15 +3317,143 @@ pub fn RegexCache.exec_slot_forward(
             return .Ok(.None)
         }
     }
+    if cache.entries[slot].prog.anchored_buf_end {
+        if hi < blen { return .Ok(.None) }
+        if cache.entries[slot].prog.has_end_fastmap {
+            if blen == 0 || cache.entries[slot].prog.end_fastmap[buf[blen - 1].to_u64()] == 0 {
+                return .Ok(.None)
+            }
+        }
+    }
     if cache.entries[slot].prog.req_byte is .Some(rb) {
         if std.bytes.find_byte(buf, s, hi, rb) >= hi { return .Ok(.None) }
     }
     if cache.entries[slot].prog.prefix_byte is .Some(pb) {
         if std.bytes.find_byte(buf, s, hi, pb) >= hi { return .Ok(.None) }
     }
+    let empty_runs: Vec<editor.syntax.SyntaxPropRun> = Vec.new()
+    let empty_tbls: Vec<editor.syntax.SyntaxTable> = Vec.new()
     let sc = std.mem.replace(mut cache.scratch, vm_scratch_new(0, 0, 0))
     let res = re_search_forward_scratch(
-        cache.entries[slot].prog, buf, start, bound, tbl, limits, quit_check, tgt_mb, posix, mut sc,
+        cache.entries[slot].prog, buf, start, bound, tbl, empty_runs.view_of(), empty_tbls.view_of(), limits, quit_check, tgt_mb, posix, mut sc,
+    )
+    cache.scratch = move sc
+    res
+}
+
+priv fn re_search_forward_start_only_scratch(
+    prog: RegexProg,
+    buf: [u8],
+    s: u64,
+    hi: u64,
+    first_cand: u64,
+    tbl: editor.syntax.SyntaxTable,
+    limits: ExecLimits,
+    quit_check: () -> bool,
+    tgt_mb: bool,
+    posix: bool,
+    mut sc: VmScratch,
+) -> Result<Option<u64>, str> {
+    let empty_runs: Vec<editor.syntax.SyntaxPropRun> = Vec.new()
+    let empty_tbls: Vec<editor.syntax.SyntaxTable> = Vec.new()
+    let ng = prog.num_groups.to_u64()
+    vm_scratch_prepare(mut sc, ng, prog.num_loops.to_u64(), prog.repeats.len())
+    if prog.anchored_buf_beg {
+        let hit = vm_exec_at(prog, buf, 0, s, hi, tbl, empty_runs.view_of(), empty_tbls.view_of(), limits, quit_check, tgt_mb, posix, mut sc)?
+        return if hit { .Ok(.Some(if sc.starts.len() > 0 { sc.starts[0] } else { 0 })) } else { .Ok(.None) }
+    }
+    if prog.anchored_bol {
+        let pos = s
+        if pos > 0 && buf[pos - 1] != '\n' {
+            let nl = std.bytes.find_byte(buf, pos, hi, '\n')
+            if nl >= hi { return .Ok(.None) }
+            pos = nl + 1
+        }
+        while pos <= hi {
+            if !prog.has_fastmap || (pos < hi && prog.fastmap[buf[pos].to_u64()] != 0) {
+                let hit = vm_exec_at(prog, buf, pos, s, hi, tbl, empty_runs.view_of(), empty_tbls.view_of(), limits, quit_check, tgt_mb, posix, mut sc)?
+                if hit { return .Ok(.Some(if sc.starts.len() > 0 { sc.starts[0] } else { pos })) }
+            }
+            if pos >= hi { break }
+            let nl = std.bytes.find_byte(buf, pos, hi, '\n')
+            if nl >= hi { break }
+            pos = nl + 1
+        }
+        return .Ok(.None)
+    }
+    if prog.prefix_byte is .Some(pb) {
+        let pos = first_cand
+        while pos < hi {
+            let hit = vm_exec_at(prog, buf, pos, s, hi, tbl, empty_runs.view_of(), empty_tbls.view_of(), limits, quit_check, tgt_mb, posix, mut sc)?
+            if hit { return .Ok(.Some(if sc.starts.len() > 0 { sc.starts[0] } else { pos })) }
+            pos += 1
+            if pos >= hi { break }
+            pos = std.bytes.find_byte(buf, pos, hi, pb)
+        }
+        return .Ok(.None)
+    }
+    let pos = s
+    while pos <= hi {
+        if !prog.has_fastmap || (pos < hi && prog.fastmap[buf[pos].to_u64()] != 0) {
+            let hit = vm_exec_at(prog, buf, pos, s, hi, tbl, empty_runs.view_of(), empty_tbls.view_of(), limits, quit_check, tgt_mb, posix, mut sc)?
+            if hit { return .Ok(.Some(if sc.starts.len() > 0 { sc.starts[0] } else { pos })) }
+        }
+        if pos >= hi { break }
+        if !tgt_mb || buf[pos] < 128 {
+            pos += 1
+        } else {
+            let step = editor.casefiddle.decode_utf8(buf, pos).1
+            pos += if step > 0 { step } else { 1 }
+        }
+    }
+    .Ok(.None)
+}
+
+/// Zero-allocation forward search returning ONLY group-0 start byte offset (for `inhibit-changing-match-data` & `find-file-name-handler`).
+pub fn RegexCache.exec_slot_forward_start_only(
+    mut cache: RegexCache,
+    slot: u64,
+    buf: [u8],
+    start: u64,
+    bound: u64,
+    tbl: editor.syntax.SyntaxTable,
+    limits: ExecLimits,
+    quit_check: () -> bool,
+    tgt_mb: bool,
+    posix: bool,
+) -> Result<Option<u64>, str> {
+    let blen = buf.len()
+    let s = if start > blen { blen } else { start }
+    let hi = if bound > blen { blen } else { bound }
+    if s > hi { return .Ok(.None) }
+    if limits.quit_flag || quit_check() { return .Err("quit") }
+    if cache.entries[slot].prog.anchored_buf_beg {
+        if s > 0 { return .Ok(.None) }
+        if cache.entries[slot].prog.has_fastmap && (blen == 0 || cache.entries[slot].prog.fastmap[buf[0].to_u64()] == 0) {
+            return .Ok(.None)
+        }
+    }
+    if cache.entries[slot].prog.anchored_buf_end {
+        if hi < blen { return .Ok(.None) }
+        if cache.entries[slot].prog.has_end_fastmap {
+            if blen == 0 || cache.entries[slot].prog.end_fastmap[buf[blen - 1].to_u64()] == 0 {
+                return .Ok(.None)
+            }
+        }
+    }
+    if cache.entries[slot].prog.req_byte is .Some(rb) {
+        if std.bytes.find_byte(buf, s, hi, rb) >= hi { return .Ok(.None) }
+    }
+    let first_cand: u64 = if cache.entries[slot].prog.prefix_byte is .Some(pb) {
+        let c0 = std.bytes.find_byte(buf, s, hi, pb)
+        if c0 >= hi { return .Ok(.None) }
+        c0
+    } else {
+        s
+    }
+    let sc = std.mem.replace(mut cache.scratch, vm_scratch_new(0, 0, 0))
+    let res = re_search_forward_start_only_scratch(
+        cache.entries[slot].prog, buf, s, hi, first_cand, tbl, limits, quit_check, tgt_mb, posix, mut sc,
     )
     cache.scratch = move sc
     res

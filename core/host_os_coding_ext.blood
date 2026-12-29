@@ -289,7 +289,7 @@ priv fn sym_name(vm: runtime.gc.Vm, v: u64) -> Option<str> {
     if runtime.symbol.sym_id_of(v) is .Some(sid) {
         let i = sid.to_u64()
         if i < vm.syms.len() {
-            return .Some(vm.syms[i].name.clone())
+            return .Some(vm.sym_names[i].clone())
         }
     }
     .None
@@ -801,6 +801,7 @@ priv fn builtin_charset_list(name: str) -> Option<Vec<str>> {
         .None => return .None,
     }
     match cid {
+        .Utf8Emacs | .Utf8EmacsUnix | .Utf8EmacsDos | .Utf8EmacsMac => .Some(Vec.new()),
         .Utf8 | .Utf8Unix | .Utf8Dos | .Utf8Mac | .Utf8WithSignature | .Utf8WithSignatureUnix | .Utf8WithSignatureDos | .Utf8WithSignatureMac
         | .Utf16 | .Utf16Le | .Utf16Be | .Utf16LeWithSignature | .Utf16BeWithSignature | .Utf16LeUnix | .Utf16LeDos | .Utf16BeUnix | .Utf16BeDos
         | .Utf16LeWithSignatureUnix | .Utf16LeWithSignatureDos | .Utf16LeWithSignatureMac
@@ -815,6 +816,14 @@ priv fn builtin_charset_list(name: str) -> Option<Vec<str>> {
             let l = Vec.with_capacity(4)
             l.push("ascii")
             l.push("latin-iso8859-1")
+            l.push("eight-bit-control")
+            l.push("eight-bit-graphic")
+            .Some(l)
+        },
+        .Latin9 | .Latin9Unix | .Latin9Dos | .Latin9Mac => {
+            let l = Vec.with_capacity(4)
+            l.push("ascii")
+            l.push("latin-iso8859-15")
             l.push("eight-bit-control")
             l.push("eight-bit-graphic")
             .Some(l)
@@ -837,6 +846,13 @@ priv fn builtin_charset_list(name: str) -> Option<Vec<str>> {
             let l = Vec.with_capacity(3)
             l.push("ascii")
             l.push("windows-1252")
+            l.push("eight-bit-graphic")
+            .Some(l)
+        },
+        .Windows1255 | .Windows1255Unix | .Windows1255Dos | .Windows1255Mac => {
+            let l = Vec.with_capacity(3)
+            l.push("ascii")
+            l.push("windows-1255")
             l.push("eight-bit-graphic")
             .Some(l)
         },
@@ -1197,7 +1213,7 @@ priv fn subr_find_coding_systems_region_internal(
     for i in 0..keys_copy.len() {
         let ki = keys_copy[i].to_u64()
         if ki >= vm.syms.len() { continue }
-        if text.coding_full.coding_system_p(vm.syms[ki].name) { continue }
+        if text.coding_full.coding_system_p(vm.sym_names[ki]) { continue }
         let sv = runtime.symbol.sym_val_of(keys_copy[i])
         if coding_prop(vm, sv, ":name") != sv { continue }
         let dup = false
@@ -1362,7 +1378,7 @@ priv fn subr_find_operation_coding_system(
         return sig_err_msg(mut vm, quoted_msg("Invalid argument ${ti + 1} of operation ", op_name, ""))
     }
     let target = if runtime.value.is_cons(target_raw) { vm.car_fast(target_raw) } else { target_raw }
-    let chain = if is_ifile || is_named_sym(vm, operation, "write_region") {
+    let chain = if is_ifile || is_named_sym(vm, operation, "write-region") {
         get_var_val(vm, "file-coding-system-alist")
     } else if is_net {
         get_var_val(vm, "network-coding-system-alist")
@@ -2595,6 +2611,7 @@ priv fn resolve_ccl_prog(mut vm: runtime.gc.Vm, v: u64) -> Result<CclResolved, b
         .None => return .Err(false),
     }
     let idx_key = soft_sym(vm, "ccl-program-idx")
+    let tht_key = soft_sym(vm, "translation-hash-table-id")
     let table = ccl_table(vm)
     let out: Vec<i32> = Vec.with_capacity(items.len())
     let had_symbols = false
@@ -2605,12 +2622,38 @@ priv fn resolve_ccl_prog(mut vm: runtime.gc.Vm, v: u64) -> Result<CclResolved, b
                 .Some(n) => out.push(n),
                 .None => return .Err(false),
             }
-        } else if runtime.value.is_sym(e) && idx_key != runtime.value.V_NIL && is_vector(vm, table) {
+        } else if runtime.value.is_sym(e) {
             had_symbols = true
-            let idx = plist_get(vm, get_sym_plist(vm, e), idx_key)
-            if !runtime.value.is_fix(idx) || runtime.value.as_fix(idx) < 0 { return .Err(false) }
-            let slot = vector_get(vm, table, runtime.value.as_fix(idx).to_u64())
-            match ccl_fixnum_elem(vm, vector_get(vm, slot, 2)) {
+            let pl = get_sym_plist(vm, e)
+            let resolved_sym = false
+            if tht_key != runtime.value.V_NIL {
+                let tid = plist_get(vm, pl, tht_key)
+                if runtime.value.is_fix(tid) && runtime.value.as_fix(tid) >= 0 {
+                    out.push(runtime.value.as_fix(tid).to_i32())
+                    resolved_sym = true
+                }
+            }
+            if !resolved_sym {
+                if idx_key == runtime.value.V_NIL || !is_vector(vm, table) { return .Err(false) }
+                let idx = plist_get(vm, pl, idx_key)
+                if !runtime.value.is_fix(idx) || runtime.value.as_fix(idx) < 0 { return .Err(false) }
+                let slot = vector_get(vm, table, runtime.value.as_fix(idx).to_u64())
+                match ccl_fixnum_elem(vm, vector_get(vm, slot, 2)) {
+                    .Some(n) => out.push(n),
+                    .None => return .Err(false),
+                }
+            }
+        } else if runtime.value.is_cons(e) {
+            // GNU Emacs `ccl.c:resolve_symbol_ccl_program`: `(SYM . PROP)` -> `(get SYM PROP)`
+            // e.g. `(g90 . translation-hash-table-id)` emitted by `ccl-compile` for `lookup-integer`.
+            let sym_v = vm.car_fast(e)
+            let prop_v = vm.cdr_fast(e)
+            if !runtime.value.is_sym(sym_v) || !runtime.value.is_sym(prop_v) {
+                return .Err(false)
+            }
+            had_symbols = true
+            let pv = plist_get(vm, get_sym_plist(vm, sym_v), prop_v)
+            match ccl_fixnum_elem(vm, pv) {
                 .Some(n) => out.push(n),
                 .None => return .Err(false),
             }
@@ -2695,6 +2738,42 @@ priv fn ccl_reg_value(vm: runtime.gc.Vm, v: u64) -> i32 {
     f.to_i32()
 }
 
+priv fn collect_ccl_translation_hash_entries(vm: runtime.gc.Vm) -> Vec<(i32, i32, i32)> {
+    let entries: Vec<(i32, i32, i32)> = Vec.new()
+    let thtv_sym = soft_sym(vm, "translation-hash-table-vector")
+    if thtv_sym == runtime.value.V_NIL { return entries }
+    let thtv = match runtime.obarray.symbol_value(vm, thtv_sym) {
+        .Ok(v) => v,
+        .Err(_) => return entries,
+    }
+    if !is_vector(vm, thtv) { return entries }
+    let n = vector_len(vm, thtv)
+    for tid in 0..n {
+        let slot = vector_get(vm, thtv, tid)
+        if !runtime.value.is_cons(slot) { continue }
+        let ht_v = vm.cdr_fast(slot)
+        if !runtime.value.is_veclike(ht_v) { continue }
+        let vi = runtime.value.as_idx(ht_v)
+        if vi >= vm.veclikes.len() { continue }
+        if vm.veclikes[vi] is .HashTable(hid) {
+            let hi = hid.to_u64()
+            if hi < vm.hash_tables.len() {
+                let hcap = vm.hash_tables[hi].keys.len()
+                for k in 0..hcap {
+                    if vm.hash_tables[hi].ctrl[k] < 128u8 {
+                        let kv = vm.hash_tables[hi].keys[k]
+                        let vv = vm.hash_tables[hi].vals[k]
+                        if runtime.value.is_fix(kv) && runtime.value.is_fix(vv) {
+                            entries.push((tid.to_i32(), runtime.value.as_fix(kv).to_i32(), runtime.value.as_fix(vv).to_i32()))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    entries
+}
+
 // 1558: (ccl-execute CCL-PROGRAM REGISTERS) -> nil, REGISTERS updated in place
 priv fn subr_ccl_execute(
     mut vm: runtime.gc.Vm,
@@ -2711,7 +2790,8 @@ priv fn subr_ccl_execute(
     if vector_len(vm, reg) != 8 { return sig_err_msg(mut vm, "Length of vector REGISTERS is not 8") }
     let regs: Vec<i32> = Vec.with_capacity(8)
     for i in 0..8u64 { regs.push(ccl_reg_value(vm, vector_get(vm, reg, i))) }
-    match text.ccl.ccl_execute(prog.view_of(), mut regs) {
+    let tbl_entries = collect_ccl_translation_hash_entries(vm)
+    match text.ccl.ccl_execute_with_tables(prog.view_of(), mut regs, tbl_entries.view_of()) {
         .Ok(_) => {},
         .Err(e) => return sig_ccl_error(mut vm, e),
     }

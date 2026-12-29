@@ -778,7 +778,7 @@ priv fn is_sym_named(vm: runtime.gc.Vm, v: u64, name: str) -> bool {
     if opt is .Some(sid) {
         let i: u64 = sid.to_u64()
         if i < vm.syms.len() {
-            return vm.syms[i].name == name
+            return vm.sym_names[i] == name
         }
     }
     false
@@ -888,26 +888,40 @@ priv fn symbol_to_inotifymask(vm: runtime.gc.Vm, sym: u64) -> Option<u32> {
     let .Some(sid) = runtime.symbol.sym_id_of(sym) else { return .None }
     let si = sid.to_u64()
     if si >= vm.syms.len() { return .None }
-    let nm = vm.syms[si].name.clone()
-    if nm == "access" { return .Some(os_layer.notify.IN_ACCESS) }
-    if nm == "attrib" { return .Some(os_layer.notify.IN_ATTRIB) }
-    if nm == "close-write" { return .Some(os_layer.notify.IN_CLOSE_WRITE) }
-    if nm == "close-nowrite" { return .Some(os_layer.notify.IN_CLOSE_NOWRITE) }
-    if nm == "create" { return .Some(os_layer.notify.IN_CREATE) }
-    if nm == "delete" { return .Some(os_layer.notify.IN_DELETE) }
-    if nm == "delete-self" { return .Some(os_layer.notify.IN_DELETE_SELF) }
-    if nm == "modify" { return .Some(os_layer.notify.IN_MODIFY) }
-    if nm == "move-self" { return .Some(os_layer.notify.IN_MOVE_SELF) }
-    if nm == "moved-from" { return .Some(os_layer.notify.IN_MOVED_FROM) }
-    if nm == "moved-to" { return .Some(os_layer.notify.IN_MOVED_TO) }
-    if nm == "open" { return .Some(os_layer.notify.IN_OPEN) }
-    if nm == "move" { return .Some(IN_MOVE_MASK) }
-    if nm == "close" { return .Some(IN_CLOSE_MASK) }
-    if nm == "dont-follow" { return .Some(os_layer.notify.IN_DONT_FOLLOW) }
-    if nm == "onlydir" { return .Some(os_layer.notify.IN_ONLYDIR) }
-    if nm == "ignored" { return .Some(os_layer.notify.IN_IGNORED) }
-    if nm == "unmount" { return .Some(os_layer.notify.IN_UNMOUNT) }
-    if nm == "all-events" { return .Some(IN_ALL_EVENTS_MASK) }
+    let nm: [u8] = vm.sym_names[si]
+    if nm.is_empty() { return .None }
+    let b0 = nm[0]
+    if b0 == 'c' {
+        if vm.sym_names[si] == "create" { return .Some(os_layer.notify.IN_CREATE) }
+        if vm.sym_names[si] == "close" { return .Some(IN_CLOSE_MASK) }
+        if vm.sym_names[si] == "close-write" { return .Some(os_layer.notify.IN_CLOSE_WRITE) }
+        if vm.sym_names[si] == "close-nowrite" { return .Some(os_layer.notify.IN_CLOSE_NOWRITE) }
+        return .None
+    }
+    if b0 == 'd' {
+        if vm.sym_names[si] == "delete" { return .Some(os_layer.notify.IN_DELETE) }
+        if vm.sym_names[si] == "delete-self" { return .Some(os_layer.notify.IN_DELETE_SELF) }
+        if vm.sym_names[si] == "dont-follow" { return .Some(os_layer.notify.IN_DONT_FOLLOW) }
+        return .None
+    }
+    if b0 == 'm' {
+        if vm.sym_names[si] == "modify" { return .Some(os_layer.notify.IN_MODIFY) }
+        if vm.sym_names[si] == "move" { return .Some(IN_MOVE_MASK) }
+        if vm.sym_names[si] == "move-self" { return .Some(os_layer.notify.IN_MOVE_SELF) }
+        if vm.sym_names[si] == "moved-from" { return .Some(os_layer.notify.IN_MOVED_FROM) }
+        if vm.sym_names[si] == "moved-to" { return .Some(os_layer.notify.IN_MOVED_TO) }
+        return .None
+    }
+    if b0 == 'a' {
+        if vm.sym_names[si] == "attrib" { return .Some(os_layer.notify.IN_ATTRIB) }
+        if vm.sym_names[si] == "access" { return .Some(os_layer.notify.IN_ACCESS) }
+        if vm.sym_names[si] == "all-events" { return .Some(IN_ALL_EVENTS_MASK) }
+        return .None
+    }
+    if vm.sym_names[si] == "open" { return .Some(os_layer.notify.IN_OPEN) }
+    if vm.sym_names[si] == "onlydir" { return .Some(os_layer.notify.IN_ONLYDIR) }
+    if vm.sym_names[si] == "ignored" { return .Some(os_layer.notify.IN_IGNORED) }
+    if vm.sym_names[si] == "unmount" { return .Some(os_layer.notify.IN_UNMOUNT) }
     .None
 }
 
@@ -991,6 +1005,8 @@ priv fn close_inotify_if_empty(mut vm: runtime.gc.Vm) needs { std.sys.Fs } {
         std.sys.pal_watch_linux_close(vm.host[0].inotify_ifd, vm.host[0].inotify_ep)
         vm.host[0].inotify_ifd = -1
         vm.host[0].inotify_ep = -1
+        vm.host[0].inotify_max_wd = 0
+        vm.host[0].inotify_has_dups = false
     }
 }
 
@@ -1393,23 +1409,38 @@ priv fn p_directory_files_and_attributes(mut vm: runtime.gc.Vm, arg_base: u64, a
     .Ok(acc)
 }
 
+priv fn is_clean_inotify_abs_bytes(bs: [u8]) -> bool {
+    let n = bs.len()
+    if n == 0 || bs[0] != '/' { return false }
+    if n >= 2 && bs[1] == ':' { return false }
+    let i: u64 = 0
+    while i < n {
+        let b = bs[i]
+        if b == '~' { return false }
+        if b == '/' && i + 1 < n {
+            let nb = bs[i + 1]
+            if nb == '/' || nb == '.' { return false }
+        }
+        i += 1
+    }
+    true
+}
+
 // ---- 1459: inotify-add-watch (FILE ASPECT CALLBACK) ----
-priv fn p_inotify_add_watch(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
+priv fn p_inotify_add_watch(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, abi.bridge.AbiBridge } {
     if arg_len != 3 {
         return core.host.wrong_arity()
     }
     let a0: u64 = vm.arg_stack[arg_base]
     let a1: u64 = vm.arg_stack[arg_base + 1]
     let a2: u64 = vm.arg_stack[arg_base + 2]
-    let file: str = match core.host.extract_str(vm, a0) {
-        .Some(s) => s,
-        .None => return core.host.wrong_type(a0),
-    }
+    if !runtime.value.is_str(a0) { return core.host.wrong_type(a0) }
+    let s0_idx = runtime.value.as_idx(a0)
+    if s0_idx >= vm.strings.len() || !vm.strings[s0_idx].alive { return core.host.wrong_type(a0) }
     let imask = match aspect_to_inotifymask(mut vm, a1) {
         .Ok(m) => m,
         .Err(sig) => return sig,
     }
-    let expanded: str = os_layer.file_handlers.file_name_unquote_ext(expand_path(vm, file), true)
     if vm.host[0].inotify_ifd < 0 {
         match try std.sys.pal_watch_linux_open() {
             .Ok(h) => {
@@ -1420,25 +1451,46 @@ priv fn p_inotify_add_watch(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) 
         }
     }
     let kernel_mask = imask | os_layer.notify.IN_MASK_ADD | os_layer.notify.IN_EXCL_UNLINK
-    let path_bs: [u8] = expanded
-    let wd = std.sys.pal_watch_linux_add_watch(vm.host[0].inotify_ifd, path_bs, kernel_mask)
+    let wd: i32 = if is_clean_inotify_abs_bytes(vm.strings[s0_idx].bytes.view_of()) {
+        abi.bridge.AbiBridge.inotify_add_watch(vm.host[0].inotify_ifd, vm.strings[s0_idx].bytes.view_of(), kernel_mask)
+    } else {
+        let file: str = match core.host.extract_str(vm, a0) {
+            .Some(s) => s,
+            .None => return core.host.wrong_type(a0),
+        }
+        let expanded = os_layer.file_handlers.file_name_unquote_ext(expand_path(vm, file), true)
+        let path_bs: [u8] = expanded
+        abi.bridge.AbiBridge.inotify_add_watch(vm.host[0].inotify_ifd, path_bs, kernel_mask)
+    }
     if wd < 0 {
         close_inotify_if_empty(mut vm)
         return file_notify_err(mut vm, "Could not add watch for file", a0)
     }
 
     // Find smallest unused `sub_id` for `wd` (1:1 `inotify.c:add_watch`)
-    let sub_id: u32 = 0
-    while true {
-        let taken = for i in 0..vm.host[0].inotify_watches.len() {
-            if vm.host[0].inotify_watches[i].wd == wd && vm.host[0].inotify_watches[i].sub_id == sub_id {
-                break true
-            }
-        } else {
-            false
+    let wn = vm.host[0].inotify_watches.len()
+    let has_wd = false
+    if wd > vm.host[0].inotify_max_wd {
+        vm.host[0].inotify_max_wd = wd
+    } else {
+        for i in 0..wn {
+            if vm.host[0].inotify_watches[i].wd == wd { has_wd = true; break }
         }
-        if !taken { break }
-        sub_id += 1
+    }
+    let sub_id: u32 = 0
+    if has_wd {
+        vm.host[0].inotify_has_dups = true
+        while true {
+            let taken = for i in 0..wn {
+                if vm.host[0].inotify_watches[i].wd == wd && vm.host[0].inotify_watches[i].sub_id == sub_id {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !taken { break }
+            sub_id += 1
+        }
     }
     vm.host[0].inotify_watches.push(core.host.HostInotifyWatch {
         wd: wd,
@@ -1467,6 +1519,7 @@ priv fn p_inotify_rm_watch(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -
     let removed = false
     let still_uses_wd = false
     let n = vm.host[0].inotify_watches.len()
+    let has_dups = vm.host[0].inotify_has_dups
     let rem_idx: u64 = n
     for i in 0..n {
         let w_wd = vm.host[0].inotify_watches[i].wd
@@ -1474,6 +1527,7 @@ priv fn p_inotify_rm_watch(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -
         if !removed && w_wd == target_wd && w_sub == target_sub {
             removed = true
             rem_idx = i
+            if !has_dups { break }
         } else if w_wd == target_wd {
             still_uses_wd = true
         }
@@ -1486,10 +1540,11 @@ priv fn p_inotify_rm_watch(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -
         }
         let _ = try vm.host[0].inotify_watches.pop()
     }
-    if removed && !still_uses_wd && vm.host[0].inotify_ifd >= 0 {
+    if vm.host[0].inotify_watches.is_empty() {
+        close_inotify_if_empty(mut vm)
+    } else if removed && !still_uses_wd && vm.host[0].inotify_ifd >= 0 {
         let _ = std.sys.pal_watch_linux_rm_watch(vm.host[0].inotify_ifd, target_wd)
     }
-    close_inotify_if_empty(mut vm)
     .Ok(runtime.value.V_T)
 }
 
@@ -1786,7 +1841,26 @@ pub fn dispatch(mut vm: runtime.gc.Vm, sid: u16, arg_base: u64, arg_len: u64) ->
         1455 => p_file_attributes_lessp(mut vm, arg_base, arg_len),
         1456 => p_system_users(mut vm, arg_base, arg_len),
         1457 => p_system_groups(mut vm, arg_base, arg_len),
-        1458 => p_directory_files_and_attributes(mut vm, arg_base, arg_len),
+        1458 => {
+            if arg_len >= 1 && runtime.value.is_str(vm.arg_stack[arg_base]) {
+                if runtime.obarray.intern_str(mut vm, "directory-files-and-attributes") is .Ok(op_sym) {
+                    match core.host_os.fast_find_file_name_handler(mut vm, vm.arg_stack[arg_base], op_sym) {
+                        .Ok(h) => {
+                            if h != runtime.value.V_NIL {
+                                let hargs: Vec<u64> = Vec.with_capacity(arg_len + 1)
+                                hargs.push(op_sym)
+                                for k in 0..arg_len {
+                                    hargs.push(vm.arg_stack[arg_base + k])
+                                }
+                                return runtime.eval.funcall(mut vm, h, hargs.view_of())
+                            }
+                        },
+                        other => return other,
+                    }
+                }
+            }
+            p_directory_files_and_attributes(mut vm, arg_base, arg_len)
+        },
         1459 => p_inotify_add_watch(mut vm, arg_base, arg_len),
         1460 => p_inotify_rm_watch(mut vm, arg_base, arg_len),
         1461 => p_inotify_valid_p(vm, arg_base, arg_len),

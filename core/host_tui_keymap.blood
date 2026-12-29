@@ -131,7 +131,7 @@ priv fn intern_sym(mut vm: runtime.gc.Vm, name: str) -> Result<u64, runtime.cont
 priv fn is_sym_named(vm: runtime.gc.Vm, v: u64, target: str) -> bool {
     if runtime.symbol.sym_id_of(v) is .Some(sid) {
         let si = sid.to_u64()
-        return si < vm.syms.len() && vm.syms[si].name == target
+        return si < vm.syms.len() && vm.sym_names[si] == target
     }
     false
 }
@@ -519,7 +519,7 @@ priv fn parse_solitary_modifier_val(vm: runtime.gc.Vm, sym: u64) -> u32 {
     let .Some(sid) = runtime.symbol.sym_id_of(sym) else { return 0 }
     let si = sid.to_u64()
     if si >= vm.syms.len() { return 0 }
-    let name = vm.syms[si].name.clone()
+    let name = vm.sym_names[si].clone()
     let bs: [u8] = name
     let n = bs.len()
     if n == 0 { return 0 }
@@ -668,7 +668,7 @@ priv fn reorder_modifiers_sym(mut vm: runtime.gc.Vm, sym: u64) -> Result<u64, ru
     let .Some(sid) = runtime.symbol.sym_id_of(sym) else { return .Ok(sym) }
     let si = sid.to_u64()
     if si >= vm.syms.len() { return .Ok(sym) }
-    let name = vm.syms[si].name.clone()
+    let name = vm.sym_names[si].clone()
     let parsed = parse_modifiers_name(name)
     let mods = parsed.0
     let base_start = parsed.1
@@ -767,7 +767,7 @@ priv fn event_convert_list_val(mut vm: runtime.gc.Vm, list: u64) -> Result<u64, 
     if runtime.symbol.sym_id_of(base) is .Some(bsid) {
         let bsi = bsid.to_u64()
         if bsi < vm.syms.len() {
-            let bname = vm.syms[bsi].name.clone()
+            let bname = vm.sym_names[bsi].clone()
             let bbs: [u8] = bname
             if core.host_editor.str_char_len(bbs, true) == 1 && bbs.len() >= 1 {
                 base = runtime.value.mk_fix(bbs[0].to_i64())
@@ -790,7 +790,7 @@ priv fn event_convert_list_val(mut vm: runtime.gc.Vm, list: u64) -> Result<u64, 
     if runtime.symbol.sym_id_of(base) is .Some(bsid2) {
         let bsi2 = bsid2.to_u64()
         if bsi2 < vm.syms.len() {
-            let bname2 = vm.syms[bsi2].name.clone()
+            let bname2 = vm.sym_names[bsi2].clone()
             let bbs2: [u8] = bname2
             return apply_modifiers_to_base_bytes(mut vm, mods, bbs2)
         }
@@ -809,7 +809,7 @@ priv fn silly_event_symbol_error(mut vm: runtime.gc.Vm, c: u64) -> Result<(), ru
     let .Some(sid) = runtime.symbol.sym_id_of(c) else { return .Ok(()) }
     let si = sid.to_u64()
     if si >= vm.syms.len() { return .Ok(()) }
-    let name = vm.syms[si].name.clone()
+    let name = vm.sym_names[si].clone()
     let parsed = parse_modifiers_name(name)
     let mods = parsed.0
     let bs: [u8] = name
@@ -831,7 +831,7 @@ priv fn silly_event_symbol_error(mut vm: runtime.gc.Vm, c: u64) -> Result<(), ru
     let cname = match runtime.symbol.sym_id_of(canon) {
         .Some(csid) => {
             let csi = csid.to_u64()
-            if csi < vm.syms.len() { vm.syms[csi].name.clone() } else { name.clone() }
+            if csi < vm.syms.len() { vm.sym_names[csi].clone() } else { name.clone() }
         },
         .None => name.clone(),
     }
@@ -1462,6 +1462,13 @@ pub fn try_fast_lookup_key(
                             break
                         }
                         if (fv.to_u64() & MOD_META.to_u64()) != 0 {
+                            // When `n > 1`, expanding a Meta char into `[ESC, base]` changes
+                            // the event count and would return an inflated prefix length if
+                            // lookup stops early (e.g. `[?\M-x end-macro]` must return `1`, not `2`).
+                            if n > 1 {
+                                simple = false
+                                break
+                            }
                             let base_fv = fv & (MOD_META.to_i64() ^ std.i64.MAX)
                             if base_fv >= 0 && base_fv <= 127 && out_n + 2 <= 16 {
                                 buf[out_n] = get_meta_prefix_char(vm)
@@ -1488,7 +1495,7 @@ pub fn try_fast_lookup_key(
                             simple = false
                             break
                         }
-                        let parsed = parse_modifiers_name(vm.syms[si].name.clone())
+                        let parsed = parse_modifiers_name(vm.sym_names[si].clone())
                         if parsed.1 != 0 || out_n >= 16 {
                             simple = false
                             break
@@ -1938,7 +1945,7 @@ priv fn downcase_sym_for_menu(
     let .Some(sid) = runtime.symbol.sym_id_of(sym) else { return .Ok(sym) }
     let si = sid.to_u64()
     if si >= vm.syms.len() { return .Ok(sym) }
-    let name = vm.syms[si].name.clone()
+    let name = vm.sym_names[si].clone()
     let bs: [u8] = name
     let out = std.bytes.Bytes.with_capacity(bs.len() + 4)
     let pos: u64 = 0
@@ -1971,7 +1978,7 @@ priv fn spaces_to_dashes_sym(mut vm: runtime.gc.Vm, sym: u64) -> Result<(u64, bo
     let .Some(sid) = runtime.symbol.sym_id_of(sym) else { return .Ok((sym, false)) }
     let si = sid.to_u64()
     if si >= vm.syms.len() { return .Ok((sym, false)) }
-    let name = vm.syms[si].name.clone()
+    let name = vm.sym_names[si].clone()
     let bs: [u8] = name
     let has_space = false
     for i in 0..bs.len() {
@@ -3236,7 +3243,7 @@ priv fn single_key_description_impl(
     if runtime.symbol.sym_id_of(key) is .Some(sid) {
         let si = sid.to_u64()
         if si < vm.syms.len() {
-            let sname = vm.syms[si].name.clone()
+            let sname = vm.sym_names[si].clone()
             let bs: [u8] = sname
             let n = bs.len()
             if no_angles {
@@ -3833,7 +3840,7 @@ priv fn where_is_scan(
             if runtime.symbol.sym_id_of(ev0) is .Some(sid0) {
                 let si0 = sid0.to_u64()
                 if si0 < vm.syms.len() {
-                    let nm = vm.syms[si0].name.clone()
+                    let nm = vm.sym_names[si0].clone()
                     let parsed = parse_modifiers_name(nm)
                     let bs: [u8] = nm
                     let base_nm = std.text.from_utf8_lossy(bs[parsed.1..bs.len()])
@@ -4636,7 +4643,7 @@ priv fn describe_vector_impl(
                 let sb = vm.roots_stack[rmk_it]
                 let sh_msg = if runtime.symbol.sym_id_of(sb) is .Some(sbsid) {
                     let sbi = sbsid.to_u64()
-                    let sbn = if sbi < vm.syms.len() { vm.syms[sbi].name.clone() } else { "" }
+                    let sbn = if sbi < vm.syms.len() { vm.sym_names[sbi].clone() } else { "" }
                     "  (currently shadowed by `${sbn}')"
                 } else {
                     "  (currently shadowed)"
@@ -4999,7 +5006,7 @@ priv fn subr_describe_buffer_bindings(
             let mname = match runtime.symbol.sym_id_of(mode_v) {
                 .Some(msid) => {
                     let msi = msid.to_u64()
-                    if msi < vm.syms.len() { vm.syms[msi].name.clone() } else { "" }
+                    if msi < vm.syms.len() { vm.sym_names[msi].clone() } else { "" }
                 },
                 .None => "",
             }
@@ -5041,7 +5048,7 @@ priv fn subr_describe_buffer_bindings(
                 let mm_name = match runtime.symbol.sym_id_of(mm_sym) {
                     .Some(msid) => {
                         let msi = msid.to_u64()
-                        if msi < vm.syms.len() { vm.syms[msi].name.clone() } else { "fundamental-mode" }
+                        if msi < vm.syms.len() { vm.sym_names[msi].clone() } else { "fundamental-mode" }
                     },
                     .None => "fundamental-mode",
                 }
@@ -5168,6 +5175,7 @@ priv fn copy_char_table_keymap(mut vm: runtime.gc.Vm, ct_val: u64, depth: u32) -
         defalt: vm.char_tables[ci].defalt,
         parent: vm.char_tables[ci].parent,
         parent_cid: vm.char_tables[ci].parent_cid,
+        max_explicit_ch: vm.char_tables[ci].max_explicit_ch,
         extras: vm.char_tables[ci].extras.clone(),
         ascii: vm.char_tables[ci].ascii.clone(),
         super_vals: vm.char_tables[ci].super_vals.clone(),

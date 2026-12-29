@@ -203,6 +203,79 @@ priv fn match_jamo_t_bytes(bs: [u8], pos: u64) -> i32 {
 }
 
 /// Zero-allocation byte-slice Unicode name resolver (`O(1)` first-byte dispatch!).
+@inline(always)
+priv fn eq_exact_bytes(a: [u8], b: str) -> bool {
+    let bb: [u8] = b
+    let n = bb.len()
+    if a.len() != n { return false }
+    for i in 0..n {
+        if a[i] != bb[i] { return false }
+    }
+    true
+}
+
+@inline(always)
+priv fn starts_with_exact_bytes(a: [u8], prefix: str) -> bool {
+    let pb: [u8] = prefix
+    let n = pb.len()
+    if a.len() < n { return false }
+    for i in 0..n {
+        if a[i] != pb[i] { return false }
+    }
+    true
+}
+
+/// Fast-path `char-from-name` when caller already verified `bs` is pure uppercase/non-lowercase ASCII.
+pub fn char_from_name_upper_ascii(bs: [u8]) -> Option<u32> {
+    let n = bs.len()
+    if n == 0 { return .None }
+    let first = bs[0]
+    if first == 'G' && n >= 21 && starts_with_exact_bytes(bs, "GREEK SMALL LETTER ") {
+        let tail = bs[19..n]
+        let t0 = tail[0]
+        if t0 == 'A' && eq_exact_bytes(tail, "ALPHA") { return .Some(945) }
+        if t0 == 'B' && eq_exact_bytes(tail, "BETA") { return .Some(946) }
+        if t0 == 'G' && eq_exact_bytes(tail, "GAMMA") { return .Some(947) }
+        if t0 == 'D' && eq_exact_bytes(tail, "DELTA") { return .Some(948) }
+        if t0 == 'O' && eq_exact_bytes(tail, "OMEGA") { return .Some(969) }
+        if t0 == 'P' && eq_exact_bytes(tail, "PI") { return .Some(960) }
+        if t0 == 'S' && eq_exact_bytes(tail, "SIGMA") { return .Some(963) }
+    }
+    if first == 'R' && n == 16 && eq_exact_bytes(bs, "RIGHTWARDS ARROW") {
+        return .Some(8594)
+    }
+    if first == 'C' && (n == 26 || n == 27) && starts_with_exact_bytes(bs, "CJK UNIFIED IDEOGRAPH-") {
+        if parse_hex_bytes(bs, 22) is .Some(cp) {
+            if n == 26 {
+                if (cp >= 0x3400 && cp <= 0x4DBF) || (cp >= 0x4E00 && cp <= 0x9FFF) {
+                    return .Some(cp)
+                }
+            } else if (cp >= 0x20000 && cp <= 0x2A6DF)
+                || (cp >= 0x2A700 && cp <= 0x2B81E)
+                || (cp >= 0x2B820 && cp <= 0x2CEAD)
+                || (cp >= 0x2CEB0 && cp <= 0x2EBE0)
+                || (cp >= 0x2EBF0 && cp <= 0x2EE5D)
+                || (cp >= 0x30000 && cp <= 0x3134A)
+                || (cp >= 0x31350 && cp <= 0x33479)
+            {
+                return .Some(cp)
+            }
+        }
+        return .None
+    }
+    if first == 'H' && n >= 17 && starts_with_exact_bytes(bs, "HANGUL SYLLABLE ") {
+        let p: u64 = 16
+        let lv = match_jamo_l_bytes(bs, p)
+        let l = lv.0
+        let vv = match_jamo_v_bytes(bs, p + lv.1)
+        if vv.0 < 0 { return .None }
+        let t = match_jamo_t_bytes(bs, p + lv.1 + vv.1)
+        if t < 0 { return .None }
+        return .Some(44032u32 + (l.to_u32() * 588u32) + (vv.0.to_u32() * 28u32) + t.to_u32())
+    }
+    char_from_name_bytes(bs)
+}
+
 pub fn char_from_name_bytes(bs: [u8]) -> Option<u32> {
     let n = bs.len()
     if n == 0 { return .None }

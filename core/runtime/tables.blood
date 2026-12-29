@@ -28,6 +28,7 @@ pub enum TableWeakness {
 pub struct HashTableData {
     pub test_kind: HashTest
     pub weakness: TableWeakness
+    pub is_custom: bool
     pub ctrl: Vec<u8>
     pub keys: Vec<u64>
     pub vals: Vec<u64>
@@ -37,6 +38,7 @@ pub struct HashTableData {
     pub count: u64
     pub tombstones: u64
     pub mask: u64
+    pub print_max_num: i64
 }
 
 priv fn next_pow2_ht(n: u64) -> u64 {
@@ -56,7 +58,7 @@ priv fn hash_u64(k: u64) -> u64 {
 /// 1:1 GNU Emacs `fns.c` `eq` hash: dense sequential fixnums stay sequential in L1 cache!
 @inline(always)
 @overflow(wrap)
-priv fn hash_eq_u64(k: u64) -> u64 {
+pub fn hash_eq_u64(k: u64) -> u64 {
     if runtime.value.is_fix(k) {
         return (k >> 2) ^ (k >> 20)
     }
@@ -65,7 +67,7 @@ priv fn hash_eq_u64(k: u64) -> u64 {
 
 @inline(always)
 @overflow(wrap)
-priv fn ht_h2(h: u64) -> u8 {
+pub fn ht_h2(h: u64) -> u8 {
     (((h.wrapping_mul(11400714819323198485u64) >> 57) & 127).to_u8()) + 2
 }
 
@@ -114,7 +116,7 @@ priv fn hash_eql(vm: runtime.gc.Vm, v: u64) -> u64 {
             match vm.veclikes[i] {
                 .Bignum(b) => return hash_bigint(b),
                 .SymWithPos { .. } => {
-                    if vm.has_sympos {
+                    if vm.sympos_active() {
                         let s = vm.strip_sym_pos_if_enabled(v)
                         return hash_u64(s)
                     }
@@ -275,7 +277,7 @@ priv fn sxhash_equal_rec(vm: runtime.gc.Vm, v: u64, depth: u32) -> u64 {
 priv fn hash_key(vm: runtime.gc.Vm, kind: HashTest, key: u64) -> u64 {
     match kind {
         .Eq => {
-            if vm.has_sympos && runtime.value.is_veclike(key) {
+            if vm.sympos_active() && runtime.value.is_veclike(key) {
                 return hash_eq_u64(vm.strip_sym_pos_if_enabled(key))
             }
             hash_eq_u64(key)
@@ -315,6 +317,7 @@ pub fn make_hash_table(mut vm: runtime.gc.Vm, test_kind: HashTest, weakness: Tab
     let ht = HashTableData {
         test_kind: test_kind,
         weakness: weakness,
+        is_custom: false,
         ctrl: Vec.filled(cap, HT_EMPTY),
         keys: Vec.filled(cap, runtime.value.V_NIL),
         vals: Vec.filled(cap, runtime.value.V_NIL),
@@ -324,6 +327,7 @@ pub fn make_hash_table(mut vm: runtime.gc.Vm, test_kind: HashTest, weakness: Tab
         count: 0,
         tombstones: 0,
         mask: cap - 1,
+        print_max_num: 0,
     }
     vm.alloc_hash_table_slab(move ht)
 }
@@ -405,7 +409,7 @@ priv fn ht_probe_ro(vm: runtime.gc.Vm, hi: u64, key: u64) -> (bool, u64, u64) {
     let slot = h & mask
     let first_tomb: u64 = std.u64.MAX
     if kind == .Eq {
-        let check_sp = vm.has_sympos
+        let check_sp = vm.sympos_active()
         while true {
             let c = ctrl[slot]
             if c == HT_EMPTY {
@@ -449,8 +453,11 @@ pub fn gethash_fast(vm: runtime.gc.Vm, ht_val: u64, key: u64, default_val: u64) 
         .HashTable(hid) => hid.to_u64(),
         _ => return runtime.value.V_UNBOUND,
     }
-    if vm.hash_tables[hi].test_kind == .Eq && !vm.has_sympos {
-        let h = hash_eq_u64(key)
+    if vm.hash_tables[hi].is_custom { return runtime.value.V_UNBOUND }
+    if vm.hash_tables[hi].test_kind == .Eq {
+        let sp_on = vm.sympos_active()
+        let k = if sp_on && (key & 7u64) == 5u64 { vm.strip_sym_pos_if_enabled(key) } else { key }
+        let h = hash_eq_u64(k)
         let tag = ht_h2(h)
         let mask = vm.hash_tables[hi].mask
         let ctrl = vm.hash_tables[hi].ctrl.view_of()
@@ -459,8 +466,11 @@ pub fn gethash_fast(vm: runtime.gc.Vm, ht_val: u64, key: u64, default_val: u64) 
         while true {
             let c = ctrl[slot]
             if c == HT_EMPTY { return default_val }
-            if c == tag && keys[slot] == key {
-                return vm.hash_tables[hi].vals[slot]
+            if c == tag {
+                let sk = keys[slot]
+                if sk == k || (sp_on && (sk & 7u64) == 5u64 && vm.strip_sym_pos_if_enabled(sk) == k) {
+                    return vm.hash_tables[hi].vals[slot]
+                }
             }
             slot = (slot + 1) & mask
         }
@@ -470,32 +480,67 @@ pub fn gethash_fast(vm: runtime.gc.Vm, ht_val: u64, key: u64, default_val: u64) 
         if ki < vm.strings.len() && vm.strings[ki].alive {
             let kbs = vm.strings[ki].bytes.view_of()
             let klen = kbs.len()
-            let kmb = vm.strings[ki].multibyte && !all_ascii_bytes(kbs)
-            let h0 = runtime.obarray.hash_bytes(kbs)
+            // Single-pass 4B-chunk hash + ASCII check (0 second pass over `kbs`!)
+            let h0: u64 = 14695981039346656037u64 ^ klen
+            let hi_or: u64 = 0
+            let hi_i: u64 = 0
+            while hi_i + 4 <= klen {
+                let w = kbs[hi_i].to_u64()
+                    | (kbs[hi_i + 1].to_u64() << 8)
+                    | (kbs[hi_i + 2].to_u64() << 16)
+                    | (kbs[hi_i + 3].to_u64() << 24)
+                hi_or = hi_or | w
+                h0 = (h0 ^ w) * 11400714819323198485u64
+                hi_i += 4
+            }
+            while hi_i < klen {
+                let b = kbs[hi_i].to_u64()
+                hi_or = hi_or | b
+                h0 = (h0 ^ b) * 1099511628211u64
+                hi_i += 1
+            }
+            h0 = h0 ^ (h0 >> 33)
+            let k_all_ascii = !vm.strings[ki].multibyte || (hi_or & 0x80808080u64) == 0
+            let kmb = vm.strings[ki].multibyte && !k_all_ascii
             let h = if kmb { hash_combine(h0, 4294967291) } else { h0 }
             let tag = ht_h2(h)
             let mask = vm.hash_tables[hi].mask
             let ctrl = vm.hash_tables[hi].ctrl.view_of()
             let keys = vm.hash_tables[hi].keys.view_of()
             let hashes = vm.hash_tables[hi].hashes.view_of()
+            let vals = vm.hash_tables[hi].vals.view_of()
             let slot = h & mask
             while true {
                 let c = ctrl[slot]
                 if c == HT_EMPTY { return default_val }
                 if c == tag && hashes[slot] == h {
                     let sk = keys[slot]
-                    if sk == key { return vm.hash_tables[hi].vals[slot] }
+                    if sk == key { return vals[slot] }
                     if runtime.value.is_str(sk) {
                         let ski = runtime.value.as_idx(sk)
                         if ski < vm.strings.len() && vm.strings[ski].alive && vm.strings[ski].bytes.len() == klen {
                             let sbs = vm.strings[ski].bytes.view_of()
-                            let eq = true
-                            for j in 0..klen {
+                            let eq = klen == 0 || (sbs[0] == kbs[0] && sbs[klen - 1] == kbs[klen - 1])
+                            let j: u64 = 0
+                            while eq && j + 4 <= klen {
+                                let d = (sbs[j] ^ kbs[j])
+                                    | (sbs[j + 1] ^ kbs[j + 1])
+                                    | (sbs[j + 2] ^ kbs[j + 2])
+                                    | (sbs[j + 3] ^ kbs[j + 3])
+                                if d != 0 {
+                                    eq = false
+                                    break
+                                }
+                                j += 4
+                            }
+                            while eq && j < klen {
                                 if sbs[j] != kbs[j] { eq = false; break }
+                                j += 1
                             }
                             if eq {
-                                let smb = vm.strings[ski].multibyte && !all_ascii_bytes(sbs)
-                                if smb == kmb { return vm.hash_tables[hi].vals[slot] }
+                                // Since `sbs == kbs`, `sbs` is all-ASCII iff `k_all_ascii`!
+                                let smb = vm.strings[ski].multibyte && !k_all_ascii
+                                if smb == kmb { return vals[slot] }
                             }
                         }
                     }
@@ -520,12 +565,13 @@ pub fn puthash_fast(mut vm: runtime.gc.Vm, ht_val: u64, key: u64, val: u64) -> u
         .HashTable(hid) => hid.to_u64(),
         _ => return runtime.value.V_UNBOUND,
     }
+    if vm.hash_tables[hi].is_custom { return runtime.value.V_UNBOUND }
     if !((key & 3) == 2 && (val & 3) == 2) {
         if !vm.is_live_val(key) || !vm.is_live_val(val) {
             return runtime.value.V_UNBOUND
         }
     }
-    if vm.hash_tables[hi].test_kind == .Eq && !vm.has_sympos {
+    if vm.hash_tables[hi].test_kind == .Eq && !vm.sympos_active() {
         let h = hash_eq_u64(key)
         let tag = ht_h2(h)
         let mask = vm.hash_tables[hi].mask
@@ -555,6 +601,11 @@ pub fn puthash_fast(mut vm: runtime.gc.Vm, ht_val: u64, key: u64, val: u64) -> u
                     vm.hash_tables[hi].vals[ns] = val
                     vm.hash_tables[hi].seq[ns] = sq
                     vm.hash_tables[hi].count += 1
+                    if vm.hash_tables[hi].print_max_num >= 0 && runtime.value.is_fix(val) {
+                        let fv = runtime.value.as_fix(val)
+                        let av = if fv < 0 { -fv } else { fv }
+                        if av > vm.hash_tables[hi].print_max_num { vm.hash_tables[hi].print_max_num = av }
+                    }
                     return val
                 }
                 if first_tomb != std.u64.MAX {
@@ -567,12 +618,37 @@ pub fn puthash_fast(mut vm: runtime.gc.Vm, ht_val: u64, key: u64, val: u64) -> u
                 vm.hash_tables[hi].vals[target] = val
                 vm.hash_tables[hi].seq[target] = sq
                 vm.hash_tables[hi].count += 1
+                if vm.hash_tables[hi].print_max_num >= 0 && runtime.value.is_fix(val) {
+                    let fv = runtime.value.as_fix(val)
+                    let av = if fv < 0 { -fv } else { fv }
+                    if av > vm.hash_tables[hi].print_max_num { vm.hash_tables[hi].print_max_num = av }
+                }
                 return val
             }
             if c == HT_DELETED {
                 if first_tomb == std.u64.MAX { first_tomb = slot }
             } else if c == tag && keys[slot] == key {
+                let old_v = vm.hash_tables[hi].vals[slot]
                 vm.hash_tables[hi].vals[slot] = val
+                if vm.hash_tables[hi].print_max_num >= 0 {
+                    if runtime.value.is_fix(val) {
+                        let fv = runtime.value.as_fix(val)
+                        let av = if fv < 0 { -fv } else { fv }
+                        if runtime.value.is_fix(old_v) {
+                            let ofv = runtime.value.as_fix(old_v)
+                            let oav = if ofv < 0 { -ofv } else { ofv }
+                            if av < oav && oav == vm.hash_tables[hi].print_max_num {
+                                vm.hash_tables[hi].print_max_num = -1
+                            } else if av > vm.hash_tables[hi].print_max_num {
+                                vm.hash_tables[hi].print_max_num = av
+                            }
+                        } else if av > vm.hash_tables[hi].print_max_num {
+                            vm.hash_tables[hi].print_max_num = av
+                        }
+                    } else if runtime.value.is_fix(old_v) {
+                        vm.hash_tables[hi].print_max_num = -1
+                    }
+                }
                 return val
             }
             slot = (slot + 1) & mask
@@ -609,7 +685,27 @@ pub fn puthash(mut vm: runtime.gc.Vm, ht_val: u64, key: u64, val: u64) -> Result
     let tag = ht_h2(h)
 
     if found {
+        let old_v = vm.hash_tables[hi].vals[target]
         vm.hash_tables[hi].vals[target] = val
+        if vm.hash_tables[hi].print_max_num >= 0 {
+            if runtime.value.is_fix(val) {
+                let fv = runtime.value.as_fix(val)
+                let av = if fv < 0 { -fv } else { fv }
+                if runtime.value.is_fix(old_v) {
+                    let ofv = runtime.value.as_fix(old_v)
+                    let oav = if ofv < 0 { -ofv } else { ofv }
+                    if av < oav && oav == vm.hash_tables[hi].print_max_num {
+                        vm.hash_tables[hi].print_max_num = -1
+                    } else if av > vm.hash_tables[hi].print_max_num {
+                        vm.hash_tables[hi].print_max_num = av
+                    }
+                } else if av > vm.hash_tables[hi].print_max_num {
+                    vm.hash_tables[hi].print_max_num = av
+                }
+            } else if runtime.value.is_fix(old_v) {
+                vm.hash_tables[hi].print_max_num = -1
+            }
+        }
         return .Ok(val)
     }
     let is_eq = vm.hash_tables[hi].test_kind == .Eq
@@ -632,6 +728,11 @@ pub fn puthash(mut vm: runtime.gc.Vm, ht_val: u64, key: u64, val: u64) -> Result
         if slot < vm.hash_tables[hi].seq.len() { vm.hash_tables[hi].seq[slot] = sq }
         if !is_eq { vm.hash_tables[hi].hashes[slot] = h }
         vm.hash_tables[hi].count += 1
+        if vm.hash_tables[hi].print_max_num >= 0 && runtime.value.is_fix(val) {
+            let fv = runtime.value.as_fix(val)
+            let av = if fv < 0 { -fv } else { fv }
+            if av > vm.hash_tables[hi].print_max_num { vm.hash_tables[hi].print_max_num = av }
+        }
         return .Ok(val)
     }
     if vm.hash_tables[hi].ctrl[target] == HT_DELETED {
@@ -645,6 +746,11 @@ pub fn puthash(mut vm: runtime.gc.Vm, ht_val: u64, key: u64, val: u64) -> Result
     if target < vm.hash_tables[hi].seq.len() { vm.hash_tables[hi].seq[target] = sq }
     if !is_eq { vm.hash_tables[hi].hashes[target] = h }
     vm.hash_tables[hi].count += 1
+    if vm.hash_tables[hi].print_max_num >= 0 && runtime.value.is_fix(val) {
+        let fv = runtime.value.as_fix(val)
+        let av = if fv < 0 { -fv } else { fv }
+        if av > vm.hash_tables[hi].print_max_num { vm.hash_tables[hi].print_max_num = av }
+    }
     .Ok(val)
 }
 
@@ -654,6 +760,9 @@ pub fn remhash(mut vm: runtime.gc.Vm, ht_val: u64, key: u64) -> Result<bool, run
     let probe = ht_probe_ro(vm, hi, key)
     if !probe.0 { return .Ok(false) }
     let target = probe.1
+    if runtime.value.is_fix(vm.hash_tables[hi].vals[target]) {
+        vm.hash_tables[hi].print_max_num = -1
+    }
     vm.hash_tables[hi].ctrl[target] = HT_DELETED
     vm.hash_tables[hi].keys[target] = runtime.value.V_NIL
     vm.hash_tables[hi].vals[target] = runtime.value.V_NIL
@@ -751,6 +860,7 @@ pub fn clrhash(mut vm: runtime.gc.Vm, ht_val: u64) -> Result<(), runtime.pool.He
     vm.hash_tables[hi].next_seq = 1u32
     vm.hash_tables[hi].count = 0
     vm.hash_tables[hi].tombstones = 0
+    vm.hash_tables[hi].print_max_num = 0
     .Ok(())
 }
 
@@ -772,6 +882,7 @@ pub struct CharTableData {
     pub defalt: u64
     pub parent: u64
     pub parent_cid: u32
+    pub max_explicit_ch: u64
     pub extras: Vec<u64>
     pub ascii: Vec<u64>
     pub super_vals: Vec<u64>
@@ -804,6 +915,7 @@ pub fn make_char_table(mut vm: runtime.gc.Vm, purpose: u64, init_val: u64, extra
         defalt: init_val,
         parent: runtime.value.V_NIL,
         parent_cid: SUB_NONE,
+        max_explicit_ch: if init_val != runtime.value.V_NIL { MAX_CHAR.to_u64() } else { 0u64 },
         extras: Vec.filled(extra_slots, runtime.value.V_NIL),
         ascii: Vec.filled(128, init_val),
         super_vals: Vec.filled(64, init_val),
@@ -812,6 +924,11 @@ pub fn make_char_table(mut vm: runtime.gc.Vm, purpose: u64, init_val: u64, extra
         leaves: Vec.new(),
     }
     vm.alloc_char_table_slab(move ct)
+}
+
+pub fn char_table_parent(vm: runtime.gc.Vm, ct_val: u64) -> Result<u64, runtime.pool.HeapError> {
+    let ci = ct_slab_id(vm, ct_val)?
+    .Ok(vm.char_tables[ci].parent)
 }
 
 pub fn set_char_table_parent(mut vm: runtime.gc.Vm, ct_val: u64, parent: u64) -> Result<(), runtime.pool.HeapError> {
@@ -853,6 +970,9 @@ priv fn ct_raw_lookup_slab(vm: runtime.gc.Vm, ci: u64, ch: u64) -> u64 {
 
 @overflow(wrap)
 priv fn ct_set_single(mut ct: CharTableData, ch: u64, val: u64) {
+    if val != runtime.value.V_NIL && ch > ct.max_explicit_ch {
+        ct.max_explicit_ch = ch
+    }
     if ch < 128 { ct.ascii[ch] = val }
     let s = ch >> 16
     let sb = ct.super_sub[s]
@@ -878,6 +998,9 @@ priv fn ct_set_single(mut ct: CharTableData, ch: u64, val: u64) {
 
 @overflow(wrap)
 priv fn ct_set_range_span(mut ct: CharTableData, from: u64, to: u64, val: u64) {
+    if val != runtime.value.V_NIL && to > ct.max_explicit_ch {
+        ct.max_explicit_ch = to
+    }
     if from < 128 {
         let a_end = if to < 127 { to } else { 127 }
         for ch in from..=a_end { ct.ascii[ch] = val }
@@ -925,6 +1048,7 @@ pub fn set_char_table_range(mut vm: runtime.gc.Vm, ct_val: u64, range_spec: u64,
         return .Ok(())
     }
     if range_spec == runtime.value.V_T {
+        vm.char_tables[ci].max_explicit_ch = if val != runtime.value.V_NIL { MAX_CHAR.to_u64() } else { 0u64 }
         for i in 0..128 { vm.char_tables[ci].ascii[i] = val }
         for i in 0..64 {
             vm.char_tables[ci].super_vals[i] = val
@@ -963,14 +1087,28 @@ pub fn set_char_table_range(mut vm: runtime.gc.Vm, ct_val: u64, range_spec: u64,
 @inline(always)
 @overflow(wrap)
 pub fn char_table_ref_cid(vm: runtime.gc.Vm, ci0: u64, ch: u64) -> u64 {
-    let ci = ci0
+    let cts = vm.char_tables.view_of()
     if ch < 128 {
+        let v0 = cts[ci0].ascii[ch]
+        if v0 != runtime.value.V_NIL { return v0 }
+        let d0 = cts[ci0].defalt
+        if d0 != runtime.value.V_NIL { return d0 }
+        let p0 = cts[ci0].parent_cid
+        if p0 == SUB_NONE { return runtime.value.V_NIL }
+        let ci = p0.to_u64()
+        let v1 = cts[ci].ascii[ch]
+        if v1 != runtime.value.V_NIL { return v1 }
+        let d1 = cts[ci].defalt
+        if d1 != runtime.value.V_NIL { return d1 }
+        let p1 = cts[ci].parent_cid
+        if p1 == SUB_NONE { return runtime.value.V_NIL }
+        ci = p1.to_u64()
         while true {
-            let v = vm.char_tables[ci].ascii[ch]
+            let v = cts[ci].ascii[ch]
             if v != runtime.value.V_NIL { return v }
-            let d = vm.char_tables[ci].defalt
+            let d = cts[ci].defalt
             if d != runtime.value.V_NIL { return d }
-            let p = vm.char_tables[ci].parent_cid
+            let p = cts[ci].parent_cid
             if p == SUB_NONE { return runtime.value.V_NIL }
             ci = p.to_u64()
         }
@@ -978,23 +1116,63 @@ pub fn char_table_ref_cid(vm: runtime.gc.Vm, ci0: u64, ch: u64) -> u64 {
     let s = ch >> 16
     let b_idx = (ch >> 8) & 255
     let l_idx = ch & 255
+    if ch <= cts[ci0].max_explicit_ch {
+        let sb0 = cts[ci0].super_sub[s]
+        let v0 = if sb0 == SUB_NONE {
+            cts[ci0].super_vals[s]
+        } else {
+            let sbu0 = sb0.to_u64()
+            let lf0 = cts[ci0].blocks[sbu0].sub[b_idx]
+            if lf0 == SUB_NONE {
+                cts[ci0].blocks[sbu0].vals[b_idx]
+            } else {
+                cts[ci0].leaves[lf0.to_u64()].vals[l_idx]
+            }
+        }
+        if v0 != runtime.value.V_NIL { return v0 }
+    }
+    let d0 = cts[ci0].defalt
+    if d0 != runtime.value.V_NIL { return d0 }
+    let p0 = cts[ci0].parent_cid
+    if p0 == SUB_NONE { return runtime.value.V_NIL }
+    let ci = p0.to_u64()
+    if ch <= cts[ci].max_explicit_ch {
+        let sb1 = cts[ci].super_sub[s]
+        let v1 = if sb1 == SUB_NONE {
+            cts[ci].super_vals[s]
+        } else {
+            let sbu1 = sb1.to_u64()
+            let lf1 = cts[ci].blocks[sbu1].sub[b_idx]
+            if lf1 == SUB_NONE {
+                cts[ci].blocks[sbu1].vals[b_idx]
+            } else {
+                cts[ci].leaves[lf1.to_u64()].vals[l_idx]
+            }
+        }
+        if v1 != runtime.value.V_NIL { return v1 }
+    }
+    let d1 = cts[ci].defalt
+    if d1 != runtime.value.V_NIL { return d1 }
+    let p1 = cts[ci].parent_cid
+    if p1 == SUB_NONE { return runtime.value.V_NIL }
+    ci = p1.to_u64()
     while true {
-        let sb = vm.char_tables[ci].super_sub[s]
+        let sb = cts[ci].super_sub[s]
         let v = if sb == SUB_NONE {
-            vm.char_tables[ci].super_vals[s]
+            cts[ci].super_vals[s]
         } else {
             let sbu = sb.to_u64()
-            let lf = vm.char_tables[ci].blocks[sbu].sub[b_idx]
+            let lf = cts[ci].blocks[sbu].sub[b_idx]
             if lf == SUB_NONE {
-                vm.char_tables[ci].blocks[sbu].vals[b_idx]
+                cts[ci].blocks[sbu].vals[b_idx]
             } else {
-                vm.char_tables[ci].leaves[lf.to_u64()].vals[l_idx]
+                cts[ci].leaves[lf.to_u64()].vals[l_idx]
             }
         }
         if v != runtime.value.V_NIL { return v }
-        let d = vm.char_tables[ci].defalt
+        let d = cts[ci].defalt
         if d != runtime.value.V_NIL { return d }
-        let p = vm.char_tables[ci].parent_cid
+        let p = cts[ci].parent_cid
         if p == SUB_NONE { return runtime.value.V_NIL }
         ci = p.to_u64()
     }
@@ -1145,7 +1323,7 @@ pub fn uniprop_decode_value(vm: runtime.gc.Vm, ct_val: u64, val: u64) -> u64 {
     let is_uniprop = match runtime.symbol.sym_id_of(vm.char_tables[ci].purpose) {
         .Some(psid) => {
             let pi = psid.to_u64()
-            pi < vm.syms.len() && vm.syms[pi].name == "char-code-property-table"
+            pi < vm.syms.len() && vm.sym_names[pi] == "char-code-property-table"
         },
         .None => false,
     }
@@ -1502,7 +1680,7 @@ pub fn make_char_table_from_literal(mut vm: runtime.gc.Vm, elems: [u64]) -> Resu
         let is_uniprop_purpose = match runtime.symbol.sym_id_of(purpose) {
             .Some(psid) => {
                 let pi = psid.to_u64()
-                pi < vm.syms.len() && vm.syms[pi].name == "char-code-property-table"
+                pi < vm.syms.len() && vm.sym_names[pi] == "char-code-property-table"
             },
             .None => false,
         }
@@ -1514,6 +1692,7 @@ pub fn make_char_table_from_literal(mut vm: runtime.gc.Vm, elems: [u64]) -> Resu
                 defalt: runtime.value.V_NIL,
                 parent: runtime.value.V_NIL,
                 parent_cid: SUB_NONE,
+                max_explicit_ch: MAX_CHAR.to_u64(),
                 extras: Vec.new(),
                 ascii: Vec.new(),
                 super_vals: Vec.new(),
@@ -1529,6 +1708,7 @@ pub fn make_char_table_from_literal(mut vm: runtime.gc.Vm, elems: [u64]) -> Resu
         if elems[3] != runtime.value.V_NIL {
             populate_sub_chartab_val(vm, mut mut_ct, 0, 128, elems[3], uncompress_uniprop)
         }
+        mut_ct.max_explicit_ch = MAX_CHAR.to_u64()
         vm.char_tables[ci] = move mut_ct
     } else if elems.len() > 3 {
         let n_ent = elems.len() - 3

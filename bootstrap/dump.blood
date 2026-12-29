@@ -612,12 +612,25 @@ priv fn write_seg_strings(vm: runtime.gc.Vm, mut out: std.bytes.Bytes) {
     for i in 0..count {
         let alive = vm.strings[i].alive
         let mb = vm.strings[i].multibyte
-        let fl: u8 = (if alive { 1u8 } else { 0u8 }) | (if mb { 2u8 } else { 0u8 })
+        let has_p = alive && vm.strings[i].has_props
+        let fl: u8 = (if alive { 1u8 } else { 0u8 }) | (if mb { 2u8 } else { 0u8 }) | (if has_p { 4u8 } else { 0u8 })
         out.push_byte(fl)
         if alive {
             let bs = vm.strings[i].bytes.view_of()
             out.push_u32_le(bs.len().to_u32())
             out.push_bytes(bs)
+            if has_p {
+                if vm.str_props.get_view(i.to_u32()) is .Some(runs) {
+                    out.push_u32_le(runs.len().to_u32())
+                    for j in 0..runs.len() {
+                        out.push_u64_le(runs[j].beg)
+                        out.push_u64_le(runs[j].end)
+                        out.push_u64_le(runs[j].plist)
+                    }
+                } else {
+                    out.push_u32_le(0u32)
+                }
+            }
         } else {
             out.push_u32_le(0u32)
         }
@@ -759,9 +772,9 @@ priv fn write_seg_symbols(vm: runtime.gc.Vm, mut out: std.bytes.Bytes) {
         out.push_u64_le(vm.syms[i].val)
         out.push_u64_le(vm.syms[i].func)
         out.push_u64_le(vm.syms[i].plist)
-        out.push_u64_le(vm.syms[i].hash)
+        out.push_u64_le(vm.sym_hashes[i])
         out.push_u32_le(vm.syms[i].flags)
-        let nb: [u8] = vm.syms[i].name
+        let nb: [u8] = vm.sym_names[i]
         out.push_u32_le(nb.len().to_u32())
         out.push_bytes(nb)
     }
@@ -1156,6 +1169,7 @@ priv struct StringLoad {
     strings: Vec<runtime.pool.RawStr>
     free: Vec<u32>
     live: u64
+    str_props: Map<u32, Vec<runtime.pool.StrPropRun>>
 }
 
 priv fn load_seg_strings(raw: [u8], off: u64, len: u64) -> Result<StringLoad, DumpError> {
@@ -1167,6 +1181,7 @@ priv fn load_seg_strings(raw: [u8], off: u64, len: u64) -> Result<StringLoad, Du
     }
     let strings: Vec<runtime.pool.RawStr> = Vec.with_capacity(count)
     let free: Vec<u32> = Vec.new()
+    let str_props: Map<u32, Vec<runtime.pool.StrPropRun>> = Map.new()
     let live: u64 = 0
     let p = c.pos
     let end = c.end
@@ -1175,14 +1190,15 @@ priv fn load_seg_strings(raw: [u8], off: u64, len: u64) -> Result<StringLoad, Du
             return .Err(.CorruptSegment { segment: seg.clone(), detail: "string entry truncated" })
         }
         let fl = raw[p]
-        if fl > 3 {
+        if fl > 7 {
             return .Err(.CorruptSegment { segment: seg.clone(), detail: "invalid string flags" })
         }
         let alive = (fl & 1) != 0
         let multibyte = (fl & 2) != 0
+        let has_props_bit = (fl & 4) != 0
         let blen = hdr_u32_le(raw, p + 1).to_u64()
         p += 5
-        if !alive && blen != 0 {
+        if !alive && (blen != 0 || has_props_bit) {
             return .Err(.CorruptSegment { segment: seg.clone(), detail: "dead string has non-zero length" })
         }
         if blen > end - p {
@@ -1190,7 +1206,30 @@ priv fn load_seg_strings(raw: [u8], off: u64, len: u64) -> Result<StringLoad, Du
         }
         let bs = if blen == 0 { Vec.new() } else { raw[p..p + blen].to_vec() }
         p += blen
-        strings.push(runtime.pool.RawStr { bytes: bs, multibyte: multibyte, alive: alive })
+        let has_props = false
+        if has_props_bit {
+            if p + 4 > end {
+                return .Err(.CorruptSegment { segment: seg.clone(), detail: "string props count truncated" })
+            }
+            let rcount = hdr_u32_le(raw, p).to_u64()
+            p += 4
+            if rcount > (end - p) / 24 {
+                return .Err(.CorruptSegment { segment: seg.clone(), detail: "string props runs truncated" })
+            }
+            if rcount > 0 {
+                let runs: Vec<runtime.pool.StrPropRun> = Vec.with_capacity(rcount)
+                for _ in 0..rcount {
+                    let rbeg = hdr_u64_le(raw, p)
+                    let rend = hdr_u64_le(raw, p + 8)
+                    let rpl = hdr_u64_le(raw, p + 16)
+                    p += 24
+                    runs.push(runtime.pool.StrPropRun { beg: rbeg, end: rend, plist: rpl })
+                }
+                str_props.insert(i.to_u32(), move runs)
+                has_props = true
+            }
+        }
+        strings.push(runtime.pool.RawStr { bytes: bs, multibyte: multibyte, alive: alive, has_props: has_props })
         if alive {
             live += 1
         } else {
@@ -1201,7 +1240,7 @@ priv fn load_seg_strings(raw: [u8], off: u64, len: u64) -> Result<StringLoad, Du
     if cur_rem(c) != 0 {
         return .Err(.CorruptSegment { segment: seg.clone(), detail: "trailing bytes in Strings segment" })
     }
-    .Ok(StringLoad { strings: strings, free: free, live: live })
+    .Ok(StringLoad { strings: strings, free: free, live: live, str_props: str_props })
 }
 
 priv fn decode_weakness(b: u8) -> Result<runtime.pool.Weakness, DumpError> {
@@ -1369,6 +1408,8 @@ priv fn load_seg_veclikes(raw: [u8], off: u64, len: u64) -> Result<VecLikeLoad, 
 
 priv struct SymbolLoad {
     syms: Vec<runtime.symbol.SymbolCell>
+    sym_names: Vec<str>
+    sym_hashes: Vec<u64>
     sym_raw_names: Map<u32, Vec<u8>>
 }
 
@@ -1381,6 +1422,8 @@ priv fn load_seg_symbols(raw: [u8], off: u64, len: u64) -> Result<SymbolLoad, Du
         return .Err(.CorruptSegment { segment: seg.clone(), detail: "symbol count out of bounds" })
     }
     let syms: Vec<runtime.symbol.SymbolCell> = Vec.with_capacity(count)
+    let sym_names: Vec<str> = Vec.with_capacity(count)
+    let sym_hashes: Vec<u64> = Vec.with_capacity(count)
     let p = c.pos
     let end = c.end
     for _ in 0..count {
@@ -1407,13 +1450,14 @@ priv fn load_seg_symbols(raw: [u8], off: u64, len: u64) -> Result<SymbolLoad, Du
             return .Err(.CorruptSegment { segment: seg.clone(), detail: "symbol hash mismatch" })
         }
         syms.push(runtime.symbol.SymbolCell {
-            name: name,
             val: val,
             func: func,
             plist: plist,
-            hash: hash,
             flags: flags,
+            _pad: 0,
         })
+        sym_names.push(name)
+        sym_hashes.push(hash)
     }
     c.pos = p
     let raw_count = read_u64_le(raw, mut c, seg)?
@@ -1433,10 +1477,10 @@ priv fn load_seg_symbols(raw: [u8], off: u64, len: u64) -> Result<SymbolLoad, Du
     }
     for i in 0..count {
         if (syms[i].flags & runtime.symbol.SYM_UNIBYTE) != 0 {
-            let ok_h = runtime.obarray.hash_str(syms[i].name) == syms[i].hash
+            let ok_h = runtime.obarray.hash_str(sym_names[i]) == sym_hashes[i]
                 || match sym_raw_names.get_view(i.to_u32()) {
-                    .Some(rbs) => runtime.obarray.hash_bytes(rbs.view_of()) == syms[i].hash
-                        || runtime.obarray.hash_unibyte_sym(rbs.view_of()) == syms[i].hash,
+                    .Some(rbs) => runtime.obarray.hash_bytes(rbs.view_of()) == sym_hashes[i]
+                        || runtime.obarray.hash_unibyte_sym(rbs.view_of()) == sym_hashes[i],
                     .None => false,
                 }
             if !ok_h {
@@ -1447,7 +1491,7 @@ priv fn load_seg_symbols(raw: [u8], off: u64, len: u64) -> Result<SymbolLoad, Du
     if cur_rem(c) != 0 {
         return .Err(.CorruptSegment { segment: seg.clone(), detail: "trailing bytes in Symbols segment" })
     }
-    .Ok(SymbolLoad { syms: syms, sym_raw_names: sym_raw_names })
+    .Ok(SymbolLoad { syms: syms, sym_names: sym_names, sym_hashes: sym_hashes, sym_raw_names: sym_raw_names })
 }
 
 priv struct ObarrayLoad {
@@ -1565,6 +1609,7 @@ priv fn load_seg_hash_tables(raw: [u8], off: u64, len: u64) -> Result<Vec<runtim
             tables.push(runtime.tables.HashTableData {
                 test_kind: test_kind,
                 weakness: weakness,
+                is_custom: false,
                 ctrl: Vec.new(),
                 keys: Vec.new(),
                 vals: Vec.new(),
@@ -1574,6 +1619,7 @@ priv fn load_seg_hash_tables(raw: [u8], off: u64, len: u64) -> Result<Vec<runtim
                 count: 0,
                 tombstones: 0,
                 mask: mask,
+                print_max_num: 0,
             })
             continue
         }
@@ -1632,6 +1678,7 @@ priv fn load_seg_hash_tables(raw: [u8], off: u64, len: u64) -> Result<Vec<runtim
         tables.push(runtime.tables.HashTableData {
             test_kind: test_kind,
             weakness: weakness,
+            is_custom: false,
             ctrl: ctrl,
             keys: keys,
             vals: vals,
@@ -1641,6 +1688,7 @@ priv fn load_seg_hash_tables(raw: [u8], off: u64, len: u64) -> Result<Vec<runtim
             count: count,
             tombstones: tombstones,
             mask: mask,
+            print_max_num: -1,
         })
     }
     if cur_rem(c) != 0 {
@@ -1751,6 +1799,7 @@ priv fn load_seg_char_tables(raw: [u8], off: u64, len: u64) -> Result<Vec<runtim
             defalt: defalt,
             parent: parent,
             parent_cid: runtime.tables.SUB_NONE,
+            max_explicit_ch: runtime.tables.MAX_CHAR.to_u64(),
             extras: extras,
             ascii: ascii,
             super_vals: super_vals,
@@ -2011,6 +2060,8 @@ pub fn load_vm_from_bytes(raw: [u8]) -> Result<runtime.gc.Vm, DumpError> {
         veclikes: vl_ld.veclikes,
         free_veclikes: vl_ld.free,
         syms: sym_ld.syms,
+        sym_names: sym_ld.sym_names,
+        sym_hashes: sym_ld.sym_hashes,
         obarray: ob_ld.obarray,
         pure_str_table: pure_str_table,
         hash_tables: hash_tables,
@@ -2023,6 +2074,7 @@ pub fn load_vm_from_bytes(raw: [u8]) -> Result<runtime.gc.Vm, DumpError> {
         lex_stack: Vec.with_capacity(256),
         arg_stack: Vec.with_capacity(256),
         bc_stack: Vec.with_capacity(1024),
+        bc_stack_top: 0,
         handlers: Vec.with_capacity(64),
         gc_epoch: 0,
         mut_epoch: 0,
@@ -2037,10 +2089,17 @@ pub fn load_vm_from_bytes(raw: [u8]) -> Result<runtime.gc.Vm, DumpError> {
         capture_stdio: false,
         stdout_buf: Vec.new(),
         stderr_buf: Vec.new(),
-        str_props: Map.new(),
+        str_props: str_ld.str_props,
         sym_raw_names: sym_ld.sym_raw_names,
         signal_dirty: false,
         has_sympos: vl_ld.has_sympos,
+        sym_swp_id: 0,
+        sym_ope_id: 0,
+        sym_ccpa_id: 0,
+        sym_rsh_id: 0,
+        sym_imfl_id: 0,
+        in_interactive_call: 0,
+        print_sym_ids: Vec.new(),
         print_unreadable_map: Vec.new(),
         bc_caches: Vec.new(),
         bc_active_depth: 0,

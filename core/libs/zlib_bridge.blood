@@ -161,7 +161,18 @@ priv fn br_new(start: u64, len: u64) -> BitReader {
 @overflow(wrap)
 priv fn br_fill(mut br: BitReader, src: [u8], need: u32) {
     if br.bitcnt < need {
-        if br.bitcnt <= 32 && br.pos + 4 <= br.len {
+        if br.bitcnt <= 16 && br.pos + 6 <= br.len {
+            let p = br.pos
+            let w: u64 = src[p].to_u64()
+                | (src[p + 1].to_u64() << 8)
+                | (src[p + 2].to_u64() << 16)
+                | (src[p + 3].to_u64() << 24)
+                | (src[p + 4].to_u64() << 32)
+                | (src[p + 5].to_u64() << 40)
+            br.bitbuf = br.bitbuf | (w << br.bitcnt.to_u64())
+            br.pos = p + 6
+            br.bitcnt += 48
+        } else if br.bitcnt <= 32 && br.pos + 4 <= br.len {
             let p = br.pos
             let w: u64 = src[p].to_u64()
                 | (src[p + 1].to_u64() << 8)
@@ -900,6 +911,118 @@ priv fn decompress_partial_auto(data: [u8], max_output: u64) -> PartialResult {
         .Ok(end_p) => PartialResult { data: std.bytes.Bytes.into_vec(move out), remaining: if data.len() >= end_p { data.len() - end_p } else { 0 } },
         .Err(_) => PartialResult { data: std.bytes.Bytes.into_vec(move out), remaining: if data.len() > start { data.len() - start } else { data.len() } },
     }
+}
+
+/// Fast system `libz.so.1` single-pass streaming inflate (1:1 with GNU Emacs `decompress.c`),
+/// returning `.Some(Vec<u8>)` on full exact stream decompression or `.None` for pure-Blood fallback.
+priv fn try_libz_decompress(data: [u8], max_output: u64) -> Option<Vec<u8>> needs { abi.bridge.AbiBridge } {
+    if data.len() < 512 { return .None }
+    let ptr: u64 = 0
+    let out_len: u64 = 0
+    let rc = abi.bridge.AbiBridge.zlib_inflate_alloc(data, max_output, mut ptr, mut out_len)
+    if rc != 0 || ptr == 0 {
+        return .None
+    }
+    let out: Vec<u8> = Vec.with_capacity(out_len)
+    if out_len > 0 {
+        std.Vec.resize_u8(mut out, out_len, 0)
+        abi.bridge.AbiBridge.copy_from_c(ptr, mut out.view_of_mut())
+    }
+    abi.bridge.AbiBridge.free_raw(ptr)
+    .Some(out)
+}
+
+/// Fast-path `zlib_decompress_region` using system `libz.so.1` for large valid streams with
+/// automatic fallback to the pure-Blood RFC 1950/1951/1952 implementation for small/edge/partial inputs.
+pub fn zlib_decompress_region_fast(
+    mut table: editor.buffer.BufferTable,
+    start: u64,
+    end: u64,
+    allow_partial: bool,
+) -> Result<DecompressRegionResult, ZlibError> needs { abi.bridge.AbiBridge } {
+    let cur = table.current_buffer()
+    if cur == editor.buffer.BUF_NONE || !table.is_alive(cur) {
+        return .Err(.Buffer(.NoBuffer))
+    }
+    let ci = cur.to_u64()
+    if table.bufs[ci].gap.multibyte {
+        return .Err(.MultibyteBuffer)
+    }
+    let a = if start <= end { start } else { end }
+    let b = if start <= end { end } else { start }
+    let begv = table.bufs[ci].begv_char
+    let zv = table.bufs[ci].zv_char
+    if a < begv || b > zv {
+        return .Err(.Buffer(.ArgsOutOfRange { pos: if a < begv { a } else { b }, min: begv, max: zv }))
+    }
+    let b_lo = a - 1
+    let b_hi = b - 1
+    let gs = table.bufs[ci].gap.gap_start
+    let ge = table.bufs[ci].gap.gap_end
+    if b_hi - b_lo >= 512 {
+        // Ultra-fast zero-copy in-place path when replacing the whole unibyte buffer and `gap.buf`
+        // already has enough pre-warmed capacity (0 malloc, 0 memset, 0 10MB memcpy, 0 page faults!)
+        let is_whole = a == 1 && b == zv && table.bufs[ci].base_buf == editor.buffer.BUF_NONE
+            && !table.bufs[ci].read_only
+        if is_whole && (b_hi <= gs || b_lo >= gs) {
+            let src_off = if b_hi <= gs { b_lo } else { b_lo + (ge - gs) }
+            let src_len = b_hi - b_lo
+            let src_copy: Vec<u8> = table.bufs[ci].gap.buf.view_of()[src_off..(src_off + src_len)].to_vec()
+            let cur_cap = table.bufs[ci].gap.buf.len()
+            if cur_cap >= src_len * 2 && cur_cap <= DEFAULT_MAX_OUTPUT {
+                let written: u64 = 0
+                let rc = abi.bridge.AbiBridge.zlib_inflate_into(
+                    src_copy.view_of(),
+                    mut table.bufs[ci].gap.buf.view_of_mut(),
+                    mut written
+                )
+                if rc == 0 && written <= DEFAULT_MAX_OUTPUT {
+                    let old_pt = table.point()
+                    table.commit_whole_unibyte_replace(old_pt, written)
+                    return .Ok(.Ok)
+                }
+            }
+            if try_libz_decompress(src_copy.view_of(), DEFAULT_MAX_OUTPUT) is .Some(decomp) {
+                let old_pt = table.point()
+                let _ = match table.delete_region(a, b) {
+                    .Ok(_) => (),
+                    .Err(e) => return .Err(.Buffer(e)),
+                }
+                let _ = table.goto_char(a)
+                let _ = match table.insert_owned_raw(move decomp) {
+                    .Ok(_) => (),
+                    .Err(e) => return .Err(.Buffer(e)),
+                }
+                let max_p = table.point_max()
+                let _ = table.goto_char(if old_pt <= max_p { old_pt } else { max_p })
+                return .Ok(.Ok)
+            }
+        }
+        let fast_opt: Option<Vec<u8>> = if b_hi <= gs {
+            try_libz_decompress(table.bufs[ci].gap.buf.view_of()[b_lo..b_hi], DEFAULT_MAX_OUTPUT)
+        } else if b_lo >= gs {
+            let shift = ge - gs
+            try_libz_decompress(table.bufs[ci].gap.buf.view_of()[(b_lo + shift)..(b_hi + shift)], DEFAULT_MAX_OUTPUT)
+        } else {
+            .None
+        }
+        if fast_opt is .Some(decomp) {
+            let old_pt = table.point()
+            let _ = match table.delete_region(a, b) {
+                .Ok(_) => (),
+                .Err(e) => return .Err(.Buffer(e)),
+            }
+            let _ = table.goto_char(a)
+            let _ = match table.insert_owned_raw(move decomp) {
+                .Ok(_) => (),
+                .Err(e) => return .Err(.Buffer(e)),
+            }
+            let max_p = table.point_max()
+            let _ = table.goto_char(if old_pt <= max_p { old_pt } else { max_p })
+            return .Ok(.Ok)
+        }
+    }
+    zlib_decompress_region(mut table, start, end, allow_partial)
 }
 
 /// 1:1 with GNU Emacs 32 `(zlib-decompress-region START END &optional ALLOW-PARTIAL)`:

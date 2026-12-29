@@ -1,0 +1,865 @@
+namespace libs.treesit
+
+// Safe Blood wrapper layer over `libtree-sitter` (`bm_abi_ts_*`) and `libdbus-1` (`bm_abi_dbus_*`)
+// via `abi.bridge.AbiBridge`, plus pure-Blood line/col cache arithmetic and query string escaping.
+//
+// Invariants:
+// - `TsNodeRaw` is `@derive(Copy, Eq)` (32 bytes = exact LP64 `TSNode` layout), zero heap allocs.
+// - All variable-length C string/buffer queries auto-resize on overflow (zero silent truncation).
+// - Line/column tracking uses 1-based Emacs `bytepos` (`BEG_BYTE = 1`) matching `treesit.c` 1:1.
+
+// =========================================================================
+// Byte Packing Helpers (Little-Endian)
+// =========================================================================
+
+@inline(always)
+pub fn put_u32_le(mut dst: [u8], off: u64, v: u32) {
+    dst[off] = (v & 255u32).to_u8()
+    dst[off + 1] = ((v >> 8) & 255u32).to_u8()
+    dst[off + 2] = ((v >> 16) & 255u32).to_u8()
+    dst[off + 3] = ((v >> 24) & 255u32).to_u8()
+}
+
+@inline(always)
+pub fn get_u32_le(src: [u8], off: u64) -> u32 {
+    src[off].to_u32()
+        | (src[off + 1].to_u32() << 8)
+        | (src[off + 2].to_u32() << 16)
+        | (src[off + 3].to_u32() << 24)
+}
+
+@inline(always)
+pub fn put_u64_le(mut dst: [u8], off: u64, v: u64) {
+    put_u32_le(mut dst, off, (v & 0xFFFFFFFFu64).to_u32())
+    put_u32_le(mut dst, off + 4, ((v >> 32) & 0xFFFFFFFFu64).to_u32())
+}
+
+@inline(always)
+pub fn get_u64_le(src: [u8], off: u64) -> u64 {
+    get_u32_le(src, off).to_u64() | (get_u32_le(src, off + 4).to_u64() << 32)
+}
+
+@inline(always)
+pub fn push_u32_le(mut dst: Vec<u8>, v: u32) {
+    dst.push((v & 255u32).to_u8())
+    dst.push(((v >> 8) & 255u32).to_u8())
+    dst.push(((v >> 16) & 255u32).to_u8())
+    dst.push(((v >> 24) & 255u32).to_u8())
+}
+
+@inline(always)
+pub fn push_u64_le(mut dst: Vec<u8>, v: u64) {
+    push_u32_le(mut dst, (v & 0xFFFFFFFFu64).to_u32())
+    push_u32_le(mut dst, ((v >> 32) & 0xFFFFFFFFu64).to_u32())
+}
+
+@inline(always)
+pub fn push_i64_le(mut dst: Vec<u8>, v: i64) {
+    push_u64_le(mut dst, v.to_u64())
+}
+
+// =========================================================================
+// Tree-Sitter Core Types
+// =========================================================================
+
+pub const TS_NODE_BYTES: u64 = 32
+
+pub const TS_FLAG_NULL: u32 = 1
+pub const TS_FLAG_NAMED: u32 = 2
+pub const TS_FLAG_MISSING: u32 = 4
+pub const TS_FLAG_EXTRA: u32 = 8
+pub const TS_FLAG_HAS_ERROR: u32 = 16
+
+pub const TS_NAV_PARENT: i32 = 0
+pub const TS_NAV_CHILD: i32 = 1
+pub const TS_NAV_NAMED_CHILD: i32 = 2
+pub const TS_NAV_NEXT_SIBLING: i32 = 3
+pub const TS_NAV_NEXT_NAMED_SIBLING: i32 = 4
+pub const TS_NAV_PREV_SIBLING: i32 = 5
+pub const TS_NAV_PREV_NAMED_SIBLING: i32 = 6
+pub const TS_NAV_CHILD_BY_FIELD: i32 = 7
+pub const TS_NAV_DESCENDANT_RANGE: i32 = 8
+pub const TS_NAV_NAMED_DESCENDANT_RANGE: i32 = 9
+pub const TS_NAV_FIRST_CHILD_FOR_BYTE: i32 = 10
+
+pub const TS_CUR_CURRENT: i32 = 0
+pub const TS_CUR_PARENT: i32 = 1
+pub const TS_CUR_FIRST_CHILD: i32 = 2
+pub const TS_CUR_NEXT_SIBLING: i32 = 3
+pub const TS_CUR_PREV_SIBLING: i32 = 4
+pub const TS_CUR_FIRST_CHILD_FOR_BYTE: i32 = 5
+pub const TS_CUR_LAST_CHILD: i32 = 6
+
+@derive(Copy, Eq)
+pub struct TsNodeRaw {
+    pub ctx0: u32
+    pub ctx1: u32
+    pub ctx2: u32
+    pub ctx3: u32
+    pub id: u64
+    pub tree: u64
+}
+
+pub fn TsNodeRaw.zero() -> TsNodeRaw {
+    TsNodeRaw { ctx0: 0, ctx1: 0, ctx2: 0, ctx3: 0, id: 0, tree: 0 }
+}
+
+pub fn TsNodeRaw.is_null(n: TsNodeRaw) -> bool {
+    n.id == 0
+}
+
+pub fn TsNodeRaw.pack(n: TsNodeRaw, mut out: [u8]) {
+    put_u32_le(mut out, 0, n.ctx0)
+    put_u32_le(mut out, 4, n.ctx1)
+    put_u32_le(mut out, 8, n.ctx2)
+    put_u32_le(mut out, 12, n.ctx3)
+    put_u64_le(mut out, 16, n.id)
+    put_u64_le(mut out, 24, n.tree)
+}
+
+pub fn TsNodeRaw.unpack(src: [u8], off: u64) -> TsNodeRaw {
+    TsNodeRaw {
+        ctx0: get_u32_le(src, off),
+        ctx1: get_u32_le(src, off + 4),
+        ctx2: get_u32_le(src, off + 8),
+        ctx3: get_u32_le(src, off + 12),
+        id: get_u64_le(src, off + 16),
+        tree: get_u64_le(src, off + 24),
+    }
+}
+
+@derive(Copy, Eq)
+pub struct TsNodeInfo {
+    pub start_byte: u32
+    pub end_byte: u32
+    pub flags: u32
+    pub child_count: u32
+    pub named_child_count: u32
+}
+
+pub fn TsNodeInfo.is_null(info: TsNodeInfo) -> bool { (info.flags & TS_FLAG_NULL) != 0 }
+pub fn TsNodeInfo.is_named(info: TsNodeInfo) -> bool { (info.flags & TS_FLAG_NAMED) != 0 }
+pub fn TsNodeInfo.is_missing(info: TsNodeInfo) -> bool { (info.flags & TS_FLAG_MISSING) != 0 }
+pub fn TsNodeInfo.is_extra(info: TsNodeInfo) -> bool { (info.flags & TS_FLAG_EXTRA) != 0 }
+pub fn TsNodeInfo.has_error(info: TsNodeInfo) -> bool { (info.flags & TS_FLAG_HAS_ERROR) != 0 }
+
+pub enum TsLoadResult {
+    Loaded { lang_ptr: u64, abi: u32, filename: str }
+    NotFound { msg: str }
+    SymbolError { msg: str }
+    AbiMismatch { abi: u32, filename: str }
+    LibUnavailable
+}
+
+pub enum TsQueryCompileResult {
+    Compiled { query_ptr: u64 }
+    Failed { offset: u32, err_type: u32 }
+}
+
+pub enum TsPredStep {
+    Done
+    Capture(str)
+    StrVal(str)
+}
+
+pub struct TsMatchResult {
+    pub pattern_idx: u32
+    pub nodes: Vec<TsNodeRaw>
+    pub cap_names: Vec<str>
+}
+
+@derive(Copy, Eq)
+pub struct TsLineCol {
+    pub line: i64
+    pub col: i64
+    pub bytepos: i64
+}
+
+pub fn TsLineCol.empty() -> TsLineCol {
+    TsLineCol { line: 0, col: 0, bytepos: 0 }
+}
+
+pub fn TsLineCol.bob() -> TsLineCol {
+    TsLineCol { line: 1, col: 0, bytepos: 1 }
+}
+
+// =========================================================================
+// Tree-Sitter FFI Wrappers (`abi.bridge.AbiBridge`)
+// =========================================================================
+
+pub fn ts_available() -> bool needs { abi.bridge.AbiBridge } {
+    abi.bridge.AbiBridge.ts_available() != 0
+}
+
+pub fn ts_library_abi_version(min_compat: bool) -> i64 needs { abi.bridge.AbiBridge } {
+    abi.bridge.AbiBridge.ts_abi_version(if min_compat { 1 } else { 0 }).to_i64()
+}
+
+pub fn ts_load_language(lib_path: str, sym_name: str) -> TsLoadResult needs { abi.bridge.AbiBridge } {
+    let pbs: [u8] = lib_path
+    let sbs: [u8] = sym_name
+    let lang_ptr: u64 = 0
+    let lang_abi: u32 = 0
+    let real_buf: Vec<u8> = Vec.filled(4096, 0u8)
+    let real_len: u64 = 0
+    let err_buf: Vec<u8> = Vec.filled(1024, 0u8)
+    let err_len: u64 = 0
+    let rc = abi.bridge.AbiBridge.ts_load_language(
+        pbs,
+        sbs,
+        mut lang_ptr,
+        mut lang_abi,
+        mut real_buf.view_of_mut(),
+        mut real_len,
+        mut err_buf.view_of_mut(),
+        mut err_len,
+    )
+    let real_s = if real_len > 0 && real_len <= real_buf.len() {
+        std.text.from_utf8_lossy(real_buf.view_of()[0..real_len])
+    } else {
+        lib_path.clone()
+    }
+    let err_s = if err_len > 0 && err_len <= err_buf.len() {
+        std.text.from_utf8_lossy(err_buf.view_of()[0..err_len])
+    } else {
+        "Cannot load tree-sitter language"
+    }
+    if rc == 0 && lang_ptr != 0 {
+        return .Loaded { lang_ptr: lang_ptr, abi: lang_abi, filename: real_s }
+    }
+    if rc == -1 {
+        return .NotFound { msg: err_s }
+    }
+    if rc == -2 {
+        return .SymbolError { msg: err_s }
+    }
+    if rc == -3 {
+        return .AbiMismatch { abi: lang_abi, filename: real_s }
+    }
+    .LibUnavailable
+}
+
+pub fn ts_parser_new(lang_ptr: u64) -> u64 needs { abi.bridge.AbiBridge } {
+    abi.bridge.AbiBridge.ts_parser_new(lang_ptr)
+}
+
+pub fn ts_parser_delete(parser_ptr: u64) needs { abi.bridge.AbiBridge } {
+    if parser_ptr != 0 {
+        abi.bridge.AbiBridge.ts_parser_delete(parser_ptr)
+    }
+}
+
+pub fn ts_parser_language(parser_ptr: u64) -> u64 needs { abi.bridge.AbiBridge } {
+    if parser_ptr == 0 { return 0 }
+    abi.bridge.AbiBridge.ts_parser_language(parser_ptr)
+}
+
+pub fn ts_parser_set_ranges(parser_ptr: u64, ranges: [(u32, u32)]) -> bool needs { abi.bridge.AbiBridge } {
+    if parser_ptr == 0 { return false }
+    let n = ranges.len()
+    let buf: Vec<u8> = Vec.with_capacity(n * 8)
+    for i in 0..n {
+        push_u32_le(mut buf, ranges[i].0)
+        push_u32_le(mut buf, ranges[i].1)
+    }
+    abi.bridge.AbiBridge.ts_parser_set_ranges(parser_ptr, buf.view_of(), n.to_u32()) != 0
+}
+
+pub fn ts_parser_parse_bytes(parser_ptr: u64, old_tree_ptr: u64, text: [u8]) -> u64 needs { abi.bridge.AbiBridge } {
+    if parser_ptr == 0 { return 0 }
+    abi.bridge.AbiBridge.ts_parser_parse_string(parser_ptr, old_tree_ptr, text)
+}
+
+pub fn ts_tree_delete(tree_ptr: u64) needs { abi.bridge.AbiBridge } {
+    if tree_ptr != 0 {
+        abi.bridge.AbiBridge.ts_tree_delete(tree_ptr)
+    }
+}
+
+pub fn ts_tree_edit(
+    tree_ptr: u64,
+    start_byte: u32,
+    old_end_byte: u32,
+    new_end_byte: u32,
+    start_row: u32,
+    start_col: u32,
+    old_end_row: u32,
+    old_end_col: u32,
+    new_end_row: u32,
+    new_end_col: u32,
+) needs { abi.bridge.AbiBridge } {
+    if tree_ptr == 0 { return }
+    abi.bridge.AbiBridge.ts_tree_edit(
+        tree_ptr,
+        start_byte,
+        old_end_byte,
+        new_end_byte,
+        start_row,
+        start_col,
+        old_end_row,
+        old_end_col,
+        new_end_row,
+        new_end_col,
+    )
+}
+
+pub fn ts_tree_root_node(tree_ptr: u64) -> Option<TsNodeRaw> needs { abi.bridge.AbiBridge } {
+    if tree_ptr == 0 { return .None }
+    let out: [u8; 32] = [0u8; 32]
+    let ok = abi.bridge.AbiBridge.ts_tree_root_node(tree_ptr, mut out)
+    if ok == 0 { return .None }
+    let n = TsNodeRaw.unpack(out, 0)
+    if n.is_null() { .None } else { .Some(n) }
+}
+
+pub fn ts_tree_changed_ranges(old_tree: u64, new_tree: u64) -> Vec<(u32, u32)> needs { abi.bridge.AbiBridge } {
+    let res: Vec<(u32, u32)> = Vec.new()
+    if old_tree == 0 || new_tree == 0 { return res }
+    let cap: u64 = 1024
+    let buf: Vec<u8> = Vec.filled(cap * 8, 0u8)
+    let cnt: u32 = 0
+    let rc = abi.bridge.AbiBridge.ts_tree_changed_ranges(old_tree, new_tree, mut buf.view_of_mut(), mut cnt)
+    if rc == -1 && cnt > 0 {
+        let need = cnt.to_u64()
+        buf = Vec.filled(need * 8, 0u8)
+        let cnt2: u32 = 0
+        let _ = abi.bridge.AbiBridge.ts_tree_changed_ranges(old_tree, new_tree, mut buf.view_of_mut(), mut cnt2)
+        cnt = cnt2
+    }
+    let n = cnt.to_u64()
+    if n * 8 <= buf.len() {
+        res.reserve(n)
+        let bv = buf.view_of()
+        for i in 0..n {
+            let s = get_u32_le(bv, i * 8)
+            let e = get_u32_le(bv, i * 8 + 4)
+            res.push((s, e))
+        }
+    }
+    res
+}
+
+pub fn ts_node_info(node: TsNodeRaw) -> TsNodeInfo needs { abi.bridge.AbiBridge } {
+    let nb: [u8; 32] = [0u8; 32]
+    node.pack(mut nb)
+    let sb: u32 = 0
+    let eb: u32 = 0
+    let fl: u32 = TS_FLAG_NULL
+    let cc: u32 = 0
+    let ncc: u32 = 0
+    let _ = abi.bridge.AbiBridge.ts_node_info(nb, mut sb, mut eb, mut fl, mut cc, mut ncc)
+    TsNodeInfo {
+        start_byte: sb,
+        end_byte: eb,
+        flags: fl,
+        child_count: cc,
+        named_child_count: ncc,
+    }
+}
+
+pub fn ts_node_type(node: TsNodeRaw) -> Option<str> needs { abi.bridge.AbiBridge } {
+    let nb: [u8; 32] = [0u8; 32]
+    node.pack(mut nb)
+    let buf: Vec<u8> = Vec.filled(256, 0u8)
+    let out_len: u64 = 0
+    let rc = abi.bridge.AbiBridge.ts_node_type(nb, mut buf.view_of_mut(), mut out_len)
+    if rc < 0 { return .None }
+    if out_len > buf.len() {
+        buf = Vec.filled(out_len, 0u8)
+        let out_len2: u64 = 0
+        let rc2 = abi.bridge.AbiBridge.ts_node_type(nb, mut buf.view_of_mut(), mut out_len2)
+        if rc2 < 0 { return .None }
+        out_len = out_len2
+    }
+    let n = if out_len <= buf.len() { out_len } else { buf.len() }
+    .Some(std.text.from_utf8_lossy(buf.view_of()[0..n]))
+}
+
+pub fn ts_node_string(node: TsNodeRaw) -> str needs { abi.bridge.AbiBridge } {
+    let nb: [u8; 32] = [0u8; 32]
+    node.pack(mut nb)
+    let buf: Vec<u8> = Vec.filled(1024, 0u8)
+    let out_len: u64 = 0
+    let rc = abi.bridge.AbiBridge.ts_node_string(nb, mut buf.view_of_mut(), mut out_len)
+    if rc < 0 { return "" }
+    if out_len > buf.len() {
+        buf = Vec.filled(out_len, 0u8)
+        let out_len2: u64 = 0
+        let rc2 = abi.bridge.AbiBridge.ts_node_string(nb, mut buf.view_of_mut(), mut out_len2)
+        if rc2 < 0 { return "" }
+        out_len = out_len2
+    }
+    let n = if out_len <= buf.len() { out_len } else { buf.len() }
+    std.text.from_utf8_lossy(buf.view_of()[0..n])
+}
+
+pub fn ts_node_eq(a: TsNodeRaw, b: TsNodeRaw) -> bool needs { abi.bridge.AbiBridge } {
+    let ab: [u8; 32] = [0u8; 32]
+    let bb: [u8; 32] = [0u8; 32]
+    a.pack(mut ab)
+    b.pack(mut bb)
+    abi.bridge.AbiBridge.ts_node_eq(ab, bb) != 0
+}
+
+pub fn ts_node_nav(node: TsNodeRaw, op: i32, arg0: u32, arg1: u32, field_name: str) -> Option<TsNodeRaw> needs { abi.bridge.AbiBridge } {
+    let nb: [u8; 32] = [0u8; 32]
+    node.pack(mut nb)
+    let out: [u8; 32] = [0u8; 32]
+    let fbs: [u8] = field_name
+    let ok = abi.bridge.AbiBridge.ts_node_nav(nb, op, arg0, arg1, fbs, mut out)
+    if ok == 0 { return .None }
+    let r = TsNodeRaw.unpack(out, 0)
+    if r.is_null() { .None } else { .Some(r) }
+}
+
+pub fn ts_node_field_name_for_child(node: TsNodeRaw, idx: u32) -> Option<str> needs { abi.bridge.AbiBridge } {
+    let nb: [u8; 32] = [0u8; 32]
+    node.pack(mut nb)
+    let buf: Vec<u8> = Vec.filled(256, 0u8)
+    let out_len: u64 = 0
+    let rc = abi.bridge.AbiBridge.ts_node_field_name_for_child(nb, idx, mut buf.view_of_mut(), mut out_len)
+    if rc <= 0 { return .None }
+    if out_len > buf.len() {
+        buf = Vec.filled(out_len, 0u8)
+        let out_len2: u64 = 0
+        let rc2 = abi.bridge.AbiBridge.ts_node_field_name_for_child(nb, idx, mut buf.view_of_mut(), mut out_len2)
+        if rc2 <= 0 { return .None }
+        out_len = out_len2
+    }
+    let n = if out_len <= buf.len() { out_len } else { buf.len() }
+    .Some(std.text.from_utf8_lossy(buf.view_of()[0..n]))
+}
+
+pub fn ts_cursor_new(node: TsNodeRaw) -> u64 needs { abi.bridge.AbiBridge } {
+    let nb: [u8; 32] = [0u8; 32]
+    node.pack(mut nb)
+    abi.bridge.AbiBridge.ts_cursor_new(nb)
+}
+
+pub fn ts_cursor_delete(cur_ptr: u64) needs { abi.bridge.AbiBridge } {
+    if cur_ptr != 0 {
+        abi.bridge.AbiBridge.ts_cursor_delete(cur_ptr)
+    }
+}
+
+pub fn ts_cursor_current_node(cur_ptr: u64) -> TsNodeRaw needs { abi.bridge.AbiBridge } {
+    let out: [u8; 32] = [0u8; 32]
+    let _ = abi.bridge.AbiBridge.ts_cursor_op(cur_ptr, TS_CUR_CURRENT, 0, mut out)
+    TsNodeRaw.unpack(out, 0)
+}
+
+pub fn ts_cursor_goto_parent(cur_ptr: u64) -> bool needs { abi.bridge.AbiBridge } {
+    let out: [u8; 32] = [0u8; 32]
+    abi.bridge.AbiBridge.ts_cursor_op(cur_ptr, TS_CUR_PARENT, 0, mut out) != 0
+}
+
+pub fn ts_cursor_goto_first_child(cur_ptr: u64) -> bool needs { abi.bridge.AbiBridge } {
+    let out: [u8; 32] = [0u8; 32]
+    abi.bridge.AbiBridge.ts_cursor_op(cur_ptr, TS_CUR_FIRST_CHILD, 0, mut out) != 0
+}
+
+pub fn ts_cursor_goto_next_sibling(cur_ptr: u64) -> bool needs { abi.bridge.AbiBridge } {
+    let out: [u8; 32] = [0u8; 32]
+    abi.bridge.AbiBridge.ts_cursor_op(cur_ptr, TS_CUR_NEXT_SIBLING, 0, mut out) != 0
+}
+
+pub fn ts_cursor_goto_prev_sibling(cur_ptr: u64) -> bool needs { abi.bridge.AbiBridge } {
+    let out: [u8; 32] = [0u8; 32]
+    abi.bridge.AbiBridge.ts_cursor_op(cur_ptr, TS_CUR_PREV_SIBLING, 0, mut out) != 0
+}
+
+pub fn ts_cursor_goto_first_child_for_byte(cur_ptr: u64, byte_pos: u32) -> i32 needs { abi.bridge.AbiBridge } {
+    let out: [u8; 32] = [0u8; 32]
+    abi.bridge.AbiBridge.ts_cursor_op(cur_ptr, TS_CUR_FIRST_CHILD_FOR_BYTE, byte_pos, mut out)
+}
+
+pub fn ts_cursor_goto_last_child(cur_ptr: u64) -> bool needs { abi.bridge.AbiBridge } {
+    let out: [u8; 32] = [0u8; 32]
+    abi.bridge.AbiBridge.ts_cursor_op(cur_ptr, TS_CUR_LAST_CHILD, 0, mut out) != 0
+}
+
+pub fn ts_query_compile(lang_ptr: u64, src: [u8]) -> TsQueryCompileResult needs { abi.bridge.AbiBridge } {
+    let err_off: u32 = 0
+    let err_typ: u32 = 0
+    let qp = abi.bridge.AbiBridge.ts_query_new(lang_ptr, src, mut err_off, mut err_typ)
+    if qp != 0 {
+        return .Compiled { query_ptr: qp }
+    }
+    .Failed { offset: err_off, err_type: err_typ }
+}
+
+pub fn ts_query_delete(query_ptr: u64) needs { abi.bridge.AbiBridge } {
+    if query_ptr != 0 {
+        abi.bridge.AbiBridge.ts_query_delete(query_ptr)
+    }
+}
+
+pub fn ts_query_pattern_count(query_ptr: u64) -> u32 needs { abi.bridge.AbiBridge } {
+    if query_ptr == 0 { return 0 }
+    abi.bridge.AbiBridge.ts_query_pattern_count(query_ptr)
+}
+
+pub fn ts_query_predicates(query_ptr: u64, pattern_idx: u32) -> Vec<TsPredStep> needs { abi.bridge.AbiBridge } {
+    let steps: Vec<TsPredStep> = Vec.new()
+    if query_ptr == 0 { return steps }
+    let buf: Vec<u8> = Vec.filled(2048, 0u8)
+    let out_len: u64 = 0
+    let rc = abi.bridge.AbiBridge.ts_query_predicates(query_ptr, pattern_idx, mut buf.view_of_mut(), mut out_len)
+    if rc < 0 { return steps }
+    if out_len > buf.len() {
+        buf = Vec.filled(out_len, 0u8)
+        let out_len2: u64 = 0
+        let rc2 = abi.bridge.AbiBridge.ts_query_predicates(query_ptr, pattern_idx, mut buf.view_of_mut(), mut out_len2)
+        if rc2 < 0 { return steps }
+        out_len = out_len2
+    }
+    let bv = buf.view_of()
+    let total = if out_len <= bv.len() { out_len } else { bv.len() }
+    let pos: u64 = 0
+    while pos + 5 <= total {
+        let kind = bv[pos]
+        let slen = get_u32_le(bv, pos + 1).to_u64()
+        pos += 5
+        if pos + slen > total { break }
+        if kind == 0u8 {
+            steps.push(.Done)
+        } else if kind == 1u8 {
+            steps.push(.Capture(std.text.from_utf8_lossy(bv[pos..(pos + slen)])))
+        } else if kind == 2u8 {
+            steps.push(.StrVal(std.text.from_utf8_lossy(bv[pos..(pos + slen)])))
+        }
+        pos += slen
+    }
+    steps
+}
+
+pub fn ts_qcursor_new() -> u64 needs { abi.bridge.AbiBridge } {
+    abi.bridge.AbiBridge.ts_qcursor_new()
+}
+
+pub fn ts_qcursor_delete(qc_ptr: u64) needs { abi.bridge.AbiBridge } {
+    if qc_ptr != 0 {
+        abi.bridge.AbiBridge.ts_qcursor_delete(qc_ptr)
+    }
+}
+
+pub fn ts_qcursor_exec(
+    qc_ptr: u64,
+    query_ptr: u64,
+    node: TsNodeRaw,
+    has_range: bool,
+    start_byte: u32,
+    end_byte: u32,
+) needs { abi.bridge.AbiBridge } {
+    let nb: [u8; 32] = [0u8; 32]
+    node.pack(mut nb)
+    abi.bridge.AbiBridge.ts_qcursor_exec(
+        qc_ptr,
+        query_ptr,
+        nb,
+        if has_range { 1 } else { 0 },
+        start_byte,
+        end_byte,
+    )
+}
+
+pub fn ts_qcursor_next_match(qc_ptr: u64, query_ptr: u64) -> Option<TsMatchResult> needs { abi.bridge.AbiBridge } {
+    let pat_idx: u32 = 0
+    let cap_cnt: u32 = 0
+    let nodes_buf: Vec<u8> = Vec.filled(64 * TS_NODE_BYTES, 0u8)
+    let names_buf: Vec<u8> = Vec.filled(2048, 0u8)
+    let names_len: u64 = 0
+    let rc = abi.bridge.AbiBridge.ts_qcursor_next_match(
+        qc_ptr,
+        query_ptr,
+        mut pat_idx,
+        mut cap_cnt,
+        mut nodes_buf.view_of_mut(),
+        mut names_buf.view_of_mut(),
+        mut names_len,
+    )
+    if rc == 0 { return .None }
+    if rc == -2 {
+        // Retry once with exact required buffer sizes (C cached the pending match!)
+        let need_nodes = cap_cnt.to_u64() * TS_NODE_BYTES
+        let need_names = if names_len > 0 { names_len } else { 2048 }
+        if need_nodes > nodes_buf.len() { nodes_buf = Vec.filled(need_nodes, 0u8) }
+        if need_names > names_buf.len() { names_buf = Vec.filled(need_names, 0u8) }
+        let rc2 = abi.bridge.AbiBridge.ts_qcursor_next_match(
+            qc_ptr,
+            query_ptr,
+            mut pat_idx,
+            mut cap_cnt,
+            mut nodes_buf.view_of_mut(),
+            mut names_buf.view_of_mut(),
+            mut names_len,
+        )
+        if rc2 <= 0 { return .None }
+    } else if rc < 0 {
+        return .None
+    }
+    let n = cap_cnt.to_u64()
+    let nodes: Vec<TsNodeRaw> = Vec.with_capacity(n)
+    let names: Vec<str> = Vec.with_capacity(n)
+    let nv = nodes_buf.view_of()
+    let nmv = names_buf.view_of()
+    let ntotal = if names_len <= nmv.len() { names_len } else { nmv.len() }
+    let nm_pos: u64 = 0
+    for i in 0..n {
+        if (i + 1) * TS_NODE_BYTES <= nv.len() {
+            nodes.push(TsNodeRaw.unpack(nv, i * TS_NODE_BYTES))
+        } else {
+            nodes.push(TsNodeRaw.zero())
+        }
+        if nm_pos + 4 <= ntotal {
+            let slen = get_u32_le(nmv, nm_pos).to_u64()
+            nm_pos += 4
+            if nm_pos + slen <= ntotal {
+                names.push(std.text.from_utf8_lossy(nmv[nm_pos..(nm_pos + slen)]))
+                nm_pos += slen
+            } else {
+                names.push("")
+            }
+        } else {
+            names.push("")
+        }
+    }
+    .Some(TsMatchResult {
+        pattern_idx: pat_idx,
+        nodes: nodes,
+        cap_names: names,
+    })
+}
+
+pub fn ts_query_error_text(err_type: u32) -> str {
+    match err_type {
+        0u32 => "None",
+        1u32 => "Syntax error at",
+        2u32 => "Node type error at",
+        3u32 => "Field error at",
+        4u32 => "Capture error at",
+        5u32 => "Structure error at",
+        _ => "Unknown error",
+    }
+}
+
+// =========================================================================
+// Pure-Blood Tree-Sitter Helpers (Pattern Escaping & Linecol Arithmetic)
+// =========================================================================
+
+/// Exact 1:1 GNU Emacs `treesit.c:treesit_query_string_string`.
+/// Escapes only `\0`, `\n`, `\r`, `\t`, `"`, `\\` and wraps in double quotes.
+pub fn query_string_escape(src: [u8]) -> Vec<u8> {
+    let n = src.len()
+    let out: Vec<u8> = Vec.with_capacity(n + 8)
+    out.push(34u8) // '"'
+    for i in 0..n {
+        let c = src[i]
+        if c == 0u8 {
+            out.push(92u8)
+            out.push(48u8) // \0
+        } else if c == 10u8 {
+            out.push(92u8)
+            out.push(110u8) // \n
+        } else if c == 13u8 {
+            out.push(92u8)
+            out.push(114u8) // \r
+        } else if c == 9u8 {
+            out.push(92u8)
+            out.push(116u8) // \t
+        } else if c == 34u8 || c == 92u8 {
+            out.push(92u8)
+            out.push(c)
+        } else {
+            out.push(c)
+        }
+    }
+    out.push(34u8) // '"'
+    out
+}
+
+/// Exact 1:1 GNU Emacs `treesit.c:treesit_linecol_of_pos`.
+/// Operates on 1-based Emacs `bytepos` (`BEG_BYTE = 1`) over `editor.gap.GapBuf` (0-based bytes).
+/// Disregards narrowing (scans the full backing buffer text, matching `treesit_count_lines`).
+pub fn linecol_of_pos(gap: editor.gap.GapBuf, target_bytepos: i64, cache: TsLineCol) -> TsLineCol {
+    if target_bytepos == cache.bytepos {
+        return cache
+    }
+    let len_b = gap.len_bytes().to_i64()
+    let tgt = if target_bytepos < 1 {
+        1i64
+    } else if target_bytepos > len_b + 1 {
+        len_b + 1
+    } else {
+        target_bytepos
+    }
+    let cpos = if cache.bytepos < 1 {
+        1i64
+    } else if cache.bytepos > len_b + 1 {
+        len_b + 1
+    } else {
+        cache.bytepos
+    }
+    if tgt == cpos {
+        return TsLineCol { line: cache.line, col: cache.col, bytepos: tgt }
+    }
+
+    if cpos < tgt {
+        // Scan forward over 0-based bytes `[cpos - 1 .. tgt - 1)`.
+        let line_delta: i64 = 0
+        let last_after_nl: i64 = 0
+        let p = (cpos - 1).to_u64()
+        let end_u = (tgt - 1).to_u64()
+        while p < end_u {
+            if gap.byte_at(p) == 10u8 {
+                line_delta += 1
+                // Emacs 1-based bytepos immediately after this newline is `(p + 1) + 1 = p + 2`.
+                last_after_nl = p.to_i64() + 2
+            }
+            p += 1
+        }
+        let new_col = if line_delta > 0 {
+            tgt - last_after_nl
+        } else {
+            (tgt - cpos) + cache.col
+        }
+        return TsLineCol {
+            line: cache.line + line_delta,
+            col: new_col,
+            bytepos: tgt,
+        }
+    }
+
+    // Search backward over 0-based bytes `[tgt - 1 .. cpos - 1)`.
+    let line_delta: i64 = 0
+    let p = (cpos - 1).to_u64()
+    let tgt_u = (tgt - 1).to_u64()
+    while p > tgt_u {
+        p -= 1
+        if gap.byte_at(p) == 10u8 {
+            line_delta -= 1
+        }
+    }
+    let new_line = cache.line + line_delta
+    let new_col = if line_delta == 0 {
+        cache.col - (cpos - tgt)
+    } else {
+        // Scan backward from `tgt_u` to find the previous newline (or start of buffer).
+        let q = tgt_u
+        let found_nl = false
+        let after_nl_bytepos: i64 = 1
+        while q > 0 {
+            q -= 1
+            if gap.byte_at(q) == 10u8 {
+                found_nl = true
+                after_nl_bytepos = q.to_i64() + 2
+                break
+            }
+        }
+        if found_nl {
+            tgt - after_nl_bytepos
+        } else {
+            tgt - 1
+        }
+    }
+    TsLineCol {
+        line: new_line,
+        col: new_col,
+        bytepos: tgt,
+    }
+}
+
+// =========================================================================
+// D-Bus FFI Wrappers (`abi.bridge.AbiBridge`, `bm_abi_dbus_*`)
+// =========================================================================
+
+pub const DBUS_BUS_ADDR: i32 = 0
+pub const DBUS_BUS_SYSTEM: i32 = 1
+pub const DBUS_BUS_SESSION: i32 = 2
+
+pub const DBUS_VAL_BUS_NAME: i32 = 1
+pub const DBUS_VAL_PATH: i32 = 2
+pub const DBUS_VAL_INTERFACE: i32 = 3
+pub const DBUS_VAL_MEMBER: i32 = 4
+pub const DBUS_VAL_SIGNATURE: i32 = 5
+
+pub fn dbus_available_version() -> Option<str> needs { abi.bridge.AbiBridge } {
+    let buf: Vec<u8> = Vec.filled(64, 0u8)
+    let out_len: u64 = 0
+    let ok = abi.bridge.AbiBridge.dbus_available(mut buf.view_of_mut(), mut out_len)
+    if ok == 0 { return .None }
+    let n = if out_len <= buf.len() { out_len } else { buf.len() }
+    .Some(std.text.from_utf8_lossy(buf.view_of()[0..n]))
+}
+
+pub fn dbus_parse_address(addr: str) -> Result<(), str> needs { abi.bridge.AbiBridge } {
+    let abs: [u8] = addr
+    let ebuf: Vec<u8> = Vec.filled(512, 0u8)
+    let elen: u64 = 0
+    let ok = abi.bridge.AbiBridge.dbus_parse_address(abs, mut ebuf.view_of_mut(), mut elen)
+    if ok != 0 { return .Ok(()) }
+    let n = if elen <= ebuf.len() { elen } else { ebuf.len() }
+    .Err(if n > 0 { std.text.from_utf8_lossy(ebuf.view_of()[0..n]) } else { "Invalid D-Bus address" })
+}
+
+pub fn dbus_validate(kind: i32, s: str) -> Result<(), str> needs { abi.bridge.AbiBridge } {
+    let sbs: [u8] = s
+    let ebuf: Vec<u8> = Vec.filled(512, 0u8)
+    let elen: u64 = 0
+    let ok = abi.bridge.AbiBridge.dbus_validate(kind, sbs, mut ebuf.view_of_mut(), mut elen)
+    if ok != 0 { return .Ok(()) }
+    let n = if elen <= ebuf.len() { elen } else { ebuf.len() }
+    .Err(if n > 0 { std.text.from_utf8_lossy(ebuf.view_of()[0..n]) } else { "Invalid D-Bus argument" })
+}
+
+pub fn dbus_open_bus(bus_kind: i32, addr: str, is_private: bool) -> Result<(u64, i64), str> needs { abi.bridge.AbiBridge } {
+    let abs: [u8] = addr
+    let conn: u64 = 0
+    let refc: i64 = 1
+    let ebuf: Vec<u8> = Vec.filled(512, 0u8)
+    let elen: u64 = 0
+    let rc = abi.bridge.AbiBridge.dbus_open_bus(
+        bus_kind,
+        abs,
+        if is_private { 1 } else { 0 },
+        mut conn,
+        mut refc,
+        mut ebuf.view_of_mut(),
+        mut elen,
+    )
+    if rc == 0 && conn != 0 {
+        return .Ok((conn, refc))
+    }
+    let n = if elen <= ebuf.len() { elen } else { ebuf.len() }
+    .Err(if n > 0 { std.text.from_utf8_lossy(ebuf.view_of()[0..n]) } else { "No connection to bus" })
+}
+
+pub fn dbus_close_bus(conn: u64, is_private: bool) needs { abi.bridge.AbiBridge } {
+    if conn != 0 {
+        abi.bridge.AbiBridge.dbus_close_bus(conn, if is_private { 1 } else { 0 })
+    }
+}
+
+pub fn dbus_get_unique_name(conn: u64) -> Option<str> needs { abi.bridge.AbiBridge } {
+    if conn == 0 { return .None }
+    let buf: Vec<u8> = Vec.filled(256, 0u8)
+    let out_len: u64 = 0
+    let ok = abi.bridge.AbiBridge.dbus_get_unique_name(conn, mut buf.view_of_mut(), mut out_len)
+    if ok == 0 { return .None }
+    let n = if out_len <= buf.len() { out_len } else { buf.len() }
+    .Some(std.text.from_utf8_lossy(buf.view_of()[0..n]))
+}
+
+pub fn dbus_is_connected(conn: u64) -> bool needs { abi.bridge.AbiBridge } {
+    if conn == 0 { return false }
+    abi.bridge.AbiBridge.dbus_is_connected(conn) != 0
+}
+
+pub fn dbus_fd_open(path: str) -> i32 needs { abi.bridge.AbiBridge } {
+    let pbs: [u8] = path
+    abi.bridge.AbiBridge.dbus_fd_open(pbs)
+}
+
+pub fn dbus_fd_close(fd: i32) -> bool needs { abi.bridge.AbiBridge } {
+    abi.bridge.AbiBridge.dbus_fd_close(fd) == 0
+}

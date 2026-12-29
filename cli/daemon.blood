@@ -1,0 +1,698 @@
+namespace cli.daemon
+
+// GNU Emacs 32.0.50 `--daemon[=NAME]`, `--fg-daemon[=NAME]`, and `emacsclient` wire protocol
+// over real POSIX Unix domain sockets (`abi.bridge.AbiBridge.net_unix_*`).
+//
+// Wire protocol matches `emacs/lisp/server.el` and `emacs/lib-src/emacsclient.c` 1:1:
+//   Socket path: `${XDG_RUNTIME_DIR}/emacs/${NAME}` (or `${TMPDIR:-/tmp}/emacs${UID}/${NAME}`)
+//   Quoting:     `&` -> `&&`, `-` -> `&-`, `\n` -> `&n`, ` ` -> `&_`
+//   Client -> Server: `-dir <qdir> [-env <qkv>]* [-eval <qexpr> | -file <qfile> | -tty <dev> <type> | -nowait | -current-frame]* \n`
+//   Server -> Client: `-emacs-pid <pid>\n`, `-print <qtext>\n`, `-print-nonl <qtext>\n`, `-error <qmsg>\n`, `-ok\n`
+
+priv const DAEMON_POLL_MS: i32 = 100
+priv const CLIENT_READ_TIMEOUT_MS: i32 = 5000
+
+// =========================================================================
+// Wire Quoting / Unquoting (1:1 `server-quote-arg` / `server-unquote-arg`)
+// =========================================================================
+
+pub fn server_quote_arg(s: str) -> str {
+    let bs: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity(bs.len() + 8)
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if b == 38u8 { // '&'
+            out.push(38u8)
+            out.push(38u8)
+        } else if b == 45u8 { // '-'
+            out.push(38u8)
+            out.push(45u8)
+        } else if b == 10u8 { // '\n'
+            out.push(38u8)
+            out.push(110u8)
+        } else if b == 32u8 { // ' '
+            out.push(38u8)
+            out.push(95u8)
+        } else {
+            out.push(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn server_unquote_arg(s: str) -> str {
+    let bs: [u8] = s
+    let n = bs.len()
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let b = bs[i]
+        if b == 38u8 && i + 1 < n {
+            let nxt = bs[i + 1]
+            if nxt == 38u8 {
+                out.push(38u8)
+            } else if nxt == 45u8 {
+                out.push(45u8)
+            } else if nxt == 110u8 {
+                out.push(10u8)
+            } else {
+                out.push(32u8)
+            }
+            i += 2
+        } else {
+            out.push(b)
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// =========================================================================
+// Socket Path Helpers
+// =========================================================================
+
+priv fn contains_slash(s: str) -> bool {
+    let bs: [u8] = s
+    for i in 0..bs.len() {
+        if bs[i] == 47u8 { return true }
+    }
+    false
+}
+
+priv fn parent_dir_of(path: str) -> str {
+    let bs: [u8] = path
+    let last_sl: u64 = 0
+    let found = false
+    for i in 0..bs.len() {
+        if bs[i] == 47u8 {
+            last_sl = i
+            found = true
+        }
+    }
+    if !found { return "." }
+    if last_sl == 0 { return "/" }
+    let v: view str = path[0..last_sl]
+    v.to_owned()
+}
+
+/// Resolves the canonical GNU Emacs server socket path for `name`.
+/// Matches `emacs/lisp/server.el` & `emacs/lib-src/emacsclient.c`:
+/// - Absolute or relative path containing `/` -> used verbatim
+/// - Otherwise `${XDG_RUNTIME_DIR}/emacs/${NAME}` when `XDG_RUNTIME_DIR` is set
+/// - Otherwise `${TMPDIR:-/tmp}/emacs${UID}/${NAME}`.
+pub fn resolve_socket_path(name0: str) -> str needs { std.sys.Env, abi.bridge.AbiBridge } {
+    let name = if name0.is_empty() { "server" } else { name0.clone() }
+    if contains_slash(name) {
+        return name
+    }
+    let uid = abi.bridge.AbiBridge.getuid()
+    if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(xdg) {
+        if !xdg.is_empty() {
+            let base = if xdg.ends_with("/") { xdg } else { "${xdg}/" }
+            return "${base}emacs/${name}"
+        }
+    }
+    let tmp = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let tbase = if tmp.ends_with("/") { tmp } else { "${tmp}/" }
+    "${tbase}emacs${uid}/${name}"
+}
+
+/// Candidate socket paths for `emacsclient` lookup (primary GNU Emacs path + `/emacs${UID}` fallback).
+priv fn candidate_socket_paths(name0: str) -> Vec<str> needs { std.sys.Env, abi.bridge.AbiBridge } {
+    let name = if name0.is_empty() { "server" } else { name0.clone() }
+    let out: Vec<str> = Vec.with_capacity(4)
+    if contains_slash(name) {
+        out.push(name)
+        return out
+    }
+    let uid = abi.bridge.AbiBridge.getuid()
+    if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(xdg) {
+        if !xdg.is_empty() {
+            let base = if xdg.ends_with("/") { xdg } else { "${xdg}/" }
+            out.push("${base}emacs/${name}")
+            out.push("${base}emacs${uid}/${name}")
+        }
+    }
+    let tmp = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let tbase = if tmp.ends_with("/") { tmp } else { "${tmp}/" }
+    out.push("${tbase}emacs${uid}/${name}")
+    if tmp != "/tmp" {
+        out.push("/tmp/emacs${uid}/${name}")
+    }
+    out
+}
+
+// =========================================================================
+// Low-Level Socket Read / Write Helpers
+// =========================================================================
+
+priv fn write_all_str(fd: i32, s: str) -> bool needs { abi.bridge.AbiBridge } {
+    let bs: [u8] = s
+    if bs.is_empty() { return true }
+    abi.bridge.AbiBridge.write_fd(fd, bs) >= 0
+}
+
+priv fn read_line_fd(fd: i32, max_wait_ms: i32) -> Option<str> needs { abi.bridge.AbiBridge } {
+    let acc: Vec<u8> = Vec.with_capacity(256)
+    let chunk: [u8; 4096] = [0; 4096]
+    let waited: i32 = 0
+    while waited < max_wait_ms {
+        let eof: i32 = 0
+        let n = abi.bridge.AbiBridge.poll_read_fd(fd, 50, mut chunk, mut eof)
+        if n > 0 {
+            let nu = n.to_u64()
+            for i in 0..nu {
+                acc.push(chunk[i])
+                if chunk[i] == 10u8 {
+                    return .Some(std.text.from_utf8_lossy(acc.view_of()))
+                }
+            }
+            continue
+        }
+        if eof != 0 {
+            if acc.is_empty() { return .None }
+            return .Some(std.text.from_utf8_lossy(acc.view_of()))
+        }
+        waited += 50
+    }
+    if acc.is_empty() { .None } else { .Some(std.text.from_utf8_lossy(acc.view_of())) }
+}
+
+priv fn read_all_fd(fd: i32, max_wait_ms: i32) -> str needs { abi.bridge.AbiBridge } {
+    let acc: Vec<u8> = Vec.with_capacity(512)
+    let chunk: [u8; 4096] = [0; 4096]
+    let waited: i32 = 0
+    while waited < max_wait_ms {
+        let eof: i32 = 0
+        let n = abi.bridge.AbiBridge.poll_read_fd(fd, 50, mut chunk, mut eof)
+        if n > 0 {
+            let nu = n.to_u64()
+            for i in 0..nu {
+                acc.push(chunk[i])
+            }
+            waited = 0
+            continue
+        }
+        if eof != 0 {
+            break
+        }
+        waited += 50
+    }
+    std.text.from_utf8_lossy(acc.view_of())
+}
+
+// =========================================================================
+// Daemon Server Mode (`--daemon[=NAME]`, `--fg-daemon[=NAME]`)
+// =========================================================================
+
+priv fn bind_str_var(mut vm: runtime.gc.Vm, name: str, val: str) {
+    let bs: [u8] = val
+    if vm.alloc_bytes(bs, true) is .Ok(sv) {
+        core.host.bind_special(mut vm, name, sv)
+    }
+}
+
+priv fn split_spaces(line: str) -> Vec<str> {
+    let bs: [u8] = line
+    let n = bs.len()
+    let out: Vec<str> = Vec.with_capacity(16)
+    let start: u64 = 0
+    for i in 0..n {
+        if bs[i] == 32u8 || bs[i] == 10u8 || bs[i] == 13u8 {
+            if i > start {
+                let seg: view str = line[start..i]
+                out.push(seg.to_owned())
+            }
+            start = i + 1
+        }
+    }
+    if start < n {
+        let seg: view str = line[start..n]
+        out.push(seg.to_owned())
+    }
+    out
+}
+
+priv fn eval_daemon_expr(
+    mut vm: runtime.gc.Vm,
+    expr_str: str,
+) -> (i32, str) needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    // Returns `(status, text)`:
+    //   status = 0 -> ok, `text` is prin1 result
+    //   status = 1 -> error, `text` is error message
+    //   status = 2 -> exit daemon with exit code encoded in `text` (or 0)
+    let bs: [u8] = expr_str
+    let pos: u64 = 0
+    while pos < bs.len() && (bs[pos] == 32u8 || bs[pos] == 9u8 || bs[pos] == 10u8 || bs[pos] == 13u8) {
+        pos += 1
+    }
+    if pos >= bs.len() {
+        return (1, "End of file during parsing")
+    }
+    let form = match runtime.reader.read_from_bytes(mut vm, bs, pos) {
+        .Ok(r) => r.0,
+        .Err(_) => return (1, "Invalid read syntax"),
+    }
+    match runtime.eval.eval_with_lexical(mut vm, form, true) {
+        .Ok(v) => (0, runtime.printer.prin1_to_str(vm, v)),
+        .Exit(code) => (2, "${code}"),
+        .Signal { sym, data } => {
+            let msg_bs = runtime.subr_data.format_signal_message(vm, runtime.symbol.sym_val_of(sym), data)
+            (1, std.text.from_utf8_lossy(msg_bs.view_of()))
+        },
+        .Throw { tag, val } => {
+            let ts = runtime.printer.prin1_to_str(vm, tag)
+            let vs = runtime.printer.prin1_to_str(vm, val)
+            (1, "No catch for tag: ${ts}, ${vs}")
+        },
+        .Quit => (1, "Quit"),
+    }
+}
+
+priv fn handle_daemon_client(
+    mut vm: runtime.gc.Vm,
+    cfd: i32,
+    pid: i32,
+) -> Option<u8> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let .Some(raw_line) = read_line_fd(cfd, CLIENT_READ_TIMEOUT_MS) else {
+        return .None
+    }
+    let _ = write_all_str(cfd, "-emacs-pid ${pid}\n")
+
+    let raw_toks = split_spaces(raw_line)
+    let toks: Vec<str> = Vec.with_capacity(raw_toks.len())
+    for i in 0..raw_toks.len() {
+        toks.push(server_unquote_arg(raw_toks[i]))
+    }
+
+    let client_dir: Option<str> = .None
+    let eval_exprs: Vec<str> = Vec.new()
+    let files: Vec<str> = Vec.new()
+    let had_tty = false
+
+    let i: u64 = 0
+    while i < toks.len() {
+        let cmd = toks[i]
+        if cmd == "-eval" && i + 1 < toks.len() {
+            eval_exprs.push(toks[i + 1].clone())
+            i += 2
+        } else if cmd == "-file" && i + 1 < toks.len() {
+            files.push(toks[i + 1].clone())
+            i += 2
+        } else if cmd == "-dir" && i + 1 < toks.len() {
+            client_dir = .Some(toks[i + 1].clone())
+            i += 2
+        } else if cmd == "-env" && i + 1 < toks.len() {
+            i += 2
+        } else if cmd == "-tty" && i + 2 < toks.len() {
+            had_tty = true
+            i += 3
+        } else if cmd == "-position" && i + 1 < toks.len() {
+            i += 2
+        } else if cmd == "-auth" && i + 1 < toks.len() {
+            i += 2
+        } else if cmd == "-display" && i + 1 < toks.len() {
+            i += 2
+        } else if cmd == "-parent-id" && i + 1 < toks.len() {
+            i += 2
+        } else if cmd == "-frame-parameters" && i + 1 < toks.len() {
+            i += 2
+        } else if cmd == "-version" && i + 1 < toks.len() {
+            i += 2
+        } else if cmd == "-ignore" && i + 1 < toks.len() {
+            i += 2
+        } else if cmd == "-window-system" {
+            had_tty = true
+            if abi.bridge.AbiBridge.pgtk_init() == 0 {
+                let already_pgtk = match runtime.obarray.intern_soft_str(vm, "internal--pgtk-active") {
+                    .Some(ps) => match runtime.obarray.symbol_value(vm, ps) {
+                        .Ok(v) => v != runtime.value.V_NIL,
+                        .Err(_) => false,
+                    },
+                    .None => false,
+                }
+                if !already_pgtk {
+                    if runtime.obarray.intern_str(mut vm, "internal--pgtk-active") is .Ok(pa_sym) {
+                        let _ = runtime.obarray.set_sym(mut vm, pa_sym, runtime.value.V_T)
+                    }
+                    let _ = eval_daemon_expr(
+                        mut vm,
+                        "(progn (provide 'pgtk) (provide 'cairo) (provide 'gtk) (provide 'harfbuzz) (setq window-system 'pgtk initial-window-system 'pgtk) (require 'term/pgtk-win))"
+                    )
+                }
+                let _ = eval_daemon_expr(mut vm, "(select-frame (make-frame '((window-system . pgtk) (width . 120) (height . 40))))")
+                cli.gui_loop.render_all_live_pgtk_frames(mut vm)
+            }
+            i += 1
+        } else if cmd == "-nowait" || cmd == "-current-frame" || cmd == "-suspend" || cmd == "-resume" {
+            i += 1
+        } else {
+            let qerr = server_quote_arg("Unknown command: ${cmd}")
+            let _ = write_all_str(cfd, "-error ${qerr}\n")
+            return .None
+        }
+    }
+
+    // Temporarily override `default-directory` when client sent `-dir`
+    let saved_dir_v = match runtime.obarray.intern_soft_str(vm, "default-directory") {
+        .Some(ds) => match runtime.obarray.symbol_value(vm, ds) {
+            .Ok(v) => v,
+            .Err(_) => runtime.value.V_NIL,
+        },
+        .None => runtime.value.V_NIL,
+    }
+    if client_dir is .Some(cd) {
+        let norm = if cd.ends_with("/") { cd } else { "${cd}/" }
+        bind_str_var(mut vm, "default-directory", norm)
+    }
+
+    // Visit requested files in the daemon VM directly (no string interpolation / injection!)
+    for fi in 0..files.len() {
+        let fpath = files[fi]
+        let fbs: [u8] = fpath
+        let fmb = false
+        for bi in 0..fbs.len() {
+            if fbs[bi] >= 128u8 { fmb = true; break }
+        }
+        if vm.alloc_bytes(fbs, fmb) is .Ok(fv) {
+            if runtime.obarray.intern_str(mut vm, "find-file-noselect") is .Ok(ff_sym) {
+                let fargs: [u64; 1] = [fv]
+                let _ = runtime.eval.funcall(mut vm, ff_sym, fargs)
+            }
+        }
+    }
+
+    // Evaluate all `-eval` expressions in order
+    let exit_opt: Option<u8> = .None
+    for ei in 0..eval_exprs.len() {
+        let (st, txt) = eval_daemon_expr(mut vm, eval_exprs[ei])
+        if st == 0 {
+            let qtxt = server_quote_arg(txt)
+            let _ = write_all_str(cfd, "-print ${qtxt}\n")
+        } else if st == 2 {
+            let _ = write_all_str(cfd, "-ok\n")
+            let code_acc: u64 = 0
+            let tbs: [u8] = txt
+            let ok_num = !tbs.is_empty()
+            for bi in 0..tbs.len() {
+                let b = tbs[bi]
+                if b < 48u8 || b > 57u8 { ok_num = false; break }
+                code_acc = code_acc * 10 + (b - 48u8).to_u64()
+                if code_acc > 255 { code_acc = 255; break }
+            }
+            exit_opt = .Some(if ok_num { code_acc.to_u8() } else { 0u8 })
+            break
+        } else {
+            let qerr = server_quote_arg(txt)
+            let _ = write_all_str(cfd, "-error ${qerr}\n")
+            break
+        }
+    }
+
+    if eval_exprs.is_empty() && !files.is_empty() && exit_opt is .None {
+        let _ = write_all_str(cfd, "-ok\n")
+    } else if eval_exprs.is_empty() && files.is_empty() && had_tty && exit_opt is .None {
+        let _ = write_all_str(cfd, "-ok\n")
+    }
+
+    if saved_dir_v != runtime.value.V_NIL {
+        core.host.bind_special(mut vm, "default-directory", saved_dir_v)
+    }
+    exit_opt
+}
+
+/// Runs the Bloodmacs daemon server (`--daemon[=NAME]` or `--fg-daemon[=NAME]`).
+/// Binds the Unix domain socket, forks to background when `foreground == false`,
+/// and processes `emacsclient` requests against the live `Vm` until `(kill-emacs)`.
+pub fn run_daemon(
+    mut vm: runtime.gc.Vm,
+    daemon_name0: str,
+    foreground: bool,
+) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, abi.bridge.AbiBridge } fails { std.sys.IoError } {
+    let dname = if daemon_name0.is_empty() { "server" } else { daemon_name0.clone() }
+    let sock_path = resolve_socket_path(dname)
+    let sock_dir = parent_dir_of(sock_path)
+
+    // Bind GNU Emacs daemon variables so `(daemonp)` and `server.el` see the live socket
+    bind_str_var(mut vm, "server-name", dname)
+    bind_str_var(mut vm, "server-socket-dir", sock_dir)
+    bind_str_var(mut vm, "internal--daemon-sockname", sock_path)
+    bind_str_var(mut vm, "daemon-mode", dname)
+
+    // Ensure safe 0700 socket directory exists
+    let _ = try std.sys.Fs.make_dir_all(sock_dir)
+    let dbs: [u8] = sock_dir
+    let _ = abi.bridge.AbiBridge.chmod_path(dbs, 448u32) // 0o700
+
+    // Check if an existing daemon is already listening; otherwise remove stale socket
+    let sbs: [u8] = sock_path
+    let probe_fd: i32 = -1
+    if abi.bridge.AbiBridge.net_unix_connect(sbs, 0, mut probe_fd) == 0 {
+        let _ = abi.bridge.AbiBridge.close_fd(probe_fd)
+        std.sys.Stdio.eprintln("bloodmacs: daemon \"${dname}\" is already running at ${sock_path}")
+        return 1
+    }
+    let _ = try std.sys.Fs.remove(sock_path)
+
+    let sfd: i32 = -1
+    let lrc = abi.bridge.AbiBridge.net_unix_listen(sbs, 0, 128, mut sfd)
+    if lrc != 0 || sfd < 0 {
+        std.sys.Stdio.eprintln("bloodmacs: failed to bind daemon socket \"${sock_path}\" (err ${lrc})")
+        return 1
+    }
+    let _ = abi.bridge.AbiBridge.chmod_path(sbs, 384u32) // 0o600
+
+    if !foreground {
+        let frc = abi.bridge.AbiBridge.daemon_fork()
+        if frc < 0 {
+            let _ = abi.bridge.AbiBridge.close_fd(sfd)
+            let _ = try std.sys.Fs.remove(sock_path)
+            std.sys.Stdio.eprintln("bloodmacs: failed to fork background daemon")
+            return 1
+        }
+        if frc > 0 {
+            // Parent process: socket is already bound and listening; exit cleanly!
+            let _ = abi.bridge.AbiBridge.close_fd(sfd)
+            std.sys.Stdio.eprintln("Starting Bloodmacs daemon (${sock_path}).")
+            return 0
+        }
+    }
+
+    let my_pid = abi.bridge.AbiBridge.getpid()
+    let exit_code: u8 = 0
+    defer abi.bridge.AbiBridge.pgtk_shutdown()
+
+    while true {
+        let pgtk_live = match runtime.obarray.intern_soft_str(vm, "internal--pgtk-active") {
+            .Some(ps) => match runtime.obarray.symbol_value(vm, ps) {
+                .Ok(v) => v != runtime.value.V_NIL,
+                .Err(_) => false,
+            },
+            .None => false,
+        }
+        if pgtk_live {
+            let ev_text: [u8; 64] = [0; 64]
+            let kind: i32 = 0
+            let ev_wid: i32 = 0
+            let ea: i64 = 0
+            let eb: i64 = 0
+            let ec: i64 = 0
+            let ed: i64 = 0
+            let tlen: u64 = 0
+            let has_ev = abi.bridge.AbiBridge.pgtk_poll_event(
+                0i32, mut kind, mut ev_wid, mut ea, mut eb, mut ec, mut ed, mut ev_text, mut tlen
+            )
+            if has_ev > 0 && kind == 4 {
+                // EV_CLOSE on a daemon client frame: delete that frame cleanly
+                if core.host_tui_window_frame.pgtk_fid_for_win_id(vm, ev_wid) is .Some(cfid) {
+                    if core.host_ui.get_or_alloc_frame_handle(mut vm, cfid) is .Ok(fh) {
+                        let ab_df = vm.arg_stack.len()
+                        vm.arg_stack.push(fh)
+                        vm.arg_stack.push(runtime.value.V_T)
+                        let _ = core.host_tui_window_frame.dispatch(mut vm, 1895, ab_df, 2)
+                        vm.arg_stack.truncate(ab_df)
+                    }
+                }
+            }
+            cli.gui_loop.render_all_live_pgtk_frames(mut vm)
+        }
+        let cfd: i32 = -1
+        let arc = abi.bridge.AbiBridge.net_unix_accept(sfd, DAEMON_POLL_MS, mut cfd)
+        if arc < 0 {
+            break
+        }
+        if arc == 0 || cfd < 0 {
+            continue
+        }
+        let quit_opt = handle_daemon_client(mut vm, cfd, my_pid)
+        let _ = abi.bridge.AbiBridge.net_shutdown_wr(cfd)
+        let _ = abi.bridge.AbiBridge.close_fd(cfd)
+        if quit_opt is .Some(code) {
+            exit_code = code
+            break
+        }
+    }
+
+    let _ = abi.bridge.AbiBridge.close_fd(sfd)
+    let _ = try std.sys.Fs.remove(sock_path)
+    exit_code
+}
+
+// =========================================================================
+// `emacsclient` Client Mode (`pub fn run_emacsclient(args: [str]) -> i32`)
+// =========================================================================
+
+priv fn after_pfx(s: str, pfx: str) -> str {
+    let tail: view str = s[pfx.len()..s.len()]
+    tail.to_owned()
+}
+
+/// Runs GNU Emacs-compatible `emacsclient` protocol over Unix domain socket.
+/// Supports `-e`/`--eval`, `-s`/`--socket-name`, `-n`/`--no-wait`, `-t`/`-nw`/`--tty`,
+/// `-c`/`--create-frame`, `-q`/`--quiet`, `-u`/`--suppress-output`, `--version`, `--help`.
+pub fn run_emacsclient(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, abi.bridge.AbiBridge } {
+    let eval_mode = false
+    let nowait = false
+    let tty_mode = false
+    let create_frame = false
+    let quiet = false
+    let suppress_output = false
+    let socket_name: str = std.sys.Env.var("EMACS_SOCKET_NAME") ?? "server"
+    let positionals: Vec<str> = Vec.with_capacity(args.len())
+
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--" {
+            for j in (i + 1)..args.len() {
+                positionals.push(args[j].clone())
+            }
+            break
+        }
+        if a == "--version" || a == "-V" {
+            let _ = try std.sys.Stdio.write_out("emacsclient (Bloodmacs 32.0.50)\n")
+            return 0
+        }
+        if a == "--help" || a == "-H" {
+            let _ = try std.sys.Stdio.write_out("Usage: emacsclient [OPTIONS] FILE...\n  -e, --eval        Evaluate the FILE arguments as ELisp expressions\n  -s, --socket-name Set filename of the UNIX socket for communication\n  -n, --no-wait     Don't wait for the server to return\n  -t, -nw, --tty    Open a new Emacs frame on the current terminal\n  -c, --create-frame Create a new frame instead of trying to use the current Emacs frame\n  -q, --quiet       Don't display messages on success\n  -u, --suppress-output Don't display return values from the server\n")
+            return 0
+        }
+        if a == "-e" || a == "--eval" {
+            eval_mode = true
+            i += 1
+        } else if a == "-n" || a == "--no-wait" {
+            nowait = true
+            i += 1
+        } else if a == "-t" || a == "-nw" || a == "--tty" {
+            tty_mode = true
+            i += 1
+        } else if a == "-c" || a == "--create-frame" {
+            create_frame = true
+            i += 1
+        } else if a == "-q" || a == "--quiet" {
+            quiet = true
+            i += 1
+        } else if a == "-u" || a == "--suppress-output" {
+            suppress_output = true
+            i += 1
+        } else if (a == "-s" || a == "--socket-name") && i + 1 < args.len() {
+            socket_name = args[i + 1].clone()
+            i += 2
+        } else if a.starts_with("--socket-name=") {
+            socket_name = after_pfx(a, "--socket-name=")
+            i += 1
+        } else if a.starts_with("-s=") {
+            socket_name = after_pfx(a, "-s=")
+            i += 1
+        } else if (a == "-a" || a == "--alternate-editor" || a == "-f" || a == "--server-file" || a == "-d" || a == "--display") && i + 1 < args.len() {
+            i += 2
+        } else if a.starts_with("--alternate-editor=") || a.starts_with("--server-file=") || a.starts_with("--display=") {
+            i += 1
+        } else {
+            positionals.push(a.clone())
+            i += 1
+        }
+    }
+
+    // Connect to first live socket candidate
+    let cands = candidate_socket_paths(socket_name)
+    let fd: i32 = -1
+    let used_path: str = if !cands.is_empty() { cands[0].clone() } else { socket_name.clone() }
+    for ci in 0..cands.len() {
+        let pbs: [u8] = cands[ci]
+        let try_fd: i32 = -1
+        if abi.bridge.AbiBridge.net_unix_connect(pbs, 0, mut try_fd) == 0 && try_fd >= 0 {
+            fd = try_fd
+            used_path = cands[ci].clone()
+            break
+        }
+    }
+    if fd < 0 {
+        if !quiet {
+            std.sys.Stdio.eprintln("emacsclient: can't find socket \"${used_path}\"; have you started the server?")
+        }
+        return 1
+    }
+
+    // Build wire request
+    let cwd = try { std.sys.Fs.read_link("/proc/self/cwd")? } catch { std.sys.IoError { .. } => "." }
+    let req: str = "-dir ${server_quote_arg(cwd)} "
+    if nowait {
+        req = "${req}-nowait "
+    }
+    if create_frame && !tty_mode {
+        req = "${req}-window-system "
+    } else if !create_frame && !tty_mode {
+        req = "${req}-current-frame "
+    }
+    if tty_mode {
+        let term = std.sys.Env.var("TERM") ?? "xterm-256color"
+        req = "${req}-tty /dev/tty ${server_quote_arg(term)} "
+    }
+    for pi in 0..positionals.len() {
+        let item = positionals[pi]
+        if eval_mode {
+            req = "${req}-eval ${server_quote_arg(item)} "
+        } else if item.starts_with("+") {
+            req = "${req}-position ${server_quote_arg(item)} "
+        } else {
+            req = "${req}-file ${server_quote_arg(item)} "
+        }
+    }
+    req = "${req}\n"
+
+    if !write_all_str(fd, req) {
+        let _ = abi.bridge.AbiBridge.close_fd(fd)
+        std.sys.Stdio.eprintln("emacsclient: failed to send request to server")
+        return 1
+    }
+
+    let resp = read_all_fd(fd, CLIENT_READ_TIMEOUT_MS)
+    let _ = abi.bridge.AbiBridge.close_fd(fd)
+
+    let exit_code: i32 = 0
+    let lines = resp.lines()
+    for li in 0..lines.len() {
+        let ln = lines[li]
+        if ln.is_empty() { continue }
+        if ln.starts_with("-emacs-pid ") || ln == "-ok" || ln.starts_with("-ok ") {
+            continue
+        }
+        if ln.starts_with("-print ") {
+            if !suppress_output {
+                let text = server_unquote_arg(after_pfx(ln, "-print "))
+                let _ = try std.sys.Stdio.write_out("${text}\n")
+            }
+        } else if ln.starts_with("-print-nonl ") {
+            if !suppress_output {
+                let text = server_unquote_arg(after_pfx(ln, "-print-nonl "))
+                let _ = try std.sys.Stdio.write_out(text)
+            }
+        } else if ln.starts_with("-error ") {
+            let msg = server_unquote_arg(after_pfx(ln, "-error "))
+            std.sys.Stdio.eprintln("*ERROR*: ${msg}")
+            exit_code = 1
+        }
+    }
+    exit_code
+}
