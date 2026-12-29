@@ -447,12 +447,12 @@ priv fn format_window_mode_line(
     buf_name: str,
     modified: bool,
     read_only: bool,
-) -> Vec<u8> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+) -> (u64, Vec<u8>) needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     // Check buffer-local / default value of `mode-line-format` for this window's buffer.
     // When nil (e.g. dashboard buffers), return empty so no fake inverse bar is rendered.
     let (mlf_bound, mlf) = get_buf_var_val(vm, "mode-line-format", bid, cur_b)
     if !mlf_bound || mlf == runtime.value.V_NIL {
-        return Vec.new()
+        return (runtime.value.V_NIL, Vec.new())
     }
     // Call real Emacs `format-mode-line` (`sid = 1988`).
     if core.host_ui.get_or_alloc_window_handle(mut vm, wid) is .Ok(win_h) {
@@ -468,9 +468,9 @@ priv fn format_window_mode_line(
                 .Ok(ml_v) => {
                     if is_live_str(vm, ml_v) {
                         let msi = runtime.value.as_idx(ml_v)
-                        return vm.strings[msi].bytes.clone()
+                        return (ml_v, vm.strings[msi].bytes.clone())
                     }
-                    return Vec.new()
+                    return (runtime.value.V_NIL, Vec.new())
                 },
                 _ => {
                     runtime.eval.clear_signal_state(mut vm)
@@ -493,7 +493,14 @@ priv fn format_window_mode_line(
     let ml_bs: [u8] = ml_str
     let out: Vec<u8> = Vec.with_capacity(ml_bs.len())
     for k in 0..ml_bs.len() { out.push(ml_bs[k]) }
-    out
+    (runtime.value.V_NIL, out)
+}
+
+priv fn detect_truecolor() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("COLORTERM") {
+        .Some(v) => v == "truecolor" || v == "24bit",
+        .None => false,
+    }
 }
 
 priv fn render_vm_frame(
@@ -501,6 +508,7 @@ priv fn render_vm_frame(
     mut sess: ui.tty.TtySession,
     echo_fallback: str,
     mut content_buf: std.bytes.Bytes,
+    use_truecolor: bool,
 ) -> bool needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     core.host.ensure_host(mut vm)
 
@@ -587,14 +595,29 @@ priv fn render_vm_frame(
         let win_h: u16 = if show_menu_bar && w.top == 0 && w.height >= 2 { w.height - 1 } else { w.height }
 
         let content_view = content_buf.view_of()
-        let ml_vec = format_window_mode_line(mut vm, wid, bid, cur_b, content_view, pt_rel, buf_name, is_mod, is_ro)
+        let (ml_val, ml_vec) = format_window_mode_line(mut vm, wid, bid, cur_b, content_view, pt_rel, buf_name, is_mod, is_ro)
+        let ml_rmk = vm.roots_stack.len()
+        vm.roots_stack.push(ml_val)
         let has_ml = win_h >= 2 && !ml_vec.is_empty()
         let text_h: u16 = if has_ml { win_h - 1 } else if win_h > 0 { win_h } else { 1 }
         let new_ws_rel = ensure_point_visible(content_view, ws_rel, pt_rel, text_h)
-        if new_ws_rel != ws_rel {
-            let new_ws_char = vm.host[0].buffers.bufs[tbi].gap.bytepos_to_charpos(begv_b + new_ws_rel)
-            vm.host[0].frame.windows.set_window_start(wid, if new_ws_char > 0 { new_ws_char - 1 } else { 0 })
+        let eff_ws_char = if new_ws_rel != ws_rel {
+            let nwc = vm.host[0].buffers.bufs[tbi].gap.bytepos_to_charpos(begv_b + new_ws_rel)
+            vm.host[0].frame.windows.set_window_start(wid, if nwc > 0 { nwc - 1 } else { 0 })
+            nwc
+        } else {
+            ws_c
         }
+
+        // Trigger jit-lock (`fontification-functions`) on unfontified viewport ranges before reading faces
+        let (ff_bound, ff_v) = get_buf_var_val(vm, "fontification-functions", bid, cur_b)
+        if ff_bound && ff_v != runtime.value.V_NIL {
+            let approx_end = eff_ws_char + (text_h.to_u64() + 4) * (w.width.to_u64() + 2)
+            let font_end = if approx_end > zv_c { zv_c } else { approx_end }
+            ui.redisplay.trigger_viewport_fontification(mut vm, bid, text_bid, cur_b, eff_ws_char, font_end)
+        }
+        let rooted_ml_val = vm.roots_stack[ml_rmk]
+        vm.roots_stack.truncate(ml_rmk)
 
         let vis_slice: [u8] = if new_ws_rel <= clen { content_view[new_ws_rel..clen] } else { content_view[clen..clen] }
         let rel_pt = if pt_rel >= new_ws_rel { pt_rel - new_ws_rel } else { 0 }
@@ -609,6 +632,25 @@ priv fn render_vm_frame(
             rel_pt,
             tab_w,
             trunc_lines,
+            ml_vec.view_of(),
+        )
+        ui.redisplay.apply_window_faces_nw(
+            vm,
+            mut sess.eng,
+            bid,
+            text_bid,
+            cur_b,
+            w.left,
+            win_top,
+            w.width,
+            win_h,
+            eff_ws_char,
+            vis_slice,
+            tab_w,
+            trunc_lines,
+            use_truecolor,
+            wid == sel_id,
+            rooted_ml_val,
             ml_vec.view_of(),
         )
         if wid == sel_id {
@@ -729,6 +771,7 @@ priv fn run_nw_loop(
     let content_buf = std.bytes.Bytes.with_capacity(4096)
     let rbuf: [u8; 256] = [0; 256]
     let tty_evs: Vec<u32> = Vec.with_capacity(64)
+    let use_truecolor = detect_truecolor()
 
     while true {
         // Keep buffered batch stdio empty so `(message ...)` never accumulates RAM
@@ -749,7 +792,7 @@ priv fn run_nw_loop(
 
         if run_pre_redisplay_hooks(mut vm) is .Some(code) { return code }
 
-        if !render_vm_frame(mut vm, mut sess, echo_msg, mut content_buf) {
+        if !render_vm_frame(mut vm, mut sess, echo_msg, mut content_buf, use_truecolor) {
             return 0
         }
 
@@ -786,7 +829,7 @@ priv fn run_nw_loop(
                 vm.host[0].frame.resize(ic, ir)
                 if run_window_size_change_hooks(mut vm) is .Some(code) { return code }
                 if run_pre_redisplay_hooks(mut vm) is .Some(code) { return code }
-                if !render_vm_frame(mut vm, mut sess, echo_msg, mut content_buf) {
+                if !render_vm_frame(mut vm, mut sess, echo_msg, mut content_buf, use_truecolor) {
                     return 0
                 }
             }

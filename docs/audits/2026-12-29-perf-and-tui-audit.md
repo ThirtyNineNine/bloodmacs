@@ -453,3 +453,38 @@ Replacing all hand-written readiness estimates, `scripts/engine_parity_audit.py`
   - `150`-offset `list2/3/4` GC boundary sweep & freelist-to-bump transitions: `0` torn lists, `0` leaked cells.
   - Guard suites: `4/4` `alloc-tests.el`, `111/111` `bytecomp-tests.el`, `27/27` `eval-tests.el` PASS.
 - **Course Confirmation for Task `96`:** `macroexpand_all_1k` (`110%`) and `bytecomp_file_5k` (`103%`) are dominated by recursive Elisp function calls (`macroexp--all-forms`, `byte-compile-form`) and `exec_bytecode_loop_inner` (`110.4 KiB` = `3.45×` L1I). Proceeding directly to **Task `96`** (6-bucket `@inline(never)` L1 split to `< 14 KiB`, `QOP_NEGATE=75` fix, and 64B `JitCallIc` direct-call IC).
+
+
+---
+
+## 15. Task 88 — `RETRO-P2` Obarray, OS/TRAMP, GUI Loop Hooks & Unified Redisplay Faces Audit (`BP-08`)
+
+### 15.1 Machine-Extracted Parity Trajectory (`python3 scripts/engine_parity_audit.py`)
+
+| Parity Layer | Baseline (`9996dda` / `RETRO-P1`) | Post-Batch 2 (`115a219`) | Post-Batch 3 (`85` + `89`) | Delta (`P1 -> P2`) |
+|---|---:|---:|---:|---:|
+| `obarray_features` (`features`) | `107/109 (98.2%)` | `109/109 (100.0%)` | **`109/109 (100.0%)`** | `+1.8%` |
+| `frame_parameters` | `10/17 (58.8%)` | `17/17 (100.0%)` | **`17/17 (100.0%)`** | `+41.2%` |
+| `config_features` | `0/20 (0.0%)` | `19/20 (95.0%)` | **`19/20 (95.0%)`** | `+95.0%` |
+| `obarray_defvars` | `2839/2920 (97.2%)` | `2839/2920 (97.2%)` | **`2884/2920 (98.8%)`** | `+1.6%` (`+45` defvars) |
+| `c_callbacks` (`*-function(s)`) | `9/25 (36.0%)` | `10/25 (40.0%)` | **`11/25 (44.0%)`** | `+8.0%` |
+| `xdisp_props_nw` | `1/28 (3.6%)` | `1/28 (3.6%)` | **`3/28 (10.7%)`** | `+7.1%` |
+| `xdisp_props_gui` | `1/28 (3.6%)` | `1/28 (3.6%)` | **`3/28 (10.7%)`** | `+7.1%` |
+| `loop_hooks_nw` | `6/14 (42.9%)` | `6/14 (42.9%)` | **`7/14 (50.0%)`** | `+7.1%` |
+| `loop_hooks_gui` | `2/14 (14.3%)` | `12/14 (85.7%)` | **`12/14 (85.7%)`** | `+71.4%` |
+| **TOTAL COMPOSITE PARITY (13 layers)** | **`53.6%`** | **`70.0%`** | **`71.8%`** | **`+18.2%`** (`+26.8%` from `45.0%` start) |
+
+### 15.2 Three-Axis Audit of Helium Tasks `84`–`87` and Neon Task `89` (`BP-10`)
+- **Axis 1 (Engineering & Zero-Trust Review):**
+  - **Task `84` (`host_ui.blood`, `host.blood`):** `17/17` frame parameters, `109/109` features, `19/20` `system-configuration-features` (`NATIVE_COMP` honestly omitted until true `.eln`), `refresh_frame_live_buf_list` with zero `#<killed buffer>` leaks, `display_color_cells_ready` guard preserving `loadup.el` bootstrap.
+  - **Task `85` (`host.blood`, `cli/main.blood`):** `dump-mode` reset to `nil` both pre-dump and post-dump while preserving `"pbootstrap"` during `loadup.el`; `init_c_default_defvars` vs `init_post_dump_defvars` split fixed premature `mule.el` `defcustom :set` on `keyboard-coding-system`; `terminal-frame`, `lisp-directory`, `font-*-table`, `coding-category-list`, and all `21` `coding-category-*` vars match Oracle 32.0.50 verbatim (`CC_EXACT_MATCH`, `2884/2920 = 98.8%`).
+  - **Task `86` (`host_os.blood`, `host_os_fileio_ext.blood`, `load.blood`):** `HOME=""` (`/proc/self/cwd`) vs unset `HOME` (passwd UID fallback), TRAMP relative-path expansion, and `coding-system-list` (`1066` entries) lifted **`eglot-tests.el` to `52/52 PASS`** (including live `clangd` over TRAMP `/mock:`), `fileio-tests.el` `17/17 PASS`, `coding-tests.el` `9/9 PASS`.
+  - **Task `87` (`gui_loop.blood`):** `loop_hooks_gui` jumped `2/14 -> 12/14 (85.7%)`, real GC-rooted Lisp mouse events (`down-mouse-1/2/3`, `mouse-1/2/3`), `.Exit` startup-hook propagation.
+  - **Task `89` (`core/ui/redisplay.blood`, `cli/nw_loop.blood`):** `trigger_viewport_fontification` (`jit-lock` `fontified -> fontification-functions`, `<= 8192` chars, `<= 4` calls/frame, reentrancy guard, buffer restore) and zero-per-cell-alloc `apply_window_faces_nw` (`12B` `Copy` `FaceStyle`, `:inherit` chains, `face-remapping-alist`, 256-color + `COLORTERM=truecolor|24bit`, `mode-line`/`mode-line-inactive` + propertized `format-mode-line` runs). Turned Doom `-nw` **`ansi_faces_and_colors` PASS (`rich_sgr=65, unique_sgr=7`)** and Vanilla `9/9 PASS` (`rich_sgr=8, unique_sgr=6`) with zero regression on `tty_frame_200x60` (`38%`) and `tty_longline_500k` (`40%`).
+- **Axis 2 (Oracle & Live Interactive Verification):**
+  - Vanilla `-Q -nw`: **`9/9 PASS`** (`boot_ms=207.1 ms`).
+  - Doom `-nw`: **`11/19 PASS`** (up from `9/19`; `boot_doom_first_frame=2059.7 ms`, `ansi_faces_and_colors PASS`, `clean_quit PASS`).
+  - `data-tests.el` `64/64 PASS`, `eglot-tests.el` `52/52 PASS`, `terminal-tests.el` `1/1 PASS`, `scripts/judge.py verify-freeze` PASS.
+- **Axis 3 (Course Correction & Next Focus):**
+  - Bottleneck confirmed by `engine_parity_audit.py`: **`xdisp_props_nw` (`3/28 = 10.7%`)** -> immediate execution of **Tasks `90`–`92`** (`display (space :align-to/:width)` + string replacements -> `dashboard_centered` & `dashboard_buttons_and_hints` GREEN; overlays `before-string`/`after-string`/`priority`; `invisible`/`margins`/`line-prefix`/`wrap-prefix` + GUI unify).
+  - **Task `96` (`jit_x64.blood`, `bytecode.blood`)** remains active `[-]` until `el-bytecomp` clears `< 0.80x` (currently `bc_fib_24=15%`, `bc_self_compiled=21%`, `bench_gate=58/66 geomean=52%`, `el-bytecomp=46.96 ms vs 42.69 ms Oracle .eln = 1.10x` — next step: inline `QOP_SWITCH (112)` + JIT fast subrs `131/124/125` + bump-slab `jit_alloc` to eliminate 258 `mmap`/`mprotect` syscalls).

@@ -1295,7 +1295,7 @@ pub fn register_core_host_subrs(mut vm: runtime.gc.Vm) {
     bind_special(mut vm, "noninteractive", runtime.value.V_NIL)
     bind_special(mut vm, "inhibit-x-resources", runtime.value.V_NIL)
     bind_special(mut vm, "frame-internal-parameters", runtime.value.V_NIL)
-    bind_special(mut vm, "scalable-fonts-allowed", runtime.value.V_T)
+    bind_special(mut vm, "scalable-fonts-allowed", runtime.value.V_NIL)
     bind_special(mut vm, "font-use-system-font", runtime.value.V_NIL)
     // `face-font-*` alternatives/selection-order are Lisp defcustoms in `faces.el`.
     bind_special(mut vm, "face-ignored-fonts", runtime.value.V_NIL)
@@ -2019,9 +2019,272 @@ pub fn init_session_vars(mut vm: runtime.gc.Vm) {
         }
     }
     bind_special(mut vm, "image-types", img_tlist)
+    init_c_default_defvars(mut vm)
     mark_c_validated_var_flags(mut vm)
     core.host_libs_ext.init_main_thread(mut vm)
     core.host_ui_comp.init_comp_vars(mut vm)
+}
+
+priv fn is_nil_or_unbound(vm: runtime.gc.Vm, name: str) -> bool {
+    if runtime.obarray.intern_soft_str(vm, name) is .Some(sv) {
+        if runtime.obarray.symbol_value(vm, sv) is .Ok(cur) {
+            return cur == runtime.value.V_NIL
+        }
+    }
+    true
+}
+
+priv fn bind_sym_if_nil_or_unbound(mut vm: runtime.gc.Vm, var_name: str, sym_name: str) {
+    if !is_nil_or_unbound(vm, var_name) { return }
+    if runtime.obarray.intern_str(mut vm, sym_name) is .Ok(sv) {
+        bind_special(mut vm, var_name, sv)
+    }
+}
+
+priv fn bind_str_if_nil_or_unbound(mut vm: runtime.gc.Vm, var_name: str, s: [u8]) {
+    if !is_nil_or_unbound(vm, var_name) { return }
+    if vm.alloc_bytes(s, false) is .Ok(sv) {
+        bind_special(mut vm, var_name, sv)
+    }
+}
+
+priv fn alloc_font_row(mut vm: runtime.gc.Vm, num: i64, names: [str]) -> u64 {
+    let base = vm.root_len(.Stack)
+    let i: u64 = 0
+    while i < names.len() {
+        let sv = match runtime.obarray.intern_str(mut vm, names[i]) {
+            .Ok(v) => v,
+            .Err(_) => runtime.value.V_NIL,
+        }
+        vm.root_push(.Stack, sv)
+        i += 1
+    }
+    let elems: Vec<u64> = Vec.with_capacity(names.len() + 1)
+    elems.push(runtime.value.mk_fix(num))
+    for k in 0..names.len() {
+        elems.push(vm.root_get(.Stack, base + k))
+    }
+    while vm.root_len(.Stack) > base {
+        let _ = vm.root_pop(.Stack)
+    }
+    match vm.alloc_vector(move elems) {
+        .Ok(v) => v,
+        .Err(_) => runtime.value.V_NIL,
+    }
+}
+
+priv fn init_font_weight_table(mut vm: runtime.gc.Vm) {
+    if !is_nil_or_unbound(vm, "font-weight-table") { return }
+    let base = vm.root_len(.Stack)
+    let r0: [str; 1] = ["thin"]
+    let r1: [str; 4] = ["ultra-light", "ultralight", "extra-light", "extralight"]
+    let r2: [str; 1] = ["light"]
+    let r3: [str; 3] = ["semi-light", "semilight", "demilight"]
+    let r4: [str; 4] = ["regular", "normal", "unspecified", "book"]
+    let r5: [str; 1] = ["medium"]
+    let r6: [str; 5] = ["semi-bold", "semibold", "demibold", "demi-bold", "demi"]
+    let r7: [str; 1] = ["bold"]
+    let r8: [str; 4] = ["extra-bold", "extrabold", "ultra-bold", "ultrabold"]
+    let r9: [str; 2] = ["black", "heavy"]
+    let r10: [str; 2] = ["ultra-heavy", "ultraheavy"]
+    vm.root_push(.Stack, alloc_font_row(mut vm, 0, r0))
+    vm.root_push(.Stack, alloc_font_row(mut vm, 40, r1))
+    vm.root_push(.Stack, alloc_font_row(mut vm, 50, r2))
+    vm.root_push(.Stack, alloc_font_row(mut vm, 55, r3))
+    vm.root_push(.Stack, alloc_font_row(mut vm, 80, r4))
+    vm.root_push(.Stack, alloc_font_row(mut vm, 100, r5))
+    vm.root_push(.Stack, alloc_font_row(mut vm, 180, r6))
+    vm.root_push(.Stack, alloc_font_row(mut vm, 200, r7))
+    vm.root_push(.Stack, alloc_font_row(mut vm, 205, r8))
+    vm.root_push(.Stack, alloc_font_row(mut vm, 210, r9))
+    vm.root_push(.Stack, alloc_font_row(mut vm, 250, r10))
+    let elems: Vec<u64> = Vec.with_capacity(11)
+    for k in 0..11u64 { elems.push(vm.root_get(.Stack, base + k)) }
+    while vm.root_len(.Stack) > base { let _ = vm.root_pop(.Stack) }
+    if vm.alloc_vector(move elems) is .Ok(v) {
+        bind_special(mut vm, "font-weight-table", v)
+    }
+}
+
+priv fn init_font_slant_table(mut vm: runtime.gc.Vm) {
+    if !is_nil_or_unbound(vm, "font-slant-table") { return }
+    let base = vm.root_len(.Stack)
+    let r0: [str; 2] = ["reverse-oblique", "ro"]
+    let r1: [str; 2] = ["reverse-italic", "ri"]
+    let r2: [str; 3] = ["normal", "r", "unspecified"]
+    let r3: [str; 3] = ["italic", "i", "ot"]
+    let r4: [str; 2] = ["oblique", "o"]
+    vm.root_push(.Stack, alloc_font_row(mut vm, 0, r0))
+    vm.root_push(.Stack, alloc_font_row(mut vm, 10, r1))
+    vm.root_push(.Stack, alloc_font_row(mut vm, 100, r2))
+    vm.root_push(.Stack, alloc_font_row(mut vm, 200, r3))
+    vm.root_push(.Stack, alloc_font_row(mut vm, 210, r4))
+    let elems: Vec<u64> = Vec.with_capacity(5)
+    for k in 0..5u64 { elems.push(vm.root_get(.Stack, base + k)) }
+    while vm.root_len(.Stack) > base { let _ = vm.root_pop(.Stack) }
+    if vm.alloc_vector(move elems) is .Ok(v) {
+        bind_special(mut vm, "font-slant-table", v)
+    }
+}
+
+priv fn init_font_width_table(mut vm: runtime.gc.Vm) {
+    if !is_nil_or_unbound(vm, "font-width-table") { return }
+    let base = vm.root_len(.Stack)
+    let r0: [str; 2] = ["ultra-condensed", "ultracondensed"]
+    let r1: [str; 2] = ["extra-condensed", "extracondensed"]
+    let r2: [str; 3] = ["condensed", "compressed", "narrow"]
+    let r3: [str; 3] = ["semi-condensed", "semicondensed", "demicondensed"]
+    let r4: [str; 4] = ["normal", "medium", "regular", "unspecified"]
+    let r5: [str; 3] = ["semi-expanded", "semiexpanded", "demiexpanded"]
+    let r6: [str; 1] = ["expanded"]
+    let r7: [str; 2] = ["extra-expanded", "extraexpanded"]
+    let r8: [str; 3] = ["ultra-expanded", "ultraexpanded", "wide"]
+    vm.root_push(.Stack, alloc_font_row(mut vm, 50, r0))
+    vm.root_push(.Stack, alloc_font_row(mut vm, 63, r1))
+    vm.root_push(.Stack, alloc_font_row(mut vm, 75, r2))
+    vm.root_push(.Stack, alloc_font_row(mut vm, 87, r3))
+    vm.root_push(.Stack, alloc_font_row(mut vm, 100, r4))
+    vm.root_push(.Stack, alloc_font_row(mut vm, 113, r5))
+    vm.root_push(.Stack, alloc_font_row(mut vm, 125, r6))
+    vm.root_push(.Stack, alloc_font_row(mut vm, 150, r7))
+    vm.root_push(.Stack, alloc_font_row(mut vm, 200, r8))
+    let elems: Vec<u64> = Vec.with_capacity(9)
+    for k in 0..9u64 { elems.push(vm.root_get(.Stack, base + k)) }
+    while vm.root_len(.Stack) > base { let _ = vm.root_pop(.Stack) }
+    if vm.alloc_vector(move elems) is .Ok(v) {
+        bind_special(mut vm, "font-width-table", v)
+    }
+}
+
+priv fn bind_sym_list_if_nil_or_unbound(mut vm: runtime.gc.Vm, var_name: str, names: [str]) {
+    if !is_nil_or_unbound(vm, var_name) { return }
+    let acc = runtime.value.V_NIL
+    let i = names.len()
+    while i > 0 {
+        i -= 1
+        vm.root_push(.Stack, acc)
+        let sv = match runtime.obarray.intern_str(mut vm, names[i]) {
+            .Ok(v) => v,
+            .Err(_) => runtime.value.V_NIL,
+        }
+        let tail = vm.root_pop(.Stack)
+        if vm.alloc_cons(sv, tail) is .Ok(nc) {
+            acc = nc
+        } else {
+            acc = tail
+        }
+    }
+    bind_special(mut vm, var_name, acc)
+}
+
+/// Initializes true C-level GNU Emacs 32.0.50 `DEFVAR_*` defaults safe during `loadup.el`
+/// (`command-error-function`, `pre-redisplay-function`, `lisp-directory`, `font-*-table`, etc.)
+/// without overwriting non-nil values already set by Lisp.
+pub fn init_c_default_defvars(mut vm: runtime.gc.Vm) {
+    bind_sym_if_nil_or_unbound(mut vm, "command-error-function", "command-error-default-function")
+    bind_sym_if_nil_or_unbound(mut vm, "pre-redisplay-function", "redisplay--pre-redisplay-functions")
+    bind_sym_if_nil_or_unbound(mut vm, "compose-chars-after-function", "compose-chars-after")
+    bind_sym_if_nil_or_unbound(mut vm, "input-method-function", "list")
+    bind_sym_if_nil_or_unbound(mut vm, "tab-bar-border", "internal-border-width")
+    bind_sym_if_nil_or_unbound(mut vm, "tool-bar-border", "internal-border-width")
+
+    bind_str_if_nil_or_unbound(mut vm, "lisp-directory", b"emacs/lisp/")
+
+    let fip_names: [str; 6] = ["undeleted", "cloned-from", "frame-id", "name", "parent-id", "window-id"]
+    bind_sym_list_if_nil_or_unbound(mut vm, "frame-internal-parameters", fip_names)
+
+    let ipf_names: [str; 1] = ["internal-default-interrupt-process"]
+    bind_sym_list_if_nil_or_unbound(mut vm, "interrupt-process-functions", ipf_names)
+
+    let spf_names: [str; 1] = ["internal-default-signal-process"]
+    bind_sym_list_if_nil_or_unbound(mut vm, "signal-process-functions", spf_names)
+
+    let siuc_names: [str; 2] = ["handle-switch-frame", "handle-select-window"]
+    bind_sym_list_if_nil_or_unbound(mut vm, "selection-inhibit-update-commands", siuc_names)
+
+    let tsl_names: [str; 1] = ["haskell"]
+    bind_sym_list_if_nil_or_unbound(mut vm, "treesit-languages-require-line-column-tracking", tsl_names)
+
+    let wni_names: [str; 15] = [
+        "sleep-event", "thread-event", "file-notify", "dbus-event", "select-window",
+        "help-echo", "move-frame", "iconify-frame", "make-frame-visible", "focus-in",
+        "focus-out", "config-changed-event", "selection-request", "monitors-changed",
+        "toolkit-theme-changed",
+    ]
+    bind_sym_list_if_nil_or_unbound(mut vm, "while-no-input-ignore-events", wni_names)
+
+    if is_nil_or_unbound(vm, "code-conversion-map-vector") {
+        let ccm: Vec<u64> = Vec.with_capacity(16)
+        for _ in 0..16u64 { ccm.push(runtime.value.V_NIL) }
+        if vm.alloc_vector(move ccm) is .Ok(ccmv) {
+            bind_special(mut vm, "code-conversion-map-vector", ccmv)
+        }
+    }
+
+    init_font_weight_table(mut vm)
+    init_font_slant_table(mut vm)
+    init_font_width_table(mut vm)
+}
+
+/// Initializes post-dump locale & MULE coding-category defaults (after `loadup.el` completes;
+/// setting `keyboard-coding-system` before `mule.el` triggers `defcustom :set` prematurely).
+pub fn init_post_dump_defvars(mut vm: runtime.gc.Vm) {
+    bind_sym_if_nil_or_unbound(mut vm, "current-iso639-language", "en")
+    bind_sym_if_nil_or_unbound(mut vm, "keyboard-coding-system", "utf-8-unix")
+    bind_str_if_nil_or_unbound(mut vm, "current-locale-environment", b"en_US.UTF-8")
+
+    let coding_cat_pairs: [(str, str); 21] = [
+        ("coding-category-big5", "no-conversion"),
+        ("coding-category-ccl", "no-conversion"),
+        ("coding-category-charset", "iso-latin-1"),
+        ("coding-category-emacs-mule", "emacs-mule"),
+        ("coding-category-iso-7", "iso-2022-7bit"),
+        ("coding-category-iso-7-else", "iso-2022-7bit-lock"),
+        ("coding-category-iso-7-tight", "no-conversion"),
+        ("coding-category-iso-8-1", "no-conversion"),
+        ("coding-category-iso-8-2", "no-conversion"),
+        ("coding-category-iso-8-else", "iso-2022-8bit-ss2"),
+        ("coding-category-raw-text", "raw-text"),
+        ("coding-category-sjis", "no-conversion"),
+        ("coding-category-undecided", "no-conversion"),
+        ("coding-category-utf-16-auto", "no-conversion"),
+        ("coding-category-utf-16-be", "no-conversion"),
+        ("coding-category-utf-16-be-nosig", "no-conversion"),
+        ("coding-category-utf-16-le", "no-conversion"),
+        ("coding-category-utf-16-le-nosig", "no-conversion"),
+        ("coding-category-utf-8", "utf-8"),
+        ("coding-category-utf-8-auto", "no-conversion"),
+        ("coding-category-utf-8-sig", "no-conversion"),
+    ]
+    for i in 0..coding_cat_pairs.len() {
+        let p = coding_cat_pairs[i]
+        bind_sym_if_nil_or_unbound(mut vm, p.0, p.1)
+    }
+
+    let ccl_names: [str; 21] = [
+        "coding-category-utf-8",
+        "coding-category-iso-7",
+        "coding-category-charset",
+        "coding-category-iso-7-else",
+        "coding-category-iso-8-else",
+        "coding-category-emacs-mule",
+        "coding-category-raw-text",
+        "coding-category-iso-7-tight",
+        "coding-category-iso-8-1",
+        "coding-category-iso-8-2",
+        "coding-category-utf-8-auto",
+        "coding-category-utf-8-sig",
+        "coding-category-utf-16-auto",
+        "coding-category-utf-16-be",
+        "coding-category-utf-16-le",
+        "coding-category-utf-16-be-nosig",
+        "coding-category-utf-16-le-nosig",
+        "coding-category-sjis",
+        "coding-category-big5",
+        "coding-category-ccl",
+        "coding-category-undecided",
+    ]
+    bind_sym_list_if_nil_or_unbound(mut vm, "coding-category-list", ccl_names)
 }
 
 /// Marks O(1) `SYM_DEFVAR_BOOL`, `SYM_DEFVAR_INT`, and `SYM_C_VALIDATED` flags on C-validated
@@ -2396,11 +2659,14 @@ pub fn sync_host_after_dump_load(mut vm: runtime.gc.Vm, dump_path: str, load_sec
             break
         }
     }
+    bind_special(mut vm, "dump-mode", runtime.value.V_NIL)
     bind_special(mut vm, "redisplay--inhibit-bidi", runtime.value.V_NIL)
     if !vm.host.is_empty() {
         vm.host[0].sym_cache.inited = false
         vm.host[0].per_buffer_vars_ready = false
     }
+    init_c_default_defvars(mut vm)
+    init_post_dump_defvars(mut vm)
     mark_c_validated_var_flags(mut vm)
     ensure_sym_cache(mut vm)
     core.host_libs_ext.init_main_thread(mut vm)

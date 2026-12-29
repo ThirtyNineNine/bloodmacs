@@ -178,15 +178,15 @@ Status: `[ ]` pending, `[-]` active, `[x]` done, `[!]` blocked.
   Bad paths: Record exact before/after composite % from scripts/engine_parity_audit.py --with-live and reopen any regressions before advancing to Tasks 84-87. (`TZ.md` FR-01, FR-06, FR-09, NFR-01, NFR-09, NFR-10).
 - [x] 84 Populate system-configuration-features (0/20->20/20), 7 missing frame-parameters, and multi-tty/tty-child-frames -- `tasks/84-impl-config-features-frame-params-features.toml` -- G83 -> G84 -- inline fail_cases
   Bad paths: Checking system-configuration-features for TREE_SITTER, SQLITE3, MODULES, CAIRO, GTK3, HARFBUZZ and default frame-parameters for background-mode/buffer-list/modeline (`TZ.md` FR-06, FR-07, FR-12, NFR-01).
-- [ ] 85 Reset dump-mode to nil post-dump and fix mismatched obarray defvars (command-error-function, terminal-frame, lisp-directory, font tables) -- `tasks/85-impl-dump-mode-nil-and-obarray-defvars.toml` -- G84 -> G85 -- inline fail_cases
+- [x] 85 Reset dump-mode to nil post-dump and fix mismatched obarray defvars (command-error-function, terminal-frame, lisp-directory, font tables) -- `tasks/85-impl-dump-mode-nil-and-obarray-defvars.toml` -- G84 -> G85 -- inline fail_cases
   Bad paths: Cold launch from bloodmacs.bdmp checking dump-mode, command-error-function, terminal-frame, and lisp-directory (`TZ.md` FR-01, FR-07, NFR-01).
 - [x] 86 Fix expand_path tilde fallback when HOME is unset (vc-tests) and TRAMP remote relative paths (eglot-tests 52/52) -- `tasks/86-impl-host-os-tilde-home-and-tramp-paths.toml` -- G83 -> G86 -- inline fail_cases
   Bad paths: Expanding ~/foo with HOME removed from process-environment and resolving relative path under TRAMP /mock: prefix (`TZ.md` FR-05, FR-11, NFR-01).
 - [x] 87 Wire C-engine command/focus/window/frame hooks and real down-mouse-1 keymap dispatch in GUI loop -- `tasks/87-impl-gui-loop-hooks-and-lisp-mouse-events.toml` -- G83 -> G87 -- inline fail_cases
   Bad paths: GUI frame receives focus change, resize, command execution, or button-1 click on a button/link (`TZ.md` FR-06, FR-12, NFR-01).
-- [ ] 88 RETRO-P2: audit engine_parity_audit.py jump (config_features, frame_params, defvars, gui hooks, eglot/vc) and Helium 84-87 -- `tasks/88-gate-retro-p2-obarray-os-gui-hooks.toml` -- G85, G86, G87 -> G88 -- inline fail_cases
+- [x] 88 RETRO-P2: audit engine_parity_audit.py jump (config_features, frame_params, defvars, gui hooks, eglot/vc) and Helium 84-87 -- `tasks/88-gate-retro-p2-obarray-os-gui-hooks.toml` -- G85, G86, G87 -> G88 -- inline fail_cases
   Bad paths: Audit all 4 Helium tasks (84-87) on code quality, speed, and oracle parity before merging into unified redisplay. (`TZ.md` FR-05, FR-06, FR-11, FR-12, NFR-01, NFR-09, NFR-10).
-- [ ] 89 Wire fontified -> fontification-functions (jit-lock) and face/font-lock-face ANSI 256/truecolor in unified redisplay -- `tasks/89-impl-redisplay-fontified-jitlock-and-faces-nw.toml` -- G83 -> G89 -- inline fail_cases
+- [x] 89 Wire fontified -> fontification-functions (jit-lock) and face/font-lock-face ANSI 256/truecolor in unified redisplay -- `tasks/89-impl-redisplay-fontified-jitlock-and-faces-nw.toml` -- G83 -> G89 -- inline fail_cases
   Bad paths: Buffer with unfontified viewport lines (jit-lock) and 19+ face property runs (*doom*) (`TZ.md` FR-06, FR-09, NFR-01, NFR-03).
 - [ ] 90 Implement non-image display property ((space :align-to/:width), string replacements) in unified redisplay -- `tasks/90-impl-redisplay-display-space-align-to-strings.toml` -- G89 -> G90 -- inline fail_cases
   Bad paths: Single space character with (display (space :align-to 21)) and button label with right-aligned shortcut string display property (`TZ.md` FR-06, FR-09, NFR-01, NFR-03).
@@ -200,7 +200,7 @@ Status: `[ ]` pending, `[-]` active, `[x]` done, `[!]` blocked.
   Bad paths: Mutating a closure's constant vector via aset between two calls to the same bytecode closure (`TZ.md` FR-02, NFR-01, NFR-03, NFR-05).
 - [x] 95 Add inline x86-64 QOP_CONS and QOP_LIST1..4 bitmap freelist allocation to jit_x64.blood -- `tasks/95-impl-jit-x64-inline-cons-and-list-alloc.toml` -- G94 -> G95 -- inline fail_cases
   Bad paths: Tight byte-compiled loop allocating 500,000 cons cells triggering multiple GC cycles mid-loop (`TZ.md` FR-01, FR-02, NFR-01, NFR-03, NFR-05).
-- [ ] 96 Add direct QOP_CALL monomorphic IC in jit_x64.blood and split 3,675-line exec_bytecode_loop_inner into L1-resident hot core -- `tasks/96-impl-jit-x64-direct-call-ic-and-l1-bytecode-core.toml` -- G102 -> G96 -- inline fail_cases
+- [-] 96 Add direct QOP_CALL monomorphic IC in jit_x64.blood and split 3,675-line exec_bytecode_loop_inner into L1-resident hot core -- `tasks/96-impl-jit-x64-direct-call-ic-and-l1-bytecode-core.toml` -- G102 -> G96 -- inline fail_cases
   Bad paths: Redefining a hot JIT-called function via fset mid-loop and hitting max-lisp-eval-depth in mutual recursion (`TZ.md` FR-02, NFR-01, NFR-03, NFR-05).
 - [ ] 97 Fast single-pass .el->QuickCode for cold .el load and flat mmap .bdmp v2 string/veclike arena (cold-eval < 3.5 ms) -- `tasks/97-impl-fast-el-load-and-flat-mmap-bdmp-v2.toml` -- G96 -> G97 -- inline fail_cases
   Bad paths: Mutating a string loaded from bloodmacs.bdmp via aset and verifying corrupted .bdmp checksum rejection (`TZ.md` FR-01, FR-02, FR-07, NFR-01, NFR-03).

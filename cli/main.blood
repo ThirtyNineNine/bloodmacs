@@ -338,6 +338,7 @@ priv fn handle_control(mut vm: runtime.gc.Vm, ctrl: runtime.control.Control) -> 
             if code == 0 && !vm.host.is_empty() && !vm.host[0].pending_dump_path.is_empty() {
                 let outp = vm.host[0].pending_dump_path.clone()
                 vm.host[0].pending_dump_path = ""
+                bind_special_var(mut vm, "dump-mode", runtime.value.V_NIL)
                 core.host.pack_host_state_for_dump(mut vm)
                 vm.compact_cons()
                 if bootstrap.dump.write_dump_atomic_fast(outp, vm) is .Err(_) {
@@ -1196,6 +1197,21 @@ priv fn run_cli_main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std
                 }
             }
 
+            let need_lisp_dir = match get_bound_str_var(vm, "lisp-directory") {
+                .Some(ld) => !ld.starts_with("/"),
+                .None => true,
+            }
+            if need_lisp_dir {
+                let resolved_ld = if stat_is_dir("${bm_root}emacs/lisp") {
+                    "${bm_root}emacs/lisp/"
+                } else if stat_is_dir("${bm_root}artifacts/oracle/install/share/emacs/32.0.50/lisp") {
+                    "${bm_root}artifacts/oracle/install/share/emacs/32.0.50/lisp/"
+                } else {
+                    ensure_trailing_slash(expand_rel_against(bm_root, "emacs/lisp/"))
+                }
+                set_bound_str_var(mut vm, "lisp-directory", resolved_ld)
+            }
+
             if get_bound_str_var(vm, "configure-info-directory") is .Some(infod) {
                 if !infod.starts_with("/") {
                     set_bound_str_var(mut vm, "configure-info-directory", expand_rel_against(bm_root, infod))
@@ -1318,6 +1334,24 @@ priv fn run_cli_main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std
                 return code
             }
             flush_stdio(mut vm)?
+        }
+    }
+
+    if opts.dump_out is .None {
+        bind_special_var(mut vm, "dump-mode", runtime.value.V_NIL)
+        let need_term_frame = true
+        if runtime.obarray.intern_soft_str(vm, "terminal-frame") is .Some(tf_sym) {
+            if runtime.obarray.symbol_value(vm, tf_sym) is .Ok(tf_v) {
+                if tf_v != runtime.value.V_NIL { need_term_frame = false }
+            }
+        }
+        if need_term_frame {
+            if runtime.obarray.intern_soft_str(vm, "selected-frame") is .Some(sf_sym) {
+                let sf_empty: [u64; 0] = []
+                if runtime.eval.funcall(mut vm, sf_sym, sf_empty) is .Ok(sf_v) {
+                    bind_special_var(mut vm, "terminal-frame", sf_v)
+                }
+            }
         }
     }
 
@@ -1534,6 +1568,7 @@ priv fn run_cli_main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std
         // `default-directory`, or `after-init-time`.
         let bake_expr: [u8] = b"(when (and (boundp 'coding-system-alist) (fboundp 'coding-system-list) (not (and (boundp 'bloodmacs--dump-post-inited) bloodmacs--dump-post-inited))) (dolist (cs (coding-system-list)) (let ((nm (symbol-name cs))) (unless (assoc nm coding-system-alist) (push (list nm) coding-system-alist)))) (when (fboundp 'prefer-coding-system) (prefer-coding-system 'utf-8)) (unless (and (boundp 'locale-coding-system) locale-coding-system) (setq locale-coding-system 'utf-8)) (unless (and (boundp 'overlay-arrow-string) overlay-arrow-string) (setq overlay-arrow-string \"=>\")) (setq-default buffer-file-coding-system 'utf-8-unix) (setq bloodmacs--dump-post-inited t))"
         let _ = eval_one_expr(mut vm, bake_expr)?
+        bind_special_var(mut vm, "dump-mode", runtime.value.V_NIL)
         core.host.pack_host_state_for_dump(mut vm)
         vm.compact_cons()
         if bootstrap.dump.write_dump_atomic_fast(outp, vm) is .Err(_) {
@@ -1544,6 +1579,7 @@ priv fn run_cli_main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std
     } else if !vm.host.is_empty() && !vm.host[0].pending_dump_path.is_empty() {
         let outp = vm.host[0].pending_dump_path.clone()
         vm.host[0].pending_dump_path = ""
+        bind_special_var(mut vm, "dump-mode", runtime.value.V_NIL)
         core.host.pack_host_state_for_dump(mut vm)
         vm.compact_cons()
         if bootstrap.dump.write_dump_atomic_fast(outp, vm) is .Err(_) {
