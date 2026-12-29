@@ -1657,7 +1657,7 @@ priv fn subr_insert_file_contents(
             op_cs ?? "undecided"
         }
 
-        if req_name == "no-conversion" || req_name == "binary" {
+        if req_name == "no-conversion" || req_name == "binary" || req_name == "no-conversion-multibyte" || req_name == "emacs-internal" {
             used_cs_sym = set_last_coding_used_name(mut vm, req_name)
             text.coding_full.decode_coding_bytes(slice, .RawTextUnix)
         } else {
@@ -10543,16 +10543,24 @@ priv fn subr_delete_process(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) 
 priv fn subr_process_list(mut vm: runtime.gc.Vm, arg_len: u64) -> runtime.control.Control needs { abi.bridge.AbiBridge } {
     if arg_len != 0 { return core.host.wrong_arity() }
     if vm.host.is_empty() { return .Ok(runtime.value.V_NIL) }
-    // Non-blocking WNOHANG reap of already-exited child processes (1:1 GNU Emacs SIGCHLD)
+    // Non-blocking WNOHANG reap only for processes with no buffer, filter, or sentinel so we never
+    // discard unread stdout/stderr or skip process sentinels before `accept-process-output`/`sit-for`.
     let np = vm.host[0].processes.len()
     for pi in 0..np {
-        if vm.host[0].processes[pi].status == "run" && vm.host[0].processes[pi].os_pid > 0 {
+        if vm.host[0].processes[pi].status == "run"
+            && vm.host[0].processes[pi].os_pid > 0
+            && vm.host[0].processes[pi].buffer == runtime.value.V_NIL
+            && vm.host[0].processes[pi].filter == runtime.value.V_NIL
+            && vm.host[0].processes[pi].sentinel == runtime.value.V_NIL
+            && vm.host[0].processes[pi].stderr_proc_id == 0
+        {
             let ospid = vm.host[0].processes[pi].os_pid
             let wkind: i32 = 0
             let wcode: i32 = 0
             let wrc = abi.bridge.AbiBridge.waitpid_proc(ospid, 0, mut wkind, mut wcode)
             if wrc > 0 {
                 vm.host[0].processes[pi].os_pid = 0
+                close_process_fds_only(mut vm, pi)
                 vm.host[0].processes[pi].exit_code = wcode
                 vm.host[0].processes[pi].status = if wkind == 1 { "signal" } else { "exit" }
             }

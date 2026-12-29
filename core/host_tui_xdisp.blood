@@ -1339,11 +1339,29 @@ priv fn measure_text_pixel_size(
     let res_x: i64 = 0
     let res_y: i64 = 0
     if start_c < end_c {
-        let use_props = buf_has_props_or_overlays(vm, bid)
+        let default_tp = read_buf_local_or_global(vm, bid, "default-text-properties") ?? runtime.value.V_NIL
+        let has_default_tp = runtime.value.is_cons(default_tp)
+        let use_props = buf_has_props_or_overlays(vm, bid) || has_default_tp
         let q_invis = if use_props { intern_or_nil(mut vm, "invisible") } else { runtime.value.V_NIL }
         let q_disp = if use_props { intern_or_nil(mut vm, "display") } else { runtime.value.V_NIL }
         let q_prio = if use_props { intern_or_nil(mut vm, "priority") } else { runtime.value.V_NIL }
         let inv_spec = if use_props { read_invis_spec(vm, bid) } else { runtime.value.V_NIL }
+        let default_disp_v: u64 = runtime.value.V_NIL
+        if has_default_tp && q_disp != runtime.value.V_NIL {
+            let dcur = default_tp
+            let dsteps: u32 = 0
+            while runtime.value.is_cons(dcur) && dsteps < 256 {
+                let dk = vm.car_fast(dcur)
+                let drest = vm.cdr_fast(dcur)
+                if !runtime.value.is_cons(drest) { break }
+                if dk == q_disp {
+                    default_disp_v = vm.car_fast(drest)
+                    break
+                }
+                dcur = vm.cdr_fast(drest)
+                dsteps += 1
+            }
+        }
 
         let cur_x: i64 = 0
         let cur_y: i64 = 0
@@ -1367,16 +1385,17 @@ priv fn measure_text_pixel_size(
                     if pos >= end_c { break }
                 }
                 if pos >= end_c { break }
-                // 1:1 GNU Emacs `xdisp.c`: honor `(display STRING)` property width (e.g. `erc-fill--wrap-measure`)
+                // 1:1 GNU Emacs `xdisp.c`: honor `(display STRING)` property width (explicit or via `default-text-properties`)
                 let dp_res = lookup_buf_char_prop_with_ov_end(vm, bid, pos, q_disp, q_prio)
-                if is_live_str(vm, dp_res.0) {
-                    let dw = lisp_string_col_width(vm, dp_res.0, tab_w, ctl_arrow)
-                    let endp: u64 = if dp_res.1 > 0 {
+                let eff_disp = if dp_res.0 != runtime.value.V_NIL { dp_res.0 } else { default_disp_v }
+                if is_live_str(vm, eff_disp) {
+                    let dw = lisp_string_col_width(vm, eff_disp, tab_w, ctl_arrow)
+                    let endp: u64 = if dp_res.0 != runtime.value.V_NIL && dp_res.1 > 0 {
                         dp_res.1
                     } else {
                         match vm.host[0].buf_intervals.get_view(bid) {
                             .Some(tree) => editor.intervals.next_single_property_change(vm, tree, pos, q_disp, zv_c) ?? zv_c,
-                            .None => pos + 1,
+                            .None => end_c,
                         }
                     }
                     if dw > 0 { line_has_content = true }
