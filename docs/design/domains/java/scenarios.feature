@@ -258,6 +258,20 @@ Feature: Java Language Pack — Open-Source Enterprise Editor-DBMS Static X-Ray,
     Then repeated runs with "seed = 7" produce bit-for-bit identical Java code and failing "@bad" and "@happy" JUnit 5 tests in a RAM fork with 0 LLM calls and 0 disk writes
     And unsupported or cyclic pipeline graphs fail upfront with exact node IDs instead of emitting uncompilable Java source
 
+  @bad @security @UC-03 @INV-04 @INV-06 @JAVA-DIFF-REDACT-01
+  Scenario: Mutator dry-run refactor touching application.yml redacts sibling secrets and emits bounded hunks only
+    Given "src/main/resources/application.yml" contains non-secret key "orders.total-field: total" alongside secret keys "orders.stripe.api-key" and "spring.datasource.password"
+    When an AI agent or user runs a "dry_run" rename from "total" to "gross" touching "application.yml"
+    Then the dry-run preview emits bounded redacted diff hunks only and replaces any adjacent secret line with a 64-char hex SHA-256 "redacted_secret" sentinel
+    And 0 plaintext secret bytes from "application.yml" appear in the Mutator response and 0 bytes are written to disk
+
+  @bad @UC-03 @INV-04 @JAVA-SQL-RENAME-GUARD-01
+  Scenario: Renaming a JPA entity field flags external SQL column drift instead of silently mutating raw SQL queries
+    Given "OrderEntity.total" maps to PostgreSQL column "orders.total" and "OrderRepository.saveOrder" contains raw SQL "INSERT INTO orders (id, total, status)"
+    When the user or AI agent stages a rename of "OrderEntity.total" to "OrderEntity.gross" without explicit "allow_external_sql_column_rename" opt-in
+    Then the dry-run plan flags "cross_schema_migration_required" for the raw SQL column literal "total" and refuses to mutate the SQL column silently
+    And 0 bytes are written to disk while the Java field rename plan remains inspectable in the RAM fork
+
   @bad @UC-06 @INV-02 @INV-08 @JAVA-QL-01
   Scenario: AI DBMS QL cross-domain join runs in Supervisor and surfaces unresolved dynamic Criteria SQL without silent omission
     Given "java.io_ops" holds 1 exact JPA "@Query" against "public.orders" and 1 dynamic Criteria API query with runtime table selection
