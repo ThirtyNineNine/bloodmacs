@@ -3231,7 +3231,18 @@ typedef struct {
     uint64_t ret_val;
     uint64_t override_plist_id;
     uint64_t flags;
+    /* Task 95: Inline x86-64 cons allocator state (offsets 88..144) */
+    uint64_t cons_bump_idx;
+    uint64_t cons_bump_rem;
+    uint64_t cons_free_word;
+    uint64_t cons_free_base;
+    uint64_t cons_free_rem;
+    const uint64_t *cons_free_bits;
+    uint64_t cons_free_bits_len;
+    uint64_t cons_free_scan;
 } BmJitCtx;
+
+_Static_assert(sizeof(BmJitCtx) == 152, "BmJitCtx size mismatch");
 
 int32_t bm_abi_jit_probe_layouts(
     const uint8_t *cons_pair,
@@ -3365,6 +3376,51 @@ uint64_t bm_abi_jit_exec_fast(
     ctx->consts = consts + ctx->cons_len;
     ctx->cons = cons;
     ctx->syms = syms;
+    typedef uint64_t (*jit_fn_t)(BmJitCtx *);
+    return ((jit_fn_t)(uintptr_t)entry_ptr)(ctx);
+}
+
+uint64_t bm_abi_jit_exec_cons(
+    uint64_t entry_ptr,
+    BmJitCtx *ctx,
+    uint64_t *stack,
+    uint64_t *consts,
+    uint64_t const_base,
+    uint8_t *cons,
+    uint64_t cons_len,
+    uint8_t *syms,
+    uint64_t syms_len,
+    const uint64_t *cons_free_bits,
+    uint64_t cons_free_bits_len
+) {
+    ctx->stack = stack;
+    ctx->consts = consts + const_base;
+    ctx->cons = cons;
+    ctx->cons_len = cons_len;
+    ctx->syms = syms;
+    ctx->syms_len = syms_len;
+    ctx->cons_free_bits = (cons_free_bits_len > 0) ? cons_free_bits : NULL;
+    ctx->cons_free_bits_len = cons_free_bits_len;
+    typedef uint64_t (*jit_fn_t)(BmJitCtx *);
+    return ((jit_fn_t)(uintptr_t)entry_ptr)(ctx);
+}
+
+uint64_t bm_abi_jit_exec_fast_cons(
+    uint64_t entry_ptr,
+    BmJitCtx *ctx,
+    uint64_t *stack,
+    uint64_t *consts,
+    uint8_t *cons,
+    uint8_t *syms,
+    const uint64_t *cons_free_bits,
+    uint64_t cons_free_bits_len
+) {
+    ctx->stack = stack;
+    ctx->consts = consts + ctx->cons_len;
+    ctx->cons = cons;
+    ctx->syms = syms;
+    ctx->cons_free_bits = (cons_free_bits_len > 0) ? cons_free_bits : NULL;
+    ctx->cons_free_bits_len = cons_free_bits_len;
     typedef uint64_t (*jit_fn_t)(BmJitCtx *);
     return ((jit_fn_t)(uintptr_t)entry_ptr)(ctx);
 }

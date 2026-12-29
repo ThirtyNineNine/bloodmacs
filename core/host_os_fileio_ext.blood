@@ -316,6 +316,9 @@ priv fn env_from_list(vm: runtime.gc.Vm, name: str) -> Option<str> {
     while runtime.value.is_cons(cur) && steps < 65536 {
         let entry: u64 = cons_car(vm, cur)
         if core.host.extract_str(vm, entry) is .Some(e) {
+            if e == name {
+                return .None
+            }
             if e.starts_with("${name}=") && e.len() > name.len() {
                 return .Some(e[name.len() + 1..e.len()].clone())
             }
@@ -336,10 +339,34 @@ priv fn strip_emacs_file_quote_ext(p: str) -> str {
     }
 }
 
-priv fn expand_path(vm: runtime.gc.Vm, file: str) -> str {
+priv fn expand_path(vm: runtime.gc.Vm, file: str) -> str needs { std.sys.Fs } {
     let f = strip_emacs_file_quote_ext(file)
     let def_dir: str = strip_emacs_file_quote_ext(var_str(vm, "default-directory"))
-    let home: str = env_from_list(vm, "HOME") ?? ""
+    let f_raw: [u8] = f
+    let d_raw: [u8] = def_dir
+    let tilde_ch: u8 = '~'
+    let need_home = (f_raw.len() > 0 && f_raw[0] == tilde_ch)
+        || (d_raw.len() > 0 && d_raw[0] == tilde_ch)
+    let home: str = if need_home {
+        match env_from_list(vm, "HOME") {
+            .Some(v) => {
+                if v.is_empty() {
+                    let proc_cwd = try { std.sys.Fs.read_link("/proc/self/cwd")? } catch { std.sys.IoError { .. } => "/" }
+                    if proc_cwd.len() > 1 && proc_cwd.ends_with("/") {
+                        let bv: view str = proc_cwd[0..proc_cwd.len() - 1]
+                        bv.to_owned()
+                    } else {
+                        proc_cwd
+                    }
+                } else {
+                    v
+                }
+            },
+            .None => core.host_os.lookup_passwd_home_fallback(vm),
+        }
+    } else {
+        ""
+    }
     os_layer.fileio.expand_file_name(f, def_dir, home)
 }
 

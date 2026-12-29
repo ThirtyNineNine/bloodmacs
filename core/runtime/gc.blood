@@ -39,7 +39,7 @@ pub struct Vm {
     // Dense typed pools (Cons = 16B, Float = 8B, RawStr, compact enum VecLikeData)
     // Cons uses bump-pointer + register-cached 64-bit hardware bitmap freelist (tzcnt/blsr, zero pointer-chasing!)
     pub cons: Vec<runtime.pool.Cons>
-    cons_free_bits: Vec<u64>
+    pub cons_free_bits: Vec<u64>
     cons_free_count: u64
     cons_free_scan: u64
     cons_free_word: u64
@@ -292,6 +292,115 @@ priv fn recompute_cons_bump(mut vm: Vm) {
 }
 
 pub fn Vm.capacity(vm: Vm) -> u64 { vm.capacity }
+
+/// Prepares `ctx` for inline x86-64 JIT cons allocation (Task 95).
+/// Returns `bump_start_len` (`std.u64.MAX` if using bitmap freelist).
+@overflow(wrap)
+pub fn Vm.jit_begin_cons(mut vm: Vm, mut ctx: abi.bridge.BmJitCtx, max_bump_chunk: u64) -> u64 {
+    if vm.cons_free_rem == 0 && vm.cons_bump_rem > 0 {
+        if max_bump_chunk > 0 {
+            let start_len = vm.cons.len()
+            let chunk = if vm.cons_bump_rem < max_bump_chunk { vm.cons_bump_rem } else { max_bump_chunk }
+            vm.cons.reserve(chunk)
+            let z = runtime.pool.Cons { car: 0, cdr: 0 }
+            let k: u64 = 0
+            while k < chunk { vm.cons.push(z); k += 1 }
+            ctx.cons_bump_idx = start_len
+            ctx.cons_bump_rem = chunk
+            ctx.cons_free_word = 0
+            ctx.cons_free_base = 0
+            ctx.cons_free_rem = 0
+            ctx.cons_free_scan = 0
+            return start_len
+        }
+        vm.jit_seed_free_chunk(4096)
+    }
+    ctx.cons_bump_idx = 0
+    ctx.cons_bump_rem = 0
+    ctx.cons_free_word = vm.cons_free_word
+    ctx.cons_free_base = vm.cons_free_base
+    ctx.cons_free_rem = vm.cons_free_rem
+    ctx.cons_free_scan = vm.cons_free_scan
+    std.u64.MAX
+}
+
+/// Commits inline JIT cons allocations back to `Vm` (exact for rc = 0, 1, or 2).
+@overflow(wrap)
+pub fn Vm.jit_end_cons(mut vm: Vm, ctx: abi.bridge.BmJitCtx, bump_start_len: u64) {
+    if bump_start_len != std.u64.MAX {
+        let used = ctx.cons_bump_idx - bump_start_len
+        vm.cons.truncate(ctx.cons_bump_idx)
+        vm.cons_bump_rem -= used
+    } else {
+        vm.cons_free_word = ctx.cons_free_word
+        vm.cons_free_base = ctx.cons_free_base
+        vm.cons_free_rem = ctx.cons_free_rem
+        vm.cons_free_scan = ctx.cons_free_scan
+    }
+}
+
+/// Syncs & transitions freelist -> bump after `JIT_RC_REFILL_CONS (2)`. Returns immediately available slots.
+@overflow(wrap)
+pub fn Vm.jit_sync_after_refill(mut vm: Vm) -> u64 {
+    sync_cons_bump(mut vm)
+    recompute_cons_bump(mut vm)
+    if vm.cons_free_rem > 0 { vm.cons_free_rem } else { vm.cons_bump_rem }
+}
+
+/// One-time batch seed of up to `want` bump slots into `cons_free_bits` (0 ns/call for leaf JIT).
+@inline(never)
+@overflow(wrap)
+pub fn Vm.jit_seed_free_chunk(mut vm: Vm, want: u64) {
+    sync_cons_bump(mut vm)
+    if vm.cons_free_rem > 0 || vm.cons_bump_rem == 0 { return }
+    let start = vm.cons.len()
+    let chunk = if vm.cons_bump_rem < want { vm.cons_bump_rem } else { want }
+    let end = start + chunk
+    vm.cons.reserve(chunk)
+    let z = runtime.pool.Cons { car: 0, cdr: 0 }
+    let k: u64 = 0
+    while k < chunk { vm.cons.push(z); k += 1 }
+    let nwords = (end + 63) >> 6
+    if vm.cons_free_bits.len() < nwords {
+        vm.cons_free_bits.reserve(nwords - vm.cons_free_bits.len())
+        while vm.cons_free_bits.len() < nwords { vm.cons_free_bits.push(0) }
+    } else if vm.cons_free_bits.len() > nwords {
+        vm.cons_free_bits.truncate(nwords)
+    }
+    let w0 = start >> 6
+    for zi in w0..nwords {
+        vm.cons_free_bits[zi] = 0
+    }
+    let b0 = start & 63
+    let rem = chunk
+    let w = w0
+    if b0 != 0 {
+        let take = if 64 - b0 < rem { 64 - b0 } else { rem }
+        let mask = if take == 64 { std.u64.MAX } else { ((1u64 << take) - 1) << b0 }
+        vm.cons_free_bits[w] = mask
+        rem -= take
+        w += 1
+    }
+    while rem >= 64 {
+        vm.cons_free_bits[w] = std.u64.MAX
+        rem -= 64
+        w += 1
+    }
+    if rem > 0 {
+        vm.cons_free_bits[w] = (1u64 << rem) - 1
+    }
+    vm.cons_bump_start = end
+    vm.cons_bump_rem = 0
+    vm.cons_free_count = chunk
+    vm.cons_free_rem = chunk
+    vm.cons_free_rem_start = chunk
+    vm.cons_free_scan = w0
+    vm.cons_free_base = w0 << 6
+    vm.cons_free_word = vm.cons_free_bits[w0]
+}
+
+@inline(always)
+pub fn Vm.cons_free_bits_view(vm: Vm) -> [u64] { vm.cons_free_bits.view_of() }
 
 pub fn Vm.alloc_budget(vm: Vm) -> u64 { vm.alloc_budget }
 

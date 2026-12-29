@@ -492,14 +492,21 @@ priv fn alist_set_eq(mut vm: runtime.gc.Vm, alist: u64, key: u64, val: u64) -> R
         cur = vm.cdr_fast(cur)
         steps += 1
     }
+    let rmk = vm.roots_stack.len()
+    vm.roots_stack.push(alist)
     let cell = match vm.alloc_cons(key, val) {
         .Ok(c) => c,
-        .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
+        .Err(he) => { vm.roots_stack.truncate(rmk); return .Err(runtime.control.sig_of_heap_err(he)) },
     }
-    match vm.alloc_cons(cell, alist) {
+    vm.roots_stack.push(cell)
+    let live_cell = vm.roots_stack[rmk + 1]
+    let live_alist = vm.roots_stack[rmk]
+    let res = match vm.alloc_cons(live_cell, live_alist) {
         .Ok(head) => .Ok(head),
         .Err(he) => .Err(runtime.control.sig_of_heap_err(he)),
     }
+    vm.roots_stack.truncate(rmk)
+    res
 }
 
 priv fn vec_get(vm: runtime.gc.Vm, vec_v: u64, k: u64) -> u64 {
@@ -614,6 +621,60 @@ priv fn set_selected_frame_id(mut vm: runtime.gc.Vm, fid: u32) {
     set_internal_sym(mut vm, "internal--selected-frame-id", runtime.value.mk_fix(fid.to_i64()))
 }
 
+priv fn display_color_cells_ready(vm: runtime.gc.Vm) -> bool {
+    if runtime.obarray.intern_soft_str(vm, "display-color-cells") is .Some(sv) {
+        if runtime.symbol.sym_id_of(sv) is .Some(sid) {
+            let si = sid.to_u64()
+            return si < vm.syms.len() && (vm.syms[si].flags & runtime.symbol.SYM_FBOUND) != 0
+        }
+    }
+    false
+}
+
+priv fn default_frame_buf_list(mut vm: runtime.gc.Vm) -> Result<u64, runtime.control.Control> {
+    let nbufs = vm.host[0].buffers.bufs.len()
+    if nbufs == 0 {
+        return .Ok(runtime.value.V_NIL)
+    }
+    let ids: Vec<u32> = Vec.with_capacity(nbufs)
+    let seen: Vec<bool> = Vec.with_capacity(nbufs)
+    for _ in 0..nbufs {
+        seen.push(false)
+    }
+    let mlen = vm.host[0].buffers.mru_order.len()
+    for i in 0..mlen {
+        let id = vm.host[0].buffers.mru_order[i]
+        let idx = id.to_u64()
+        if idx < nbufs && vm.host[0].buffers.bufs[idx].alive && !seen[idx] {
+            seen[idx] = true
+            ids.push(id)
+        }
+    }
+    for i in 0..nbufs {
+        if vm.host[0].buffers.bufs[i].alive && !seen[i] {
+            ids.push(i.to_u32())
+        }
+    }
+    let rmark = vm.roots_stack.len()
+    vm.roots_stack.push(runtime.value.V_NIL)
+    let j = ids.len()
+    while j > 0 {
+        j -= 1
+        let h = match core.host.get_or_alloc_buf_handle(mut vm, ids[j]) {
+            .Ok(v) => v,
+            .Err(he) => { vm.roots_stack.truncate(rmark); return .Err(runtime.control.sig_of_heap_err(he)) },
+        }
+        let cur_acc = vm.roots_stack[rmark]
+        match vm.alloc_cons(h, cur_acc) {
+            .Ok(c) => { vm.roots_stack[rmark] = c },
+            .Err(he) => { vm.roots_stack.truncate(rmark); return .Err(runtime.control.sig_of_heap_err(he)) },
+        }
+    }
+    let acc = vm.roots_stack[rmark]
+    vm.roots_stack.truncate(rmark)
+    .Ok(acc)
+}
+
 priv fn make_default_frame_params(mut vm: runtime.gc.Vm, fid: u32, cols: i64, rows: i64) -> Result<u64, runtime.control.Control> {
     let sw = intern_sym(mut vm, "width")?
     let sh = intern_sym(mut vm, "height")?
@@ -628,43 +689,69 @@ priv fn make_default_frame_params(mut vm: runtime.gc.Vm, fid: u32, cols: i64, ro
     let sfg = intern_sym(mut vm, "foreground-color")?
     let sbg = intern_sym(mut vm, "background-color")?
     let sfont = intern_sym(mut vm, "font")?
+    let sbg_mode = intern_sym(mut vm, "background-mode")?
+    let sdark = intern_sym(mut vm, "dark")?
+    let sdisp_type = intern_sym(mut vm, "display-type")?
+    let smono = intern_sym(mut vm, "mono")?
+    let sbuflist = intern_sym(mut vm, "buffer-list")?
+    let sburied = intern_sym(mut vm, "buried-buffer-list")?
+    let smodeline = intern_sym(mut vm, "modeline")?
+    let sno_focus = intern_sym(mut vm, "no-accept-focus")?
+    let sunsplit = intern_sym(mut vm, "unsplittable")?
+    let rmk = vm.roots_stack.len()
+    defer vm.roots_stack.truncate(rmk)
+    let buf_list = default_frame_buf_list(mut vm)?
+    vm.roots_stack.push(buf_list) // rmk + 0
     let fname_s = "F${(fid + 1).to_i64()}"
     let fname_bs: [u8] = fname_s
     let fname = match vm.alloc_bytes(fname_bs, true) {
         .Ok(v) => v,
         .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
     }
+    vm.roots_stack.push(fname) // rmk + 1
     let ttyname = match vm.alloc_bytes(b"xterm-256color", true) {
         .Ok(v) => v,
         .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
     }
+    vm.roots_stack.push(ttyname) // rmk + 2
     let unspec_fg = match vm.alloc_bytes(b"unspecified-fg", true) {
         .Ok(v) => v,
         .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
     }
+    vm.roots_stack.push(unspec_fg) // rmk + 3
     let unspec_bg = match vm.alloc_bytes(b"unspecified-bg", true) {
         .Ok(v) => v,
         .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
     }
+    vm.roots_stack.push(unspec_bg) // rmk + 4
     let tty_font = match vm.alloc_bytes(b"tty", true) {
         .Ok(v) => v,
         .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
     }
-    let alist = runtime.value.V_NIL
-    alist = alist_set_eq(mut vm, alist, sbg, unspec_bg)?
-    alist = alist_set_eq(mut vm, alist, sfont, tty_font)?
-    alist = alist_set_eq(mut vm, alist, sfg, unspec_fg)?
-    alist = alist_set_eq(mut vm, alist, smenu, runtime.value.mk_fix(1))?
-    alist = alist_set_eq(mut vm, alist, stool, runtime.value.mk_fix(0))?
-    alist = alist_set_eq(mut vm, alist, stbl, runtime.value.mk_fix(0))?
-    alist = alist_set_eq(mut vm, alist, svis, runtime.value.V_T)?
-    alist = alist_set_eq(mut vm, alist, stty, ttyname)?
-    alist = alist_set_eq(mut vm, alist, sname, fname)?
-    alist = alist_set_eq(mut vm, alist, smb, runtime.value.V_T)?
-    alist = alist_set_eq(mut vm, alist, sws, runtime.value.V_NIL)?
-    alist = alist_set_eq(mut vm, alist, sh, runtime.value.mk_fix(rows))?
-    alist = alist_set_eq(mut vm, alist, sw, runtime.value.mk_fix(cols))?
-    .Ok(alist)
+    vm.roots_stack.push(tty_font) // rmk + 5
+    let dcc_ready = display_color_cells_ready(vm)
+    vm.roots_stack.push(runtime.value.V_NIL) // rmk + 6 (alist)
+    vm.roots_stack[rmk + 6] = alist_set_eq(mut vm, vm.roots_stack[rmk + 6], sdisp_type, if dcc_ready { smono } else { runtime.value.V_NIL })?
+    vm.roots_stack[rmk + 6] = alist_set_eq(mut vm, vm.roots_stack[rmk + 6], sbg_mode, if dcc_ready { sdark } else { runtime.value.V_NIL })?
+    vm.roots_stack[rmk + 6] = alist_set_eq(mut vm, vm.roots_stack[rmk + 6], sbg, vm.roots_stack[rmk + 4])?
+    vm.roots_stack[rmk + 6] = alist_set_eq(mut vm, vm.roots_stack[rmk + 6], sfont, vm.roots_stack[rmk + 5])?
+    vm.roots_stack[rmk + 6] = alist_set_eq(mut vm, vm.roots_stack[rmk + 6], sfg, vm.roots_stack[rmk + 3])?
+    vm.roots_stack[rmk + 6] = alist_set_eq(mut vm, vm.roots_stack[rmk + 6], smenu, runtime.value.mk_fix(1))?
+    vm.roots_stack[rmk + 6] = alist_set_eq(mut vm, vm.roots_stack[rmk + 6], stool, runtime.value.mk_fix(0))?
+    vm.roots_stack[rmk + 6] = alist_set_eq(mut vm, vm.roots_stack[rmk + 6], stbl, runtime.value.mk_fix(0))?
+    vm.roots_stack[rmk + 6] = alist_set_eq(mut vm, vm.roots_stack[rmk + 6], sunsplit, runtime.value.V_NIL)?
+    vm.roots_stack[rmk + 6] = alist_set_eq(mut vm, vm.roots_stack[rmk + 6], svis, runtime.value.V_T)?
+    vm.roots_stack[rmk + 6] = alist_set_eq(mut vm, vm.roots_stack[rmk + 6], sno_focus, runtime.value.V_NIL)?
+    vm.roots_stack[rmk + 6] = alist_set_eq(mut vm, vm.roots_stack[rmk + 6], stty, vm.roots_stack[rmk + 2])?
+    vm.roots_stack[rmk + 6] = alist_set_eq(mut vm, vm.roots_stack[rmk + 6], sname, vm.roots_stack[rmk + 1])?
+    vm.roots_stack[rmk + 6] = alist_set_eq(mut vm, vm.roots_stack[rmk + 6], smb, runtime.value.V_T)?
+    vm.roots_stack[rmk + 6] = alist_set_eq(mut vm, vm.roots_stack[rmk + 6], sws, runtime.value.V_NIL)?
+    vm.roots_stack[rmk + 6] = alist_set_eq(mut vm, vm.roots_stack[rmk + 6], sh, runtime.value.mk_fix(rows))?
+    vm.roots_stack[rmk + 6] = alist_set_eq(mut vm, vm.roots_stack[rmk + 6], sw, runtime.value.mk_fix(cols))?
+    vm.roots_stack[rmk + 6] = alist_set_eq(mut vm, vm.roots_stack[rmk + 6], smodeline, runtime.value.V_T)?
+    vm.roots_stack[rmk + 6] = alist_set_eq(mut vm, vm.roots_stack[rmk + 6], sbuflist, vm.roots_stack[rmk + 0])?
+    vm.roots_stack[rmk + 6] = alist_set_eq(mut vm, vm.roots_stack[rmk + 6], sburied, runtime.value.V_NIL)?
+    .Ok(vm.roots_stack[rmk + 6])
 }
 
 priv fn ensure_frame_entry(mut vm: runtime.gc.Vm, fid: u32) -> Result<u64, runtime.control.Control> {
@@ -677,6 +764,31 @@ priv fn ensure_frame_entry(mut vm: runtime.gc.Vm, fid: u32) -> Result<u64, runti
             let r = vm.host[0].frame.rows.to_i64()
             vec_set(mut vm, fv, FM_COLS, runtime.value.mk_fix(c))
             vec_set(mut vm, fv, FM_ROWS, runtime.value.mk_fix(r))
+            if display_color_cells_ready(vm) {
+                let fparams = vec_get(vm, fv, FM_PARAMS)
+                let sdisp_t = intern_sym(mut vm, "display-type")?
+                if alist_get_eq(vm, fparams, sdisp_t) is .Some(dtv) {
+                    if dtv == runtime.value.V_NIL {
+                        let rmk = vm.roots_stack.len()
+                        defer vm.roots_stack.truncate(rmk)
+                        vm.roots_stack.push(fv)
+                        let smono = intern_sym(mut vm, "mono")?
+                        let sbg_m = intern_sym(mut vm, "background-mode")?
+                        let sdark = intern_sym(mut vm, "dark")?
+                        let p1 = alist_set_eq(mut vm, vec_get(vm, vm.roots_stack[rmk], FM_PARAMS), sdisp_t, smono)?
+                        vm.roots_stack.push(p1)
+                        let cur_bg = alist_get_eq(vm, vm.roots_stack[rmk + 1], sbg_m) ?? runtime.value.V_NIL
+                        let p2 = if cur_bg == runtime.value.V_NIL {
+                            alist_set_eq(mut vm, vm.roots_stack[rmk + 1], sbg_m, sdark)?
+                        } else {
+                            vm.roots_stack[rmk + 1]
+                        }
+                        let live_fv = vm.roots_stack[rmk]
+                        vec_set(mut vm, live_fv, FM_PARAMS, p2)
+                        return .Ok(live_fv)
+                    }
+                }
+            }
         }
         return .Ok(fv)
     }
@@ -4012,6 +4124,19 @@ priv fn resolve_any_frame_id(mut vm: runtime.gc.Vm, arg: u64) -> Result<u32, run
     .Err(core.host.wrong_type(arg))
 }
 
+priv fn refresh_frame_live_buf_list(mut vm: runtime.gc.Vm, fv: u64) -> Result<u64, runtime.control.Control> {
+    let rmk = vm.roots_stack.len()
+    defer vm.roots_stack.truncate(rmk)
+    vm.roots_stack.push(fv)
+    let sbuflist = intern_sym(mut vm, "buffer-list")?
+    let live_bl = default_frame_buf_list(mut vm)?
+    vm.roots_stack.push(live_bl)
+    let cur_p = vec_get(vm, vm.roots_stack[rmk], FM_PARAMS)
+    let upd_p = alist_set_eq(mut vm, cur_p, sbuflist, vm.roots_stack[rmk + 1])?
+    vec_set(mut vm, vm.roots_stack[rmk], FM_PARAMS, upd_p)
+    .Ok(upd_p)
+}
+
 priv fn subr_frame_parameters(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
     if arg_len > 1 { return core.host.wrong_arity() }
     let f_arg = if arg_len == 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
@@ -4023,7 +4148,10 @@ priv fn subr_frame_parameters(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64
         .Ok(v) => v,
         .Err(sig) => return sig,
     }
-    .Ok(vec_get(vm, fv, FM_PARAMS))
+    match refresh_frame_live_buf_list(mut vm, fv) {
+        .Ok(p) => .Ok(p),
+        .Err(sig) => sig,
+    }
 }
 
 // 1978: (frame-parameter FRAME PARAMETER)
@@ -4037,8 +4165,18 @@ priv fn subr_frame_parameter(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64)
         .Ok(v) => v,
         .Err(sig) => return sig,
     }
+    let param_sym = vm.arg_stack[arg_base + 1]
+    if runtime.symbol.sym_id_of(param_sym) is .Some(psid) {
+        let psi = psid.to_u64()
+        if psi < vm.sym_names.len() && vm.sym_names[psi] == "buffer-list" {
+            return match refresh_frame_live_buf_list(mut vm, fv) {
+                .Ok(p) => .Ok(alist_get_eq(vm, p, param_sym) ?? runtime.value.V_NIL),
+                .Err(sig) => sig,
+            }
+        }
+    }
     let alist = vec_get(vm, fv, FM_PARAMS)
-    .Ok(alist_get_eq(vm, alist, vm.arg_stack[arg_base + 1]) ?? runtime.value.V_NIL)
+    .Ok(alist_get_eq(vm, alist, param_sym) ?? runtime.value.V_NIL)
 }
 
 // 1979: (modify-frame-parameters FRAME ALIST)

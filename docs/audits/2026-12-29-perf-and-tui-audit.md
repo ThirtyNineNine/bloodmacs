@@ -429,3 +429,27 @@ Replacing all hand-written readiness estimates, `scripts/engine_parity_audit.py`
 - **Next Batch (Immediate Parallel Fan-Out):**
   - 3 parallel `Gemini Helium (Medium)` workers in `share` worktrees: **Task `84`** (`config_features` 0/20->20/20 + `frame_parameters` 10/17->17/17 + `features` 107/109->109/109), **Task `86`** (`host_os` tilde/TRAMP -> `eglot-tests` 52/52), **Task `87`** (`gui_loop` hooks 2/14->11/14 + `down-mouse-1`).
   - Neon Coordinator track: harvest Architect #1's **Task `95`** JIT-2 inline cons PoC (`jit_x64.blood` + `abi_trampoline.c` + `bridge.blood` + `gc.blood` + `bytecode.blood`) and implement **Task `89`** unified `xdisp` `jit-lock` + ANSI 256/truecolor faces.
+
+
+---
+
+## 14. Task 102 — `RETRO-N2A` Scratch Bytecode Decoder, Surgical `BcCache`, and JIT-2 Inline `QOP_CONS`/`QOP_LIST1..4` Audit (`BP-08`)
+
+### 14.1 Measured `bench_gate` Impact of Tasks `94` & `95` (`BLOOD_THREADS=1 nice -n 19 ./artifacts/tools/bench_gate`)
+
+| Workload | Pre-Task-95 Ratio | Post-Task-95 Bloodmacs | Oracle Emacs 32 | Post-Task-95 Ratio | Speedup vs Emacs 32 |
+|---|---:|---:|---:|---:|---:|
+| `cons_alloc_1M` | `~52%` (`~4000 us`) | **`1539 us` (`1.5 ns/op`)** | `7761 us` (`7.7 ns/op`) | **`19%`** | **`5.0×` faster** |
+| `freelist_500k_alloc` | `~53%` (`~2000 us`) | **`762 us` (`1.5 ns/op`)** | `3798 us` (`7.5 ns/op`) | **`20%`** | **`5.0×` faster** |
+| `bump_realloc_1M` | `~50%` (`~3850 us`) | **`1494 us` (`1.4 ns/op`)** | `7697 us` (`7.6 ns/op`) | **`19%`** | **`5.2×` faster** |
+| `deep10k_read` | `115%` (`66 us`) | **`29 us`** | `60 us` | **`47%`** | **`2.1×` faster** |
+| `macroexpand_all_1k` | `114%` (`5715 us`) | `5697 us` | `5135 us` | `110%` | Needs **Task `96`** (recursive `QOP_CALL` IC + L1 core) |
+| **Geomean (66 workloads)** | `56%` (`57/66`) | **`52%` (`60/66 < 1.0x`)** | `100%` | **`52%`** | **`1.92×` faster** (`RSS 90.1 / 123.1 MiB`) |
+
+### 14.2 Allocation, GC Safety & Step 8 Independent Audit
+- **Task `94` (`elc_loader.blood`, `bytecode.blood`):** `read_elc_form` (`4.3 MiB`) and `decode_bytecode_impl` (`6.7 MiB`) eliminated from top-15 allocation sites on `early-init.el --alloc` (`TASK94_ALLOC_OK`). Step 8 caught shared `inherit_jit` UAF (`exit 139`) -> fixed via `retire_jit_ptr_unique` + `jit_ptr_still_referenced` + `jit_code_lens` ownership transfer (verified live `SECOND_CALL=50`, `exit 0`).
+- **Task `95` (`jit_x64.blood`, `abi_trampoline.c`, `bridge.blood`, `gc.blood`, `bytecode.blood`):** Unified dual-path inline x86-64 bump + 64-bit hardware bitmap freelist (`JIT_RC_REFILL_CONS = 2`) for `QOP_CONS`, `QOP_LIST1..4`, `QOP_FUSED_REF_CONS`, and `QOP_FUSED_DUP_REF_CONS_SET`. Independently verified by Step 8 (`ACCEPT` on Round 1 + R2 `try_jit_osr` `same_pc_refills < 2` forward-progress guard):
+  - `10M` live cons stress (`10 × 100K × 10`): `memory-use-counts` exact (`152,675 -> 10,149,304 -> 149,246` post-GC).
+  - `150`-offset `list2/3/4` GC boundary sweep & freelist-to-bump transitions: `0` torn lists, `0` leaked cells.
+  - Guard suites: `4/4` `alloc-tests.el`, `111/111` `bytecomp-tests.el`, `27/27` `eval-tests.el` PASS.
+- **Course Confirmation for Task `96`:** `macroexpand_all_1k` (`110%`) and `bytecomp_file_5k` (`103%`) are dominated by recursive Elisp function calls (`macroexp--all-forms`, `byte-compile-form`) and `exec_bytecode_loop_inner` (`110.4 KiB` = `3.45×` L1I). Proceeding directly to **Task `96`** (6-bucket `@inline(never)` L1 split to `< 14 KiB`, `QOP_NEGATE=75` fix, and 64B `JitCallIc` direct-call IC).

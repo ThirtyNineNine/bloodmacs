@@ -2815,6 +2815,7 @@ priv const META_FLAG_HAS_SWITCH: u16 = 4
 priv const META_FLAG_EMBEDS_CONST: u16 = 8
 priv const META_FLAG_JIT_HAS_CODE: u16 = 16
 priv const META_FLAG_JIT_NO_ENTRY0: u16 = 32
+priv const META_FLAG_JIT_ALLOCS_CONS: u16 = 64
 
 priv const BC_HASH_SIZE: u64 = 16384
 priv const BC_HASH_MASK: u64 = 16383
@@ -3134,10 +3135,18 @@ priv fn BcCache.sync_epochs(mut c: BcCache, vm: runtime.gc.Vm, can_clear: bool) 
         }
     }
     // Only retire a JIT code pointer when NO surviving live meta still shares it (`inherit_jit`).
+    // If a surviving sharer exists, transfer ownership of `code_len` so the mmap slab never leaks!
     for ci in 0..cand_retired.len() {
         let rp = cand_retired[ci]
         if !jit_ptr_still_referenced(c.jit_code_ptrs.view_of(), rp.0) {
             retire_jit_ptr_unique(mut c.jit_retired, rp.0, rp.1)
+        } else {
+            for si in 0..c.jit_code_ptrs.len() {
+                if c.jit_code_ptrs[si] == rp.0 {
+                    c.jit_code_lens[si] = rp.1
+                    break
+                }
+            }
         }
     }
 }
@@ -3453,7 +3462,7 @@ priv fn BcCache.resolve_closure_slow(
                 let meta_idx = c.metas.len().to_u32()
                 let inherit_jit = tidx < c.jit_code_ptrs.len() && c.jit_code_ptrs[tidx] > 1
                 let inh_flags = if inherit_jit {
-                    tm.flags & (META_FLAG_HAS_SWITCH | META_FLAG_JIT_HAS_CODE | META_FLAG_JIT_NO_ENTRY0)
+                    tm.flags & (META_FLAG_HAS_SWITCH | META_FLAG_JIT_HAS_CODE | META_FLAG_JIT_NO_ENTRY0 | META_FLAG_JIT_ALLOCS_CONS)
                 } else {
                     tm.flags & (META_FLAG_HAS_SWITCH | META_FLAG_JIT_NO_ENTRY0)
                 }
@@ -4350,7 +4359,7 @@ priv fn resolve_tmpl_in_place(
     let flags: u16 = if ar.2 { META_FLAG_HAS_REST } else { 0 }
     let inherit_jit = tidx < c.jit_code_ptrs.len() && c.jit_code_ptrs[tidx] > 1
     let inh_flags = if inherit_jit {
-        tm.flags & (META_FLAG_HAS_SWITCH | META_FLAG_JIT_HAS_CODE | META_FLAG_JIT_NO_ENTRY0)
+        tm.flags & (META_FLAG_HAS_SWITCH | META_FLAG_JIT_HAS_CODE | META_FLAG_JIT_NO_ENTRY0 | META_FLAG_JIT_ALLOCS_CONS)
     } else {
         tm.flags & (META_FLAG_HAS_SWITCH | META_FLAG_JIT_NO_ENTRY0)
     }
@@ -9175,6 +9184,9 @@ priv fn try_jit_osr(
                 cache.jit_code_lens[mi] = jf.code_len
                 cache.jit_off_starts[mi] = off_s
                 let nfl = cache.metas[mi].flags | META_FLAG_JIT_HAS_CODE
+                if jf.allocs_cons {
+                    nfl = nfl | META_FLAG_JIT_ALLOCS_CONS
+                }
                 if (jf.pc_offsets[0] & compiler.jit_x64.BAIL_BIT) != 0 {
                     nfl = nfl | META_FLAG_JIT_NO_ENTRY0
                 }
@@ -9203,39 +9215,73 @@ priv fn try_jit_osr(
         (vm.syms[ope_i].flags & runtime.symbol.SYM_VAR_ALIAS) != 0
         || ((vm.syms[ope_i].flags & runtime.symbol.SYM_BOUND) != 0 && vm.syms[ope_i].val != runtime.value.V_NIL)
     )
-    let jit_ctx = abi.bridge.BmJitCtx {
-        stack_ptr: 0,
-        sp: sp,
-        consts_ptr: 0,
-        cons_ptr: 0,
-        cons_len: 0,
-        syms_ptr: 0,
-        syms_len: 0,
-        exit_pc: 0,
-        ret_val: joff.to_u64(),
-        override_plist_id: if ope_on { 1u64 } else { 0u64 },
-        flags: (if vm.sympos_active() { 1u64 } else { 0u64 }) | (if has_quit_pending(vm) { 2u64 } else { 0u64 }),
+    let uses_cons = (cache.metas[mi].flags & META_FLAG_JIT_ALLOCS_CONS) != 0
+    let jit_ctx = abi.bridge.BmJitCtx.zero()
+    jit_ctx.sp = sp
+    jit_ctx.ret_val = joff.to_u64()
+    jit_ctx.override_plist_id = if ope_on { 1u64 } else { 0u64 }
+    jit_ctx.flags = (if vm.sympos_active() { 1u64 } else { 0u64 }) | (if has_quit_pending(vm) { 2u64 } else { 0u64 })
+    let prev_refill_pc: u64 = std.u64.MAX
+    let same_pc_refills: u32 = 0
+    while true {
+        let rc: u64 = if uses_cons {
+            let bstart = vm.jit_begin_cons(mut jit_ctx, 65536)
+            let r = abi.bridge.AbiBridge.jit_exec_cons(
+                jp,
+                mut jit_ctx,
+                mut stack.view_of_mut(),
+                consts.view_of(),
+                cbase,
+                mut vm.cons.view_of_mut(),
+                mut vm.syms.view_of_mut(),
+                vm.cons_free_bits.view_of(),
+            )
+            vm.jit_end_cons(jit_ctx, bstart)
+            r
+        } else {
+            abi.bridge.AbiBridge.jit_exec(
+                jp,
+                mut jit_ctx,
+                mut stack.view_of_mut(),
+                consts.view_of(),
+                cbase,
+                mut vm.cons.view_of_mut(),
+                mut vm.syms.view_of_mut(),
+            )
+        }
+        sp = jit_ctx.sp
+        if rc == 1 {
+            return .Some(jit_ctx.ret_val)
+        }
+        if rc == compiler.jit_x64.JIT_RC_REFILL_CONS {
+            let avail = vm.jit_sync_after_refill()
+            let next_rel = jit_ctx.exit_pc
+            if next_rel == prev_refill_pc {
+                same_pc_refills += 1
+            } else {
+                prev_refill_pc = next_rel
+                same_pc_refills = 0
+            }
+            if same_pc_refills < 2 && avail >= 4 && next_rel < m_cur.insn_len.to_u64() {
+                let noff = cache.jit_pc_offsets[off_base + next_rel]
+                if (noff & compiler.jit_x64.BAIL_BIT) == 0 {
+                    jit_ctx.ret_val = (noff & compiler.jit_x64.OFF_MASK).to_u64()
+                    continue
+                }
+            }
+            // Do NOT blacklist `back_pc` on recoverable cons refill/GC budget bailout!
+            pc = istart + next_rel
+            return .None
+        }
+        let rel_end = back_pc - istart
+        // Dynamic bailout filter: if JIT bailed out INSIDE the loop body `[rel_pc ..= rel_end]`,
+        // permanently skip OSR on this back-edge so impure loops never pay per-iteration FFI bounces!
+        if jit_ctx.exit_pc >= rel_pc && jit_ctx.exit_pc <= rel_end {
+            insns[back_pc] = insns[back_pc] | 0x8000000000000000u64
+        }
+        pc = istart + jit_ctx.exit_pc
+        return .None
     }
-    let rc = abi.bridge.AbiBridge.jit_exec(
-        jp,
-        mut jit_ctx,
-        mut stack.view_of_mut(),
-        consts.view_of(),
-        cbase,
-        mut vm.cons.view_of_mut(),
-        mut vm.syms.view_of_mut(),
-    )
-    sp = jit_ctx.sp
-    if rc == 1 {
-        return .Some(jit_ctx.ret_val)
-    }
-    let rel_end = back_pc - istart
-    // Dynamic bailout filter: if JIT bailed out INSIDE the loop body `[rel_pc ..= rel_end]`,
-    // permanently skip OSR on this back-edge so impure loops never pay per-iteration FFI bounces!
-    if jit_ctx.exit_pc >= rel_pc && jit_ctx.exit_pc <= rel_end {
-        insns[back_pc] = insns[back_pc] | 0x8000000000000000u64
-    }
-    pc = istart + jit_ctx.exit_pc
     .None
 }
 
@@ -9287,6 +9333,9 @@ priv fn try_jit_enter(
                 cache.jit_code_lens[mi] = jf.code_len
                 cache.jit_off_starts[mi] = off_s
                 let nfl = cache.metas[mi].flags | META_FLAG_JIT_HAS_CODE
+                if jf.allocs_cons {
+                    nfl = nfl | META_FLAG_JIT_ALLOCS_CONS
+                }
                 if (jf.pc_offsets[0] & compiler.jit_x64.BAIL_BIT) != 0 {
                     nfl = nfl | META_FLAG_JIT_NO_ENTRY0
                 }
@@ -9312,36 +9361,66 @@ priv fn try_jit_enter(
         (vm.syms[ope_i].flags & runtime.symbol.SYM_VAR_ALIAS) != 0
         || ((vm.syms[ope_i].flags & runtime.symbol.SYM_BOUND) != 0 && vm.syms[ope_i].val != runtime.value.V_NIL)
     )
-    let jit_ctx = abi.bridge.BmJitCtx {
-        stack_ptr: 0,
-        sp: sp,
-        consts_ptr: 0,
-        cons_ptr: 0,
-        cons_len: 0,
-        syms_ptr: 0,
-        syms_len: 0,
-        exit_pc: 0,
-        ret_val: joff.to_u64(),
-        override_plist_id: if ope_on { 1u64 } else { 0u64 },
-        flags: (if vm.sympos_active() { 1u64 } else { 0u64 }) | (if has_quit_pending(vm) { 2u64 } else { 0u64 }),
+    let uses_cons = (cache.metas[mi].flags & META_FLAG_JIT_ALLOCS_CONS) != 0
+    let jit_ctx = abi.bridge.BmJitCtx.zero()
+    jit_ctx.sp = sp
+    jit_ctx.ret_val = joff.to_u64()
+    jit_ctx.override_plist_id = if ope_on { 1u64 } else { 0u64 }
+    jit_ctx.flags = (if vm.sympos_active() { 1u64 } else { 0u64 }) | (if has_quit_pending(vm) { 2u64 } else { 0u64 })
+    let refilled = false
+    while true {
+        let rc: u64 = if uses_cons {
+            let bstart = vm.jit_begin_cons(mut jit_ctx, 0)
+            let r = abi.bridge.AbiBridge.jit_exec_cons(
+                jp,
+                mut jit_ctx,
+                mut stack.view_of_mut(),
+                consts.view_of(),
+                cbase,
+                mut vm.cons.view_of_mut(),
+                mut vm.syms.view_of_mut(),
+                vm.cons_free_bits.view_of(),
+            )
+            vm.jit_end_cons(jit_ctx, bstart)
+            r
+        } else {
+            abi.bridge.AbiBridge.jit_exec(
+                jp,
+                mut jit_ctx,
+                mut stack.view_of_mut(),
+                consts.view_of(),
+                cbase,
+                mut vm.cons.view_of_mut(),
+                mut vm.syms.view_of_mut(),
+            )
+        }
+        sp = jit_ctx.sp
+        if rc == 1 {
+            return .Some(jit_ctx.ret_val)
+        }
+        if rc == compiler.jit_x64.JIT_RC_REFILL_CONS {
+            if !refilled {
+                refilled = true
+                let avail = vm.jit_sync_after_refill()
+                let next_rel = jit_ctx.exit_pc
+                if avail >= 4 && next_rel < m_cur.insn_len.to_u64() {
+                    let noff = cache.jit_pc_offsets[off_base + next_rel]
+                    if (noff & compiler.jit_x64.BAIL_BIT) == 0 {
+                        jit_ctx.ret_val = (noff & compiler.jit_x64.OFF_MASK).to_u64()
+                        continue
+                    }
+                }
+            }
+            // Recoverable cons refill: never set META_FLAG_JIT_NO_ENTRY0!
+            pc = istart + jit_ctx.exit_pc
+            return .None
+        }
+        if rel_pc == 0 && jit_ctx.exit_pc < 4 {
+            cache.metas[mi].flags = cache.metas[mi].flags | META_FLAG_JIT_NO_ENTRY0
+        }
+        pc = istart + jit_ctx.exit_pc
+        return .None
     }
-    let rc = abi.bridge.AbiBridge.jit_exec(
-        jp,
-        mut jit_ctx,
-        mut stack.view_of_mut(),
-        consts.view_of(),
-        cbase,
-        mut vm.cons.view_of_mut(),
-        mut vm.syms.view_of_mut(),
-    )
-    sp = jit_ctx.sp
-    if rc == 1 {
-        return .Some(jit_ctx.ret_val)
-    }
-    if rel_pc == 0 && jit_ctx.exit_pc < 4 {
-        cache.metas[mi].flags = cache.metas[mi].flags | META_FLAG_JIT_NO_ENTRY0
-    }
-    pc = istart + jit_ctx.exit_pc
     .None
 }
 
@@ -9366,22 +9445,42 @@ priv fn try_jit_leaf_call(
         (vm.syms[ope_i].flags & runtime.symbol.SYM_VAR_ALIAS) != 0
         || ((vm.syms[ope_i].flags & runtime.symbol.SYM_BOUND) != 0 && vm.syms[ope_i].val != runtime.value.V_NIL)
     )
+    let uses_cons = (cache.metas[mi].flags & META_FLAG_JIT_ALLOCS_CONS) != 0
     st.jit_ctx.sp = init_sp
     st.jit_ctx.cons_len = callee_cbase
     st.jit_ctx.syms_len = vm.syms.len()
     st.jit_ctx.ret_val = 0u64
     st.jit_ctx.override_plist_id = if ope_on { 1u64 } else { 0u64 }
     st.jit_ctx.flags = (if vm.sympos_active() { 1u64 } else { 0u64 }) | (if has_quit_pending(vm) { 2u64 } else { 0u64 })
-    let jrc = abi.bridge.AbiBridge.jit_exec_fast(
-        jp,
-        mut st.jit_ctx,
-        mut stack.view_of_mut(),
-        consts.view_of(),
-        mut vm.cons.view_of_mut(),
-        mut vm.syms.view_of_mut(),
-    )
+    let jrc: u64 = if uses_cons {
+        let bstart = vm.jit_begin_cons(mut st.jit_ctx, 0)
+        let r = abi.bridge.AbiBridge.jit_exec_fast_cons(
+            jp,
+            mut st.jit_ctx,
+            mut stack.view_of_mut(),
+            consts.view_of(),
+            mut vm.cons.view_of_mut(),
+            mut vm.syms.view_of_mut(),
+            vm.cons_free_bits.view_of(),
+        )
+        vm.jit_end_cons(st.jit_ctx, bstart)
+        r
+    } else {
+        abi.bridge.AbiBridge.jit_exec_fast(
+            jp,
+            mut st.jit_ctx,
+            mut stack.view_of_mut(),
+            consts.view_of(),
+            mut vm.cons.view_of_mut(),
+            mut vm.syms.view_of_mut(),
+        )
+    }
     if jrc == 1 {
         return 1u8
+    }
+    if jrc == compiler.jit_x64.JIT_RC_REFILL_CONS {
+        let _ = vm.jit_sync_after_refill()
+        return 0u8
     }
     if st.jit_ctx.exit_pc < 4 {
         cache.metas[mi].flags = cache.metas[mi].flags | META_FLAG_JIT_NO_ENTRY0
@@ -9640,19 +9739,7 @@ priv fn exec_bytecode_loop_inner(
         mapcar_init_slots: m0.init_slots.to_u64(),
         mapcar_steps: 0,
         mapcar_limit: 64,
-        jit_ctx: abi.bridge.BmJitCtx {
-            stack_ptr: 0,
-            sp: 0,
-            consts_ptr: 0,
-            cons_ptr: 0,
-            cons_len: 0,
-            syms_ptr: 0,
-            syms_len: 0,
-            exit_pc: 0,
-            ret_val: 0,
-            override_plist_id: 0,
-            flags: 0,
-        },
+        jit_ctx: abi.bridge.BmJitCtx.zero(),
         jit_stack_len: std.u64.MAX,
         jit_consts_len: std.u64.MAX,
         jit_cons_len: std.u64.MAX,

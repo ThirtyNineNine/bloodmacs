@@ -462,7 +462,7 @@ priv fn normalize_path(raw: str) -> str {
     out
 }
 
-priv fn lookup_home_env_in_load(vm: runtime.gc.Vm) -> str {
+priv fn lookup_home_env_in_load(vm: runtime.gc.Vm) -> Option<str> {
     let list = get_var_val(vm, "process-environment")
     let slow = list
     let fast = list
@@ -471,11 +471,14 @@ priv fn lookup_home_env_in_load(vm: runtime.gc.Vm) -> str {
         let item = vm.car_fast(fast)
         if extract_lisp_str(vm, item) is .Some(entry) {
             if entry == "HOME" {
-                return ""
+                return .None
             }
-            if entry.len() > 5 && entry.starts_with("HOME=") {
+            if entry.len() >= 5 && entry.starts_with("HOME=") {
+                if entry.len() == 5 {
+                    return .Some("")
+                }
                 let tail: view str = entry[5..entry.len()]
-                return tail.to_owned()
+                return .Some(tail.to_owned())
             }
         }
         fast = vm.cdr_fast(fast)
@@ -485,7 +488,7 @@ priv fn lookup_home_env_in_load(vm: runtime.gc.Vm) -> str {
             if fast == slow { break }
         }
     }
-    ""
+    .None
 }
 
 priv fn expand_file_path(vm: runtime.gc.Vm, name: str, dir_opt: Option<str>) -> str needs { std.sys.Fs } {
@@ -516,15 +519,32 @@ priv fn expand_file_path(vm: runtime.gc.Vm, name: str, dir_opt: Option<str>) -> 
     let base_raw: [u8] = base_dir
     let need_home = (name_raw.len() > 0 && name_raw[0] == tilde_ch)
         || (base_raw.len() > 0 && base_raw[0] == tilde_ch)
-    let home: str = if need_home { lookup_home_env_in_load(vm) } else { "" }
-    let home_raw: [u8] = home
-    let has_abs_anchor = (name_raw.len() > 0 && name_raw[0] == slash_ch)
+    let cwd: str = if (name_raw.len() > 0 && name_raw[0] == slash_ch)
         || (base_raw.len() > 0 && base_raw[0] == slash_ch)
-        || (need_home && home_raw.len() > 0 && home_raw[0] == slash_ch)
-    let cwd: str = if has_abs_anchor {
+    {
         "/"
     } else {
         try { std.sys.Fs.read_link("/proc/self/cwd")? } catch { std.sys.IoError { .. } => "/" }
+    }
+    let home: str = if need_home {
+        match lookup_home_env_in_load(vm) {
+            .Some(v) => {
+                if v.is_empty() {
+                    let proc_cwd = try { std.sys.Fs.read_link("/proc/self/cwd")? } catch { std.sys.IoError { .. } => "/" }
+                    if proc_cwd.len() > 1 && proc_cwd.ends_with("/") {
+                        let bv: view str = proc_cwd[0..proc_cwd.len() - 1]
+                        bv.to_owned()
+                    } else {
+                        proc_cwd
+                    }
+                } else {
+                    v
+                }
+            },
+            .None => core.host_os.lookup_passwd_home_fallback(vm),
+        }
+    } else {
+        ""
     }
     os_layer.fileio.expand_file_name_with_cwd(name, base_dir, home, cwd)
 }
@@ -2979,15 +2999,88 @@ priv fn try_dispatch_fnh_load(
             if h2 != runtime.value.V_NIL { handler = h2 }
         }
     }
+    let expand_fn1 = false
+    let expand_fn2 = false
+    if handler == runtime.value.V_NIL && id != 526 {
+        let dd_val = if !vm.host.is_empty() && vm.host[0].sym_cache.inited {
+            core.host.fast_sym_val_or_nil(vm, vm.host[0].sym_cache.default_directory)
+        } else {
+            get_var_val(vm, "default-directory")
+        }
+        if runtime.value.is_str(dd_val) {
+            let fn1_rel = if runtime.value.is_str(fn1) {
+                match extract_lisp_str(vm, fn1) {
+                    .Some(s1) => !s1.starts_with("/") && !s1.starts_with("~"),
+                    .None => false,
+                }
+            } else {
+                false
+            }
+            let fn2_rel = if has_second && arg_len >= 2 {
+                let fn2_v = vm.arg_stack[arg_base + 1]
+                if runtime.value.is_str(fn2_v) {
+                    match extract_lisp_str(vm, fn2_v) {
+                        .Some(s2) => !s2.starts_with("/") && !s2.starts_with("~"),
+                        .None => false,
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+            if fn1_rel || fn2_rel {
+                let hd = lookup_file_handler(mut vm, dd_val, op_sym)
+                if hd != runtime.value.V_NIL {
+                    handler = hd
+                    expand_fn1 = fn1_rel
+                    expand_fn2 = fn2_rel
+                }
+            }
+        }
+    }
     if handler == runtime.value.V_NIL {
         return .None
     }
-    let hargs: Vec<u64> = Vec.with_capacity(arg_len + 1)
-    hargs.push(op_sym)
-    for k in 0..arg_len {
-        hargs.push(vm.arg_stack[arg_base + k])
+    let rmk_fnh = vm.roots_stack.len()
+    defer vm.roots_stack.truncate(rmk_fnh)
+    vm.roots_stack.push(handler)
+    let efn_sym_opt: Option<u64> = if expand_fn1 || expand_fn2 {
+        runtime.obarray.intern_soft_str(vm, "expand-file-name")
+    } else {
+        .None
     }
-    .Some(runtime.eval.funcall(mut vm, handler, hargs.view_of()))
+    let dd_v_exp = if expand_fn1 || expand_fn2 {
+        if !vm.host.is_empty() && vm.host[0].sym_cache.inited {
+            core.host.fast_sym_val_or_nil(vm, vm.host[0].sym_cache.default_directory)
+        } else {
+            get_var_val(vm, "default-directory")
+        }
+    } else {
+        runtime.value.V_NIL
+    }
+    vm.roots_stack.push(dd_v_exp)
+    let hargs_start = vm.roots_stack.len()
+    vm.roots_stack.push(op_sym)
+    for k in 0..arg_len {
+        let av = vm.arg_stack[arg_base + k]
+        if (expand_fn1 && k == 0) || (expand_fn2 && has_second && k == 1) {
+            if efn_sym_opt is .Some(efn_s) {
+                let eargs: [u64; 2] = [av, vm.roots_stack[rmk_fnh + 1]]
+                match runtime.eval.funcall(mut vm, efn_s, eargs) {
+                    .Ok(ev) => { av = ev },
+                    other => return .Some(other),
+                }
+            }
+        }
+        vm.roots_stack.push(av)
+    }
+    let live_handler = vm.roots_stack[rmk_fnh]
+    let hargs: Vec<u64> = Vec.with_capacity(arg_len + 1)
+    for k in 0..(arg_len + 1) {
+        hargs.push(vm.roots_stack[hargs_start + k])
+    }
+    .Some(runtime.eval.funcall(mut vm, live_handler, hargs.view_of()))
 }
 
 pub fn dispatch(mut vm: runtime.gc.Vm, id: u16, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {

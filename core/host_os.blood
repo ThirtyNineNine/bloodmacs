@@ -252,15 +252,92 @@ priv fn try_dispatch_fnh_os(
             }
         }
     }
+    let expand_fn1 = false
+    let expand_fn2 = false
+    if handler == runtime.value.V_NIL && sid != 809 && sid != 810 && sid != 812 {
+        let dv = if !vm.host.is_empty() && vm.host[0].sym_cache.inited {
+            core.host.fast_sym_val_or_nil(vm, vm.host[0].sym_cache.default_directory)
+        } else {
+            get_var_val(vm, "default-directory")
+        }
+        if is_live_str(vm, dv) {
+            let rel1 = if is_live_str(vm, fn1) {
+                match core.host.extract_str(vm, fn1) {
+                    .Some(s1) => !s1.starts_with("/") && !s1.starts_with("~"),
+                    .None => false,
+                }
+            } else {
+                false
+            }
+            let rel2 = if has_idx2 && sid != 813 && sid != 814 && fn_idx2 < arg_len {
+                let fn2v = vm.arg_stack[arg_base + fn_idx2]
+                if is_live_str(vm, fn2v) {
+                    match core.host.extract_str(vm, fn2v) {
+                        .Some(s2) => !s2.starts_with("/") && !s2.starts_with("~"),
+                        .None => false,
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+            if rel1 || rel2 {
+                match fast_find_file_name_handler(mut vm, dv, op_sym) {
+                    .Ok(hd) => {
+                        if hd != runtime.value.V_NIL {
+                            handler = hd
+                            expand_fn1 = rel1
+                            expand_fn2 = rel2
+                        }
+                    },
+                    other => return .Some(other),
+                }
+            }
+        }
+    }
     if handler == runtime.value.V_NIL {
         return .None
     }
-    let hargs: Vec<u64> = Vec.with_capacity(arg_len + 1)
-    hargs.push(op_sym)
-    for k in 0..arg_len {
-        hargs.push(vm.arg_stack[arg_base + k])
+    let rmk_fnh = vm.roots_stack.len()
+    defer vm.roots_stack.truncate(rmk_fnh)
+    vm.roots_stack.push(handler)
+    let efn_sym_opt: Option<u64> = if expand_fn1 || expand_fn2 {
+        runtime.obarray.intern_soft_str(vm, "expand-file-name")
+    } else {
+        .None
     }
-    .Some(runtime.eval.funcall(mut vm, handler, hargs.view_of()))
+    let dd_v_exp = if expand_fn1 || expand_fn2 {
+        if !vm.host.is_empty() && vm.host[0].sym_cache.inited {
+            core.host.fast_sym_val_or_nil(vm, vm.host[0].sym_cache.default_directory)
+        } else {
+            get_var_val(vm, "default-directory")
+        }
+    } else {
+        runtime.value.V_NIL
+    }
+    vm.roots_stack.push(dd_v_exp)
+    let hargs_start = vm.roots_stack.len()
+    vm.roots_stack.push(op_sym)
+    for k in 0..arg_len {
+        let av = vm.arg_stack[arg_base + k]
+        if (expand_fn1 && k == fn_idx1) || (expand_fn2 && has_idx2 && k == fn_idx2) {
+            if efn_sym_opt is .Some(efn_s) {
+                let eargs: [u64; 2] = [av, vm.roots_stack[rmk_fnh + 1]]
+                match runtime.eval.funcall(mut vm, efn_s, eargs) {
+                    .Ok(ev) => { av = ev },
+                    other => return .Some(other),
+                }
+            }
+        }
+        vm.roots_stack.push(av)
+    }
+    let live_handler = vm.roots_stack[rmk_fnh]
+    let hargs: Vec<u64> = Vec.with_capacity(arg_len + 1)
+    for k in 0..(arg_len + 1) {
+        hargs.push(vm.roots_stack[hargs_start + k])
+    }
+    .Some(runtime.eval.funcall(mut vm, live_handler, hargs.view_of()))
 }
 
 pub fn dispatch(
@@ -752,6 +829,84 @@ priv fn strip_emacs_file_quote(s: str) -> str {
     s.clone()
 }
 
+/// GNU Emacs `fileio.c:Fexpand_file_name` fallback: when `HOME` is unset or empty in
+/// `process-environment`, resolve the current user's home directory from `/etc/passwd`
+/// using the real UID from `/proc/self/status` (falling back to `vm.host[0].user_name`).
+pub fn lookup_passwd_home_fallback(vm: runtime.gc.Vm) -> str needs { std.sys.Fs } {
+    let status_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text("/proc/self/status")?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let uid_str_opt: Option<str> = match status_opt {
+        .Some(status_txt) => {
+            let found: Option<str> = .None
+            let slines = status_txt.lines()
+            for si in 0..slines.len() {
+                if slines[si].starts_with("Uid:") {
+                    let sraw: [u8] = slines[si]
+                    let sn = sraw.len()
+                    let spos: u64 = 4
+                    while spos < sn && (sraw[spos] == ' ' || sraw[spos] == '\t') {
+                        spos += 1
+                    }
+                    let send = spos
+                    while send < sn && sraw[send] >= '0' && sraw[send] <= '9' {
+                        send += 1
+                    }
+                    if send > spos {
+                        let uv: view str = slines[si][spos..send]
+                        found = .Some(uv.to_owned())
+                    }
+                    break
+                }
+            }
+            found
+        },
+        .None => .None,
+    }
+    if uid_str_opt is .Some(uid_str) {
+        let ptxt_opt: Option<str> = try {
+            .Some(std.sys.Fs.read_text("/etc/passwd")?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
+        if ptxt_opt is .Some(ptxt) {
+            let plines = ptxt.lines()
+            for pi in 0..plines.len() {
+                let ln = plines[pi]
+                let bs: [u8] = ln
+                let bn = bs.len()
+                let c1 = std.bytes.find_byte(bs, 0, bn, ':')
+                if c1 >= bn { continue }
+                let c2 = std.bytes.find_byte(bs, c1 + 1, bn, ':')
+                if c2 >= bn { continue }
+                let c3 = std.bytes.find_byte(bs, c2 + 1, bn, ':')
+                if c3 >= bn { continue }
+                let row_uid_v: view str = ln[c2 + 1..c3]
+                if row_uid_v != uid_str { continue }
+                let c4 = std.bytes.find_byte(bs, c3 + 1, bn, ':')
+                if c4 >= bn { continue }
+                let c5 = std.bytes.find_byte(bs, c4 + 1, bn, ':')
+                if c5 >= bn { continue }
+                let end_h = std.bytes.find_byte(bs, c5 + 1, bn, ':')
+                let hv: view str = ln[c5 + 1..end_h]
+                if hv.len() > 0 {
+                    return hv.to_owned()
+                }
+            }
+        }
+    }
+    if !vm.host.is_empty() && !vm.host[0].user_name.is_empty() {
+        if os_layer.fileio.lookup_user_home(vm.host[0].user_name) is .Some(uhome) {
+            return uhome
+        }
+    }
+    ""
+}
+
 priv fn expand_path(vm: runtime.gc.Vm, path: str) -> str needs { std.sys.Fs } {
     let unq_path = strip_emacs_file_quote(path)
     let path_raw: [u8] = unq_path
@@ -770,15 +925,32 @@ priv fn expand_path(vm: runtime.gc.Vm, path: str) -> str needs { std.sys.Fs } {
     let def_raw: [u8] = def_dir
     let need_home = (path_raw.len() > 0 && path_raw[0] == tilde_ch)
         || (def_raw.len() > 0 && def_raw[0] == tilde_ch)
-    let home = if need_home { lookup_process_env(vm, "HOME") ?? "" } else { "" }
-    let home_raw: [u8] = home
-    let has_abs = (path_raw.len() > 0 && path_raw[0] == slash_ch)
+    let cwd = if (path_raw.len() > 0 && path_raw[0] == slash_ch)
         || (def_raw.len() > 0 && def_raw[0] == slash_ch)
-        || (need_home && home_raw.len() > 0 && home_raw[0] == slash_ch)
-    let cwd = if has_abs {
+    {
         "/"
     } else {
         try { std.sys.Fs.read_link("/proc/self/cwd")? } catch { std.sys.IoError { .. } => "/" }
+    }
+    let home = if need_home {
+        match lookup_process_env(vm, "HOME") {
+            .Some(v) => {
+                if v.is_empty() {
+                    let proc_cwd = try { std.sys.Fs.read_link("/proc/self/cwd")? } catch { std.sys.IoError { .. } => "/" }
+                    if proc_cwd.len() > 1 && proc_cwd.ends_with("/") {
+                        let bv: view str = proc_cwd[0..proc_cwd.len() - 1]
+                        bv.to_owned()
+                    } else {
+                        proc_cwd
+                    }
+                } else {
+                    v
+                }
+            },
+            .None => lookup_passwd_home_fallback(vm),
+        }
+    } else {
+        ""
     }
     strip_emacs_file_quote(os_layer.fileio.expand_file_name_with_cwd(unq_path, def_dir, home, cwd))
 }
@@ -7274,8 +7446,9 @@ priv fn subr_define_coding_system_internal(mut vm: runtime.gc.Vm, arg_base: u64,
         }
         let base_name = vm.sym_names[csid.to_u64()].clone()
         let is_base_eol = base_name.ends_with("-unix") || base_name.ends_with("-dos") || base_name.ends_with("-mac")
-        register_coding_sym_in_lisp_lists(mut vm, sym, base_name, !is_base_eol)
-        if !is_base_eol {
+        let has_sub_eols = !is_base_eol && (eol == runtime.value.V_NIL || runtime.value.is_veclike(eol))
+        register_coding_sym_in_lisp_lists(mut vm, sym, base_name, true)
+        if has_sub_eols {
             let suffixes: [str; 3] = ["-unix", "-dos", "-mac"]
             for i in 0..3 {
                 let sname = "${base_name}${suffixes[i]}"
@@ -7283,7 +7456,7 @@ priv fn subr_define_coding_system_internal(mut vm: runtime.gc.Vm, arg_base: u64,
                     if runtime.symbol.sym_id_of(sub_sym) is .Some(sub_id) {
                         vm.host[0].coding_plists.insert(sub_id, final_pl)
                     }
-                    register_coding_sym_in_lisp_lists(mut vm, sub_sym, sname, false)
+                    register_coding_sym_in_lisp_lists(mut vm, sub_sym, sname, true)
                 }
             }
         }
@@ -7569,13 +7742,19 @@ priv fn subr_define_coding_system_alias(mut vm: runtime.gc.Vm, arg_base: u64, ar
         } else { runtime.value.V_NIL }
         vm.host[0].coding_plists.insert(asid, pl)
         if get_sym_name(vm, alias) is .Some(aname) {
-            let base_has_eol = match get_sym_name(vm, base) {
-                .Some(bname) => bname.ends_with("-unix") || bname.ends_with("-dos") || bname.ends_with("-mac"),
-                .None => false,
-            }
+            let bname_s = get_sym_name(vm, base) ?? ""
+            let base_has_eol = bname_s.ends_with("-unix") || bname_s.ends_with("-dos") || bname_s.ends_with("-mac")
+                || bname_s == "no-conversion" || bname_s == "binary"
             let alias_has_eol = aname.ends_with("-unix") || aname.ends_with("-dos") || aname.ends_with("-mac")
-            register_coding_sym_in_lisp_lists(mut vm, alias, aname, !alias_has_eol && !base_has_eol)
-            if !alias_has_eol && !base_has_eol {
+            let base_eol_v = if runtime.obarray.intern_soft_str(vm, ":eol-type") is .Some(ek) {
+                plist_get_eq(vm, pl, ek)
+            } else {
+                runtime.value.V_NIL
+            }
+            let base_has_sub_eols = pl != runtime.value.V_NIL
+                && (base_eol_v == runtime.value.V_NIL || runtime.value.is_veclike(base_eol_v))
+            register_coding_sym_in_lisp_lists(mut vm, alias, aname, true)
+            if !alias_has_eol && !base_has_eol && base_has_sub_eols {
                 let suffixes: [str; 3] = ["-unix", "-dos", "-mac"]
                 for i in 0..3u64 {
                     let sname = "${aname}${suffixes[i]}"
@@ -7583,7 +7762,7 @@ priv fn subr_define_coding_system_alias(mut vm: runtime.gc.Vm, arg_base: u64, ar
                         if runtime.symbol.sym_id_of(sub_sym) is .Some(sub_id) {
                             vm.host[0].coding_plists.insert(sub_id, pl)
                         }
-                        register_coding_sym_in_lisp_lists(mut vm, sub_sym, sname, false)
+                        register_coding_sym_in_lisp_lists(mut vm, sub_sym, sname, true)
                     }
                 }
             }

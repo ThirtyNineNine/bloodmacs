@@ -23,6 +23,11 @@ namespace compiler.jit_x64
 pub const BAIL_BIT: u32 = 0x80000000u32
 pub const OFF_MASK: u32 = 0x7FFFFFFFu32
 
+// Return codes from JIT native function (in `rax`):
+pub const JIT_RC_BAIL: u64 = 0
+pub const JIT_RC_RETURN: u64 = 1
+pub const JIT_RC_REFILL_CONS: u64 = 2
+
 // Exact `BmJitCtx` field byte offsets (matching `abi_trampoline.c` and `abi/bridge.blood`)
 priv const CTX_STACK: i32 = 0
 priv const CTX_SP: i32 = 8
@@ -35,6 +40,15 @@ priv const CTX_EXIT_PC: i32 = 56
 priv const CTX_RET_VAL: i32 = 64
 priv const CTX_OVR_PLIST: i32 = 72
 priv const CTX_FLAGS: i32 = 80
+// Task 95: Inline cons allocator fields (hot fields 88..120 all fit in signed disp8 <= 127!)
+priv const CTX_CONS_BUMP_IDX: i32 = 88
+priv const CTX_CONS_BUMP_REM: i32 = 96
+priv const CTX_CONS_FREE_WORD: i32 = 104
+priv const CTX_CONS_FREE_BASE: i32 = 112
+priv const CTX_CONS_FREE_REM: i32 = 120
+priv const CTX_CONS_FREE_BITS: i32 = 128
+priv const CTX_CONS_FREE_BITS_LEN: i32 = 136
+priv const CTX_CONS_FREE_SCAN: i32 = 144
 
 // Register encodings
 priv const RAX: u8 = 0
@@ -163,6 +177,7 @@ pub struct JitFunc {
     pub code_ptr: u64
     pub code_len: u64
     pub pc_offsets: Vec<u32>
+    pub allocs_cons: bool
 }
 
 pub fn JitFunc.free_mem(mut f: JitFunc) needs { abi.bridge.AbiBridge } {
@@ -194,9 +209,15 @@ priv struct Asm {
     jmp_fixups: Vec<JmpFixup>
     bail_fixups: Vec<BailFixup>
     bail_direct_fixups: Vec<u32>
+    refill_fixups: Vec<BailFixup>
+    free1_call_fixups: Vec<u32>
+    freelist_call_fixups: Vec<u32>
     ret_fixups: Vec<u32>
     bail_epilogue: u32
+    refill_epilogue: u32
     ret_epilogue: u32
+    helper_free1_pos: u32
+    helper_freelist_pos: u32
     body_start: u32
 }
 
@@ -206,9 +227,15 @@ priv fn Asm.new(cap: u64) -> Asm {
         jmp_fixups: Vec.with_capacity(64),
         bail_fixups: Vec.with_capacity(64),
         bail_direct_fixups: Vec.with_capacity(16),
+        refill_fixups: Vec.with_capacity(32),
+        free1_call_fixups: Vec.with_capacity(16),
+        freelist_call_fixups: Vec.with_capacity(16),
         ret_fixups: Vec.with_capacity(16),
         bail_epilogue: 0,
+        refill_epilogue: 0,
         ret_epilogue: 0,
+        helper_free1_pos: 0,
+        helper_freelist_pos: 0,
         body_start: 0,
     }
 }
@@ -415,6 +442,50 @@ priv fn emit_or_ri8(mut a: Asm, dst: u8, imm: i32) {
     a.b((imm & 0xFF).to_u8())
 }
 
+/// `and dst, src` (64-bit)
+priv fn emit_and_rr(mut a: Asm, dst: u8, src: u8) {
+    a.b(rex_byte(true, src, 0, dst))
+    a.b(0x21u8)
+    a.b(0xC0u8 | ((src & 7u8) << 3) | (dst & 7u8))
+}
+
+/// `tzcnt dst, src` (64-bit: `F3 REX.W 0F BC /r`; decodes as `bsf` on pre-BMI1 CPUs, identical when `src != 0`)
+priv fn emit_tzcnt_rr(mut a: Asm, dst: u8, src: u8) {
+    a.b(0xF3u8)
+    a.b(rex_byte(true, dst, 0, src))
+    a.b(0x0Fu8)
+    a.b(0xBCu8)
+    a.b(0xC0u8 | ((dst & 7u8) << 3) | (src & 7u8))
+}
+
+/// `mov dst, [base + idx*8]` (64-bit; `idx` must NOT be RSP!)
+priv fn emit_mov_rm_idx8(mut a: Asm, dst: u8, base: u8, idx: u8) {
+    a.b(rex_byte(true, dst, idx, base))
+    a.b(0x8Bu8)
+    if (base & 7u8) == 5u8 {
+        a.b(0x44u8 | ((dst & 7u8) << 3))
+        a.b(0xC0u8 | ((idx & 7u8) << 3) | 5u8)
+        a.b(0u8)
+    } else {
+        a.b(0x04u8 | ((dst & 7u8) << 3))
+        a.b(0xC0u8 | ((idx & 7u8) << 3) | (base & 7u8))
+    }
+}
+
+/// `mov [base + idx*8], src` (64-bit; `idx` must NOT be RSP!)
+priv fn emit_mov_mr_idx8(mut a: Asm, base: u8, idx: u8, src: u8) {
+    a.b(rex_byte(true, src, idx, base))
+    a.b(0x89u8)
+    if (base & 7u8) == 5u8 {
+        a.b(0x44u8 | ((src & 7u8) << 3))
+        a.b(0xC0u8 | ((idx & 7u8) << 3) | 5u8)
+        a.b(0u8)
+    } else {
+        a.b(0x04u8 | ((src & 7u8) << 3))
+        a.b(0xC0u8 | ((idx & 7u8) << 3) | (base & 7u8))
+    }
+}
+
 /// `and dst, imm8` (64-bit sign-extended)
 priv fn emit_and_ri8(mut a: Asm, dst: u8, imm: i32) {
     a.b(rex_byte(true, 0, 0, dst))
@@ -572,6 +643,29 @@ priv fn emit_jcc_bail(mut a: Asm, cc: u8, rel_pc: u32) {
     let p = a.pos()
     a.i32_le(0)
     a.bail_fixups.push(BailFixup { patch_pos: p, rel_pc: rel_pc })
+}
+
+/// `jCC rel32` to cold recoverable cons-refill stub for `rel_pc` (returns `JIT_RC_REFILL_CONS = 2`)
+priv fn emit_jcc_refill(mut a: Asm, cc: u8, rel_pc: u32) {
+    a.b(0x0Fu8)
+    a.b(0x80u8 | (cc & 0xFu8))
+    let p = a.pos()
+    a.i32_le(0)
+    a.refill_fixups.push(BailFixup { patch_pos: p, rel_pc: rel_pc })
+}
+
+/// `call rel32` to per-function shared `helper_alloc_free_1`
+priv fn emit_call_free1(mut a: Asm) {
+    a.b(0xE8u8)
+    a.free1_call_fixups.push(a.pos())
+    a.i32_le(0)
+}
+
+/// `call rel32` to per-function shared `helper_alloc_free_list`
+priv fn emit_call_freelist(mut a: Asm) {
+    a.b(0xE8u8)
+    a.freelist_call_fixups.push(a.pos())
+    a.i32_le(0)
 }
 
 /// Unconditional bailout for `rel_pc` (10 bytes: `mov eax, rel_pc; jmp bail_epilogue`)
@@ -860,13 +954,223 @@ priv fn emit_fix_cmp_val(mut a: Asm, cc: u8, rel_pc: u32) {
     emit_bool_from_cc(mut a, cc)
 }
 
+/// Allocates 1 cons cell into `rax` as tagged `Cons = (idx << 4) | 3`.
+/// Fast path: contiguous bump window (`ctx.cons_bump_rem > 0`, 8 instructions).
+/// Slow path: shared `helper_alloc_free_1` (64-bit bitmap freelist + inline `cons_free_bits` refill).
+/// On exhaustion: jumps to recoverable `JIT_RC_REFILL_CONS (2)` with ZERO mutations to `ctx`/`cons`/`rbx`!
+/// Clobbers: `rax`, `rcx`, `rdx` (and `r10`, `r11`, `rsi` on slow path); preserves `r8`, `r9`, `rbx`, `rbp`, `r12`..`r15`.
+priv fn emit_alloc_cons1_rax(mut a: Asm, rel_pc: u32) {
+    emit_mov_rm(mut a, RCX, R12, CTX_CONS_BUMP_REM)
+    emit_test_rr(mut a, RCX)
+    let p_slow = emit_jcc_short_fwd(mut a, CC_E)
+    // Inline bump fast path
+    emit_mov_rm(mut a, RAX, R12, CTX_CONS_BUMP_IDX)
+    emit_lea_rm(mut a, RDX, RAX, 1)
+    emit_mov_mr(mut a, R12, CTX_CONS_BUMP_IDX, RDX)
+    emit_sub_ri(mut a, RCX, 1)
+    emit_mov_mr(mut a, R12, CTX_CONS_BUMP_REM, RCX)
+    emit_shl_ri(mut a, RAX, 4u8)
+    emit_or_ri8(mut a, RAX, 3)
+    let p_done = emit_jmp_short_fwd(mut a)
+    // Out-of-line freelist slow path
+    patch_short_here(mut a, p_slow)
+    emit_call_free1(mut a)
+    emit_test_rr(mut a, RAX)
+    emit_jcc_refill(mut a, CC_E, rel_pc)
+    patch_short_here(mut a, p_done)
+}
+
+/// Emits atomic `QOP_LISTk` (`k` in `2..=4`): allocates `k` cons cells for `[rbx - 8*k .. rbx - 8]`,
+/// links them into a proper list, writes head to `[rbx - 8*k]`, and pops `(k - 1)` stack slots.
+/// Zero partial mutation if either bump or bitmap freelist has `< k` slots (bails with `JIT_RC_REFILL_CONS = 2`).
+priv fn emit_list_k(mut a: Asm, k: i32, rel_pc: u32) {
+    emit_mov_rm(mut a, RCX, R12, CTX_CONS_BUMP_REM)
+    emit_cmp_ri8(mut a, RCX, k)
+    let p_slow = emit_jcc_near_fwd(mut a, CC_B)
+    // Inline contiguous bump fast path: 1 single bounds check, 1 cache line for k <= 4!
+    emit_mov_rm(mut a, RAX, R12, CTX_CONS_BUMP_IDX)
+    emit_lea_rm(mut a, RDX, RAX, k)
+    emit_mov_mr(mut a, R12, CTX_CONS_BUMP_IDX, RDX)
+    emit_sub_ri(mut a, RCX, k)
+    emit_mov_mr(mut a, R12, CTX_CONS_BUMP_REM, RCX)
+    emit_shl_ri(mut a, RAX, 4u8)
+    let j: i32 = 0
+    while j < k {
+        emit_mov_rm(mut a, R8, RBX, -8 * (k - j))
+        if j + 1 < k {
+            emit_lea_rm(mut a, R9, RAX, 16 * (j + 1) + 3)
+        } else {
+            emit_mov_ri32(mut a, R9, 0u32)
+        }
+        emit_cons_store(mut a, RAX, 16 * j, R8)
+        emit_cons_store(mut a, RAX, 16 * j + 8, R9)
+        j += 1
+    }
+    emit_or_ri8(mut a, RAX, 3)
+    let p_done = emit_jmp_short_fwd(mut a)
+
+    // Atomic bitmap freelist slow path (zero partial writes on failure!)
+    patch_near_here(mut a, p_slow)
+    emit_mov_ri32(mut a, RAX, k.to_u32())
+    emit_call_freelist(mut a)
+    emit_test_rr(mut a, RAX)
+    emit_jcc_refill(mut a, CC_E, rel_pc)
+
+    patch_short_here(mut a, p_done)
+    emit_sub_ri(mut a, RBX, 8 * (k - 1))
+    emit_mov_mr(mut a, RBX, -8, RAX)
+}
+
+/// Emits shared per-function `helper_alloc_free_1` (called when `cons_bump_rem == 0`).
+/// Returns `rax = (idx << 4) | 3` on success, or `rax = 0` on exhaustion (zero partial state mutation).
+/// Preserves `r8`, `r9`, `rdi`, `rbx`, `rbp`, `r12`..`r15`.
+priv fn emit_helper_alloc_free_1(mut a: Asm) {
+    a.helper_free1_pos = a.pos()
+    emit_mov_rm(mut a, RCX, R12, CTX_CONS_FREE_REM)
+    emit_test_rr(mut a, RCX)
+    let p_fail1 = emit_jcc_near_fwd(mut a, CC_E)
+    emit_mov_rm(mut a, R10, R12, CTX_CONS_FREE_WORD)
+    emit_test_rr(mut a, R10)
+    let p_have_word = emit_jcc_near_fwd(mut a, CC_NE)
+
+    // Cold 1-in-64 inline refill from `cons_free_bits` (read-only scan matching `gc.blood:refill_free_word`)
+    emit_mov_rm(mut a, R11, R12, CTX_CONS_FREE_BITS)
+    emit_test_rr(mut a, R11)
+    let p_fail2 = emit_jcc_near_fwd(mut a, CC_E)
+    emit_mov_rm(mut a, RDX, R12, CTX_CONS_FREE_BITS_LEN)
+    emit_mov_rm(mut a, RSI, R12, CTX_CONS_FREE_SCAN)
+    emit_add_ri(mut a, RSI, 1)
+    let scan_loop = a.pos()
+    emit_cmp_rr(mut a, RSI, RDX)
+    let p_scan_empty = emit_jcc_short_fwd(mut a, CC_AE)
+    emit_mov_rm_idx8(mut a, R10, R11, RSI)
+    emit_test_rr(mut a, R10)
+    let p_scan_hit = emit_jcc_short_fwd(mut a, CC_NE)
+    emit_add_ri(mut a, RSI, 1)
+    emit_jmp_abs(mut a, scan_loop)
+
+    patch_short_here(mut a, p_scan_empty)
+    emit_mov_mr(mut a, R12, CTX_CONS_FREE_SCAN, RDX)
+    emit_mov_ri32(mut a, RAX, 0u32)
+    emit_mov_mr(mut a, R12, CTX_CONS_FREE_WORD, RAX)
+    a.b(0xC3u8) // ret (rax == 0)
+
+    patch_short_here(mut a, p_scan_hit)
+    emit_mov_mr(mut a, R12, CTX_CONS_FREE_SCAN, RSI)
+    emit_mov_rr(mut a, RAX, RSI)
+    emit_shl_ri(mut a, RAX, 6u8)
+    emit_mov_mr(mut a, R12, CTX_CONS_FREE_BASE, RAX)
+
+    patch_near_here(mut a, p_have_word)
+    emit_tzcnt_rr(mut a, RAX, R10)
+    emit_lea_rm(mut a, RDX, R10, -1)
+    emit_and_rr(mut a, R10, RDX)
+    emit_mov_mr(mut a, R12, CTX_CONS_FREE_WORD, R10)
+    emit_sub_ri(mut a, RCX, 1)
+    emit_mov_mr(mut a, R12, CTX_CONS_FREE_REM, RCX)
+    emit_mov_rm(mut a, RDX, R12, CTX_CONS_FREE_BASE)
+    emit_add_rr(mut a, RAX, RDX)
+    emit_shl_ri(mut a, RAX, 4u8)
+    emit_or_ri8(mut a, RAX, 3)
+    a.b(0xC3u8) // ret (rax = tagged cons != 0)
+
+    patch_near_here(mut a, p_fail1)
+    patch_near_here(mut a, p_fail2)
+    emit_mov_ri32(mut a, RAX, 0u32)
+    a.b(0xC3u8) // ret (rax == 0)
+}
+
+/// Emits shared per-function `helper_alloc_free_list`: transactionally allocates `k = eax` (`2..=4`)
+/// cells from the 64-bit bitmap freelist (spanning `cons_free_bits` words if needed), commits `ctx`
+/// ONLY after all `k` slots are secured, populates & links all `k` cells from `[rbx - 8*k .. rbx - 8]`,
+/// and returns tagged head cons in `rax` (or `rax = 0` on failure with ZERO writes to `ctx`/`cons`).
+priv fn emit_helper_alloc_free_list(mut a: Asm) {
+    a.helper_freelist_pos = a.pos()
+    emit_mov_rm(mut a, RCX, R12, CTX_CONS_FREE_REM)
+    emit_cmp_rr(mut a, RCX, RAX)
+    let p_fail_nostack = emit_jcc_near_fwd(mut a, CC_B)
+
+    emit_sub_ri(mut a, RSP, 32)
+    emit_mov_rr(mut a, RDI, RAX)                      // rdi = k
+    emit_mov_rm(mut a, R10, R12, CTX_CONS_FREE_WORD)  // working word
+    emit_mov_rm(mut a, R11, R12, CTX_CONS_FREE_BASE)  // working base
+    emit_mov_rm(mut a, RSI, R12, CTX_CONS_FREE_SCAN)  // working scan
+    emit_mov_ri32(mut a, R8, 0u32)                    // slot counter 0..k-1
+
+    let pop_loop = a.pos()
+    emit_test_rr(mut a, R10)
+    let p_pop_have = emit_jcc_near_fwd(mut a, CC_NE)
+    // Speculative read-only refill into working (r10, r11, rsi)
+    emit_mov_rm(mut a, R9, R12, CTX_CONS_FREE_BITS)
+    emit_test_rr(mut a, R9)
+    let p_fail1 = emit_jcc_near_fwd(mut a, CC_E)
+    emit_mov_rm(mut a, RDX, R12, CTX_CONS_FREE_BITS_LEN)
+    emit_add_ri(mut a, RSI, 1)
+    let scan_loop = a.pos()
+    emit_cmp_rr(mut a, RSI, RDX)
+    let p_fail2 = emit_jcc_near_fwd(mut a, CC_AE)
+    emit_mov_rm_idx8(mut a, R10, R9, RSI)
+    emit_test_rr(mut a, R10)
+    let p_scan_hit = emit_jcc_short_fwd(mut a, CC_NE)
+    emit_add_ri(mut a, RSI, 1)
+    emit_jmp_abs(mut a, scan_loop)
+
+    patch_short_here(mut a, p_scan_hit)
+    emit_mov_rr(mut a, R11, RSI)
+    emit_shl_ri(mut a, R11, 6u8)
+
+    patch_near_here(mut a, p_pop_have)
+    emit_tzcnt_rr(mut a, RCX, R10)
+    emit_lea_rm(mut a, RDX, R10, -1)
+    emit_and_rr(mut a, R10, RDX)
+    emit_add_rr(mut a, RCX, R11)
+    emit_shl_ri(mut a, RCX, 4u8)
+    emit_or_ri8(mut a, RCX, 3)
+    emit_mov_mr_idx8(mut a, RSP, R8, RCX)
+    emit_add_ri(mut a, R8, 1)
+    emit_cmp_rr(mut a, R8, RDI)
+    emit_jcc_short_back(mut a, CC_B, pop_loop)
+
+    // Atomic commit point: all `k` slots secured!
+    emit_mov_mr(mut a, R12, CTX_CONS_FREE_WORD, R10)
+    emit_mov_mr(mut a, R12, CTX_CONS_FREE_BASE, R11)
+    emit_mov_mr(mut a, R12, CTX_CONS_FREE_SCAN, RSI)
+    emit_mov_rm(mut a, RCX, R12, CTX_CONS_FREE_REM)
+    emit_sub_rr(mut a, RCX, RDI)
+    emit_mov_mr(mut a, R12, CTX_CONS_FREE_REM, RCX)
+
+    // Populate & link cells from tail (j = k - 1) down to head (j = 0)
+    emit_mov_ri32(mut a, RDX, 0u32)                   // prev_cons = V_NIL
+    emit_mov_rr(mut a, R8, RDI)                       // j = k
+    emit_lea_rm(mut a, R9, RBX, -8)                   // &stack[sp - 1]
+    let fill_loop = a.pos()
+    emit_sub_ri(mut a, R8, 1)
+    emit_mov_rm_idx8(mut a, RAX, RSP, R8)             // rax = slot[j] (tagged)
+    emit_mov_rm(mut a, RCX, R9, 0)                    // rcx = car
+    emit_cons_store(mut a, RAX, -3, RCX)              // cons.car = car
+    emit_cons_store(mut a, RAX, 5, RDX)               // cons.cdr = prev_cons
+    emit_mov_rr(mut a, RDX, RAX)                      // prev_cons = rax
+    emit_sub_ri(mut a, R9, 8)
+    emit_test_rr(mut a, R8)
+    emit_jcc_short_back(mut a, CC_NE, fill_loop)
+
+    emit_add_ri(mut a, RSP, 32)
+    a.b(0xC3u8) // ret (rax = slot[0] = tagged head cons)
+
+    patch_near_here(mut a, p_fail1)
+    patch_near_here(mut a, p_fail2)
+    emit_add_ri(mut a, RSP, 32)
+    patch_near_here(mut a, p_fail_nostack)
+    emit_mov_ri32(mut a, RAX, 0u32)
+    a.b(0xC3u8) // ret (rax == 0)
+}
+
 /// Checks if `qop` is compiled natively (not bail-only).
 @inline(always)
 priv fn is_native_qop(qop: u8, arg: u32, has_syms: bool, has_fast_subrs: bool) -> bool {
     (qop >= 1 && qop <= 12)
-        || (qop >= 14 && qop <= 27)
-        || (qop >= 29 && qop <= 48)
-        || (qop >= 52 && qop <= 56)
+        || (qop >= 14 && qop <= 48)
+        || (qop >= 52 && qop <= 60)
         || (qop >= 75 && qop <= 79)
         || qop == 88
         || qop == 90
@@ -875,19 +1179,8 @@ priv fn is_native_qop(qop: u8, arg: u32, has_syms: bool, has_fast_subrs: bool) -
         || qop == 93
         || qop == 95
         || qop == 96
-        || qop == 114
-        || qop == 115
-        || qop == 116
-        || qop == 117
-        || qop == 118
-        || qop == 119
-        || qop == 120
-        || qop == 121
-        || qop == 123
-        || qop == 124
-        || (qop >= 125 && qop <= 133)
-        || (qop >= 135 && qop <= 137)
-        || (qop >= 139 && qop <= 155)
+        || (qop >= 114 && qop <= 133)
+        || (qop >= 135 && qop <= 155)
         || (qop >= 159 && qop <= 161)
         || (has_syms && (qop == 65 || qop == 66 || qop == 69 || qop == 102 || qop == 103 || qop == 134 || qop == 156 || qop == 157))
         || (has_syms && has_fast_subrs && (qop == 164 || qop == 170 || ((qop == 13 || qop == 162 || qop == 163) && {
@@ -925,12 +1218,17 @@ pub fn compile_func(
     let has_syms = layout.sym_stride > 0
     // Quick worthiness filter: require at least 2 native instructions so trivial 1-op wrappers don't mmap
     let native_cnt: u32 = 0
+    let uses_cons1 = false
+    let uses_listk = false
     for i in 0..ilen {
         let wi = insns[istart + i]
         let qop = (wi & 255).to_u8()
         let arg = ((wi >> 8) & 16777215).to_u32()
         if is_native_qop(qop, arg, has_syms, has_fast_subrs) { native_cnt += 1 }
+        if qop == 28 || qop == 57 || qop == 122 || qop == 138 { uses_cons1 = true }
+        if qop >= 58 && qop <= 60 { uses_listk = true }
     }
+    let allocs_cons = uses_cons1 || uses_listk
     if native_cnt < 2 {
         return .None
     }
@@ -1182,6 +1480,16 @@ pub fn compile_func(
                 // QOP_CDR
                 emit_mov_rm(mut a, RAX, RBX, -8)
                 emit_car_or_cdr_rax(mut a, 5, false, i)
+                emit_mov_mr(mut a, RBX, -8, RAX)
+            },
+            28 => {
+                // QOP_CONS: stack[sp - 2] = cons(stack[sp - 2], stack[sp - 1]); sp -= 1
+                emit_alloc_cons1_rax(mut a, i)
+                emit_mov_rm(mut a, R8, RBX, -16)
+                emit_mov_rm(mut a, R9, RBX, -8)
+                emit_cons_store(mut a, RAX, -3, R8)
+                emit_cons_store(mut a, RAX, 5, R9)
+                emit_sub_ri(mut a, RBX, 8)
                 emit_mov_mr(mut a, RBX, -8, RAX)
             },
             29 => {
@@ -1475,6 +1783,27 @@ pub fn compile_func(
                 emit_sub_ri(mut a, RBX, 8)
                 emit_mov_mr(mut a, RBX, -8, RAX)
             },
+            57 => {
+                // QOP_LIST1: stack[sp - 1] = cons(stack[sp - 1], nil)
+                emit_alloc_cons1_rax(mut a, i)
+                emit_mov_rm(mut a, R8, RBX, -8)
+                emit_mov_ri32(mut a, R9, 0u32)
+                emit_cons_store(mut a, RAX, -3, R8)
+                emit_cons_store(mut a, RAX, 5, R9)
+                emit_mov_mr(mut a, RBX, -8, RAX)
+            },
+            58 => {
+                // QOP_LIST2: atomic 2-cell list
+                emit_list_k(mut a, 2, i)
+            },
+            59 => {
+                // QOP_LIST3: atomic 3-cell list
+                emit_list_k(mut a, 3, i)
+            },
+            60 => {
+                // QOP_LIST4: atomic 4-cell list
+                emit_list_k(mut a, 4, i)
+            },
             75 => {
                 // QOP_NEGATE: `(- x)` on fixnum: `(0 - (x << 2)) | 2` with exact OF bailout!
                 emit_mov_rm(mut a, RAX, RBX, -8)
@@ -1721,6 +2050,21 @@ pub fn compile_func(
                 emit_mov_mr(mut a, RBX, -8, RAX)
                 emit_jmp_insn(mut a, tgt)
             },
+            122 => {
+                // QOP_FUSED_DUP_REF_CONS_SET (`dup; stack-ref arg; cons; stack-set aux`)
+                emit_alloc_cons1_rax(mut a, i)
+                emit_mov_rm(mut a, R8, RBX, -8)
+                if arg == 0 {
+                    emit_mov_rr(mut a, R9, R8)
+                } else {
+                    emit_mov_rm(mut a, R9, RBX, -8 * arg.to_i32())
+                }
+                emit_cons_store(mut a, RAX, -3, R8)
+                emit_cons_store(mut a, RAX, 5, R9)
+                if aux > 0 {
+                    emit_mov_mr(mut a, RBX, -8 * aux.to_i32(), RAX)
+                }
+            },
             123 => {
                 // QOP_FUSED_REF_JNIL (forward jump)
                 if aux < insn_start || aux >= insn_start + insn_len { return .None }
@@ -1855,6 +2199,15 @@ pub fn compile_func(
                 emit_car_or_cdr_rax(mut a, 5, false, i)
                 emit_mov_mr(mut a, RBX, 0, RAX)
                 emit_add_ri(mut a, RBX, 8)
+            },
+            138 => {
+                // QOP_FUSED_REF_CONS (`stack-ref arg; cons`)
+                emit_alloc_cons1_rax(mut a, i)
+                emit_mov_rm(mut a, R8, RBX, -8)
+                emit_mov_rm(mut a, R9, RBX, -8 * (1 + arg.to_i32()))
+                emit_cons_store(mut a, RAX, -3, R8)
+                emit_cons_store(mut a, RAX, 5, R9)
+                emit_mov_mr(mut a, RBX, -8, RAX)
             },
             139 => {
                 // QOP_FUSED_DISCARD_GOTO
@@ -2358,6 +2711,39 @@ pub fn compile_func(
         a.patch_i32(bp, a.bail_epilogue.to_i32() - (bp.to_i32() + 4))
     }
 
+    // --- Shared Recoverable Cons-Refill Epilogue (rax = rel_pc, returns JIT_RC_REFILL_CONS = 2) ---
+    if allocs_cons {
+        a.refill_epilogue = a.pos()
+        emit_sub_rr(mut a, RBX, RBP)
+        emit_shr_ri(mut a, RBX, 3u8)
+        emit_mov_mr(mut a, R12, CTX_SP, RBX)
+        emit_mov_mr(mut a, R12, CTX_EXIT_PC, RAX)
+        emit_mov_ri32(mut a, RAX, 2u32)
+        emit_pop(mut a, R15)
+        emit_pop(mut a, R14)
+        emit_pop(mut a, R13)
+        emit_pop(mut a, R12)
+        emit_pop(mut a, RBP)
+        emit_pop(mut a, RBX)
+        a.b(0xC3u8) // ret
+    }
+
+    // --- Shared Out-of-Line Cons Bitmap Freelist Allocators (emitted ONLY when used!) ---
+    if uses_cons1 {
+        emit_helper_alloc_free_1(mut a)
+        for k in 0..a.free1_call_fixups.len() {
+            let cp = a.free1_call_fixups[k]
+            a.patch_i32(cp, a.helper_free1_pos.to_i32() - (cp.to_i32() + 4))
+        }
+    }
+    if uses_listk {
+        emit_helper_alloc_free_list(mut a)
+        for k in 0..a.freelist_call_fixups.len() {
+            let cp = a.freelist_call_fixups[k]
+            a.patch_i32(cp, a.helper_freelist_pos.to_i32() - (cp.to_i32() + 4))
+        }
+    }
+
     // --- Cold OSR Indirect Dispatch Trampoline (only when ctx.ret_val != 0) ---
     patch_near_here(mut a, p_osr_dispatch)
     a.b(0x48u8); a.b(0x8Du8); a.b(0x0Du8)
@@ -2368,13 +2754,21 @@ pub fn compile_func(
     emit_add_rr(mut a, RCX, RAX)
     a.b(0xFFu8); a.b(0xE1u8)
 
-    // --- Cold Out-of-Line Bailout Stubs (kept completely out of hot I-cache lines!) ---
+    // --- Cold Out-of-Line Bailout & Cons-Refill Stubs (kept completely out of hot I-cache lines!) ---
     let bfn = a.bail_fixups.len()
     for k in 0..bfn {
         let bf = a.bail_fixups[k]
         let stub_pos = a.pos()
         a.patch_i32(bf.patch_pos, stub_pos.to_i32() - (bf.patch_pos.to_i32() + 4))
         emit_bail_direct(mut a, bf.rel_pc)
+    }
+    let rfn = a.refill_fixups.len()
+    for k in 0..rfn {
+        let rf = a.refill_fixups[k]
+        let stub_pos = a.pos()
+        a.patch_i32(rf.patch_pos, stub_pos.to_i32() - (rf.patch_pos.to_i32() + 4))
+        emit_mov_ri32(mut a, RAX, rf.rel_pc)
+        emit_jmp_abs(mut a, a.refill_epilogue)
     }
 
     // --- Patch All Internal Jump Targets & Mark Pure-Native OSR Loop Headers ---
@@ -2469,5 +2863,6 @@ pub fn compile_func(
         code_ptr: code_ptr,
         code_len: code_len,
         pc_offsets: move pc_offsets,
+        allocs_cons: allocs_cons,
     })
 }
