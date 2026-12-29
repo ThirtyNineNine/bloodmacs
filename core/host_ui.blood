@@ -6022,12 +6022,12 @@ pub fn dispatch(
             }
             if run_due_lisp_timers(mut vm) is .Err(sig) { return sig }
             let ms: i32 = if secs <= 0.0 { 0 } else if secs > 60.0 { 60000 } else { (secs * 1000.0).to_i32() }
+            let uce0 = get_sym_val_opt(vm, "unread-command-events") ?? runtime.value.V_NIL
+            if runtime.value.is_cons(uce0) {
+                return .Ok(runtime.value.V_NIL)
+            }
             let pgtk_active = (get_sym_val_opt(vm, "internal--pgtk-active") ?? runtime.value.V_NIL) != runtime.value.V_NIL
             if pgtk_active {
-                let uce = get_sym_val_opt(vm, "unread-command-events") ?? runtime.value.V_NIL
-                if runtime.value.is_cons(uce) {
-                    return .Ok(runtime.value.V_NIL)
-                }
                 let rem = ms
                 while rem > 0 {
                     let sl = if rem > 16 { 16i32 } else { rem }
@@ -6041,6 +6041,41 @@ pub fn dispatch(
                     }
                     if run_due_lisp_timers(mut vm) is .Err(sig) { return sig }
                     if core.host_os.poll_processes_for_ms(mut vm, 0i32) is .Err(sig) { return sig }
+                    rem -= sl
+                }
+                return .Ok(runtime.value.V_T)
+            }
+            let nw_active = (get_sym_val_opt(vm, "noninteractive") ?? runtime.value.V_NIL) == runtime.value.V_NIL
+                && (get_sym_val_opt(vm, "bloodmacs--nw-tty-active") ?? runtime.value.V_NIL) != runtime.value.V_NIL
+                && (get_sym_val_opt(vm, "executing-kbd-macro") ?? runtime.value.V_NIL) == runtime.value.V_NIL
+            if nw_active {
+                let rbuf: [u8; 256] = [0; 256]
+                let tty_evs: Vec<u32> = Vec.new()
+                let rem = ms
+                while true {
+                    let sl = if rem > 25 { 25i32 } else { rem }
+                    let eof_flag: i32 = 0
+                    let nread = abi.bridge.AbiBridge.poll_read_fd(0i32, sl, mut rbuf, mut eof_flag)
+                    if nread > 0 {
+                        let nr_u = nread.to_u64()
+                        tty_evs.clear()
+                        let _ = ui.tty.decode_tty_bytes_raw(rbuf[0..nr_u], mut tty_evs)
+                        if !tty_evs.is_empty() {
+                            let lisp_evs: Vec<u64> = Vec.with_capacity(tty_evs.len())
+                            for k in 0..tty_evs.len() {
+                                lisp_evs.push(tty_code_to_lisp_event(mut vm, tty_evs[k]))
+                            }
+                            push_unread_events_front(mut vm, lisp_evs.view_of(), 0)
+                            return .Ok(runtime.value.V_NIL)
+                        }
+                    }
+                    if eof_flag != 0 {
+                        set_internal_sym(mut vm, "bloodmacs--nw-tty-eof", runtime.value.V_T)
+                        return .Ok(runtime.value.V_NIL)
+                    }
+                    if run_due_lisp_timers(mut vm) is .Err(sig) { return sig }
+                    if core.host_os.poll_processes_for_ms(mut vm, 0i32) is .Err(sig) { return sig }
+                    if rem <= sl { break }
                     rem -= sl
                 }
                 return .Ok(runtime.value.V_T)

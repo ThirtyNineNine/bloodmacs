@@ -491,6 +491,38 @@ pub fn decode_bytecode_with_arity(
     decode_bytecode_impl(raw, consts, maxdepth, init_slots, empty_sw)
 }
 
+priv struct BcDecodeScratch {
+    byte_to_raw: Vec<u32>
+    raw_insns: Vec<RawInsn>
+    is_target: Vec<bool>
+    depths: Vec<i32>
+    work: Vec<u32>
+    raw_to_fused: Vec<u32>
+    fused: Vec<u64>
+}
+
+priv fn BcDecodeScratch.new() -> BcDecodeScratch {
+    BcDecodeScratch {
+        byte_to_raw: Vec.new(),
+        raw_insns: Vec.new(),
+        is_target: Vec.new(),
+        depths: Vec.new(),
+        work: Vec.new(),
+        raw_to_fused: Vec.new(),
+        fused: Vec.new(),
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fnv1a_bytes(bs: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    for i in 0..bs.len() {
+        h = (h ^ bs[i].to_u64()) * 1099511628211u64
+    }
+    h
+}
+
 @overflow(wrap)
 priv fn decode_bytecode_impl(
     raw: [u8],
@@ -499,13 +531,66 @@ priv fn decode_bytecode_impl(
     init_slots: u32,
     switch_pairs: [u64]
 ) -> Result<QuickCode, BytecodeError> {
+    let sc = BcDecodeScratch.new()
+    let dec = decode_bytecode_scratch(raw, consts, maxdepth, init_slots, switch_pairs, mut sc)?
+    let effective_max = dec.0
+    let has_switch = dec.1
+    let n = raw.len()
+    let num_raw = sc.raw_insns.len()
+    let byte_to_insn: Vec<u32> = Vec.filled(n, INVALID_INSN)
+    for b in 0..n {
+        let ri = sc.byte_to_raw[b]
+        if ri != INVALID_INSN {
+            byte_to_insn[b] = sc.raw_to_fused[ri.to_u64()]
+        }
+    }
+    let entry_depths: Vec<i32> = Vec.filled(sc.fused.len(), UNVISITED_DEPTH)
+    for r in 0..num_raw {
+        let fi = sc.raw_to_fused[r]
+        if fi != INVALID_INSN && entry_depths[fi.to_u64()] == UNVISITED_DEPTH {
+            entry_depths[fi.to_u64()] = sc.depths[r]
+        }
+    }
+    let const_copy: Vec<u64> = Vec.with_capacity(consts.len())
+    for c in 0..consts.len() {
+        const_copy.push(consts[c])
+    }
+    .Ok(QuickCode {
+        insns: move sc.fused,
+        consts: const_copy,
+        maxdepth: effective_max,
+        init_slots: init_slots,
+        byte_to_insn: byte_to_insn,
+        entry_depths: entry_depths,
+        has_switch: has_switch,
+    })
+}
+
+@overflow(wrap)
+priv fn decode_bytecode_scratch(
+    raw: [u8],
+    consts: [u64],
+    maxdepth: u32,
+    init_slots: u32,
+    switch_pairs: [u64],
+    mut sc: BcDecodeScratch
+) -> Result<(u32, bool), BytecodeError> {
     let n = raw.len()
     if n == 0 {
         return .Err(.EmptyBytecode)
     }
     let const_len = consts.len()
-    let byte_to_raw: Vec<u32> = Vec.filled(n, INVALID_INSN)
-    let raw_insns: Vec<RawInsn> = Vec.with_capacity(n)
+    let byte_to_raw = std.mem.take(mut sc.byte_to_raw)
+    byte_to_raw.clear()
+    byte_to_raw.reserve(n)
+    for _ in 0..n { byte_to_raw.push(INVALID_INSN) }
+    let raw_insns = std.mem.take(mut sc.raw_insns)
+    raw_insns.clear()
+    raw_insns.reserve(n)
+    defer {
+        sc.byte_to_raw = move byte_to_raw
+        sc.raw_insns = move raw_insns
+    }
     let has_switch = false
 
     // Pass 1: Linear variable-length decode & operand / constant-bounds validation
@@ -783,7 +868,11 @@ priv fn decode_bytecode_impl(
     }
 
     let num_raw = raw_insns.len()
-    let is_target: Vec<bool> = Vec.filled(num_raw, false)
+    let is_target = std.mem.take(mut sc.is_target)
+    is_target.clear()
+    is_target.reserve(num_raw)
+    for _ in 0..num_raw { is_target.push(false) }
+    defer { sc.is_target = move is_target }
 
     // Pass 2: Remap all jump byte-offsets to instruction indices & reject invalid targets
     for i in 0..num_raw {
@@ -819,8 +908,17 @@ priv fn decode_bytecode_impl(
 
     // Pass 3: Abstract CFG stack-depth verification (catches underflow, overflow > maxdepth, fall-off!)
     let effective_max: u32 = if maxdepth < init_slots { init_slots } else { maxdepth }
-    let depths: Vec<i32> = Vec.filled(num_raw, UNVISITED_DEPTH)
-    let work: Vec<u32> = Vec.with_capacity(num_raw)
+    let depths = std.mem.take(mut sc.depths)
+    depths.clear()
+    depths.reserve(num_raw)
+    for _ in 0..num_raw { depths.push(UNVISITED_DEPTH) }
+    let work = std.mem.take(mut sc.work)
+    work.clear()
+    work.reserve(num_raw)
+    defer {
+        sc.depths = move depths
+        sc.work = move work
+    }
     if init_slots > maxdepth {
         return .Err(.StackOverflow { depth: init_slots, maxdepth: maxdepth, offset: 0 })
     }
@@ -1035,8 +1133,17 @@ priv fn decode_bytecode_impl(
         }
     }
     let can_fuse = !has_switch || switch_pairs.len() > 0
-    let raw_to_fused: Vec<u32> = Vec.filled(num_raw, INVALID_INSN)
-    let fused: Vec<u64> = Vec.with_capacity(num_raw)
+    let raw_to_fused = std.mem.take(mut sc.raw_to_fused)
+    raw_to_fused.clear()
+    raw_to_fused.reserve(num_raw)
+    for _ in 0..num_raw { raw_to_fused.push(INVALID_INSN) }
+    let fused = std.mem.take(mut sc.fused)
+    fused.clear()
+    fused.reserve(num_raw)
+    defer {
+        sc.raw_to_fused = move raw_to_fused
+        sc.fused = move fused
+    }
 
     let i: u64 = 0
     while i < num_raw {
@@ -1762,36 +1869,7 @@ priv fn decode_bytecode_impl(
         }
     }
 
-    let byte_to_insn: Vec<u32> = Vec.filled(n, INVALID_INSN)
-    for b in 0..n {
-        let ri = byte_to_raw[b]
-        if ri != INVALID_INSN {
-            byte_to_insn[b] = raw_to_fused[ri.to_u64()]
-        }
-    }
-
-    let entry_depths: Vec<i32> = Vec.filled(fused.len(), UNVISITED_DEPTH)
-    for r in 0..num_raw {
-        let fi = raw_to_fused[r]
-        if fi != INVALID_INSN && entry_depths[fi.to_u64()] == UNVISITED_DEPTH {
-            entry_depths[fi.to_u64()] = depths[r]
-        }
-    }
-
-    let const_copy: Vec<u64> = Vec.with_capacity(const_len)
-    for c in 0..const_len {
-        const_copy.push(consts[c])
-    }
-
-    .Ok(QuickCode {
-        insns: fused,
-        consts: const_copy,
-        maxdepth: effective_max,
-        init_slots: init_slots,
-        byte_to_insn: byte_to_insn,
-        entry_depths: entry_depths,
-        has_switch: has_switch,
-    })
+    .Ok((effective_max, has_switch))
 }
 
 /// Decodes and validates standard 0-arg GNU Emacs 32 bytecode (`byte-code`).
@@ -2824,6 +2902,8 @@ pub struct BcCache {
     jit_pc_offsets: Vec<u32>
     jit_hits: Vec<u16>
     jit_retired: Vec<(u64, u64)>
+    meta_bs_hashes: Vec<u64>
+    decode_scratch: BcDecodeScratch
 }
 
 pub fn BcCache.empty() -> BcCache {
@@ -2842,7 +2922,7 @@ pub fn BcCache.empty() -> BcCache {
         frames: Vec.new(),
         frame_unwinds: Vec.new(),
         bc_handlers: Vec.new(),
-        bc_unwinds: Vec.with_capacity(64),
+        bc_unwinds: Vec.new(),
         map_stack: Vec.new(),
         bt_sym_fset_epoch: 0,
         bt_sym_cache: Vec.new(),
@@ -2859,6 +2939,8 @@ pub fn BcCache.empty() -> BcCache {
         jit_pc_offsets: Vec.new(),
         jit_hits: Vec.new(),
         jit_retired: Vec.new(),
+        meta_bs_hashes: Vec.new(),
+        decode_scratch: BcDecodeScratch.new(),
     }
 }
 
@@ -2899,6 +2981,8 @@ pub fn BcCache.new() -> BcCache {
         jit_pc_offsets: Vec.new(),
         jit_hits: Vec.new(),
         jit_retired: Vec.new(),
+        meta_bs_hashes: Vec.with_capacity(64),
+        decode_scratch: BcDecodeScratch.new(),
     }
 }
 
@@ -2920,6 +3004,21 @@ priv fn tmpl_hash_idx(bsi: u64, const_len: u64, maxdepth: u32, init_slots: u32) 
     ((bsi * 2654435761) ^ (const_len * 40503) ^ ((maxdepth.to_u64() << 16) ^ init_slots.to_u64())) & BC_HASH_MASK
 }
 
+priv fn retire_jit_ptr_unique(mut retired: Vec<(u64, u64)>, jp: u64, jl: u64) {
+    if jp <= 1 || jl == 0 { return }
+    for i in 0..retired.len() {
+        if retired[i].0 == jp { return }
+    }
+    retired.push((jp, jl))
+}
+
+priv fn jit_ptr_still_referenced(ptrs: [u64], jp: u64) -> bool {
+    for i in 0..ptrs.len() {
+        if ptrs[i] == jp { return true }
+    }
+    false
+}
+
 @inline(never)
 priv fn BcCache.sync_epochs(mut c: BcCache, vm: runtime.gc.Vm, can_clear: bool) {
     let was_gc = c.gc_epoch != vm.gc_epoch
@@ -2933,13 +3032,9 @@ priv fn BcCache.sync_epochs(mut c: BcCache, vm: runtime.gc.Vm, can_clear: bool) 
     c.gc_epoch = vm.gc_epoch
     c.mut_epoch = vm.mut_epoch
 
-    if can_clear && vm.bc_active_depth == 0 && (was_mut || c.insns.len() > 262144 || c.metas.len() > 2048) {
+    if can_clear && vm.bc_active_depth == 0 && (c.insns.len() > 1048576 || c.metas.len() > 16384) {
         for ji in 0..c.jit_code_ptrs.len() {
-            let jp = c.jit_code_ptrs[ji]
-            let jl = c.jit_code_lens[ji]
-            if jp > 1 && jl > 0 {
-                c.jit_retired.push((jp, jl))
-            }
+            retire_jit_ptr_unique(mut c.jit_retired, c.jit_code_ptrs[ji], c.jit_code_lens[ji])
         }
         c.jit_code_ptrs.clear()
         c.jit_code_lens.clear()
@@ -2951,60 +3046,98 @@ priv fn BcCache.sync_epochs(mut c: BcCache, vm: runtime.gc.Vm, can_clear: bool) 
         c.entry_depths.clear()
         c.byte_to_insn.clear()
         c.metas.clear()
+        c.meta_bs_hashes.clear()
         c.bt_sym_cache.clear()
         c.active_floor = 0
         return
     }
-    if was_mut {
-        c.active_floor = c.metas.len()
-    }
 
+    let cand_retired: Vec<(u64, u64)> = Vec.new()
     for m_idx in 0..c.metas.len() {
         let m = c.metas[m_idx]
-        if m.cvi < vm.veclikes.len() {
-            match vm.veclikes[m.cvi] {
-                .Vector(ce) => {
-                    let clen = m.const_len.to_u64()
-                    if ce.len() == clen {
-                        let cbase = m.const_start.to_u64()
-                        for k in 0..clen {
-                            c.consts[cbase + k] = ce[k]
-                        }
-                    }
-                },
-                _ => (),
-            }
+        if m.bsi == std.u64.MAX {
+            continue
         }
-        if !was_mut && m_idx >= c.active_floor {
-            let still_valid = if m.vi < vm.veclikes.len()
-                && m.bsi < vm.strings.len() && vm.strings[m.bsi].alive
-                && m.cvi < vm.veclikes.len()
-                && (m.flags & META_FLAG_EMBEDS_CONST) == 0
-            {
-                let cl_ok = match vm.veclikes[m.vi] {
+        if m_idx < c.active_floor {
+            if m.cvi < vm.veclikes.len() {
+                match vm.veclikes[m.cvi] {
+                    .Vector(ce) => {
+                        let clen = m.const_len.to_u64()
+                        if ce.len() == clen {
+                            let cbase = m.const_start.to_u64()
+                            for k in 0..clen {
+                                c.consts[cbase + k] = ce[k]
+                            }
+                        }
+                    },
+                    _ => (),
+                }
+            }
+            continue
+        }
+        let bs_ok = m.bsi < vm.strings.len() && vm.strings[m.bsi].alive
+            && (!was_mut || (m_idx < c.meta_bs_hashes.len() && fnv1a_bytes(vm.strings[m.bsi].bytes.view_of()) == c.meta_bs_hashes[m_idx]))
+        let flags_ok = (m.flags & META_FLAG_EMBEDS_CONST) == 0 && (!was_mut || (m.flags & META_FLAG_HAS_SWITCH) == 0)
+        let still_valid = if bs_ok && flags_ok && m.cvi < vm.veclikes.len() {
+            let cv_ok = match vm.veclikes[m.cvi] {
+                .Vector(ce) => ce.len() == m.const_len.to_u64(),
+                _ => false,
+            }
+            let cl_ok = if m.vi == std.u64.MAX {
+                true
+            } else if m.vi < vm.veclikes.len() {
+                match vm.veclikes[m.vi] {
                     .Closure(elems) => elems.len() >= 4
                         && runtime.value.is_str(elems[1]) && runtime.value.as_idx(elems[1]) == m.bsi
                         && runtime.value.is_veclike(elems[2]) && runtime.value.as_idx(elems[2]) == m.cvi,
                     _ => false,
                 }
-                let cv_ok = match vm.veclikes[m.cvi] {
-                    .Vector(ce) => ce.len() == m.const_len.to_u64(),
-                    _ => false,
-                }
-                cl_ok && cv_ok
             } else {
                 false
             }
-            if still_valid {
-                c.vi_hash[vi_hash_idx(m.vi)] = (m_idx + 1).to_u32()
-                c.bc_hash[bc_hash_idx(m.bsi, m.cvi)] = (m_idx + 1).to_u32()
-                if (m.flags & (META_FLAG_HAS_SWITCH | META_FLAG_EMBEDS_CONST)) == 0 {
-                    c.tmpl_hash[tmpl_hash_idx(m.bsi, m.const_len.to_u64(), m.maxdepth, m.init_slots)] = (m_idx + 1).to_u32()
-                }
-            } else {
-                c.metas[m_idx].vi = std.u64.MAX
-                c.metas[m_idx].bsi = std.u64.MAX
+            cl_ok && cv_ok
+        } else {
+            false
+        }
+        if still_valid {
+            match vm.veclikes[m.cvi] {
+                .Vector(ce) => {
+                    let clen = m.const_len.to_u64()
+                    let cbase = m.const_start.to_u64()
+                    for k in 0..clen {
+                        c.consts[cbase + k] = ce[k]
+                    }
+                },
+                _ => (),
             }
+            if m.vi != std.u64.MAX {
+                c.vi_hash[vi_hash_idx(m.vi)] = (m_idx + 1).to_u32()
+            }
+            if m.bsi != std.u64.MAX && m.cvi != std.u64.MAX {
+                c.bc_hash[bc_hash_idx(m.bsi, m.cvi)] = (m_idx + 1).to_u32()
+            }
+            if (m.flags & (META_FLAG_HAS_SWITCH | META_FLAG_EMBEDS_CONST)) == 0 {
+                c.tmpl_hash[tmpl_hash_idx(m.bsi, m.const_len.to_u64(), m.maxdepth, m.init_slots)] = (m_idx + 1).to_u32()
+            }
+        } else {
+            c.metas[m_idx].vi = std.u64.MAX
+            c.metas[m_idx].bsi = std.u64.MAX
+            if m_idx < c.jit_code_ptrs.len() {
+                let jp = c.jit_code_ptrs[m_idx]
+                let jl = c.jit_code_lens[m_idx]
+                c.jit_code_ptrs[m_idx] = 0
+                c.jit_code_lens[m_idx] = 0
+                if jp > 1 && jl > 0 {
+                    retire_jit_ptr_unique(mut cand_retired, jp, jl)
+                }
+            }
+        }
+    }
+    // Only retire a JIT code pointer when NO surviving live meta still shares it (`inherit_jit`).
+    for ci in 0..cand_retired.len() {
+        let rp = cand_retired[ci]
+        if !jit_ptr_still_referenced(c.jit_code_ptrs.view_of(), rp.0) {
+            retire_jit_ptr_unique(mut c.jit_retired, rp.0, rp.1)
         }
     }
 }
@@ -3085,6 +3218,7 @@ priv fn BcCache.append_quickcode(
         nonrest: nonrest,
         flags: final_flags,
     })
+    c.meta_bs_hashes.push(0u64)
     if vi != std.u64.MAX {
         c.vi_hash[vi_hash_idx(vi)] = meta_idx + 1
     }
@@ -3093,6 +3227,111 @@ priv fn BcCache.append_quickcode(
     }
     if bsi != std.u64.MAX && (final_flags & (META_FLAG_HAS_SWITCH | META_FLAG_EMBEDS_CONST)) == 0 {
         c.tmpl_hash[tmpl_hash_idx(bsi, const_len.to_u64(), q.maxdepth, q.init_slots)] = meta_idx + 1
+    }
+    meta_idx
+}
+
+/// Zero-alloc append directly from `BcDecodeScratch` (constants already copied into `c.consts[const_start..]`).
+priv fn BcCache.append_from_scratch(
+    mut c: BcCache,
+    sc: BcDecodeScratch,
+    raw_len: u64,
+    const_start: u32,
+    const_len: u32,
+    effective_max: u32,
+    init_slots: u32,
+    has_switch: bool,
+    vi: u64,
+    bsi: u64,
+    cvi: u64,
+    bs_hash: u64,
+    mandatory: u16,
+    nonrest: u16,
+    flags: u16
+) -> u32 {
+    let insn_start = c.insns.len().to_u32()
+    let insn_len = sc.fused.len().to_u32()
+    let b2i_start = c.byte_to_insn.len().to_u32()
+    let b2i_len = if has_switch { raw_len.to_u32() } else { 0 }
+
+    let final_flags = flags
+    c.insns.reserve(sc.fused.len())
+    c.entry_depths.reserve(sc.fused.len())
+    for i in 0..sc.fused.len() {
+        let w = sc.fused[i]
+        let qop = insn_op(w)
+        if qop == QOP_FUSED_REF_REM2_EQ0_JNIL {
+            final_flags = final_flags | META_FLAG_EMBEDS_CONST
+        }
+        if is_jump_qop(qop) || qop == QOP_FUSED_DUP_JNIL_POP || qop == QOP_FUSED_DUP_JNIL
+            || qop == QOP_FUSED_EQ_JNIL || qop == QOP_FUSED_CONSP_JNIL || qop == QOP_FUSED_GTR_JNIL
+            || qop == QOP_FUSED_ADD1_GOTO || qop == QOP_FUSED_DUP_CONSP_JNIL || qop == QOP_FUSED_DUP_SYMP_JNIL
+            || qop == QOP_FUSED_DISCARD_GOTO
+        {
+            c.insns.push(pack_insn(qop, insn_arg(w) + insn_start, insn_aux(w)))
+        } else if qop == QOP_FUSED_REF_REF_LT_JNIL || qop == QOP_FUSED_DUP_CONST_LT_JNIL || qop == QOP_FUSED_REF_ADD1_SET_GOTO || qop == QOP_FUSED_DUP_CONST_LT_RET
+            || qop == QOP_FUSED_REF_CONST_LT_JNIL || qop == QOP_FUSED_REF_REM2_EQ0_JNIL
+            || qop == QOP_FUSED_DUP_REF_LT_JNIL || qop == QOP_FUSED_REF_JNIL
+            || qop == QOP_FUSED_CONST_EQ_JNIL || qop == QOP_FUSED_REF_CONSP_JNIL
+            || qop == QOP_FUSED_REF_SYMP_JNIL || qop == QOP_FUSED_REF_JNNIL
+            || qop == QOP_FUSED_DUP_CONST_EQ_JNIL || qop == QOP_FUSED_DISCARDN_GOTO
+            || qop == QOP_FUSED_VARREF_JNIL || qop == QOP_FUSED_VARREF_JNNIL
+            || qop == QOP_FUSED_DUP_SET_EQ_JNNIL
+        {
+            c.insns.push(pack_insn(qop, insn_arg(w), insn_aux(w) + insn_start))
+        } else {
+            c.insns.push(w)
+        }
+        c.entry_depths.push(UNVISITED_DEPTH)
+    }
+    if has_switch {
+        let num_raw = sc.raw_insns.len()
+        for r in 0..num_raw {
+            let fi = sc.raw_to_fused[r]
+            if fi != INVALID_INSN {
+                let ed_idx = insn_start.to_u64() + fi.to_u64()
+                if c.entry_depths[ed_idx] == UNVISITED_DEPTH {
+                    c.entry_depths[ed_idx] = sc.depths[r]
+                }
+            }
+        }
+        c.byte_to_insn.reserve(raw_len)
+        for b in 0..raw_len {
+            let ri = sc.byte_to_raw[b]
+            if ri != INVALID_INSN {
+                c.byte_to_insn.push(sc.raw_to_fused[ri.to_u64()])
+            } else {
+                c.byte_to_insn.push(INVALID_INSN)
+            }
+        }
+    }
+
+    let meta_idx = c.metas.len().to_u32()
+    c.metas.push(BcFuncMeta {
+        vi: vi,
+        bsi: bsi,
+        cvi: cvi,
+        insn_start: insn_start,
+        insn_len: insn_len,
+        const_start: const_start,
+        const_len: const_len,
+        b2i_start: b2i_start,
+        b2i_len: b2i_len,
+        maxdepth: effective_max,
+        init_slots: init_slots,
+        mandatory: mandatory,
+        nonrest: nonrest,
+        flags: final_flags,
+    })
+    c.meta_bs_hashes.push(bs_hash)
+    if vi != std.u64.MAX {
+        c.vi_hash[vi_hash_idx(vi)] = meta_idx + 1
+    }
+    if bsi != std.u64.MAX && cvi != std.u64.MAX {
+        c.bc_hash[bc_hash_idx(bsi, cvi)] = meta_idx + 1
+    }
+    if bsi != std.u64.MAX && (final_flags & (META_FLAG_HAS_SWITCH | META_FLAG_EMBEDS_CONST)) == 0 {
+        c.tmpl_hash[tmpl_hash_idx(bsi, const_len.to_u64(), effective_max, init_slots)] = meta_idx + 1
     }
     meta_idx
 }
@@ -3234,6 +3473,7 @@ priv fn BcCache.resolve_closure_slow(
                     nonrest: nonrest,
                     flags: flags | inh_flags,
                 })
+                c.meta_bs_hashes.push(if tidx < c.meta_bs_hashes.len() { c.meta_bs_hashes[tidx] } else { fnv1a_bytes(vm.strings[bsi].bytes.view_of()) })
                 if inherit_jit {
                     let want = c.metas.len()
                     while c.jit_code_ptrs.len() < want {
@@ -3255,28 +3495,64 @@ priv fn BcCache.resolve_closure_slow(
         }
     }
 
-    let const_elems: Vec<u64> = match vm.veclikes[cvi] {
-        .Vector(ce) => ce.clone(),
+    let const_start = c.consts.len().to_u32()
+    c.consts.reserve(const_len)
+    match vm.veclikes[cvi] {
+        .Vector(ce) => {
+            for k in 0..const_len {
+                c.consts.push(ce[k])
+            }
+        },
         _ => return .Err(.Signal { sym: runtime.symbol.SYM_ERROR, data: constvec }),
     }
-    let sw_targets = collect_switch_targets(vm, const_elems.view_of())
-    let q = match decode_bytecode_impl(
-        vm.strings[bsi].bytes.view_of(),
-        const_elems.view_of(),
+    let cs_u = const_start.to_u64()
+    let sw_targets = collect_switch_targets(vm, c.consts.view_of()[cs_u..cs_u + const_len])
+    let raw_bs = vm.strings[bsi].bytes.view_of()
+    let bs_hash = fnv1a_bytes(raw_bs)
+    let sc = std.mem.replace(mut c.decode_scratch, BcDecodeScratch.new())
+    let dec_res = decode_bytecode_scratch(
+        raw_bs,
+        c.consts.view_of()[cs_u..cs_u + const_len],
         maxdepth,
         init_slots,
-        sw_targets.view_of()
-    ) {
-        .Ok(qc) => qc,
-        .Err(_) => return .Err(.Signal { sym: runtime.symbol.SYM_ERROR, data: closure_val }),
+        sw_targets.view_of(),
+        mut sc
+    )
+    match dec_res {
+        .Ok(dec) => {
+            let eff_max = dec.0
+            let has_sw = dec.1
+            if has_sw && sw_targets.is_empty() {
+                c.decode_scratch = move sc
+                c.consts.truncate(cs_u)
+                let const_elems: Vec<u64> = match vm.veclikes[cvi] {
+                    .Vector(ce) => ce.clone(),
+                    _ => return .Err(.Signal { sym: runtime.symbol.SYM_ERROR, data: constvec }),
+                }
+                let q = match decode_bytecode_impl(raw_bs, const_elems.view_of(), maxdepth, init_slots, sw_targets.view_of()) {
+                    .Ok(qc) => qc,
+                    .Err(_) => return .Err(.Signal { sym: runtime.symbol.SYM_ERROR, data: closure_val }),
+                }
+                flags = flags | META_FLAG_HAS_SWITCH
+                validate_switch_targets(vm, mut q)
+                let midx = c.append_quickcode(q, vi, bsi, cvi, mandatory, nonrest, flags)
+                c.meta_bs_hashes[midx.to_u64()] = bs_hash
+                return .Ok(midx)
+            }
+            if has_sw { flags = flags | META_FLAG_HAS_SWITCH }
+            let midx = c.append_from_scratch(
+                sc, raw_bs.len(), const_start, const_len.to_u32(), eff_max, init_slots, has_sw,
+                vi, bsi, cvi, bs_hash, mandatory, nonrest, flags
+            )
+            c.decode_scratch = move sc
+            .Ok(midx)
+        },
+        .Err(_) => {
+            c.decode_scratch = move sc
+            c.consts.truncate(cs_u)
+            .Err(.Signal { sym: runtime.symbol.SYM_ERROR, data: closure_val })
+        },
     }
-    if q.has_switch {
-        flags = flags | META_FLAG_HAS_SWITCH
-        if sw_targets.is_empty() {
-            validate_switch_targets(vm, mut q)
-        }
-    }
-    .Ok(c.append_quickcode(q, vi, bsi, cvi, mandatory, nonrest, flags))
 }
 
 @inline(never)
@@ -3343,32 +3619,71 @@ priv fn BcCache.resolve_raw_bc(
                     nonrest: 0,
                     flags: 0,
                 })
+                c.meta_bs_hashes.push(if tidx < c.meta_bs_hashes.len() { c.meta_bs_hashes[tidx] } else { fnv1a_bytes(vm.strings[bsi].bytes.view_of()) })
                 c.bc_hash[h] = meta_idx + 1
                 return .Some(meta_idx)
             }
         }
     }
-    let const_elems: Vec<u64> = match vm.veclikes[cvi] {
-        .Vector(ce) => ce.clone(),
+    let const_start = c.consts.len().to_u32()
+    c.consts.reserve(const_len)
+    match vm.veclikes[cvi] {
+        .Vector(ce) => {
+            for k in 0..const_len {
+                c.consts.push(ce[k])
+            }
+        },
         _ => return .None,
     }
-    let sw_targets = collect_switch_targets(vm, const_elems.view_of())
-    let q = match decode_bytecode_impl(
-        vm.strings[bsi].bytes.view_of(),
-        const_elems.view_of(),
+    let cs_u = const_start.to_u64()
+    let sw_targets = collect_switch_targets(vm, c.consts.view_of()[cs_u..cs_u + const_len])
+    let raw_bs = vm.strings[bsi].bytes.view_of()
+    let bs_hash = fnv1a_bytes(raw_bs)
+    let sc = std.mem.replace(mut c.decode_scratch, BcDecodeScratch.new())
+    let dec_res = decode_bytecode_scratch(
+        raw_bs,
+        c.consts.view_of()[cs_u..cs_u + const_len],
         maxdepth,
         0,
-        sw_targets.view_of()
-    ) {
-        .Ok(qc) => qc,
-        .Err(_) => return .None,
+        sw_targets.view_of(),
+        mut sc
+    )
+    match dec_res {
+        .Ok(dec) => {
+            let eff_max = dec.0
+            let has_sw = dec.1
+            if has_sw && sw_targets.is_empty() {
+                c.decode_scratch = move sc
+                c.consts.truncate(cs_u)
+                let const_elems: Vec<u64> = match vm.veclikes[cvi] {
+                    .Vector(ce) => ce.clone(),
+                    _ => return .None,
+                }
+                let q = match decode_bytecode_impl(raw_bs, const_elems.view_of(), maxdepth, 0, sw_targets.view_of()) {
+                    .Ok(qc) => qc,
+                    .Err(_) => return .None,
+                }
+                validate_switch_targets(vm, mut q)
+                vm.watch_bc_objs(std.u64.MAX, bsi, cvi)
+                let midx = c.append_quickcode(q, std.u64.MAX, bsi, cvi, 0, 0, META_FLAG_HAS_SWITCH)
+                c.meta_bs_hashes[midx.to_u64()] = bs_hash
+                return .Some(midx)
+            }
+            let flags: u16 = if has_sw { META_FLAG_HAS_SWITCH } else { 0 }
+            vm.watch_bc_objs(std.u64.MAX, bsi, cvi)
+            let midx = c.append_from_scratch(
+                sc, raw_bs.len(), const_start, const_len.to_u32(), eff_max, 0, has_sw,
+                std.u64.MAX, bsi, cvi, bs_hash, 0, 0, flags
+            )
+            c.decode_scratch = move sc
+            .Some(midx)
+        },
+        .Err(_) => {
+            c.decode_scratch = move sc
+            c.consts.truncate(cs_u)
+            .None
+        },
     }
-    let flags: u16 = if q.has_switch { META_FLAG_HAS_SWITCH } else { 0 }
-    if q.has_switch && sw_targets.is_empty() {
-        validate_switch_targets(vm, mut q)
-    }
-    vm.watch_bc_objs(std.u64.MAX, bsi, cvi)
-    .Some(c.append_quickcode(q, std.u64.MAX, bsi, cvi, 0, 0, flags))
 }
 
 // =========================================================================
@@ -3605,6 +3920,32 @@ priv fn flatten_apply_to_arg_stack(
     .None
 }
 
+@inline(always)
+priv fn subr_can_reenter_bc(sid: u32) -> bool {
+    sid == 164
+        || (sid >= 326 && sid <= 330)
+        || sid == 500 || sid == 501
+        || sid == 526 || sid == 528
+        || sid == 590 || sid == 591
+        || sid == 1068 || sid == 1069
+        || sid == 1142
+        || (sid >= 1144 && sid <= 1147)
+        || sid == 1178
+        || sid == 1779
+}
+
+@inline(always)
+priv fn sync_bc_epochs_after_call(mut cache: BcCache, mut st: BcLoopState, vm: runtime.gc.Vm, prev_gc: u64, prev_mut: u64) {
+    if cache.gc_epoch != vm.gc_epoch || cache.mut_epoch != vm.mut_epoch {
+        cache.sync_epochs(vm, false)
+    }
+    if prev_gc != vm.gc_epoch || prev_mut != vm.mut_epoch {
+        st.last_vi = std.u64.MAX
+        st.last_closure_val = runtime.value.V_UNBOUND
+        st.last_sym_val = runtime.value.V_UNBOUND
+    }
+}
+
 priv fn dispatch_call_external(
     mut vm: runtime.gc.Vm,
     mut cache: BcCache,
@@ -3724,7 +4065,16 @@ priv fn dispatch_call_external(
         runtime.eval.bt_pop(mut vm, btm)
         return res
     }
-    runtime.eval.funcall(mut vm, orig_fun, args)
+    vm.bc_active_depth += 1
+    let lent = std.mem.replace(mut cache, BcCache.empty())
+    vm.bc_caches.push(move lent)
+    let fc_res = runtime.eval.funcall(mut vm, orig_fun, args)
+    cache = match try vm.bc_caches.pop() {
+        .Ok(c_back) => c_back,
+        .Err(_) => BcCache.new(),
+    }
+    if vm.bc_active_depth > 0 { vm.bc_active_depth -= 1 }
+    fc_res
 }
 
 /// Runs a single popped `BcUnwind` entry.
@@ -4021,6 +4371,7 @@ priv fn resolve_tmpl_in_place(
         nonrest: ar.1,
         flags: flags | inh_flags,
     })
+    c.meta_bs_hashes.push(if tidx < c.meta_bs_hashes.len() { c.meta_bs_hashes[tidx] } else { fnv1a_bytes(vm.strings[bsi].bytes.view_of()) })
     if inherit_jit {
         let want = c.metas.len()
         while c.jit_code_ptrs.len() < want {
@@ -5897,17 +6248,27 @@ priv fn call_slow_path(
                         }
                     }
                 }
-                let cres = runtime.eval.eval_builtin(mut vm, subr_id, arg_base, subr_nargs)
+                let prev_gc = vm.gc_epoch
+                let prev_mut = vm.mut_epoch
+                let cres = if subr_can_reenter_bc(subr_id) {
+                    vm.bc_active_depth += 1
+                    let lent_c = std.mem.replace(mut cache, BcCache.empty())
+                    vm.bc_caches.push(move lent_c)
+                    let r = runtime.eval.eval_builtin(mut vm, subr_id, arg_base, subr_nargs)
+                    cache = match try vm.bc_caches.pop() {
+                        .Ok(c_back) => c_back,
+                        .Err(_) => BcCache.new(),
+                    }
+                    if vm.bc_active_depth > 0 { vm.bc_active_depth -= 1 }
+                    r
+                } else {
+                    runtime.eval.eval_builtin(mut vm, subr_id, arg_base, subr_nargs)
+                }
                 if need_bt {
                     runtime.eval.bt_pop(mut vm, (bt_mark_f, bt_mark_a))
                 }
                 vm.arg_stack.truncate(arg_base)
-                if cache.gc_epoch != vm.gc_epoch || cache.mut_epoch != vm.mut_epoch {
-                    cache.sync_epochs(vm, false)
-                    st.last_vi = std.u64.MAX
-                    st.last_closure_val = runtime.value.V_UNBOUND
-                    st.last_sym_val = runtime.value.V_UNBOUND
-                }
+                sync_bc_epochs_after_call(mut cache, mut st, vm, prev_gc, prev_mut)
                 st.bc_cap = vm.bc_stack.len()
                 st.max_depth = max_eval_depth(vm)
                 st.fp_limit = if st.max_depth > st.init_depth + 1 { (st.max_depth - st.init_depth - 1).to_u64() } else { 0 }
@@ -6060,15 +6421,12 @@ priv fn call_slow_path(
         }
     }
 
+    let prev_gc2 = vm.gc_epoch
+    let prev_mut2 = vm.mut_epoch
     let tmp_args: Vec<u64> = Vec.with_capacity(nargs)
     for i in 0..nargs { tmp_args.push(vm.bc_stack[fn_slot + 1 + i]) }
     let cres = dispatch_call_external(mut vm, mut cache, fn_val, tmp_args.view_of(), st.init_depth + st.fp.to_u32() + 1)
-    if cache.gc_epoch != vm.gc_epoch || cache.mut_epoch != vm.mut_epoch {
-        cache.sync_epochs(vm, false)
-        st.last_vi = std.u64.MAX
-        st.last_closure_val = runtime.value.V_UNBOUND
-        st.last_sym_val = runtime.value.V_UNBOUND
-    }
+    sync_bc_epochs_after_call(mut cache, mut st, vm, prev_gc2, prev_mut2)
     st.bc_cap = vm.bc_stack.len()
     st.max_depth = max_eval_depth(vm)
     st.fp_limit = if st.max_depth > st.init_depth + 1 { (st.max_depth - st.init_depth - 1).to_u64() } else { 0 }
@@ -6096,6 +6454,8 @@ priv fn return_unwind_slow(
     mut cbase: u64,
     mut sp: u64
 ) -> (bool, Option<runtime.control.Control>) needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let prev_gc = vm.gc_epoch
+    let prev_mut = vm.mut_epoch
     if !st.frame_unwinds_synced { sync_frame_unwinds_cold(mut st) }
     if st.bc_unwinds.len() > st.cur_unwind_base {
         vm.bc_stack_top = sp
@@ -6106,6 +6466,7 @@ priv fn return_unwind_slow(
         if ures is .Some(err_ctrl) {
             st.has_unwinds = !st.bc_unwinds.is_empty() || !st.bc_handlers.is_empty()
                 || vm.specpdl.len().to_u32() > st.init_spec_mark || vm.handlers.len().to_u32() > st.init_handler_mark
+            sync_bc_epochs_after_call(mut cache, mut st, vm, prev_gc, prev_mut)
             return (true, .Some(err_ctrl))
         }
     }
@@ -6121,12 +6482,7 @@ priv fn return_unwind_slow(
     st.has_unwinds = !st.bc_unwinds.is_empty() || !st.bc_handlers.is_empty()
         || vm.specpdl.len().to_u32() > st.init_spec_mark || vm.handlers.len().to_u32() > st.init_handler_mark
     if !st.has_unwinds { st.frame_unwinds_synced = false }
-    if cache.gc_epoch != vm.gc_epoch || cache.mut_epoch != vm.mut_epoch {
-        cache.sync_epochs(vm, false)
-        st.last_vi = std.u64.MAX
-        st.last_closure_val = runtime.value.V_UNBOUND
-        st.last_sym_val = runtime.value.V_UNBOUND
-    }
+    sync_bc_epochs_after_call(mut cache, mut st, vm, prev_gc, prev_mut)
     if st.fp > 0 {
         if (st.frames[st.fp - 1].ret_pc & 0x40000000u32) != 0 {
             return step_inline_map_ret_vm(mut vm, mut cache, mut st, ret_val, mut pc, mut end_pc, mut cbase, mut sp)
@@ -6993,15 +7349,12 @@ priv fn handle_non_local(
                     vm.bt_frames.push(runtime.gc.BtFrame { fun: fval, arg_off: aoff, arg_len: 0, evald: true, lex_base: 0u32, lex_end: 0u32, spec_idx: vm.specpdl.len().to_u32() })
                 }
             }
+            let prev_gc_hb = vm.gc_epoch
+            let prev_mut_hb = vm.mut_epoch
             push_bc_err_op_frame(mut vm, err_qop, err_arg, sp)
             active_ctrl = runtime.eval.maybe_run_handler_binds(mut vm, sym, data)
             runtime.eval.bt_pop(mut vm, (bt_mark_f, bt_mark_a))
-            if cache.gc_epoch != vm.gc_epoch || cache.mut_epoch != vm.mut_epoch {
-                cache.sync_epochs(vm, false)
-                st.last_vi = std.u64.MAX
-                st.last_closure_val = runtime.value.V_UNBOUND
-                st.last_sym_val = runtime.value.V_UNBOUND
-            }
+            sync_bc_epochs_after_call(mut cache, mut st, vm, prev_gc_hb, prev_mut_hb)
         }
     }
     while true {
@@ -7023,16 +7376,13 @@ priv fn handle_non_local(
                     .Ok(v) => { vm.roots_stack.push(v) },
                     _ => (),
                 }
+                let prev_gc_u1 = vm.gc_epoch
+                let prev_mut_u1 = vm.mut_epoch
                 if run_one_bc_unwind(mut vm, mut cache, u, st.init_depth + st.fp.to_u32()) is .Some(override_c) {
                     active_ctrl = override_c
                 }
                 vm.roots_stack.truncate(urm)
-                if cache.gc_epoch != vm.gc_epoch || cache.mut_epoch != vm.mut_epoch {
-                    cache.sync_epochs(vm, false)
-                    st.last_vi = std.u64.MAX
-                    st.last_closure_val = runtime.value.V_UNBOUND
-                    st.last_sym_val = runtime.value.V_UNBOUND
-                }
+                sync_bc_epochs_after_call(mut cache, mut st, vm, prev_gc_u1, prev_mut_u1)
                 continue
             }
             st.bc_handlers.truncate(top_h_idx)
@@ -7081,16 +7431,13 @@ priv fn handle_non_local(
                 .Ok(v) => { vm.roots_stack.push(v) },
                 _ => (),
             }
+            let prev_gc_u2 = vm.gc_epoch
+            let prev_mut_u2 = vm.mut_epoch
             if run_one_bc_unwind(mut vm, mut cache, u, st.init_depth + st.fp.to_u32()) is .Some(override_c) {
                 active_ctrl = override_c
             }
             vm.roots_stack.truncate(urm2)
-            if cache.gc_epoch != vm.gc_epoch || cache.mut_epoch != vm.mut_epoch {
-                cache.sync_epochs(vm, false)
-                st.last_vi = std.u64.MAX
-                st.last_closure_val = runtime.value.V_UNBOUND
-                st.last_sym_val = runtime.value.V_UNBOUND
-            }
+            sync_bc_epochs_after_call(mut cache, mut st, vm, prev_gc_u2, prev_mut_u2)
             continue
         }
 
@@ -8657,26 +9004,20 @@ priv fn call_veclike_or_slow(
             if eff_nargs > 3 { vm.bc_stack[arg_start + 3] } else { runtime.value.V_NIL },
         ]
         if !vm.host.is_empty() && !vm.host[0].modules.is_empty() && core.host.is_module_function(vm, tf) {
+            let prev_gc_m = vm.gc_epoch
+            let prev_mut_m = vm.mut_epoch
             let mres = core.host.call_module_function(mut vm, eff_fn_val, tf, margs[0..eff_nargs])
-            if cache.gc_epoch != vm.gc_epoch || cache.mut_epoch != vm.mut_epoch {
-                cache.sync_epochs(vm, false)
-                st.last_vi = std.u64.MAX
-                st.last_closure_val = runtime.value.V_UNBOUND
-                st.last_sym_val = runtime.value.V_UNBOUND
-            }
+            sync_bc_epochs_after_call(mut cache, mut st, vm, prev_gc_m, prev_mut_m)
             return match mres {
                 .Ok(mv) => { vm.bc_stack[fn_slot] = mv; sp = fn_slot + 1; .None },
                 other => .Some(other),
             }
         }
         if compiler.native_comp.is_native_comp_function(vm, tf) {
+            let prev_gc_n = vm.gc_epoch
+            let prev_mut_n = vm.mut_epoch
             let nres = compiler.native_comp.call_native_comp_function(mut vm, tf, margs[0..eff_nargs])
-            if cache.gc_epoch != vm.gc_epoch || cache.mut_epoch != vm.mut_epoch {
-                cache.sync_epochs(vm, false)
-                st.last_vi = std.u64.MAX
-                st.last_closure_val = runtime.value.V_UNBOUND
-                st.last_sym_val = runtime.value.V_UNBOUND
-            }
+            sync_bc_epochs_after_call(mut cache, mut st, vm, prev_gc_n, prev_mut_n)
             return match nres {
                 .Ok(nv) => { vm.bc_stack[fn_slot] = nv; sp = fn_slot + 1; .None },
                 other => .Some(other),
@@ -12740,17 +13081,14 @@ priv fn exec_bytecode_loop_inner(
             let was_has_unwinds = st.has_unwinds
             let c_arg = if cold_qop != qop { 0u32 } else { arg }
             let c_aux = if cold_qop != qop { 0u32 } else { aux }
+            let prev_gc_c = vm.gc_epoch
+            let prev_mut_c = vm.mut_epoch
             non_local = exec_cold_op(
                 mut vm, mut cache, cold_qop, c_arg, c_aux, st.cur_meta_idx, cbase, st.base_sp,
                 mut sp, mut pc, mut st.bc_handlers, mut st.bc_unwinds,
                 st.cur_handler_base, st.cur_unwind_base, st.cur_spec_mark, st.cur_handler_mark, st.init_depth + st.fp.to_u32()
             )
-            if cache.gc_epoch != vm.gc_epoch || cache.mut_epoch != vm.mut_epoch {
-                cache.sync_epochs(vm, false)
-                st.last_vi = std.u64.MAX
-                st.last_closure_val = runtime.value.V_UNBOUND
-                st.last_sym_val = runtime.value.V_UNBOUND
-            }
+            sync_bc_epochs_after_call(mut cache, mut st, vm, prev_gc_c, prev_mut_c)
             let now_has_unwinds = !st.bc_unwinds.is_empty() || !st.bc_handlers.is_empty()
                 || vm.specpdl.len().to_u32() > st.init_spec_mark || vm.handlers.len().to_u32() > st.init_handler_mark
             if !was_has_unwinds && now_has_unwinds {
@@ -12829,15 +13167,58 @@ pub fn exec_bytecode(mut vm: runtime.gc.Vm, code: QuickCode, args: [u64]) -> run
     for ci in 0..q.consts.len() {
         vm.roots_stack.push(q.consts[ci])
     }
-    let cache = BcCache.new()
-    cache.gc_epoch = vm.gc_epoch
-    cache.mut_epoch = vm.mut_epoch
+    let cache = pop_bc_cache(mut vm)
+    if vm.bc_active_depth == 0 && (cache.insns.len() > 1048576 || cache.metas.len() > 16384) {
+        for ji in 0..cache.jit_code_ptrs.len() {
+            retire_jit_ptr_unique(mut cache.jit_retired, cache.jit_code_ptrs[ji], cache.jit_code_lens[ji])
+        }
+        for ri in 0..cache.jit_retired.len() {
+            let rp = cache.jit_retired[ri]
+            abi.bridge.AbiBridge.jit_free(rp.0, rp.1)
+        }
+        cache.jit_code_ptrs.clear()
+        cache.jit_code_lens.clear()
+        cache.jit_off_starts.clear()
+        cache.jit_pc_offsets.clear()
+        cache.jit_hits.clear()
+        cache.jit_retired.clear()
+        for hi in 0..BC_HASH_SIZE {
+            cache.vi_hash[hi] = 0
+            cache.bc_hash[hi] = 0
+            cache.tmpl_hash[hi] = 0
+        }
+        cache.insns.clear()
+        cache.consts.clear()
+        cache.entry_depths.clear()
+        cache.byte_to_insn.clear()
+        cache.metas.clear()
+        cache.meta_bs_hashes.clear()
+        cache.bt_sym_cache.clear()
+        cache.active_floor = 0
+    }
+    vm.bc_active_depth += 1
     let flags: u16 = if q.has_switch { META_FLAG_HAS_SWITCH } else { 0 }
     let meta_idx = cache.append_quickcode(q, std.u64.MAX, std.u64.MAX, std.u64.MAX, 0, 0, flags)
     let res = exec_bytecode_loop(mut vm, mut cache, meta_idx, args, 0)
-    for ji in 0..cache.jit_code_ptrs.len() {
-        let jp = cache.jit_code_ptrs[ji]
-        if jp > 1 && cache.jit_code_lens[ji] > 0 { abi.bridge.AbiBridge.jit_free(jp, cache.jit_code_lens[ji]) }
+    if vm.bc_active_depth > 0 {
+        vm.bc_active_depth -= 1
+    }
+    for ri in 0..cache.jit_retired.len() {
+        let rp = cache.jit_retired[ri]
+        abi.bridge.AbiBridge.jit_free(rp.0, rp.1)
+    }
+    cache.jit_retired.clear()
+    if vm.bc_active_depth > 0 || vm.bc_caches.len() < 4 {
+        vm.bc_caches.push(move cache)
+    } else {
+        let drop_ptrs: Vec<(u64, u64)> = Vec.new()
+        for ji in 0..cache.jit_code_ptrs.len() {
+            retire_jit_ptr_unique(mut drop_ptrs, cache.jit_code_ptrs[ji], cache.jit_code_lens[ji])
+        }
+        for di in 0..drop_ptrs.len() {
+            let dp = drop_ptrs[di]
+            abi.bridge.AbiBridge.jit_free(dp.0, dp.1)
+        }
     }
     vm.roots_stack.truncate(rmark)
     res

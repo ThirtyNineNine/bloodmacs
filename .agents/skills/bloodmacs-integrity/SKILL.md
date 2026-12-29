@@ -33,9 +33,9 @@ This skill exists because an earlier run produced ~45,000 lines of unwired libra
    - Pre-creating untracked `??` directories for future tasks (`gui/` with 0 X11/Wayland/FFI calls, `compiler_native/` with 0 native codegen, etc.).
    - **Rule:** Work ONLY on the current active task/phase. Never pre-write future tasks. Never write "in-memory struct" fakes for OS/GUI/native-comp layers.
 
-6. **Hand-Invented Progress / Parity Numbers:**
-   - Writing "88%" or "100%" in `README.md` or `TODO.md` by hand from internal checkboxes.
-   - **Rule:** Every parity number in `README.md` MUST come verbatim from running `scripts/parity_report.sh` against real `./artifacts/tools/bloodmacs` on `emacs/test/` and real Doom.
+6. **Hand-Invented Progress / Parity Numbers & "DEFUN 100% = Parity" Fallacy:**
+   - Writing "80% ready", "88%", or "100%" in chat, `README.md`, or `TODO.md` by hand from internal checkboxes or DEFUN registration counts alone.
+   - **Rule:** NEVER conflate `1,516/1,516 DEFUN` registration with full engine/UI parity. Every parity report MUST come verbatim from running `python3 scripts/engine_parity_audit.py` (which machine-extracts `DEFUN`, `face-list`, `features`, `frame-parameters`, `system-configuration-features`, `error-message`, `defvar` types, `emacs/src/*.c` C-invoked hooks & `*-function(s)` callbacks, and `xdisp.c` render properties, printing both per-layer breakdowns and the equal-weight composite `TOTAL PARITY %` + bottleneck layer). Public `README.md` numbers MUST come from `./scripts/parity_report.sh`.
 
 ---
 

@@ -1689,17 +1689,188 @@ priv fn push_char_table_pairs(vm: Vm, ca: u64, cb: u64, mut sa: Vec<u64>, mut sb
     }
 }
 
+@inline(always)
+priv fn veclike_structural_tag(d: runtime.pool.VecLikeData) -> u8 {
+    match d {
+        .Vector(_) => 1,
+        .Record(_) => 2,
+        .Closure(_) => 3,
+        .CharTable(_) => 4,
+        .Overlay(_) => 5,
+        .BoolVector { .. } => 6,
+        .Marker(_) => 7,
+        _ => 0,
+    }
+}
+
 /// Iterative, cycle-safe, liveness-checked structural `equal` matching GNU Emacs 32.0.50:
 /// - Handles cyclic cons/vector/record/closure/char-table graphs via coinductive visited pair set (returns `true` on bisimilar cycles!).
 /// - Respects multibyte vs unibyte parity: equal if identical bytes AND (same multibyte flag OR pure ASCII).
+/// - Zero-allocation fast path for strings, `SymWithPos`, immediates, symbols, numbers (including unequal bignums),
+///   markers, bool-vectors, non-container handles, and mismatched tags.
 pub fn Vm.equal(vm: Vm, a0: u64, b0: u64) -> bool {
     if vm.eql(a0, b0) { return true }
+    if runtime.value.is_str(a0) && runtime.value.is_str(b0) {
+        let ia = runtime.value.as_idx(a0)
+        let ib = runtime.value.as_idx(b0)
+        if ia >= vm.strings.len() || ib >= vm.strings.len() { return false }
+        if !vm.strings[ia].alive || !vm.strings[ib].alive { return false }
+        let ba = vm.strings[ia].bytes.view_of()
+        let bb = vm.strings[ib].bytes.view_of()
+        if !ba.eq(bb) { return false }
+        if vm.strings[ia].multibyte != vm.strings[ib].multibyte && !all_ascii(ba) {
+            return false
+        }
+        return true
+    }
+    if vm.has_sympos && (is_sym_with_pos(vm, a0) || is_sym_with_pos(vm, b0)) {
+        if symbols_with_pos_is_enabled(vm) {
+            return strip_sym_pos(vm, a0) == strip_sym_pos(vm, b0)
+        }
+        if !is_sym_with_pos(vm, a0) || !is_sym_with_pos(vm, b0) { return false }
+        let ia = runtime.value.as_idx(a0)
+        let ib = runtime.value.as_idx(b0)
+        return match vm.veclikes[ia] {
+            .SymWithPos { sym: sym_a, pos: pos_a } => match vm.veclikes[ib] {
+                .SymWithPos { sym: sym_b, pos: pos_b } => sym_a == sym_b && pos_a == pos_b,
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+    if runtime.value.is_cons(a0) && runtime.value.is_cons(b0) {
+        return vm.equal_containers(a0, b0)
+    }
+    if runtime.value.is_veclike(a0) && runtime.value.is_veclike(b0) {
+        let ia = runtime.value.as_idx(a0)
+        let ib = runtime.value.as_idx(b0)
+        if ia >= vm.veclikes.len() || ib >= vm.veclikes.len() { return false }
+        let ta = veclike_structural_tag(vm.veclikes[ia])
+        let tb = veclike_structural_tag(vm.veclikes[ib])
+        if ta == 0 || ta != tb { return false }
+        if ta == 6 {
+            return match vm.veclikes[ia] {
+                .BoolVector { len: la, bytes: ba } => match vm.veclikes[ib] {
+                    .BoolVector { len: lb, bytes: bb } => {
+                        if la != lb { return false }
+                        let nbytes = (la + 7) / 8
+                        if ba.len() < nbytes || bb.len() < nbytes { return false }
+                        let full = la / 8
+                        for k in 0..full {
+                            if ba[k] != bb[k] { return false }
+                        }
+                        let rem = la % 8
+                        if rem > 0 {
+                            let mask = ((1u64 << rem) - 1u64).to_u8()
+                            if (ba[full] & mask) != (bb[full] & mask) { return false }
+                        }
+                        true
+                    },
+                    _ => false,
+                },
+                _ => false,
+            }
+        }
+        if ta == 7 {
+            return match vm.veclikes[ia] {
+                .Marker(ma) => match vm.veclikes[ib] {
+                    .Marker(mb) => {
+                        if vm.host.len() == 0 { return false }
+                        let ba = vm.host[0].buffers.markers.buf_id(ma)
+                        let bb = vm.host[0].buffers.markers.buf_id(mb)
+                        if ba != bb { return false }
+                        ba == editor.marker.MARKER_NO_BUF
+                            || vm.host[0].buffers.markers.charpos(ma) == vm.host[0].buffers.markers.charpos(mb)
+                    },
+                    _ => false,
+                },
+                _ => false,
+            }
+        }
+        return vm.equal_containers(a0, b0)
+    }
+    false
+}
+
+@inline(always)
+priv fn equal_str_inline(vm: Vm, a: u64, b: u64) -> bool {
+    let ia = runtime.value.as_idx(a)
+    let ib = runtime.value.as_idx(b)
+    if ia >= vm.strings.len() || ib >= vm.strings.len() { return false }
+    if !vm.strings[ia].alive || !vm.strings[ib].alive { return false }
+    let ba = vm.strings[ia].bytes.view_of()
+    let bb = vm.strings[ib].bytes.view_of()
+    if !ba.eq(bb) { return false }
+    if vm.strings[ia].multibyte != vm.strings[ib].multibyte && !all_ascii(ba) {
+        return false
+    }
+    true
+}
+
+@inline(never)
+priv fn Vm.equal_containers(vm: Vm, a0: u64, b0: u64) -> bool {
+    // Zero-allocation fast path for shallow flat cons chains (< 32 cells with
+    // eq/string/immediate elements), avoiding Vec + Set heap allocations on 99% of calls.
+    let cur_a = a0
+    let cur_b = b0
+    if runtime.value.is_cons(cur_a) && runtime.value.is_cons(cur_b) {
+        let csteps: u32 = 0
+        while csteps < 32 && runtime.value.is_cons(cur_a) && runtime.value.is_cons(cur_b) {
+            if cur_a == cur_b { return true }
+            let ia = runtime.value.as_cons_idx(cur_a)
+            let ib = runtime.value.as_cons_idx(cur_b)
+            if ia >= vm.cons.len() || ib >= vm.cons.len() { return false }
+            if is_cons_free(vm, ia) || is_cons_free(vm, ib) { return false }
+            let ca = vm.cons[ia]
+            let cb = vm.cons[ib]
+            let ha = ca.car
+            let hb = cb.car
+            if ha == hb {
+                cur_a = ca.cdr
+                cur_b = cb.cdr
+                csteps += 1
+                continue
+            }
+            if runtime.value.is_str(ha) && runtime.value.is_str(hb) {
+                if !equal_str_inline(vm, ha, hb) { return false }
+                cur_a = ca.cdr
+                cur_b = cb.cdr
+                csteps += 1
+                continue
+            }
+            if !vm.has_sympos
+                && !(runtime.value.is_cons(ha) && runtime.value.is_cons(hb))
+                && !(runtime.value.is_veclike(ha) && runtime.value.is_veclike(hb))
+            {
+                if !vm.eql(ha, hb) { return false }
+                cur_a = ca.cdr
+                cur_b = cb.cdr
+                csteps += 1
+                continue
+            }
+            break
+        }
+        if csteps < 32 {
+            if cur_a == cur_b { return true }
+            if vm.eql(cur_a, cur_b) { return true }
+            if runtime.value.is_str(cur_a) && runtime.value.is_str(cur_b) {
+                return equal_str_inline(vm, cur_a, cur_b)
+            }
+            if !vm.has_sympos
+                && !(runtime.value.is_cons(cur_a) && runtime.value.is_cons(cur_b))
+                && !(runtime.value.is_veclike(cur_a) && runtime.value.is_veclike(cur_b))
+            {
+                return false
+            }
+        }
+    }
     let swp_state: u8 = 0
     let sa: Vec<u64> = Vec.with_capacity(16)
     let sb: Vec<u64> = Vec.with_capacity(16)
     let seen: Set<(u64, u64)> = Set.new()
-    sa.push(a0)
-    sb.push(b0)
+    let work_steps: u32 = 0
+    sa.push(cur_a)
+    sb.push(cur_b)
     while !sa.is_empty() {
         let a = sa.pop() ?? break
         let b = sb.pop() ?? break
@@ -1732,7 +1903,8 @@ pub fn Vm.equal(vm: Vm, a0: u64, b0: u64) -> bool {
             if is_cons_free(vm, ia) || is_cons_free(vm, ib) { return false }
             let ca = vm.cons[ia]
             let cb = vm.cons[ib]
-            if !seen.insert((a, b)) { continue }
+            if work_steps >= 32 && !seen.insert((a, b)) { continue }
+            work_steps += 1
             sa.push(ca.cdr); sb.push(cb.cdr)
             sa.push(ca.car); sb.push(cb.car)
         } else if runtime.value.is_str(a) && runtime.value.is_str(b) {
@@ -1755,7 +1927,8 @@ pub fn Vm.equal(vm: Vm, a0: u64, b0: u64) -> bool {
                     .Vector(eb) => {
                         let n = ea.len()
                         if n != eb.len() { return false }
-                        if !seen.insert((a, b)) { continue }
+                        if work_steps >= 32 && !seen.insert((a, b)) { continue }
+                        work_steps += 1
                         for k in 0..n {
                             let j = n - 1 - k
                             sa.push(ea[j])
@@ -1768,7 +1941,8 @@ pub fn Vm.equal(vm: Vm, a0: u64, b0: u64) -> bool {
                     .Record(eb) => {
                         let n = ea.len()
                         if n != eb.len() { return false }
-                        if !seen.insert((a, b)) { continue }
+                        if work_steps >= 32 && !seen.insert((a, b)) { continue }
+                        work_steps += 1
                         for k in 0..n {
                             let j = n - 1 - k
                             sa.push(ea[j])
@@ -1781,7 +1955,8 @@ pub fn Vm.equal(vm: Vm, a0: u64, b0: u64) -> bool {
                     .Closure(eb) => {
                         let n = ea.len()
                         if n != eb.len() { return false }
-                        if !seen.insert((a, b)) { continue }
+                        if work_steps >= 32 && !seen.insert((a, b)) { continue }
+                        work_steps += 1
                         for k in 0..n {
                             let j = n - 1 - k
                             sa.push(ea[j])
@@ -1796,7 +1971,8 @@ pub fn Vm.equal(vm: Vm, a0: u64, b0: u64) -> bool {
                         let cb = cid_b.to_u64()
                         if ca >= vm.char_tables.len() || cb >= vm.char_tables.len() { return false }
                         if vm.char_tables[ca].extras.len() != vm.char_tables[cb].extras.len() { return false }
-                        if !seen.insert((a, b)) { continue }
+                        if work_steps >= 32 && !seen.insert((a, b)) { continue }
+                        work_steps += 1
                         push_char_table_pairs(vm, ca, cb, mut sa, mut sb)
                     },
                     _ => return false,

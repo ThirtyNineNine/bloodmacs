@@ -106,9 +106,34 @@ priv fn wrong_arity() -> runtime.control.Control {
     .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
 }
 
-@inline(always)
-priv fn wrong_type(v: u64) -> runtime.control.Control {
-    .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: v }
+@inline(never)
+priv fn sig_wrong_type_pred(mut vm: runtime.gc.Vm, pred_name: str, val: u64) -> runtime.control.Control {
+    let rmark = vm.roots_stack.len()
+    vm.roots_stack.push(val)
+    let psym = match runtime.obarray.intern_str(mut vm, pred_name) {
+        .Ok(s) => s,
+        .Err(he) => {
+            vm.roots_stack.truncate(rmark)
+            return sig_heap_err(he)
+        },
+    }
+    let live_val = vm.roots_stack[rmark]
+    let tail = match vm.alloc_cons(live_val, runtime.value.V_NIL) {
+        .Ok(c) => c,
+        .Err(he) => {
+            vm.roots_stack.truncate(rmark)
+            return sig_heap_err(he)
+        },
+    }
+    let data = match vm.alloc_cons(psym, tail) {
+        .Ok(c) => c,
+        .Err(he) => {
+            vm.roots_stack.truncate(rmark)
+            return sig_heap_err(he)
+        },
+    }
+    vm.roots_stack.truncate(rmark)
+    .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: data }
 }
 
 @inline(always)
@@ -290,9 +315,9 @@ priv fn extract_lisp_str(vm: runtime.gc.Vm, v: u64) -> Option<str> {
 
 @overflow(wrap)
 priv fn plist_put_sym(mut vm: runtime.gc.Vm, sym: u64, prop: u64, val: u64) -> runtime.control.Control {
-    let .Some(sid) = unwrap_sym_id(vm, sym) else { return wrong_type(sym) }
+    let .Some(sid) = unwrap_sym_id(vm, sym) else { return sig_wrong_type_pred(mut vm, "symbolp", sym) }
     let si = sid.to_u64()
-    if si >= vm.syms.len() { return wrong_type(sym) }
+    if si >= vm.syms.len() { return sig_wrong_type_pred(mut vm, "symbolp", sym) }
     let plist = vm.syms[si].plist
     let cur = plist
     let prev_val_cell = runtime.value.V_NIL
@@ -302,7 +327,7 @@ priv fn plist_put_sym(mut vm: runtime.gc.Vm, sym: u64, prop: u64, val: u64) -> r
         let k = vm.car_fast(cur)
         let rest = vm.cdr_fast(cur)
         if !runtime.value.is_cons(rest) {
-            return wrong_type(plist)
+            return sig_wrong_type_pred(mut vm, "plistp", plist)
         }
         if k == prop {
             vm.cons[runtime.value.as_cons_idx(rest)].car = val
@@ -319,7 +344,7 @@ priv fn plist_put_sym(mut vm: runtime.gc.Vm, sym: u64, prop: u64, val: u64) -> r
         }
     }
     if cur != runtime.value.V_NIL {
-        return wrong_type(plist)
+        return sig_wrong_type_pred(mut vm, "plistp", plist)
     }
     let c2 = match vm.alloc_cons(val, runtime.value.V_NIL) {
         .Ok(c) => c,
@@ -490,13 +515,13 @@ priv fn overriding_plist_env_val_slow(vm: runtime.gc.Vm) -> u64 {
 }
 
 @overflow(wrap)
-priv fn subr_get(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+priv fn subr_get(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
     if arg_len != 2 { return wrong_arity() }
     let sym = vm.arg_stack[arg_base]
     let prop = vm.arg_stack[arg_base + 1]
-    let .Some(sid) = unwrap_sym_id(vm, sym) else { return wrong_type(sym) }
+    let .Some(sid) = unwrap_sym_id(vm, sym) else { return sig_wrong_type_pred(mut vm, "symbolp", sym) }
     let si = sid.to_u64()
-    if si >= vm.syms.len() { return wrong_type(sym) }
+    if si >= vm.syms.len() { return sig_wrong_type_pred(mut vm, "symbolp", sym) }
     let bare_sym = runtime.symbol.sym_val_of(sid)
     let ov_env = overriding_plist_env_val(vm)
     if runtime.value.is_cons(ov_env) {
@@ -650,7 +675,7 @@ priv fn subr_intern_soft(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> 
                         }
                     }
                 } else { return .Ok(runtime.value.V_NIL) }
-            } else { return wrong_type(v) }
+            } else { return sig_wrong_type_pred(mut vm, "stringp", v) }
             return match runtime.tables.gethash(vm, ht, key_v, runtime.value.V_UNBOUND) {
                 .Ok(found) => {
                     if found == runtime.value.V_UNBOUND { .Ok(runtime.value.V_NIL) }
@@ -665,7 +690,7 @@ priv fn subr_intern_soft(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> 
     }
     if runtime.value.is_str(v) {
         let si = runtime.value.as_idx(v)
-        if si >= vm.strings.len() || !vm.strings[si].alive { return wrong_type(v) }
+        if si >= vm.strings.len() || !vm.strings[si].alive { return sig_wrong_type_pred(mut vm, "stringp", v) }
         if !vm.strings[si].multibyte {
             let has_hi = false
             let n = vm.strings[si].bytes.len()
@@ -702,7 +727,7 @@ priv fn subr_intern_soft(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> 
         }
         return .Ok(runtime.value.V_NIL)
     }
-    wrong_type(v)
+    sig_wrong_type_pred(mut vm, "stringp", v)
 }
 
 priv fn subr_indirect_function(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
@@ -904,7 +929,7 @@ priv fn subr_defalias(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> run
     if arg_len < 2 || arg_len > 3 { return wrong_arity() }
     let sym_arg = vm.arg_stack[arg_base]
     let def = vm.arg_stack[arg_base + 1]
-    let .Some(sym) = unwrap_sym_val(vm, sym_arg) else { return wrong_type(sym_arg) }
+    let .Some(sym) = unwrap_sym_val(vm, sym_arg) else { return sig_wrong_type_pred(mut vm, "symbolp", sym_arg) }
     if check_fset_cycle(mut vm, sym, def) is .Some(sig) {
         return sig
     }
@@ -1032,10 +1057,10 @@ priv fn is_builtin_forwarded_var(name: str) -> bool {
 priv fn subr_makunbound(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
     if arg_len != 1 { return wrong_arity() }
     let v_arg = vm.arg_stack[arg_base]
-    let .Some(v) = unwrap_sym_val(vm, v_arg) else { return wrong_type(v_arg) }
-    let .Some(sid) = runtime.symbol.sym_id_of(v) else { return wrong_type(v_arg) }
+    let .Some(v) = unwrap_sym_val(vm, v_arg) else { return sig_wrong_type_pred(mut vm, "symbolp", v_arg) }
+    let .Some(sid) = runtime.symbol.sym_id_of(v) else { return sig_wrong_type_pred(mut vm, "symbolp", v_arg) }
     let si = sid.to_u64()
-    if si >= vm.syms.len() { return wrong_type(v) }
+    if si >= vm.syms.len() { return sig_wrong_type_pred(mut vm, "symbolp", v) }
     if (vm.syms[si].flags & runtime.symbol.SYM_CONSTANT) != 0 {
         return .Signal { sym: runtime.symbol.SYM_SETTING_CONSTANT, data: v }
     }
@@ -1111,7 +1136,7 @@ priv fn subr_unintern(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> run
                         .Err(he) => return sig_heap_err(he),
                     }
                 } else { return .Ok(runtime.value.V_NIL) }
-            } else { return wrong_type(v) }
+            } else { return sig_wrong_type_pred(mut vm, "stringp", v) }
             return match runtime.tables.remhash(mut vm, ht, key_v) {
                 .Ok(removed) => .Ok(bool_val(removed)),
                 .Err(he) => sig_heap_err(he),
@@ -1119,7 +1144,7 @@ priv fn subr_unintern(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> run
         }
     }
     if runtime.value.is_str(v) {
-        let .Some(s) = extract_lisp_str(vm, v) else { return wrong_type(v) }
+        let .Some(s) = extract_lisp_str(vm, v) else { return sig_wrong_type_pred(mut vm, "stringp", v) }
         return .Ok(bool_val(runtime.obarray.unintern_str(mut vm, s)))
     }
     if runtime.symbol.sym_id_of(v) is .Some(sid) {
@@ -1134,7 +1159,7 @@ priv fn subr_unintern(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> run
         }
         return .Ok(runtime.value.V_NIL)
     }
-    wrong_type(v)
+    sig_wrong_type_pred(mut vm, "stringp", v)
 }
 
 // =========================================================================
@@ -1197,7 +1222,7 @@ priv fn char_idx_to_byte(bs: [u8], multibyte: bool, char_idx: u64) -> u64 {
 priv fn subr_read_from_string(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len < 1 || arg_len > 3 { return wrong_arity() }
     let str_v = vm.arg_stack[arg_base]
-    if !runtime.value.is_str(str_v) { return wrong_type(str_v) }
+    if !runtime.value.is_str(str_v) { return sig_wrong_type_pred(mut vm, "stringp", str_v) }
     let si = runtime.value.as_idx(str_v)
     if si >= vm.strings.len() || !vm.strings[si].alive {
         return .Signal { sym: runtime.symbol.SYM_ERROR, data: str_v }
@@ -1226,7 +1251,7 @@ priv fn subr_read_from_string(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64
                 return args_out_of_range(sv)
             } else {
                 vm.strings[si].bytes = move raw_bytes
-                return wrong_type(sv)
+                return sig_wrong_type_pred(mut vm, "integerp", sv)
             }
         }
     }
@@ -1248,7 +1273,7 @@ priv fn subr_read_from_string(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64
                 return args_out_of_range(ev)
             } else {
                 vm.strings[si].bytes = move raw_bytes
-                return wrong_type(ev)
+                return sig_wrong_type_pred(mut vm, "integerp", ev)
             }
         }
     }
@@ -1494,7 +1519,7 @@ priv fn subr_prin1_to_string(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64)
 
 priv fn format_args_to_lisp_str(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> Result<u64, runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     let fmt_v = vm.arg_stack[arg_base]
-    if !runtime.value.is_str(fmt_v) { return .Err(wrong_type(fmt_v)) }
+    if !runtime.value.is_str(fmt_v) { return .Err(sig_wrong_type_pred(mut vm, "stringp", fmt_v)) }
     let si0 = runtime.value.as_idx(fmt_v)
     if si0 >= vm.strings.len() || !vm.strings[si0].alive {
         return .Err(.Signal { sym: runtime.symbol.SYM_ERROR, data: fmt_v })
@@ -1570,119 +1595,97 @@ priv fn std_error_message(sid: u32) -> str {
     ""
 }
 
+// 1:1 GNU Emacs `print.c:1095-1166` (`Ferror_message_string` / `print_error_message`).
 pub fn format_signal_message(vm: runtime.gc.Vm, err_sym_val: u64, err_data: u64) -> Vec<u8> {
-    if err_sym_val == runtime.symbol.sym_val_of(runtime.symbol.SYM_ERROR)
-        && runtime.value.is_cons(err_data)
-    {
-        let first = vm.car_fast(err_data)
-        let rest = vm.cdr_fast(err_data)
-        if runtime.value.is_str(first) {
-            let fsi = runtime.value.as_idx(first)
-            if fsi < vm.strings.len() && vm.strings[fsi].alive {
-                if rest == runtime.value.V_NIL {
-                    return vm.strings[fsi].bytes.clone()
-                }
-                let out = std.bytes.Bytes.with_capacity(64)
-                out.push_bytes(vm.strings[fsi].bytes.view_of())
-                out.push_str(": ")
-                let opts = runtime.printer.opts_prin1()
-                if runtime.value.is_cons(rest) {
-                    let cur = rest
-                    let is_first = true
-                    let steps: u32 = 0
-                    while runtime.value.is_cons(cur) && steps < 256 {
-                        if !is_first { out.push_str(", ") }
-                        is_first = false
-                        runtime.printer.print_into(vm, vm.car_fast(cur), opts, mut out)
-                        cur = vm.cdr_fast(cur)
-                        steps += 1
-                    }
-                    if cur != runtime.value.V_NIL {
-                        if !is_first { out.push_str(", ") }
-                        runtime.printer.print_into(vm, cur, opts, mut out)
-                    }
-                } else {
-                    runtime.printer.print_into(vm, rest, opts, mut out)
-                }
-                return std.bytes.Bytes.into_vec(move out)
-            }
-        }
-    }
     let out = std.bytes.Bytes.with_capacity(64)
-    let has_msg = false
-    let skip_first_data = false
-    if runtime.symbol.sym_id_of(err_sym_val) is .Some(sid) {
+    let errmsg_v = runtime.value.V_NIL
+    let errmsg_fallback: str = ""
+    let tail = err_data
+    let file_error = false
+    let use_princ = false
+
+    if err_sym_val == runtime.symbol.sym_val_of(runtime.symbol.SYM_ERROR) {
+        if runtime.value.is_cons(err_data) {
+            errmsg_v = vm.car_fast(err_data)
+            tail = vm.cdr_fast(err_data)
+        } else {
+            errmsg_v = runtime.value.V_NIL
+            tail = runtime.value.V_NIL
+        }
+    } else if runtime.symbol.sym_id_of(err_sym_val) is .Some(sid) {
         let si = sid.to_u64()
         if si < vm.syms.len() {
-            if runtime.obarray.intern_soft_str(vm, "error-message") is .Some(em_key) {
-                let pl = vm.syms[si].plist
-                let steps: u32 = 0
-                while runtime.value.is_cons(pl) && steps < 256 {
-                    let k = vm.car_fast(pl)
-                    let rest = vm.cdr_fast(pl)
-                    if !runtime.value.is_cons(rest) { break }
-                    if k == em_key {
-                        let mv = vm.car_fast(rest)
-                        if runtime.value.is_str(mv) {
-                            let msi = runtime.value.as_idx(mv)
-                            if msi < vm.strings.len() && vm.strings[msi].alive {
-                                out.push_bytes(vm.strings[msi].bytes.view_of())
-                                has_msg = true
-                            }
+            file_error = sid == runtime.symbol.SYM_FILE_MISSING
+                || sid == runtime.symbol.SYM_FILE_ERROR
+                || runtime.control.condition_matches(vm, sid, runtime.symbol.SYM_FILE_ERROR)
+            let is_user_err = vm.sym_names[si] == "user-error"
+            use_princ = file_error || sid == runtime.symbol.SYM_END_OF_FILE || is_user_err
+
+            if file_error && runtime.value.is_cons(tail) {
+                errmsg_v = vm.car_fast(tail)
+                tail = vm.cdr_fast(tail)
+            } else {
+                if runtime.obarray.intern_soft_str(vm, "error-message") is .Some(em_key) {
+                    let pl = vm.syms[si].plist
+                    let steps: u32 = 0
+                    while runtime.value.is_cons(pl) && steps < 256 {
+                        let k = vm.car_fast(pl)
+                        let rest = vm.cdr_fast(pl)
+                        if !runtime.value.is_cons(rest) { break }
+                        if k == em_key {
+                            errmsg_v = vm.car_fast(rest)
+                            break
                         }
-                        break
-                    }
-                    pl = vm.cdr_fast(rest)
-                    steps += 1
-                }
-            }
-            if !has_msg {
-                // For `file-error` / `file-missing` whose first data element is already the message string
-                if (sid == runtime.symbol.SYM_FILE_MISSING || sid == runtime.symbol.SYM_FILE_ERROR)
-                    && runtime.value.is_cons(err_data)
-                    && runtime.value.is_str(vm.car_fast(err_data))
-                {
-                    let fsi = runtime.value.as_idx(vm.car_fast(err_data))
-                    if fsi < vm.strings.len() && vm.strings[fsi].alive {
-                        out.push_bytes(vm.strings[fsi].bytes.view_of())
-                        has_msg = true
-                        skip_first_data = true
+                        pl = vm.cdr_fast(rest)
+                        steps += 1
                     }
                 }
-            }
-            if !has_msg {
-                let std_msg = std_error_message(sid)
-                if std_msg != "" {
-                    out.push_str(std_msg)
-                    has_msg = true
+                if errmsg_v == runtime.value.V_NIL {
+                    errmsg_fallback = std_error_message(sid)
                 }
             }
         }
     }
-    if !has_msg {
+
+    let sep: str = ": "
+    let printed_errmsg = false
+    if runtime.value.is_str(errmsg_v) {
+        let msi = runtime.value.as_idx(errmsg_v)
+        if msi < vm.strings.len() && vm.strings[msi].alive {
+            printed_errmsg = true
+            if vm.strings[msi].bytes.is_empty() {
+                sep = ""
+            } else {
+                out.push_bytes(vm.strings[msi].bytes.view_of())
+            }
+        }
+    } else if errmsg_fallback != "" {
+        printed_errmsg = true
+        out.push_str(errmsg_fallback)
+    }
+    if !printed_errmsg {
         out.push_str("peculiar error")
     }
-    let print_data = if skip_first_data && runtime.value.is_cons(err_data) { vm.cdr_fast(err_data) } else { err_data }
-    if print_data != runtime.value.V_NIL {
-        out.push_str(": ")
-        let opts = if skip_first_data { runtime.printer.opts_princ() } else { runtime.printer.opts_prin1() }
-        if runtime.value.is_cons(print_data) {
-            let cur = print_data
-            let first = true
+
+    if tail != runtime.value.V_NIL {
+        let opts = if use_princ { runtime.printer.opts_princ() } else { runtime.printer.opts_prin1() }
+        if runtime.value.is_cons(tail) {
+            let cur = tail
             let steps: u32 = 0
             while runtime.value.is_cons(cur) && steps < 256 {
-                if !first { out.push_str(", ") }
-                first = false
+                if sep != "" { out.push_str(sep) }
+                sep = ", "
                 runtime.printer.print_into(vm, vm.car_fast(cur), opts, mut out)
                 cur = vm.cdr_fast(cur)
                 steps += 1
             }
             if cur != runtime.value.V_NIL {
-                if !first { out.push_str(", ") }
+                if sep != "" { out.push_str(sep) }
                 runtime.printer.print_into(vm, cur, opts, mut out)
             }
         } else {
-            runtime.printer.print_into(vm, print_data, opts, mut out)
+            if sep != "" { out.push_str(sep) }
+            runtime.printer.print_into(vm, tail, opts, mut out)
         }
     }
     std.bytes.Bytes.into_vec(move out)
@@ -1724,12 +1727,12 @@ priv fn subr_error_message_string(mut vm: runtime.gc.Vm, arg_base: u64, arg_len:
     }
 }
 
-priv fn subr_char_from_name(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+priv fn subr_char_from_name(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
     if arg_len < 1 || arg_len > 2 { return wrong_arity() }
     let v = vm.arg_stack[arg_base]
-    if !runtime.value.is_str(v) { return wrong_type(v) }
+    if !runtime.value.is_str(v) { return sig_wrong_type_pred(mut vm, "stringp", v) }
     let si = runtime.value.as_idx(v)
-    if si >= vm.strings.len() || !vm.strings[si].alive { return wrong_type(v) }
+    if si >= vm.strings.len() || !vm.strings[si].alive { return sig_wrong_type_pred(mut vm, "stringp", v) }
     let bs = vm.strings[si].bytes.view_of()
     let ignore_case = arg_len >= 2 && vm.arg_stack[arg_base + 1] != runtime.value.V_NIL
     let lc_a: u8 = 'a'
@@ -1820,9 +1823,66 @@ priv fn emit_print_bytes(mut vm: runtime.gc.Vm, bs: [u8], stream: u64) -> runtim
     .Ok(runtime.value.V_NIL)
 }
 
-priv fn subr_kill_emacs(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+priv fn subr_kill_emacs(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len > 2 { return wrong_arity() }
     let arg = if arg_len >= 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
+    // Run `kill-emacs-hook' 1:1 with GNU Emacs 32 `emacs.c:Fkill_emacs',
+    // guarding against recursive `(kill-emacs ...)` and trapping errors like `safe_run_hooks`.
+    let already_killing = if runtime.obarray.intern_soft_str(vm, "bloodmacs--killing-emacs") is .Some(gsym) {
+        if runtime.symbol.sym_id_of(gsym) is .Some(gsid) {
+            let gsi = gsid.to_u64()
+            gsi < vm.syms.len()
+                && (vm.syms[gsi].flags & runtime.symbol.SYM_BOUND) != 0
+                && vm.syms[gsi].val != runtime.value.V_NIL
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+    if !already_killing {
+        if runtime.obarray.intern_soft_str(vm, "kill-emacs-hook") is .Some(hsym) {
+            if runtime.symbol.sym_id_of(hsym) is .Some(hsid0) {
+                let hsid = runtime.eval.resolve_var_alias(vm, hsid0)
+                let hsi = hsid.to_u64()
+                if hsi < vm.syms.len()
+                    && (vm.syms[hsi].flags & runtime.symbol.SYM_BOUND) != 0
+                    && vm.syms[hsi].val != runtime.value.V_NIL
+                {
+                    if runtime.obarray.intern_str(mut vm, "bloodmacs--killing-emacs") is .Ok(gsym) {
+                        if runtime.symbol.sym_id_of(gsym) is .Some(gsid) {
+                            let gsi = gsid.to_u64()
+                            if gsi < vm.syms.len() {
+                                vm.syms[gsi].flags |= runtime.symbol.SYM_BOUND | runtime.symbol.SYM_SPECIAL
+                                vm.syms[gsi].val = runtime.value.V_T
+                            }
+                        }
+                    }
+                    let arg_mark = vm.roots_stack.len()
+                    if runtime.value.is_str(arg) {
+                        vm.roots_stack.push(arg)
+                    }
+                    let hval = vm.syms[hsi].val
+                    let root_mark = vm.roots_stack.len()
+                    core.host_editor_edit.push_hook_list_roots(mut vm, hval, hsid, true)
+                    let fn_count = vm.roots_stack.len() - root_mark
+                    let empty_args: [u64; 0] = []
+                    for i in 0..fn_count {
+                        let fn_v = vm.roots_stack[root_mark + i]
+                        match runtime.eval.funcall(mut vm, fn_v, empty_args) {
+                            .Ok(_) => (),
+                            .Exit(c) => {
+                                vm.roots_stack.truncate(arg_mark)
+                                return .Exit(c)
+                            },
+                            _ => (),
+                        }
+                    }
+                    vm.roots_stack.truncate(arg_mark)
+                }
+            }
+        }
+    }
     // 1:1 GNU Emacs 32: integer -> (n & 255); string -> write to stderr & exit 1; nil/other -> exit 0!
     if runtime.value.is_fix(arg) {
         let code = (runtime.value.as_fix(arg) & 255).to_u8()
@@ -2025,7 +2085,7 @@ pub fn dispatch(mut vm: runtime.gc.Vm, id: u16, arg_base: u64, arg_len: u64) -> 
         126 => {
             if arg_len != 1 { return wrong_arity() }
             let v = vm.arg_stack[arg_base]
-            let .Some(sid0) = unwrap_sym_id(vm, v) else { return wrong_type(v) }
+            let .Some(sid0) = unwrap_sym_id(vm, v) else { return sig_wrong_type_pred(mut vm, "symbolp", v) }
             let sid = runtime.eval.resolve_var_alias(vm, sid0)
             let si = sid.to_u64()
             .Ok(bool_val(si < vm.syms.len() && (vm.syms[si].flags & runtime.symbol.SYM_BOUND) != 0))
@@ -2034,7 +2094,7 @@ pub fn dispatch(mut vm: runtime.gc.Vm, id: u16, arg_base: u64, arg_len: u64) -> 
         127 => {
             if arg_len != 1 { return wrong_arity() }
             let v = vm.arg_stack[arg_base]
-            let .Some(sid) = unwrap_sym_id(vm, v) else { return wrong_type(v) }
+            let .Some(sid) = unwrap_sym_id(vm, v) else { return sig_wrong_type_pred(mut vm, "symbolp", v) }
             let si = sid.to_u64()
             .Ok(bool_val(si < vm.syms.len() && (vm.syms[si].flags & runtime.symbol.SYM_FBOUND) != 0))
         },
@@ -2044,9 +2104,9 @@ pub fn dispatch(mut vm: runtime.gc.Vm, id: u16, arg_base: u64, arg_len: u64) -> 
         129 => {
             if arg_len != 1 { return wrong_arity() }
             let v = vm.arg_stack[arg_base]
-            let .Some(sid) = unwrap_sym_id(vm, v) else { return wrong_type(v) }
+            let .Some(sid) = unwrap_sym_id(vm, v) else { return sig_wrong_type_pred(mut vm, "symbolp", v) }
             let si = sid.to_u64()
-            if si >= vm.syms.len() { return wrong_type(v) }
+            if si >= vm.syms.len() { return sig_wrong_type_pred(mut vm, "symbolp", v) }
             vm.syms[si].func = runtime.value.V_UNBOUND
             vm.syms[si].flags = vm.syms[si].flags & (std.u32.MAX ^ (runtime.symbol.SYM_FBOUND | runtime.symbol.SYM_MACRO))
             vm.fset_epoch += 1
@@ -2056,9 +2116,9 @@ pub fn dispatch(mut vm: runtime.gc.Vm, id: u16, arg_base: u64, arg_len: u64) -> 
         130 => {
             if arg_len != 1 { return wrong_arity() }
             let v = vm.arg_stack[arg_base]
-            let .Some(sid) = unwrap_sym_id(vm, v) else { return wrong_type(v) }
+            let .Some(sid) = unwrap_sym_id(vm, v) else { return sig_wrong_type_pred(mut vm, "symbolp", v) }
             let si = sid.to_u64()
-            if si >= vm.syms.len() { return wrong_type(v) }
+            if si >= vm.syms.len() { return sig_wrong_type_pred(mut vm, "symbolp", v) }
             if (vm.syms[si].flags & runtime.symbol.SYM_UNIBYTE) != 0 {
                 if vm.sym_raw_names.lookup(sid) is .Some(raw_bs) {
                     return match vm.alloc_vec_bytes(move raw_bs, false) {
@@ -2078,9 +2138,9 @@ pub fn dispatch(mut vm: runtime.gc.Vm, id: u16, arg_base: u64, arg_len: u64) -> 
         131 => {
             if arg_len != 1 { return wrong_arity() }
             let v = vm.arg_stack[arg_base]
-            let .Some(sid) = unwrap_sym_id(vm, v) else { return wrong_type(v) }
+            let .Some(sid) = unwrap_sym_id(vm, v) else { return sig_wrong_type_pred(mut vm, "symbolp", v) }
             let si = sid.to_u64()
-            if si >= vm.syms.len() { return wrong_type(v) }
+            if si >= vm.syms.len() { return sig_wrong_type_pred(mut vm, "symbolp", v) }
             if (vm.syms[si].flags & runtime.symbol.SYM_FBOUND) != 0 {
                 return .Ok(vm.syms[si].func)
             }
@@ -2090,16 +2150,16 @@ pub fn dispatch(mut vm: runtime.gc.Vm, id: u16, arg_base: u64, arg_len: u64) -> 
         132 => {
             if arg_len != 1 { return wrong_arity() }
             let v = vm.arg_stack[arg_base]
-            let .Some(sid) = unwrap_sym_id(vm, v) else { return wrong_type(v) }
+            let .Some(sid) = unwrap_sym_id(vm, v) else { return sig_wrong_type_pred(mut vm, "symbolp", v) }
             let si = sid.to_u64()
-            if si >= vm.syms.len() { return wrong_type(v) }
+            if si >= vm.syms.len() { return sig_wrong_type_pred(mut vm, "symbolp", v) }
             .Ok(vm.syms[si].plist)
         },
         // 133: setplist
         133 => {
             if arg_len != 2 { return wrong_arity() }
             let sym_arg = vm.arg_stack[arg_base]
-            let .Some(sym) = unwrap_sym_val(vm, sym_arg) else { return wrong_type(sym_arg) }
+            let .Some(sym) = unwrap_sym_val(vm, sym_arg) else { return sig_wrong_type_pred(mut vm, "symbolp", sym_arg) }
             let plist = vm.arg_stack[arg_base + 1]
             match runtime.obarray.setplist(mut vm, sym, plist) {
                 .Ok(res) => .Ok(res),
@@ -2107,7 +2167,7 @@ pub fn dispatch(mut vm: runtime.gc.Vm, id: u16, arg_base: u64, arg_len: u64) -> 
             }
         },
         // 134: get
-        134 => subr_get(vm, arg_base, arg_len),
+        134 => subr_get(mut vm, arg_base, arg_len),
         // 135: put
         135 => {
             if arg_len != 3 { return wrong_arity() }
@@ -2120,9 +2180,9 @@ pub fn dispatch(mut vm: runtime.gc.Vm, id: u16, arg_base: u64, arg_len: u64) -> 
         136 => {
             if arg_len < 1 || arg_len > 2 { return wrong_arity() }
             let v = vm.arg_stack[arg_base]
-            if !runtime.value.is_str(v) { return wrong_type(v) }
+            if !runtime.value.is_str(v) { return sig_wrong_type_pred(mut vm, "stringp", v) }
             let si = runtime.value.as_idx(v)
-            if si >= vm.strings.len() || !vm.strings[si].alive { return wrong_type(v) }
+            if si >= vm.strings.len() || !vm.strings[si].alive { return sig_wrong_type_pred(mut vm, "stringp", v) }
             let is_uni_hi = false
             if !vm.strings[si].multibyte {
                 let n = vm.strings[si].bytes.len()
@@ -2175,9 +2235,9 @@ pub fn dispatch(mut vm: runtime.gc.Vm, id: u16, arg_base: u64, arg_len: u64) -> 
         138 => {
             if arg_len != 1 { return wrong_arity() }
             let v = vm.arg_stack[arg_base]
-            if !runtime.value.is_str(v) { return wrong_type(v) }
+            if !runtime.value.is_str(v) { return sig_wrong_type_pred(mut vm, "stringp", v) }
             let src_si = runtime.value.as_idx(v)
-            if src_si >= vm.strings.len() || !vm.strings[src_si].alive { return wrong_type(v) }
+            if src_si >= vm.strings.len() || !vm.strings[src_si].alive { return sig_wrong_type_pred(mut vm, "stringp", v) }
             let src_mb = vm.strings[src_si].multibyte
             let has_high = false
             for bi in 0..vm.strings[src_si].bytes.len() {
@@ -2186,7 +2246,7 @@ pub fn dispatch(mut vm: runtime.gc.Vm, id: u16, arg_base: u64, arg_len: u64) -> 
                     break
                 }
             }
-            let .Some(s) = extract_lisp_str(vm, v) else { return wrong_type(v) }
+            let .Some(s) = extract_lisp_str(vm, v) else { return sig_wrong_type_pred(mut vm, "stringp", v) }
             let sv = match runtime.obarray.make_symbol(mut vm, s) {
                 .Ok(sym_v) => sym_v,
                 .Err(he) => return sig_heap_err(he),
@@ -2210,7 +2270,7 @@ pub fn dispatch(mut vm: runtime.gc.Vm, id: u16, arg_base: u64, arg_len: u64) -> 
         142 => {
             if arg_len != 1 { return wrong_arity() }
             let sym_arg = vm.arg_stack[arg_base]
-            let .Some(sym) = unwrap_sym_val(vm, sym_arg) else { return wrong_type(sym_arg) }
+            let .Some(sym) = unwrap_sym_val(vm, sym_arg) else { return sig_wrong_type_pred(mut vm, "symbolp", sym_arg) }
             match runtime.obarray.symbol_value(vm, sym) {
                 .Ok(val) => .Ok(val),
                 .Err(he) => sig_heap_err(he),
@@ -2220,7 +2280,7 @@ pub fn dispatch(mut vm: runtime.gc.Vm, id: u16, arg_base: u64, arg_len: u64) -> 
         143 => {
             if arg_len != 2 { return wrong_arity() }
             let sym_arg = vm.arg_stack[arg_base]
-            let .Some(sym) = unwrap_sym_val(vm, sym_arg) else { return wrong_type(sym_arg) }
+            let .Some(sym) = unwrap_sym_val(vm, sym_arg) else { return sig_wrong_type_pred(mut vm, "symbolp", sym_arg) }
             let val = vm.arg_stack[arg_base + 1]
             match runtime.obarray.set_sym(mut vm, sym, val) {
                 .Ok(res) => .Ok(res),
@@ -2247,7 +2307,7 @@ pub fn dispatch(mut vm: runtime.gc.Vm, id: u16, arg_base: u64, arg_len: u64) -> 
         145 => {
             if arg_len != 1 { return wrong_arity() }
             let v = vm.arg_stack[arg_base]
-            if !is_function(vm, v) { return wrong_type(v) }
+            if !is_function(vm, v) { return sig_wrong_type_pred(mut vm, "functionp", v) }
             match vm.alloc_finalizer(v) {
                 .Ok(fv) => .Ok(fv),
                 .Err(he) => sig_heap_err(he),
@@ -2425,7 +2485,7 @@ pub fn dispatch(mut vm: runtime.gc.Vm, id: u16, arg_base: u64, arg_len: u64) -> 
             }
         },
         // 160: char-from-name
-        160 => subr_char_from_name(vm, arg_base, arg_len),
+        160 => subr_char_from_name(mut vm, arg_base, arg_len),
         // 161: kill-emacs
         161 => subr_kill_emacs(mut vm, arg_base, arg_len),
         // 162: make-byte-code
@@ -2447,11 +2507,11 @@ pub fn dispatch(mut vm: runtime.gc.Vm, id: u16, arg_base: u64, arg_len: u64) -> 
             let sym = vm.arg_stack[arg_base]
             let initv = vm.arg_stack[arg_base + 1]
             let .Some(sid0) = unwrap_sym_id(vm, sym) else {
-                return wrong_type(sym)
+                return sig_wrong_type_pred(mut vm, "symbolp", sym)
             }
             let sid = runtime.eval.resolve_var_alias(vm, sid0)
             let si = sid.to_u64()
-            if si >= vm.syms.len() { return wrong_type(sym) }
+            if si >= vm.syms.len() { return sig_wrong_type_pred(mut vm, "symbolp", sym) }
             if (vm.syms[si].flags & runtime.symbol.SYM_CONSTANT) != 0 {
                 return .Signal { sym: runtime.symbol.SYM_SETTING_CONSTANT, data: sym }
             }
@@ -2489,11 +2549,11 @@ pub fn dispatch(mut vm: runtime.gc.Vm, id: u16, arg_base: u64, arg_len: u64) -> 
             let sym = vm.arg_stack[arg_base]
             let initv = vm.arg_stack[arg_base + 1]
             let .Some(sid0) = unwrap_sym_id(vm, sym) else {
-                return wrong_type(sym)
+                return sig_wrong_type_pred(mut vm, "symbolp", sym)
             }
             let sid = runtime.eval.resolve_var_alias(vm, sid0)
             let si = sid.to_u64()
-            if si >= vm.syms.len() { return wrong_type(sym) }
+            if si >= vm.syms.len() { return sig_wrong_type_pred(mut vm, "symbolp", sym) }
             if (vm.syms[si].flags & runtime.symbol.SYM_CONSTANT) != 0 {
                 return .Signal { sym: runtime.symbol.SYM_SETTING_CONSTANT, data: sym }
             }
@@ -2515,10 +2575,10 @@ pub fn dispatch(mut vm: runtime.gc.Vm, id: u16, arg_base: u64, arg_len: u64) -> 
             if arg_len < 1 || arg_len > 2 { return wrong_arity() }
             let sym = vm.arg_stack[arg_base]
             let .Some(sid) = unwrap_sym_id(vm, sym) else {
-                return wrong_type(sym)
+                return sig_wrong_type_pred(mut vm, "symbolp", sym)
             }
             let si = sid.to_u64()
-            if si >= vm.syms.len() { return wrong_type(sym) }
+            if si >= vm.syms.len() { return sig_wrong_type_pred(mut vm, "symbolp", sym) }
             vm.syms[si].flags = vm.syms[si].flags | runtime.symbol.SYM_SPECIAL
             if arg_len == 2 {
                 let doc = vm.arg_stack[arg_base + 1]

@@ -11,7 +11,7 @@ Dual-Oracle Contract:
 
 Modes:
   --mode vanilla : `-Q -nw` core interactive parity (9 scenarios)
-  --mode doom    : real `~/.config/emacs` + `~/.config/doom` `-nw` (15 scenarios)
+  --mode doom    : real `~/.config/emacs` + `~/.config/doom` `-nw` (19 scenarios)
   --mode all     : runs both vanilla and doom suites
 
 Exit codes:
@@ -128,12 +128,12 @@ class TuiHarness:
             last = (self.plain_lines() or [""])[-1].lower()
             if "yes or no" in last:
                 self.send("TEXT:yes", "Enter", delay=0.25)
-            elif "save file" in last or "modified buffers exist" in last or "kill anyway" in last:
+            elif "save file" in last:
                 self.send("TEXT:n", delay=0.25)
-            elif "y or n" in last or "really exit" in last or "quit emacs" in last or "quit doom" in last:
+            elif "y or n" in last or "really exit" in last or "quit emacs" in last or "quit doom" in last or "modified buffers exist" in last or "kill anyway" in last:
                 self.send("TEXT:y", delay=0.25)
-            elif "minibuffer" in last:
-                self.send("C-g", delay=0.15)
+            elif "minibuffer" in last or "find file:" in last or "m-x" in last or "eval:" in last:
+                self.send("C-g", "C-g", delay=0.15)
                 self.send("C-x", "C-c", delay=0.35)
             time.sleep(0.15)
         return self.is_dead()
@@ -224,6 +224,61 @@ def eval_edit_undo_save(disk_text: str, keep_tok: str, undo_tok: str, ml_line: s
     return {
         "pass": saved and undone,
         "detail": f"first_line={first_ln!r} (saved={saved}, undo={undone}){extra}",
+    }
+
+
+def eval_doom_magit_status(magit_text: str, magit_last: str) -> dict:
+    low_last = magit_last.lower()
+    low_text = magit_text.lower()
+    err_tokens = ("is undefined", "no match", "symbol's value as variable is void", "wrong-type-argument", "invalid-function")
+    magit_err = any(e in low_last for e in ("is undefined", "no match", "error", "void", "wrong-type")) or any(
+        e in low_text for e in err_tokens
+    )
+    has_hdr = ("Head:" in magit_text) or ("magit: bloodmacs" in low_text)
+    return {
+        "pass": bool(has_hdr and not magit_err),
+        "detail": f"has_hdr={has_hdr}, last={magit_last.strip()[:60]!r}",
+    }
+
+
+def eval_doom_dired_open(dired_lines: list[str], dired_text: str, dired_last: str) -> dict:
+    low_last = dired_last.lower()
+    dired_err = any(e in low_last for e in ("is undefined", "error", "void", "wrong-type", "no such file"))
+    has_header = ("/tmp:" in dired_text) or (bool(dired_lines) and "tmp" in dired_lines[0])
+    # Accept both classic Dired (`total N` / POSIX mode bits) and Doom Dirvish (`..` standalone entry + dir items)
+    has_classic = bool(re.search(r"(^|\n)\s*(total\s+\d+|[-dclpsb][-rwxstST]{9}\s+\d+)", dired_text))
+    has_dirvish = bool(re.search(r"(^|\n)[^\n]*\s\.\.(\s|$)", dired_text)) and (
+        sum(1 for ln in dired_lines[1:-2] if ln.strip()) >= 3
+    )
+    has_tmp = has_header and (has_classic or has_dirvish)
+    return {
+        "pass": bool(has_tmp and not dired_err),
+        "detail": f"has_tmp_listing={has_tmp}, last={dired_last.strip()[:60]!r}",
+    }
+
+
+def eval_doom_org_fold(org_open: str, org_tab1: str, org_tab2: str, last1: str, last2: str) -> dict:
+    l1, l2 = last1.lower(), last2.lower()
+    org_err = any(e in l1 or e in l2 for e in ("is undefined", "error", "void", "wrong-type", "missing spec"))
+    vis0 = "Body line secret" in org_open
+    vis1 = "Body line secret" in org_tab1
+    vis2 = "Body line secret" in org_tab2
+    toggled = (vis0 != vis1) or (vis1 != vis2)
+    return {
+        "pass": bool(toggled and not org_err),
+        "detail": f"init_vis={vis0}, toggled={toggled}, last={last2.strip()[:50]!r}",
+    }
+
+
+def eval_doom_treesit_rust(rs_text: str, rs_last: str) -> dict:
+    rs_loaded = ("fn main()" in rs_text) and ("let x = 1;" in rs_text)
+    low = rs_last.lower()
+    rs_err = any(e in low for e in ("error", "void", "wrong-type", "invalid-function", "minibuffer must be active"))
+    st = rs_last.strip()
+    ts_ok = (st == "t") or st.startswith("t ")
+    return {
+        "pass": bool(rs_loaded and ts_ok and not rs_err),
+        "detail": f"rs_loaded={rs_loaded}, ts_rust={st[:60]!r}",
     }
 
 
@@ -421,7 +476,7 @@ def run_doom_suite(binary: Path, tag: str, wait_sec: float, boot_budget_ms: floa
         h.send("C-g", delay=0.2)
         pre_ret_lines = h.plain_lines()
         pre_ret_cursor = h.cursor()
-        h.send("Return", delay=0.6)
+        h.send("Enter", delay=0.6)
         post_ret_lines = h.plain_lines()
         post_ret_cursor = h.cursor()
         echo_ret = (post_ret_lines or [""])[-1]
@@ -502,7 +557,66 @@ def run_doom_suite(binary: Path, tag: str, wait_sec: float, boot_budget_ms: floa
             "detail": f"open={open_match[:45]!r} -> after_cg={closed_last.strip()[:45]!r}",
         }
 
-        # 15. Clean quit (`C-x C-c`)
+        # 15. Magit status on /home/veschin/work/bloodmacs via M-x magit-status
+        h.send("C-g", "C-g", delay=0.2)
+        h.send("C-x", "C-f", delay=0.45)
+        h.send(f"TEXT:{ROOT}/AGENTS.md", delay=0.35)
+        h.send("Enter", delay=0.9)
+        h.send("M-x", delay=0.45)
+        h.send("TEXT:magit-status", delay=0.45)
+        h.send("Enter", delay=1.8)
+        magit_lines = h.plain_lines()
+        magit_text = "\n".join(magit_lines)
+        magit_last = (magit_lines or [""])[-1]
+        results["doom_magit_status"] = eval_doom_magit_status(magit_text, magit_last)
+        h.send("q", delay=0.4)
+
+        # 16. Dired open /tmp (C-x d //tmp Enter)
+        h.send("C-g", "C-g", delay=0.2)
+        h.send("C-x", "d", delay=0.45)
+        h.send("TEXT://tmp", delay=0.35)
+        h.send("Enter", delay=1.2)
+        dired_lines = h.plain_lines()
+        dired_text = "\n".join(dired_lines)
+        dired_last = (dired_lines or [""])[-1]
+        results["doom_dired_open"] = eval_doom_dired_open(dired_lines, dired_text, dired_last)
+
+        # 17. Org-mode TAB folding/unfolding (org-cycle)
+        org_file = tmp / "sample.org"
+        org_file.write_text("* Heading 1\nBody line secret\n* Heading 2\n", encoding="utf-8")
+        h.send("C-g", "C-g", delay=0.2)
+        h.send("C-x", "C-f", delay=0.45)
+        h.send(f"TEXT:{org_file}", delay=0.45)
+        h.send("Enter", delay=1.0)
+        h.send("M-<", delay=0.2)
+        org_open_text = "\n".join(h.plain_lines())
+        h.send("Tab", delay=0.45)
+        org_after_tab1 = "\n".join(h.plain_lines())
+        org_last1 = (h.plain_lines() or [""])[-1]
+        # Org may start folded (CHILDREN/OVERVIEW) or unfolded; toggle twice to verify state change
+        h.send("Tab", delay=0.45)
+        org_after_tab2 = "\n".join(h.plain_lines())
+        org_last2 = (h.plain_lines() or [""])[-1]
+        results["doom_org_fold"] = eval_doom_org_fold(
+            org_open_text, org_after_tab1, org_after_tab2, org_last1, org_last2
+        )
+
+        # 18. Tree-sitter Rust buffer load + availability check via M-:
+        rs_file = tmp / "sample.rs"
+        rs_file.write_text("fn main() { let x = 1; }\n", encoding="utf-8")
+        h.send("C-g", "C-g", delay=0.2)
+        h.send("C-x", "C-f", delay=0.45)
+        h.send(f"TEXT:{rs_file}", delay=0.45)
+        h.send("Enter", delay=1.0)
+        rs_lines = h.plain_lines()
+        rs_text = "\n".join(rs_lines)
+        h.send("M-:", delay=0.35)
+        h.send("TEXT:(and (fboundp 'treesit-available-p) (treesit-available-p) (treesit-language-available-p 'rust))", delay=0.35)
+        h.send("Enter", delay=0.6)
+        rs_last = (h.plain_lines() or [""])[-1]
+        results["doom_treesit_rust"] = eval_doom_treesit_rust(rs_text, rs_last)
+
+        # 19. Clean quit (`C-x C-c`)
         quit_ok = h.quit_cleanly(timeout=4.0)
         results["clean_quit"] = {
             "pass": quit_ok,
@@ -547,6 +661,10 @@ def make_planted_bad_result(mode_name: str) -> dict:
             "dashboard_ret_button_noop_quit": eval_dashboard_ret(bad_lines + ["Quit"], (4, 21), bad_lines + [""], (4, 21), ""),
             "dashboard_ret_button_undef": eval_dashboard_ret(bad_lines + [""], (4, 21), bad_lines + ["<return> is undefined"], (4, 21), "<return> is undefined"),
             "doom_edit_undo_save": eval_edit_undo_save("DOOM_OK_TEMP_INIT\n", "DOOM_OK_", "TEMP_"),
+            "doom_magit_status": eval_doom_magit_status("Head: main", "symbol's value as variable is void: $"),
+            "doom_dired_open": eval_doom_dired_open(["/tmp:"], "/tmp:\n  ...", ""),
+            "doom_org_fold": eval_doom_org_fold("* H1\nBody line secret\n...", "* H1\nBody line secret\n...", "* H1\nBody line secret\n...", "", ""),
+            "doom_treesit_rust": eval_doom_treesit_rust("fn main() { let x = 1; }\n", "nil"),
         }
     passed = sum(1 for v in scenarios.values() if v["pass"])
     return {

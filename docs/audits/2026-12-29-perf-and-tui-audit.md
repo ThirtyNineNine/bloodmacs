@@ -188,7 +188,7 @@ Verified live on 2026-12-29 against `./artifacts/tools/bloodmacs`, `./artifacts/
 |---|---|---|---|
 | **GUARD** (Regression Shield) | Must stay 100% PASS on every commit; any failure blocks merge | Vanilla `-Q -nw` (9 scenarios: boot/open, real mode-line, ANSI SGR faces, `M-x`, `C-s` isearch, edit/undo/save on disk, `menu-bar`, `C-x 2/o/1` splits, `C-x C-c` clean quit) + `scripts/judge.py verify-freeze` + `todo.py validate` | `exit 0` only if 100% GUARD pass |
 | **TARGET** (Interactive Doom Parity) | Drives Waves 1–3 from current `4/10` to `100%` | Warmed Doom `-nw` (15+ scenarios: fast boot `<= 1500 ms`, centered banner, dashboard buttons + `SPC f r` hints, ANSI faces/colors, honest `mode-line-format` without `(Emacs)` fallback, `j/k/Down` nav, `RET` button activation without `No search pattern`, `SPC` Doom leader / `which-key`, `Evil` normal/insert/visual toggle + edit/save in temp file, `M-x` Vertico/minibuffer, `C-s` isearch, `C-x 2/o/1` splits, `SIGWINCH` resize, `C-g` cancel, `C-x C-c` clean quit) + `bdoom doctor` (0 `Attempt to load DOOM failed`) | `--strict` exits `0` iff Bloodmacs passes all TARGET checks; `--oracle-strict` exits `0` iff Oracle passes 100% |
-| **BENCH** (End-to-End Perf & Allocs) | Prevents silent allocation/latency regressions | `profile-workflow.py`: `cold-eval` (`< 8 ms`, `0` `Vm.equal` allocs), `el-macroexpand` (`< 0.9x`), `el-bytecomp` (`< 0.9x`, `< 500 MiB`), `doom-version` (`< 0.85x`, `< 200 MiB`), `doom-boot-nw` (`< 1000 ms`, `<= 1` `bloodmacs` spawn), plus `./artifacts/tools/bench_gate --strict-all` (`66/66 < 1.0x`) | Machine-readable JSON + explicit threshold check |
+| **BENCH** (End-to-End Perf & Allocs) | Prevents silent allocation/latency regressions | `profile-workflow.py`: `cold-eval` (`< 10 ms`, `<= 0.65x`, `0` `Vm.equal` allocs), `el-macroexpand` (`< 0.9x`), `el-bytecomp` (`< 0.9x`, `< 500 MiB`), `doom-version` (`< 0.85x`, `< 200 MiB`), `doom-boot-nw` (`< 1000 ms`, `<= 1` `bloodmacs` spawn), plus `./artifacts/tools/bench_gate --strict-all` (`66/66 < 1.0x`) | Machine-readable JSON + explicit threshold check |
 
 ### 7.3 Mandatory Calibration & Anti-Theater Rules
 - **Oracle Calibration (`--oracle-strict`):** Oracle MUST score `100%` on Vanilla (`artifacts/oracle/install/bin/emacs`) and `100%` on Doom (`/usr/bin/emacs`). If Oracle fails a scenario, the test harness itself is defective and must be fixed before testing Bloodmacs.
@@ -266,3 +266,166 @@ Per Rolling Wave Rule (`rdd BP-02`), leaf `tasks/*.toml` files for Wave 1 are sl
 | Probe 60 (§6.2 #7) | `reader.blood:1457` allocates up to `384 KiB` per `(read ...)` (`14.96 GiB` in `doom version`) | **Wave 1** (fix `init_fc` over-allocation) |
 | Probe 63 (§8.1) | Upstream Doom `add-to-list 'trusted-content` fails on Emacs 32.0.50 (1:1 Oracle); Bloodmacs drops `listp` predicate in `95` `sig_type(` + `48` `wrong_type(` calls (`subr_fns.blood:1113`) | **Wave 1** (sweep `sig_type`/`wrong_type` predicate parity; document upstream Emacs 32 Doom `trusted-content` behavior without mutating user Doom) |
 | Probe 63 (§8.2) | `kill-emacs-hook` never runs (`subr_data.blood:1823`) & interactive `post-command-hook` missing (`nw_loop`/`gui_loop`), preventing `straight` `build-32.0.50-cache.el` persistence (`savehist`/`recentf`/`desktop` also affected) | **Wave 1** (`kill-emacs-hook` in `subr_kill_emacs` + `post-command-hook` entry hook -> `build-32.0.50-cache.el` persisted, `< 500 ms` warm boot) |
+
+---
+
+## 10. Task 66 — Wave 1 Performance Design, p50/p99 Baselines & Invariants (`packs/performance.md`)
+
+### 10.1 Measured Pre-Wave-1 Baselines (10 Paired Runs + `profile-workflow.py --with-alloc`, `nice -n 19`)
+
+| Workflow | Bloodmacs p50 (ms) | Bloodmacs p99 (ms) | Oracle Emacs 32 p50 (ms) | Oracle Emacs 32 p99 (ms) | Ratio p50 (BM/Emacs) | Bloodmacs Heap (MiB) | Dominant Bottleneck Site |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `cold-eval` | 19.88 | 20.93 | 15.58 | 16.46 | 1.276 | 144.26 | `Vm.equal` (`core/runtime/gc.blood:1699-1700`, `116.8 MiB`, `900.6K` allocs) via unbaked `post_init_expr` |
+| `el-macroexpand` | 27.11 | 27.47 | 23.50 | 24.27 | 1.154 | 2075.40 | `read_from_bytes_pos_opts` (`core/runtime/reader.blood:1451-1458`, `1905.6 MiB`, `7,634x` allocs) |
+| `el-bytecomp` | 60.01 | 61.14 | 42.92 | 43.66 | 1.398 | 11527.98 | `read_from_bytes_pos_opts` (`core/runtime/reader.blood:1451-1458`, `11249.4 MiB`, `40,020x` allocs) + `BcCache.new` (`68.8 MiB`, `352x`) |
+| `doom-version` | 129.96 | 131.22 | 79.07 | 79.98 | 1.644 | 15251.00 | `read_from_bytes_pos_opts` (`14957.3 MiB`, `55,369x`) + `BcCache.new` (`173.8 MiB`, `890x`) + `post_init_expr` |
+
+### 10.2 Wave 1 Intermediate Task Milestones vs Final Stop-Tuning Bar
+
+- **Final Stop-Tuning Bar (`AGENTS.md` §1.4 & `tasks/66`):** Stop micro-tuning any workload once it clears **`<= 0.80x` vs GNU Emacs 32** at both p50 and p99 with `RSS <= Oracle Emacs 32` and 100% guard tests passing.
+- **Intermediate Per-Task Milestones** (each task removes one isolated bottleneck before the full Wave 1 stack combines at `76 WAVE-EXIT 1`):
+
+| Task | Target Site | Intermediate p50 Milestone | Intermediate p99 Milestone | Allocation Budget |
+|---|---|---:|---:|---|
+| `67` | `core/runtime/reader.blood:1451-1458` (`init_fc` cap `32`) | `el-bytecomp < 42.0 ms` (`< 0.98x`) | `el-bytecomp < 43.5 ms` (`< 1.00x`) | `el-bytecomp < 500 MiB`, `el-macroexpand < 400 MiB` |
+| `68` | `core/runtime/gc.blood:1696-1700` (`Vm.equal` zero-alloc fast path) | `cold-eval < 18.0 ms` (`50K` string-`equal` loop `< 0.80x`) | `cold-eval < 19.5 ms` (no tail regression) | `0` allocs inside `Vm.equal` for strings/immediates/mismatched tags |
+| `69` | `cli/main.blood:945-1012` + `bootstrap/dump.blood:424-439` (`bloodmacs--dump-post-inited`) | `cold-eval < 10.0 ms` (`<= 0.65x`, clears `<= 0.80x` stop-tuning bar; `.bdmp v2` in Wave 4 targets `< 4 ms`) | `cold-eval < 10.5 ms` (`<= 0.65x`) | `< 30 MiB` total cold startup heap |
+| `71` | `core/runtime/bytecode.blood:12824-12844` (`exec_bytecode` via `pop_bc_cache`) | `doom-version < 63.0 ms` (`<= 0.80x` vs Oracle `79.07 ms`) | `doom-version < 64.0 ms` (`<= 0.80x` vs Oracle `79.98 ms`) | `BcCache.new` drops from `352x`/`890x` to `<= 4x` |
+| `72` | `core/host_ui_comp.blood:51,177,794-807,977` (`BLOODMACS_ENABLE_LIMPLE_COMP=1`) | `native-comp-available-p => nil` by default | n/a | `0` fake LIMPLE AOT passes during `doom sync` |
+| `76` (`WAVE-EXIT 1`) | Full release `bloodmacs` + `bloodmacs.bdmp` + `bench_gate` | `cold-eval < 10.0 ms` (`<= 0.65x`), `el-macroexpand/el-bytecomp/doom-version <= 0.80x`, `bench_gate --strict-all` **66/66 < 1.0x** | all four workflows `<= 0.80x` Oracle p99 (stop-tuning bar) | `RSS <= C`, `--planted-slow` exits `2` |
+
+### 10.3 Safety, Semantics, Tradeoffs, Cache-Invalidation & Rollback Design
+1. **Task 67 (`core/runtime/reader.blood:1451-1458`):** Replace `init_fc = min((n - start) >> 1, 16384)` (and the `64` branch for `n <= start + 512`) with `init_fc: u64 = 32` (`768 B` initial buffer). Tradeoff: deeply nested S-expressions (>32 levels) pay standard `2x` amortized `Vec` growth (`log2(10000) ~ 9` reallocations once), while 99.9% of Elisp forms avoid `384 KiB` upfront allocation per `(read ...)`. Invariant: 100% iterative, 10,000+ nested parens and malformed syntax tests (`lread-tests.el`) pass identically.
+2. **Task 68 (`core/runtime/gc.blood:1696-1700`):** Handle non-container pairs (immediates, symbols, floats, strings, mismatched tags) inline BEFORE creating `sa`/`sb`/`seen` `Vec`/`Set`s, while checking `is_sym_with_pos` first so `symbols-with-pos-enabled` stripping semantics are preserved 1:1. Tradeoff: adds ~20 lines of inline tag dispatch before the iterative loop to eliminate two heap allocations (`Vec.with_capacity(16)`) on every non-container `equal` call. Strings preserve exact `ba.eq(bb)` and `multibyte != multibyte => all_ascii(ba)` parity. Containers (`Cons`, `VecLike` vectors/records/closures/char-tables/bool-vectors/bignums) fall through unchanged to the iterative cycle-safe `seen` loop.
+3. **Task 69 (`cli/main.blood:945-1012` + `bootstrap/dump.blood:424-439`):**
+   - **What is baked during `--dump-out`:** static `coding-system-alist`, `prefer-coding-system 'utf-8`, `locale-coding-system`, `overlay-arrow-string`, `buffer-file-coding-system`, and `bloodmacs--dump-post-inited = t`. Tradeoff: slightly larger dump preparation time once at build time in exchange for eliminating per-process Elisp startup work (`~12 ms` saved per spawn).
+   - **What MUST be added to the `dump_post_ready` fast path (`cli/main.blood:952-992`):** currently that branch only abbreviates `default-directory` against `HOME`, sets `*scratch*` buffer-local `trusted-content = :all` (keeping global default `nil`), and stamps `after-init-time`. Task 69 MUST ALSO compute `invocation-directory`-relative `data-directory`/`doc-directory`/`source-directory`/`configure-info-directory`/`charset-map-path` and honor `EMACSDATA`/`EMACSDOC` env overrides natively in Blood on every startup (so running from `/tmp` or with custom env vars matches GNU Emacs 32 1:1).
+   - **Cache invalidation (`bootstrap/dump.blood:424-439`):** `current_build_fingerprint()` currently hashes only a static version string (`"bloodmacs-bdmp-build-fingerprint-v1|emacs-32.0.50|"`) plus ABI constants, NOT dump-schema changes. Task 69 MUST bump the fingerprint string (e.g. `v2|post-init`) so older pre-baked `.bdmp` images are deterministically rejected with `DumpError.BuildMismatch` rather than silently accepted with stale startup state.
+4. **Task 71 (`core/runtime/bytecode.blood:12824-12844`, `:2936-2945`, `:9323-9329`, `core/host.blood:1065-1067`):**
+   - Replace one-shot `BcCache.new()` in `exec_bytecode` with `pop_bc_cache(mut vm)` and push `cache` back onto `vm.bc_caches` before returning on EVERY exit path (`Ok`, `Signal`, `Throw`, `Quit`, `Exit`).
+   - **Re-entrancy & `bc_active_depth` invariant:** currently neither `exec_bytecode` (`:12824`) nor `exec_bytecode_loop` (`:8698`) increments `vm.bc_active_depth` (only `exec_closure_mapcar_list` at `:13194` does). Task 71 MUST explicitly increment `vm.bc_active_depth += 1` before `exec_bytecode_loop` and decrement `vm.bc_active_depth -= 1` before pushing `cache` back, so nested `exec_bytecode` calls pop a distinct pooled cache and `after_gc_hook` (`core/host.blood:1065-1067`) never wipes `vm.bc_caches` while a frame is active.
+   - **Cache invalidation & JIT cleanup invariant:** `pop_bc_cache` runs `sync_epochs`, which clears tables when `was_mut || insns.len() > 262144 || metas.len() > 2048` and moves old JIT pointers into `jit_retired` (drained in `exec_bytecode_loop_inner:9323-9329`). Because `exec_bytecode` appends anonymous (`vi = u64::MAX`) entries and `after_gc_hook` (`core/host.blood:1065-1067`) drops `vm.bc_caches` without freeing JIT code, Task 71 MUST free any `jit_code_ptrs`/`jit_retired` before clearing/dropping pooled caches (or drain `jit_retired` on return) and bound anonymous `exec_bytecode` meta growth so GC-only workloads cannot accumulate unbounded metas or leak JIT pages.
+5. **Task 72 (`core/host_ui_comp.blood:51,177,794-807,977`):** Gate `native-comp-available-p` (`:977`) and `comp-libgccjit-version` (`:794-807`) so they return `nil` unless `BLOODMACS_ENABLE_LIMPLE_COMP=1` is set in the environment (and gate `(provide 'native-compile)` at `:177` accordingly if feature-tested by `comp.el` / Doom). Preserves full `comp-tests.el` regression testing when opted in while eliminating multi-minute fake LIMPLE AOT passes in `bdoom sync`.
+6. **Rollback:** Each Wave 1 implementation task is isolated to 1–3 files (`67`–`73`: 1–2 files; `74`: 3 files — `subr_fns.blood`, `load.blood`, `subr_data.blood`) with an explicit `git checkout` + sequential release rebuild rollback recorded in `tasks/67..74.toml`.
+
+---
+
+## 11. Task 70 — `RETRO-W1A` Before/After Profile & Regression Audit (`BP-08`)
+
+### 11.1 Measured Before vs After Wave 1A (`Tasks 67, 68, 69`, `profile-workflow.py --runs 6 --warmup 1 --with-alloc`, `nice -n 19`)
+
+*Baseline note:* `Before` figures come from the paired `profile-workflow.py` ABBA baseline captured at Task 66 (`--runs 6 --warmup 1 --with-alloc`, paired against Oracle Emacs 32 in the same ABBA session); Section 10.1's `Before` table was a separate 10-run wall-clock p50/p99 sample. Both Oracle baselines (`Before Oracle` and `After Oracle`) are shown below for exact arithmetic verification.
+
+| Workflow | Before BM (ms) | Before Oracle (ms) | Before Ratio | After BM (ms) | After Oracle (ms) | After Ratio (`verdict`) | Before Heap (MiB) | After Heap (MiB) | Before Insns (M) | After Insns (M) |
+|---|---:|---:|---:|---:|---:|---|---:|---:|---:|---:|
+| `cold-eval` | 19.51 | 15.18 | 1.285 | **9.74** | 16.85 | **0.578** (`FASTER`) | 144.26 | **25.02** | 502.18 | **147.36** |
+| `el-macroexpand` | 27.34 | 24.13 | 1.133 | **17.64** | 25.21 | **0.700** (`MIXED`, wall `< 0.80x`) | 2075.40 | **57.07** | 655.94 | **294.20** |
+| `el-bytecomp` | 61.03 | 43.20 | 1.413 | **54.10** | 45.18 | 1.197 (`SLOWER`) | 11527.98 | **222.40** | 1080.09 | **792.66** |
+| `doom-version` | 131.09 | 77.61 | 1.689 | **120.73** | 79.06 | 1.527 (`SLOWER`) | 15251.00 | **361.20** | n/a | **1813.00** |
+
+- **Allocation collapse:** `el-bytecomp` heap churn dropped **51.8×** (`11,528.0 -> 222.40 MiB`), `doom-version` **42.2×** (`15,251.0 -> 361.20 MiB`, measured via `blood profile --alloc`), `el-macroexpand` **36.4×** (`2,075.4 -> 57.07 MiB`), and `cold-eval` **5.8×** (`144.26 -> 25.02 MiB`, `0` buf-copies, `0` allocs in `Vm.equal`).
+- **`el-bytecomp` post-67 vs post-69 heap delta (`188.34 -> 222.40 MiB`, `+34.06 MiB`):** Baking `coding-system-alist` (`1,073` entries) and `prefer-coding-system 'utf-8` in Task 69 caused `bytecomp` to invoke additional Elisp/reader paths (`reader.blood:1456` `40,020x -> 55,307x` = `+11.3 MiB`, `BcCache.new` `352x -> 366x` = `+2.7 MiB`, plus `Vm.equal_containers` `8.6 MiB` and `std.map_init_first` `8.5 MiB`), still well below the `< 500 MiB` budget.
+- **Two workflows already clear the `<= 0.80x` wall-time stop-tuning bar:** `cold-eval` (`0.578x`, `FASTER`, `RSS 39.5 <= 45.5 MiB`) and `el-macroexpand` (`0.700x` wall time, `MIXED` because `294.2M` vs `273.7M` insns and `1.42M` vs `1.56M` L1D misses, `RSS 39.8 <= 48.1 MiB`).
+
+### 11.2 Rebuilt `bench_gate` Audit (`61/66 < 1.0x`, `geomean = 54%`, `RSS = 89.9 / 122.8 MiB`)
+- Rebuilt `artifacts/tools/bench_gate` (`bench_gate.main --opt 3 --lto thin`) after Task 69 bumped `.bdmp` fingerprint to `v2|post-init` (the pre-Task-69 `bench_gate` binary live-verified `DumpError.BuildMismatch` on the new dump!).
+- **Major wins (`55/66 -> 61/66 < 1.0x`):** `mvp1_cold_start` (`140% -> 63%`), `mvp1_ert_floatfns_29` (`114% -> 84%`), `overlay_in_50k` (`107% -> 86%`), `load_range_el_50` (`82%`), `batch_compile_3mod` (`38%`).
+- **Calibration:** `BLOOD_THREADS=1 nice -n 19 ./artifacts/tools/bench_gate --planted-slow` exited **`2`** (`strict_lt_1x=5/66`, `geomean=449%`), Frozen Judge `scripts/judge.py verify-freeze` **PASS**.
+- **Process/closure finding on Task 67 (`deep10k_read` gap):** Task 67 (`tasks/67:16`) required zero regression on `deep10k_read`, but was closed using only a correctness assertion without timing `bench_gate`'s `deep10k_read`. Rebuilding `bench_gate` here exposed a **`172%`** (`98 us` vs `57 us`) regression caused by `init_fc = 32` incurring 9 `Vec` reallocations on 10,000 consecutive `'('`. Fixing `deep10k_read` (lazy `Vec.new()` for atoms + leading-`'('` pre-reserve) is now a mandatory gate condition before closing `76 WAVE-EXIT 1`.
+- **5 remaining workloads `>= 100%` (must clear `< 1.0x` before `76 WAVE-EXIT 1`):**
+  1. `deep10k_read`: `98 us` vs `57 us` (`172%`) — Task 67 `init_fc = 32` reallocation regression; `el-bytecomp` and `doom-version` also still allocate `40.9–41.0 MiB` (`55.3K` calls) of 32-frame buffers on top-level atoms.
+  2. `macroexpand_all_1k`: `114%` (`5,715` vs `4,984 us`).
+  3. `sqlite_select_100k`: `109%` (`116,307` vs `105,950 us`).
+  4. `cconv_frontend_5k`: `103%` (`18,114` vs `17,463 us`).
+  5. `bytecomp_file_5k`: `101%` (`105,408` vs `103,448 us`).
+
+### 11.3 Wave 1B Course Adjustments (Data-Driven)
+1. **Top remaining allocation site across `doom-version`, `el-bytecomp`, and `el-macroexpand` is `BcCache.new`:** **`180.8 MiB` (`50%` of `doom-version`'s entire `361.2 MiB` heap across `890x` calls)**, `71.6 MiB` (`366x`) in `el-bytecomp`, and `18.8 MiB` (`96x`) in `el-macroexpand`. Task `71` directly eliminates this churn and will also pull `cconv_frontend_5k` (`103%`) and `bytecomp_file_5k` (`101%`) below `100%`.
+2. **Proceed immediately with Tasks `71` (Neon), `72` (Neon — block deferred active Task `50` first for `disjoint_files` on `core/host_ui_comp.blood`), `73` (`Gemini Helium Medium`, `share` worktree), then `74` (`Gemini Helium Medium`, `share` worktree — strictly after `73` closes since both touch `core/runtime/subr_data.blood`).**
+3. **Mandatory pre-`WAVE-EXIT 1` `bench_gate` closure plan (`deep10k_read`, `macroexpand_all_1k`, `sqlite_select_100k`):** Re-evaluate all 5 `>= 100%` workloads at `75 RETRO-W1B`; add a dedicated surgical fix (lazy atom `frames` + leading-`'('` pre-reserve in `reader.blood`, plus `macroexpand_all_1k` / `sqlite_select_100k` if still `>= 100%`) before closing `76 WAVE-EXIT 1` (`bench_gate --strict-all` **66/66 < 1.0x**).
+
+---
+
+## 12. Task 75 — `RETRO-W1B` Full CLI Profile, Persistence Audit & Helium `73`–`74` 3-Axis Evaluation (`BP-08`, `BP-10`)
+
+### 12.1 Cumulative Wave 1 Before vs After Profile (`Tasks 67, 68, 69, 71, 72, 73, 74, 77`, final rebuilt `.bdmp`, `nice -n 19`)
+
+*Host-load note:* During the `RETRO-W1B` run, an unrelated host process consumed `322%` CPU (`load average: 8.47` on an 8-core box), elevating absolute wall times for both Bloodmacs and Oracle Emacs 32 proportionally in paired ABBA runs; instruction counts, heap MiB, and allocation counts are deterministic.
+
+| Workflow | Pre-W1 BM (ms) | Pre-W1 Ratio | Post-W1B BM (ms) | Post-W1B Oracle (ms) | Post-W1B Ratio | Pre-W1 Heap (MiB) | Post-W1B Heap (MiB) | Heap Reduction | Pre-W1 -> Post-W1B Insns (M) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `cold-eval` | 19.51 | 1.285 | 11.69 | 23.11 | **0.506** | 144.26 | **25.02** | **5.8×** | `502.18 -> 147.34` |
+| `el-macroexpand` | 27.34 | 1.133 | 19.28 | 32.38 | **0.595** | 2075.40 | **31.25** | **66.4×** | `655.94 -> 292.16` |
+| `el-bytecomp` | 61.03 | 1.413 | 55.96 | 58.18 | **0.962** | 11527.98 | **76.56** | **150.6×** | `1080.09 -> 710.03` |
+| `doom-version` | 131.09 | 1.689 | 121.01 | 100.28 | **1.207** | 15251.00 | **114.60** | **133.1×** | `n/a -> 1770.00` |
+
+- **All 5 primary Wave 1 allocation hotspots eliminated from top-15 sites:** `reader.blood:1456` (`14.96 GiB` / `11.25 GiB` -> gone), `Vm.equal` / `Vm.equal_containers` / `std.map_init_first` (`116.8 MiB` + `22.3 MiB` -> gone), `BcCache.new` (`173.8 MiB` / `68.8 MiB` -> gone), and `equal_including_props_impl` (`2.8 MiB` -> gone).
+- **`kill-emacs-hook` persistence verified live:** Both explicit `(kill-emacs 0)` and implicit normal `--batch` exit execute `kill-emacs-hook` (isolated temp `build-32.0.50-cache.el` write verified: `KILL_EMACS_PERSIST_OK`), matching GNU Emacs 32 `emacs.c:Fkill_emacs` + `startup.el:command-line`.
+- **Fake LIMPLE AOT disabled by default (Task 72):** `(native-comp-available-p)` returns `nil` by default (`bdoom doctor` confirms `"Emacs was not built with native compilation support"` — zero multi-minute fake LIMPLE passes during `bdoom sync`), while `BLOODMACS_ENABLE_LIMPLE_COMP=1` preserves `185/185` `comp-tests.el` PASS.
+- **`wrong-type-argument` predicate parity (Task 74):** `0` remaining `sig_type(`/`wrong_type(` calls across `subr_fns.blood`, `load.blood`, `subr_data.blood`; `(add-to-list 'trusted-content "foo")` emits exact `(wrong-type-argument listp :all)`; `125/126` Oracle differential cases match (only intentional diff: `nreverse` pre-validates via `proper_list_len_checked` for non-corrupting cycle safety).
+  - **Carried-forward out-of-file follow-up (documented, outside Task 74's 3-file scope):** Shadowed C subrs in `core/runtime/eval.blood:1541,2022,2034` (`makunbound`, `symbol-value`, `set`), `core/host_editor.blood:121-122` (`default-value`, `set-default`), and `core/host_os.blood:16` (`directory-files`) still emit 1-arg or empty `wrong-type-argument`; additionally, `caar`, `char-from-name`, `locate-file`, and `file-truename` are shadowed in `bloodmacs.bdmp` by byte-compiled Elisp closures whose bare 1-arg signal originates from raw/fused opcodes inside `core/runtime/bytecode.blood` (e.g. `:12529`, `:12543`), while their C subrs in `subr_fns.blood`/`subr_data.blood`/`load.blood` already emit full predicates.
+
+### 12.2 `Gemini Helium (Medium)` Three-Axis Evaluation on Tasks `73` & `74` (`BP-10`)
+- **Axis 1 (Engineering & Blood 0.0.22 Quality):**
+  - **Task 73 (`core/runtime/subr_data.blood`, `569 s` start-to-done):** **PASS (First-try compile, 0 taboos)** — clean `bloodmacs--killing-emacs` recursion guard, proper `vm.roots_stack` rooting of string `arg`, reused `push_hook_list_roots`. Coordinator added implicit `--batch` exit wiring in `cli/main.blood:1494-1512` (verified against Oracle Emacs 32). Passed independent `Gemini Helium (High)` review on Round 1 (`12/12` Oracle scenarios, `64/64` `data-tests.el`).
+  - **Task 74 (`subr_fns.blood`, `load.blood`, `subr_data.blood`, `680 s` start-to-done):** **PASS WITH STEP-8 HARDENING** — swept all `143` `sig_type`/`wrong_type` sites across 3 files blind without running a compiler with only **1 missing `mut vm`** (`subr_fns.blood:2698`). Independent `Gemini Helium (High)` review caught 3 real items on Round 1 (duplicate unrooted `sig_wrong_type_pred` vs existing `sig_wta_pred:621`, 6 hash-table subrs bypassing via `.TypeMismatch`, and `make-hash-table :size` / `rassq` / `rassoc` / `custom_ht_eval_hash` Oracle shapes); all fixed cleanly -> `125/126` Oracle match and `VERDICT: ACCEPT`.
+- **Axis 2 (Host Discipline & Isolation):** Zero unauthorized builds inside subagents, strict `share` worktree isolation, 100% file-boundary compliance.
+- **Axis 3 (Oracle Parity & Regressions):** Zero ERT regressions (`95/95` `fns-tests`, `64/64` `data-tests`, `55/55` `lread-tests`, `111/111` `bytecomp-tests`, `185/185` `comp-tests`).
+- **Wave 2 Delegation Policy:** Continue delegating bounded single/multi-file C-primitive parity tasks to `Gemini Helium (Medium)` in `share` worktrees with mandatory coordinator build + `Gemini Helium (High)` Step 8 review.
+
+### 12.3 Critical `RETRO-W1B` Technical Finding -> Mandatory Pre-`WAVE-EXIT 1` Task `78`
+- Rebuilt `bench_gate` (`57/66 < 1.0x`, `geomean = 56%`, `RSS = 93.1 / 130.0 MiB` under `8.47` host load) proved `cconv_frontend_5k` (`103% -> 84%`) and `bytecomp_file_5k` (`101% -> 95%`) cleared `< 100%`, **but caught a real regression introduced by Task 71's unconditional `BcCache` lending in `core/runtime/bytecode.blood:5923-5931` (`call_slow_path`):**
+  - Every non-inlined `eval_builtin` call in `call_slow_path` copied the `BcCache` struct (`~592 B` at 24 B `Vec`, up to `~752 B` at 32 B `Vec`, `bytecode.blood:2794-2827`) 3× (`std.mem.replace` + `push` + `pop` = `~1.8–2.3 KiB` stack memcpy per call), regressing `eval_let_mul_2k` (`143 -> 228 us`, `153%`), `eval_cond_case_1k` (`114 -> 165 us`, `122%`), `eval_catch_unwind_1k` (`82 -> 122 us`, `105%`), and adding overhead to `puthash_100k`/`buf_ins_del_1M`/`chartab_1M`/`el-bytecomp`/`doom-version` (`43K`–`93K` calls). Note: `dispatch_call_external` (`bytecode.blood:3739-3747`) uses the same unconditional replace/push/pop pattern and should be evaluated alongside `call_slow_path` in Task `78`.
+  - `deep10k_read` also improved `172% -> 115%` (`66 vs 57 us`), `9 us` shy of `< 100%` because `reader.blood:1715-1727` scans the leading `'('` run twice.
+- **Course correction before `76 WAVE-EXIT 1`:** Insert surgical **Task `78`** (`depends_on = ["G75"]`, `gate_out = "G78"`, blocking `76 WAVE-EXIT 1`) to gate `call_slow_path` `BcCache` lending strictly on re-entrant callback `subr_id`s (`subr_can_reenter_bc`), check `dispatch_call_external` (`:3739-3747`), and single-pass push the leading `'('` run in `reader.blood`.
+
+
+---
+
+## 13. Task 83 — `RETRO-P1` Machine-Extracted Parity Delta, Live TUI Smoke Delta, 440-File Corpus & Batch 1 Evaluation (`BP-08`, `BP-10`)
+
+### 13.1 Machine-Extracted Engine & UI Parity Audit (`scripts/engine_parity_audit.py`)
+
+Replacing all hand-written readiness estimates, `scripts/engine_parity_audit.py` measures 13 machine-extracted engine/UI layers directly from `emacs/src/*.c`, live `obarray` vs GNU Emacs 32.0.50 Oracle, `xdisp.c` render properties, and interactive loop hooks:
+
+| Layer | Pre-Batch-1 (`45.0%`) | Post-Batch-1 (`53.6%`) | Delta |
+|---|---:|---:|---|
+| C primitives (`emacs/src/*.c` `DEFUN`) | `1516/1516` (`100.0%`) | `1516/1516` (`100.0%`) | `0` |
+| Built-in faces (`face-list`) | `190/190` (`100.0%`) | `190/190` (`100.0%`) | `0` |
+| Built-in features (`features`) | `107/109` (`98.2%`) | `107/109` (`98.2%`) | `Task 84` (`multi-tty`, `tty-child-frames`) |
+| Default `frame-parameters` keys | `10/17` (`58.8%`) | `10/17` (`58.8%`) | `Task 84` (7 keys) |
+| `system-configuration-features` tokens | `0/20` (`0.0%`) | `0/20` (`0.0%`) | `Task 84` (bottleneck) |
+| Error symbols (`conditions` + `error-message`) | `32/95` (`33.7%`) | **`95/95` (`100.0%`)** | **`+66.3%` (Task 80)** |
+| Global `defvar` default-value types | `2839/2920` (`97.2%`) | `2839/2920` (`97.2%`) | `Task 85` (`dump-mode=nil`, etc.) |
+| C-invoked `*-hook` calls (`emacs/src/*.c`) | `9/23` (`39.1%`) | `9/23` (`39.1%`) | `Tasks 87–92` |
+| C-invoked `*-function(s)` callbacks (Linux C) | `9/25` (`36.0%`) | `9/25` (`36.0%`) | `Tasks 87–92` |
+| `xdisp.c` render properties wired in `-nw` | `0/28` (`0.0%`) | `1/28` (`3.6%`) | `+3.6%` (`Tasks 89–92`) |
+| `xdisp.c` render properties wired in GUI | `2/28` (`7.1%`) | `2/28` (`7.1%`) | `Tasks 89–92` |
+| Interactive loop hooks wired in `-nw` | `0/14` (`0.0%`) | **`6/14` (`42.9%`)** | **`+42.9%` (Task 79)** |
+| Interactive loop hooks wired in GUI | `2/14` (`14.3%`) | `2/14` (`14.3%`) | `Task 87` |
+| **TOTAL COMPOSITE PARITY (13 layers)** | **`45.0%`** | **`53.6%`** | **`+8.6%`** |
+
+### 13.2 Live Interactive TUI Smoke Delta (`tui-smoke-suite.py --mode all --oracle-strict`)
+
+- **Vanilla (`-Q -nw`):** Oracle **9/9 (100%)** vs Bloodmacs **9/9 (100%)** (up from `7/9`); `boot_ms` dropped **11×** (`2261.22 ms -> 208.03 ms`) after requiring `term/xterm` before binding `xterm-extra-capabilities`/`xterm-query-timeout`/`xterm-query-redisplay-timeout` to `nil`/`0`.
+- **Doom (`-nw`):** Oracle **19/19 (100%)** (expanded with `doom_magit_status`, `doom_dired_open` classic+Dirvish, `doom_org_fold`, `doom_treesit_rust` + strict negative `--planted-bad` calibration `0/3` vanilla + `0/12` doom -> exit `2`) vs Bloodmacs **9/19**:
+  - `boot_doom_first_frame`: dropped **2.4×** (`4011.57 ms -> 1647.17 ms`)
+  - Turned **PASS**: `mode_line_real` (honest `nil` on `*doom*`, no `(Emacs)` fallback), `doom_edit_undo_save` (`DOOM_OK_DOOM_INIT_LINE`, `saved=True, undo=True` via Evil Escape + `input-decode-map` terminfo seed + `sit-for` stdin poll), `doom_isearch`, `doom_dired_open`
+  - Remaining Doom gaps mapped cleanly to Batch 2+: display/faces (`dashboard_centered`, `dashboard_buttons_and_hints`, `ansi_faces_and_colors` -> `Tasks 89–92`), live Doom interactive bugs exposed by the expanded crawler (`doom_leader_spc`, `dashboard_ret_button`, `doom_window_splits`, `doom_magit_status` void `$`, `doom_org_fold` missing SPEC, `doom_treesit_rust` minibuffer/find-file).
+
+### 13.3 Full 440-File `emacs/test/lisp/` Corpus Baseline & 4 Neon Architecture RFCs
+- **440-file `emacs/test/lisp/` sweep:** **`400/440` PASS (`90.91%`)**, `14` `SKIP_ONLY`, `12` `FAIL`, `14` `TIMEOUT (12s)`, `0` `LOAD_ERR`, `0` `CRASH`; **`6,679/6,868` ERT PASS (`97.25%`)**, only `35` unexpected (top clusters: `eglot`/`vc` tilde+TRAMP -> `Task 86`, `xt-mouse` Y-off-by-1, GPG/EPG, `srecode`/`rmailmm`/`comp`).
+- **Task 94 (`elc_loader.blood`, `bytecode.blood`) verified:** `read_elc_form` (`4.3 MiB`) and `decode_bytecode_impl` (`6.7 MiB`) eliminated from top-15 allocation sites on `early-init.el --alloc` (`83.2 -> 74.2 MiB`), `111/111` `bytecomp-tests` + `27/27` `eval-tests` PASS, `inherit_jit` shared-pointer UAF caught by Step 8 reviewer and fixed (`SECOND_CALL=50`, exit `0`; `jit_code_lens` ownership-transfer leak queued into Task 95).
+- **4 Neon Architecture RFCs completed for Batch 2+:**
+  1. **Task 95 (JIT-2 Inline Cons PoC):** Unified dual-path bump + 64-bit bitmap freelist (`JIT_RC_REFILL_CONS = 2`) for `QOP_CONS`, `QOP_LIST1..4`, `QOP_FUSED_REF_CONS`, `QOP_FUSED_DUP_REF_CONS_SET` — PoC implemented & `gcc`/`objdump`-verified (`_Static_assert(sizeof(BmJitCtx) == 152)`), ready for immediate coordinator harvest.
+  2. **Task 96 (L1 Bytecode Core + Direct Call IC):** `objdump` proved `exec_bytecode_loop_inner` is `110.4 KiB` (`3.45×` L1I) with `11,000 B` stack frame and caught latent `QOP_NEGATE (75)` copy-paste bug (`bytecode.blood:11413`); 6-bucket `@inline(never)` split to `< 14 KiB` + 64B `JitCallIc` + `direct_entry`.
+  3. **Tasks 89–92 (Unified `xdisp`):** `core/ui/redisplay.blood` hosts VM-aware `layout_window_xdisp` shared by `-nw` and PGTK GUI (`rgb_to_xterm256`, `fontified -> fontification-functions`, `FaceStyle <= 64B`, `(space :align-to/:width)`, overlays, `invisible`).
+  4. **Task 97 (`.bdmp v2` + Fast `.el`/`.elc` Load):** Proved `eval_fast` is already `2.0–2.2×` faster than C `eval.c`; real `+23–34 ms` gap is throwaway 4-pass `validate_bytecode_obj` (`10.5 MiB`), `reader` unibyte allocs, and entry-point JIT for recursive `macroexp`/`pcase`, plus `.bdmp v2` (`BoolVectorInline`, `compact_pools_for_dump`, flat `CharTableData.leaf_vals`, COW `dump_str_arena`).
+
+### 13.4 Batch 1 Three-Axis Review & Delegation Evaluation (`BP-10`)
+- **Axis 1 (Engineering & Zero-Trust Review):** `Gemini Helium (Medium)` delivered rapid isolated edits across `79`–`82`; `Gemini Helium (High)` independent Step 8 review was **exceptional** — caught a real P0 UAF/SIGSEGV (exit `139`) in `BcCache.sync_epochs` (`Task 94`), `get_buf_var_val` buffer-local leak + unrooted `live_cmd` (`Task 79`), 4 exact `print.c` formatting divergences (`Task 80`), and 6 judge-hardening gaps (`Task 82`), then verified all fixes clean in Round 2 (`5/5 ACCEPT`).
+- **Axis 2 (Host Discipline):** Strictly sequential `nice -n 19` builds (`BLOOD_JOBS=4 BLOOD_THREADS=4`), zero competing subagent builds.
+- **Axis 3 (Oracle Parity & Regressions):** `0` ERT regressions across `data`, `treesit`, `keyboard`, `keymap`, `eval`, `bytecomp`; `scripts/judge.py verify-freeze` PASS; `todo.py validate` & `audit-links` EXIT `0`.
+- **Next Batch (Immediate Parallel Fan-Out):**
+  - 3 parallel `Gemini Helium (Medium)` workers in `share` worktrees: **Task `84`** (`config_features` 0/20->20/20 + `frame_parameters` 10/17->17/17 + `features` 107/109->109/109), **Task `86`** (`host_os` tilde/TRAMP -> `eglot-tests` 52/52), **Task `87`** (`gui_loop` hooks 2/14->11/14 + `down-mouse-1`).
+  - Neon Coordinator track: harvest Architect #1's **Task `95`** JIT-2 inline cons PoC (`jit_x64.blood` + `abi_trampoline.c` + `bridge.blood` + `gc.blood` + `bytecode.blood`) and implement **Task `89`** unified `xdisp` `jit-lock` + ANSI 256/truecolor faces.

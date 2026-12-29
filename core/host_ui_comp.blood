@@ -790,9 +790,40 @@ priv fn subr_comp_el_to_eln_filename(
     call_fn_2(mut vm, "expand-file-name", rel_v, base_dir_v)
 }
 
-// 2210: (comp-libgccjit-version) -> (16 2 1)
+priv fn limple_comp_enabled(vm: runtime.gc.Vm) -> bool {
+    let .Some(pe_sym) = runtime.obarray.intern_soft_str(vm, "process-environment") else { return false }
+    let .Ok(pe_val) = runtime.obarray.symbol_value(vm, pe_sym) else { return false }
+    let bare: [u8] = b"BLOODMACS_ENABLE_LIMPLE_COMP"
+    let prefix: [u8] = b"BLOODMACS_ENABLE_LIMPLE_COMP="
+    let want: [u8] = b"BLOODMACS_ENABLE_LIMPLE_COMP=1"
+    let blen = bare.len()
+    let plen = prefix.len()
+    let cur = pe_val
+    let steps: u32 = 0
+    while runtime.value.is_cons(cur) && steps < 4096 {
+        let item = vm.car_fast(cur)
+        if runtime.value.is_str(item) {
+            let si = runtime.value.as_idx(item)
+            if si < vm.strings.len() && vm.strings[si].alive {
+                let bs = vm.strings[si].bytes.view_of()
+                if bs.len() == blen && bs.eq(bare) {
+                    return false
+                }
+                if bs.len() >= plen && bs[0..plen].eq(prefix) {
+                    return bs.eq(want)
+                }
+            }
+        }
+        cur = vm.cdr_fast(cur)
+        steps += 1
+    }
+    false
+}
+
+// 2210: (comp-libgccjit-version) -> (16 2 1) when BLOODMACS_ENABLE_LIMPLE_COMP=1, else nil
 priv fn subr_comp_libgccjit_version(mut vm: runtime.gc.Vm, arg_len: u64) -> runtime.control.Control {
     if arg_len != 0 { return core.host.wrong_arity() }
+    if !limple_comp_enabled(vm) { return .Ok(runtime.value.V_NIL) }
     let c3 = match vm.alloc_cons(runtime.value.mk_fix(1), runtime.value.V_NIL) {
         .Ok(c) => c,
         .Err(he) => return runtime.control.sig_of_heap_err(he),
@@ -967,16 +998,16 @@ pub fn dispatch(
         2210 => subr_comp_libgccjit_version(mut vm, arg_len),
         2211 => {
             if arg_len != 0 { return core.host.wrong_arity() }
-            .Ok(runtime.value.V_T)
+            .Ok(core.host.bool_val(limple_comp_enabled(vm)))
         },
         2212 => {
             if arg_len != 0 { return core.host.wrong_arity() }
-            .Ok(runtime.value.V_T)
+            .Ok(core.host.bool_val(limple_comp_enabled(vm)))
         },
         2213 => subr_native_elisp_load(mut vm, arg_base, arg_len),
         2214 => {
             if arg_len != 0 { return core.host.wrong_arity() }
-            .Ok(runtime.value.V_T)
+            .Ok(core.host.bool_val(limple_comp_enabled(vm)))
         },
         2215 | 2216 => {
             if arg_len != 1 { return core.host.wrong_arity() }

@@ -4823,10 +4823,46 @@ priv fn subr_propertize(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> r
     .Ok(new_s)
 }
 
+priv fn strings_equal_including_props(vm: runtime.gc.Vm, a: u64, b: u64) -> bool {
+    if !vm.equal(a, b) { return false }
+    let ia = runtime.value.as_idx(a).to_u32()
+    let ib = runtime.value.as_idx(b).to_u32()
+    let ha = vm.str_props.get_view(ia) is .Some(ra) && !ra.is_empty()
+    let hb = vm.str_props.get_view(ib) is .Some(rb) && !rb.is_empty()
+    if !ha && !hb { return true }
+    if ha != hb { return false }
+    let slen = str_char_len(vm.strings[ia.to_u64()].bytes.view_of(), vm.strings[ia.to_u64()].multibyte)
+    let ta = str_to_interval_tree(vm, ia, slen)
+    let tb = str_to_interval_tree(vm, ib, slen)
+    let pos: u64 = 1
+    let lim = slen + 1
+    while pos < lim {
+        let pa = editor.intervals.text_properties_at(ta, pos)
+        let pb = editor.intervals.text_properties_at(tb, pos)
+        if !plists_equal_deep(vm, pa, pb) { return false }
+        let na = editor.intervals.next_property_change(vm, ta, pos, lim) ?? lim
+        let nb = editor.intervals.next_property_change(vm, tb, pos, lim) ?? lim
+        let nxt = if na < nb { na } else { nb }
+        pos = if nxt <= pos { pos + 1 } else { nxt }
+    }
+    true
+}
+
 priv fn equal_including_props_impl(vm: runtime.gc.Vm, a0: u64, b0: u64) -> bool {
+    if a0 == b0 { return true }
+    if runtime.value.is_str(a0) && runtime.value.is_str(b0) {
+        return strings_equal_including_props(vm, a0, b0)
+    }
+    if vm.eql(a0, b0) { return true }
+    if !(runtime.value.is_cons(a0) && runtime.value.is_cons(b0))
+        && !(runtime.value.is_veclike(a0) && runtime.value.is_veclike(b0))
+    {
+        return vm.equal(a0, b0)
+    }
     let sa: Vec<u64> = Vec.with_capacity(16)
     let sb: Vec<u64> = Vec.with_capacity(16)
     let seen: Set<(u64, u64)> = Set.new()
+    let work_steps: u32 = 0
     sa.push(a0)
     sb.push(b0)
     while !sa.is_empty() {
@@ -4834,32 +4870,13 @@ priv fn equal_including_props_impl(vm: runtime.gc.Vm, a0: u64, b0: u64) -> bool 
         let b = sb.pop() ?? break
         if a == b { continue }
         if runtime.value.is_str(a) && runtime.value.is_str(b) {
-            if !vm.equal(a, b) { return false }
-            let ia = runtime.value.as_idx(a).to_u32()
-            let ib = runtime.value.as_idx(b).to_u32()
-            let ha = vm.str_props.get_view(ia) is .Some(ra) && !ra.is_empty()
-            let hb = vm.str_props.get_view(ib) is .Some(rb) && !rb.is_empty()
-            if !ha && !hb { continue }
-            if ha != hb { return false }
-            let slen = str_char_len(vm.strings[ia.to_u64()].bytes.view_of(), vm.strings[ia.to_u64()].multibyte)
-            let ta = str_to_interval_tree(vm, ia, slen)
-            let tb = str_to_interval_tree(vm, ib, slen)
-            let pos: u64 = 1
-            let lim = slen + 1
-            while pos < lim {
-                let pa = editor.intervals.text_properties_at(ta, pos)
-                let pb = editor.intervals.text_properties_at(tb, pos)
-                if !plists_equal_deep(vm, pa, pb) { return false }
-                let na = editor.intervals.next_property_change(vm, ta, pos, lim) ?? lim
-                let nb = editor.intervals.next_property_change(vm, tb, pos, lim) ?? lim
-                let nxt = if na < nb { na } else { nb }
-                pos = if nxt <= pos { pos + 1 } else { nxt }
-            }
+            if !strings_equal_including_props(vm, a, b) { return false }
             continue
         }
         if vm.eql(a, b) { continue }
         if runtime.value.is_cons(a) && runtime.value.is_cons(b) {
-            if !seen.insert((a, b)) { continue }
+            if work_steps >= 32 && !seen.insert((a, b)) { continue }
+            work_steps += 1
             sa.push(vm.cdr_fast(a)); sb.push(vm.cdr_fast(b))
             sa.push(vm.car_fast(a)); sb.push(vm.car_fast(b))
         } else if runtime.value.is_veclike(a) && runtime.value.is_veclike(b) {
@@ -4871,7 +4888,8 @@ priv fn equal_including_props_impl(vm: runtime.gc.Vm, a0: u64, b0: u64) -> bool 
                     .Vector(eb) => {
                         let n = ea.len()
                         if n != eb.len() { return false }
-                        if !seen.insert((a, b)) { continue }
+                        if work_steps >= 32 && !seen.insert((a, b)) { continue }
+                        work_steps += 1
                         for k in 0..n {
                             let j = n - 1 - k
                             sa.push(ea[j]); sb.push(eb[j])
@@ -4883,7 +4901,8 @@ priv fn equal_including_props_impl(vm: runtime.gc.Vm, a0: u64, b0: u64) -> bool 
                     .Record(eb) => {
                         let n = ea.len()
                         if n != eb.len() { return false }
-                        if !seen.insert((a, b)) { continue }
+                        if work_steps >= 32 && !seen.insert((a, b)) { continue }
+                        work_steps += 1
                         for k in 0..n {
                             let j = n - 1 - k
                             sa.push(ea[j]); sb.push(eb[j])

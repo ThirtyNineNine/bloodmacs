@@ -1448,13 +1448,10 @@ priv fn read_from_bytes_pos_opts(
 ) -> Result<(u64, u64), runtime.pool.HeapError> {
     let n = src.len()
     let pos = start
-    let init_fc: u64 = if n > start + 512 {
-        let half = (n - start) >> 1
-        if half > 16384 { 16384 } else { half }
-    } else {
-        64
-    }
-    let frames: Vec<ReadFrame> = Vec.with_capacity(init_fc)
+    // Lazy zero-alloc frame stack: top-level atoms (symbols, numbers, strings —
+    // 55k+ calls per `.elc` load via `elc_loader`) allocate zero heap bytes.
+    // Lists reserve upfront (including consecutive `(((` runs for deep10k_read).
+    let frames: Vec<ReadFrame> = Vec.new()
     let vec_buf: Vec<u64> = []
     let labels = label_map_new()
     let pending_labels: Vec<u64> = []
@@ -1713,10 +1710,30 @@ priv fn read_from_bytes_pos_opts(
             } else if b == '(' {
                 pos += 1
                 if pending_labels.is_empty() {
-                    while pos + 1 < n && src[pos] == '(' {
-                        frames.push(ReadFrame { kind: .List, head: runtime.value.V_NIL, tail: runtime.value.V_NIL, state: LIST_START })
-                        pos += 1
+                    if pos + 2 < n && src[pos] == '(' && src[pos + 1] == '(' {
+                        let p2 = pos
+                        while p2 + 1 < n && src[p2] == '(' {
+                            p2 += 1
+                        }
+                        let run = (p2 - pos) + 1
+                        let cap = if run > 16384 { 16384 } else { run }
+                        frames.reserve(cap)
+                        let f_tmpl = ReadFrame { kind: .List, head: runtime.value.V_NIL, tail: runtime.value.V_NIL, state: LIST_START }
+                        while pos < p2 {
+                            frames.push(f_tmpl)
+                            pos += 1
+                        }
+                    } else {
+                        if frames.is_empty() {
+                            frames.reserve(16)
+                        }
+                        while pos + 1 < n && src[pos] == '(' {
+                            frames.push(ReadFrame { kind: .List, head: runtime.value.V_NIL, tail: runtime.value.V_NIL, state: LIST_START })
+                            pos += 1
+                        }
                     }
+                } else if frames.is_empty() {
+                    frames.reserve(16)
                 }
                 // Fast check for empty list `()` while avoiding ws scan on nested `(((`
                 let is_empty_list = false

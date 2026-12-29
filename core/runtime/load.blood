@@ -83,9 +83,34 @@ priv fn sig_arity() -> runtime.control.Control {
     .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
 }
 
-@inline(always)
-priv fn sig_type(v: u64) -> runtime.control.Control {
-    .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: v }
+@inline(never)
+priv fn sig_wrong_type_pred(mut vm: runtime.gc.Vm, pred_name: str, val: u64) -> runtime.control.Control {
+    let rmark = vm.roots_stack.len()
+    vm.roots_stack.push(val)
+    let psym = match runtime.obarray.intern_str(mut vm, pred_name) {
+        .Ok(s) => s,
+        .Err(he) => {
+            vm.roots_stack.truncate(rmark)
+            return runtime.control.sig_of_heap_err(he)
+        },
+    }
+    let live_val = vm.roots_stack[rmark]
+    let tail = match vm.alloc_cons(live_val, runtime.value.V_NIL) {
+        .Ok(c) => c,
+        .Err(he) => {
+            vm.roots_stack.truncate(rmark)
+            return runtime.control.sig_of_heap_err(he)
+        },
+    }
+    let data = match vm.alloc_cons(psym, tail) {
+        .Ok(c) => c,
+        .Err(he) => {
+            vm.roots_stack.truncate(rmark)
+            return runtime.control.sig_of_heap_err(he)
+        },
+    }
+    vm.roots_stack.truncate(rmark)
+    .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: data }
 }
 
 @inline(always)
@@ -1914,10 +1939,10 @@ priv fn is_autoload_obj(vm: runtime.gc.Vm, v: u64) -> bool {
 /// - On success returns `.Ok(new_func)`
 pub fn do_autoload(mut vm: runtime.gc.Vm, sym_v: u64, autoload_def: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     let .Some(sid) = runtime.symbol.sym_id_of(sym_v) else {
-        return sig_type(sym_v)
+        return sig_wrong_type_pred(mut vm, "symbolp", sym_v)
     }
     let si = sid.to_u64()
-    if si >= vm.syms.len() { return sig_type(sym_v) }
+    if si >= vm.syms.len() { return sig_wrong_type_pred(mut vm, "symbolp", sym_v) }
     let def_cell = autoload_def
     if !runtime.value.is_cons(def_cell) {
         return sig_error_msg(mut vm, "Invalid autoload definition")
@@ -1937,7 +1962,7 @@ pub fn do_autoload(mut vm: runtime.gc.Vm, sym_v: u64, autoload_def: u64) -> runt
     }
     let file_v = vm.car_fast(tail)
     let .Some(file_str) = extract_lisp_str(vm, file_v) else {
-        return sig_type(file_v)
+        return sig_wrong_type_pred(mut vm, "stringp", file_v)
     }
 
     let orig_flags = vm.syms[si].flags
@@ -1978,7 +2003,7 @@ pub fn do_autoload(mut vm: runtime.gc.Vm, sym_v: u64, autoload_def: u64) -> runt
 priv fn subr_load(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len < 1 || arg_len > 5 { return sig_arity() }
     let file_v = vm.arg_stack[arg_base]
-    let .Some(file_str) = extract_lisp_str(vm, file_v) else { return sig_type(file_v) }
+    let .Some(file_str) = extract_lisp_str(vm, file_v) else { return sig_wrong_type_pred(mut vm, "stringp", file_v) }
     let noerror = arg_len >= 2 && vm.arg_stack[arg_base + 1] != runtime.value.V_NIL
     let nosuffix = arg_len >= 4 && vm.arg_stack[arg_base + 3] != runtime.value.V_NIL
     let must_suffix = arg_len >= 5 && vm.arg_stack[arg_base + 4] != runtime.value.V_NIL
@@ -1989,7 +2014,7 @@ priv fn subr_load(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime
 priv fn subr_load_file(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len != 1 { return sig_arity() }
     let file_v = vm.arg_stack[arg_base]
-    let .Some(file_str) = extract_lisp_str(vm, file_v) else { return sig_type(file_v) }
+    let .Some(file_str) = extract_lisp_str(vm, file_v) else { return sig_wrong_type_pred(mut vm, "stringp", file_v) }
     let expanded = expand_file_path(vm, file_str, .None)
     load_internal(mut vm, expanded, false, true, false, true)
 }
@@ -1998,7 +2023,7 @@ priv fn subr_load_file(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> ru
 priv fn subr_require(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len < 1 || arg_len > 3 { return sig_arity() }
     let raw_feature = vm.arg_stack[arg_base]
-    let .Some(feat_sid) = runtime.subr_data.unwrap_sym_id(vm, raw_feature) else { return sig_type(raw_feature) }
+    let .Some(feat_sid) = runtime.subr_data.unwrap_sym_id(vm, raw_feature) else { return sig_wrong_type_pred(mut vm, "symbolp", raw_feature) }
     let feature = runtime.symbol.sym_val_of(feat_sid)
     let filename_v = if arg_len >= 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
     let noerror = arg_len >= 3 && vm.arg_stack[arg_base + 2] != runtime.value.V_NIL
@@ -2027,7 +2052,7 @@ priv fn subr_require(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runt
     let file_str: str = ""
     let must_suffix = false
     if filename_v != runtime.value.V_NIL {
-        let .Some(fs) = extract_lisp_str(vm, filename_v) else { return sig_type(filename_v) }
+        let .Some(fs) = extract_lisp_str(vm, filename_v) else { return sig_wrong_type_pred(mut vm, "stringp", filename_v) }
         file_str = fs
     } else {
         file_str = vm.sym_names[feat_sid.to_u64()].clone()
@@ -2081,11 +2106,11 @@ priv fn subr_require(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runt
 priv fn subr_provide(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len < 1 || arg_len > 2 { return sig_arity() }
     let raw_feature = vm.arg_stack[arg_base]
-    let .Some(feat_sid) = runtime.subr_data.unwrap_sym_id(vm, raw_feature) else { return sig_type(raw_feature) }
+    let .Some(feat_sid) = runtime.subr_data.unwrap_sym_id(vm, raw_feature) else { return sig_wrong_type_pred(mut vm, "symbolp", raw_feature) }
     let feature = runtime.symbol.sym_val_of(feat_sid)
     let subfeatures = if arg_len >= 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
     if subfeatures != runtime.value.V_NIL && !runtime.value.is_cons(subfeatures) {
-        return sig_type(subfeatures)
+        return sig_wrong_type_pred(mut vm, "listp", subfeatures)
     }
 
     let feats = get_var_val(vm, "features")
@@ -2134,15 +2159,15 @@ priv fn subr_provide(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runt
 priv fn subr_autoload(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
     if arg_len < 2 || arg_len > 5 { return sig_arity() }
     let fn_sym = vm.arg_stack[arg_base]
-    let .Some(sid) = runtime.symbol.sym_id_of(fn_sym) else { return sig_type(fn_sym) }
+    let .Some(sid) = runtime.symbol.sym_id_of(fn_sym) else { return sig_wrong_type_pred(mut vm, "symbolp", fn_sym) }
     let file_v = vm.arg_stack[arg_base + 1]
-    if !runtime.value.is_str(file_v) { return sig_type(file_v) }
+    if !runtime.value.is_str(file_v) { return sig_wrong_type_pred(mut vm, "stringp", file_v) }
     let doc_v = if arg_len >= 3 { vm.arg_stack[arg_base + 2] } else { runtime.value.V_NIL }
     let int_v = if arg_len >= 4 { vm.arg_stack[arg_base + 3] } else { runtime.value.V_NIL }
     let type_v = if arg_len >= 5 { vm.arg_stack[arg_base + 4] } else { runtime.value.V_NIL }
 
     let si = sid.to_u64()
-    if si >= vm.syms.len() { return sig_type(fn_sym) }
+    if si >= vm.syms.len() { return sig_wrong_type_pred(mut vm, "symbolp", fn_sym) }
 
     // 1:1 Emacs 32: if already fbound to a non-autoload, do nothing and return nil —
     // EXCEPT legacy bootstrap macro subrs (509..=525, 542..=543) from `macro.blood`
@@ -2226,7 +2251,7 @@ priv fn subr_eval_after_load(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64)
     } else if extract_lisp_str(vm, file_or_feat) is .Some(key_str) {
         load_history_matches_file(vm, key_str)
     } else {
-        return sig_type(file_or_feat)
+        return sig_wrong_type_pred(mut vm, "symbolp", file_or_feat)
     }
 
     // 1:1 GNU Emacs 32: ALWAYS register in `after-load-alist` (even when `already` is true)
@@ -2242,10 +2267,10 @@ priv fn subr_eval_after_load(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64)
 }
 
 // 526: (featurep FEATURE &optional SUBFEATURE)
-priv fn subr_featurep(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+priv fn subr_featurep(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
     if arg_len < 1 || arg_len > 2 { return sig_arity() }
     let raw_feature = vm.arg_stack[arg_base]
-    let .Some(sid) = runtime.subr_data.unwrap_sym_id(vm, raw_feature) else { return sig_type(raw_feature) }
+    let .Some(sid) = runtime.subr_data.unwrap_sym_id(vm, raw_feature) else { return sig_wrong_type_pred(mut vm, "symbolp", raw_feature) }
     let feature = runtime.symbol.sym_val_of(sid)
     if !memq_has(vm, feature, get_var_val(vm, "features")) {
         return .Ok(runtime.value.V_NIL)
@@ -2267,14 +2292,14 @@ priv fn subr_featurep(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime
 priv fn subr_locate_file(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len < 2 || arg_len > 4 { return sig_arity() }
     let filename_v = vm.arg_stack[arg_base]
-    let .Some(filename) = extract_lisp_str(vm, filename_v) else { return sig_type(filename_v) }
+    let .Some(filename) = extract_lisp_str(vm, filename_v) else { return sig_wrong_type_pred(mut vm, "stringp", filename_v) }
     let path_v = vm.arg_stack[arg_base + 1]
     if path_v != runtime.value.V_NIL && !runtime.value.is_cons(path_v) {
-        return sig_type(path_v)
+        return sig_wrong_type_pred(mut vm, "listp", path_v)
     }
     let suffixes_v = if arg_len >= 3 { vm.arg_stack[arg_base + 2] } else { runtime.value.V_NIL }
     if suffixes_v != runtime.value.V_NIL && !runtime.value.is_cons(suffixes_v) {
-        return sig_type(suffixes_v)
+        return sig_wrong_type_pred(mut vm, "listp", suffixes_v)
     }
     let pred_v = if arg_len >= 4 { vm.arg_stack[arg_base + 3] } else { runtime.value.V_NIL }
 
@@ -2512,7 +2537,7 @@ priv fn subr_expand_file_name(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64
 priv fn subr_file_name_directory(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len != 1 { return sig_arity() }
     let v = vm.arg_stack[arg_base]
-    let .Some(path) = extract_lisp_str(vm, v) else { return sig_type(v) }
+    let .Some(path) = extract_lisp_str(vm, v) else { return sig_wrong_type_pred(mut vm, "stringp", v) }
     core.host.ensure_sym_cache(mut vm)
     if runtime.value.is_cons(core.host.fast_sym_val_or_nil(vm, vm.host[0].sym_cache.file_name_handler_alist)) {
         if runtime.obarray.intern_str(mut vm, "file-name-directory") is .Ok(op_sym) {
@@ -2536,7 +2561,7 @@ priv fn subr_file_name_directory(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: 
 priv fn subr_file_name_nondirectory(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len != 1 { return sig_arity() }
     let v = vm.arg_stack[arg_base]
-    let .Some(path) = extract_lisp_str(vm, v) else { return sig_type(v) }
+    let .Some(path) = extract_lisp_str(vm, v) else { return sig_wrong_type_pred(mut vm, "stringp", v) }
     core.host.ensure_sym_cache(mut vm)
     if runtime.value.is_cons(core.host.fast_sym_val_or_nil(vm, vm.host[0].sym_cache.file_name_handler_alist)) {
         if runtime.obarray.intern_str(mut vm, "file-name-nondirectory") is .Ok(op_sym) {
@@ -2558,7 +2583,7 @@ priv fn subr_file_name_nondirectory(mut vm: runtime.gc.Vm, arg_base: u64, arg_le
 priv fn subr_file_truename(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
     if arg_len < 1 || arg_len > 3 { return sig_arity() }
     let v = vm.arg_stack[arg_base]
-    let .Some(path) = extract_lisp_str(vm, v) else { return sig_type(v) }
+    let .Some(path) = extract_lisp_str(vm, v) else { return sig_wrong_type_pred(mut vm, "stringp", v) }
     let expanded = expand_file_path(vm, path, .None)
     let had_trailing = expanded.len() > 1 && expanded.ends_with("/")
     let resolved = match try std.sys.Fs.resolve(expanded) {
@@ -2598,7 +2623,7 @@ priv fn subr_file_truename(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -
 priv fn subr_raw_directory_files(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
     if arg_len != 1 { return sig_arity() }
     let v = vm.arg_stack[arg_base]
-    let .Some(dir) = extract_lisp_str(vm, v) else { return sig_type(v) }
+    let .Some(dir) = extract_lisp_str(vm, v) else { return sig_wrong_type_pred(mut vm, "stringp", v) }
     let expanded = expand_file_path(vm, dir, .None)
     let entries = match try std.sys.Fs.list(expanded) {
         .Ok(es) => es,
@@ -2711,10 +2736,10 @@ priv fn sig_file_already_exists(mut vm: runtime.gc.Vm, op: str, path: str) -> ru
 }
 
 // 552: (file-writable-p FILENAME)
-priv fn subr_file_writable_p(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+priv fn subr_file_writable_p(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len != 1 { return sig_arity() }
     let v = vm.arg_stack[arg_base]
-    let .Some(path) = extract_lisp_str(vm, v) else { return sig_type(v) }
+    let .Some(path) = extract_lisp_str(vm, v) else { return sig_wrong_type_pred(mut vm, "stringp", v) }
     let expanded = expand_file_path(vm, path, .None)
     match stat_follow_symlink(expanded) {
         .Ok(st) => {
@@ -2737,7 +2762,7 @@ priv fn subr_file_writable_p(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> 
 priv fn subr_file_symlink_p(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
     if arg_len != 1 { return sig_arity() }
     let v = vm.arg_stack[arg_base]
-    let .Some(path) = extract_lisp_str(vm, v) else { return sig_type(v) }
+    let .Some(path) = extract_lisp_str(vm, v) else { return sig_wrong_type_pred(mut vm, "stringp", v) }
     let expanded = expand_file_path(vm, path, .None)
     match try std.sys.Fs.lstat(expanded) {
         .Ok(st) => {
@@ -2761,7 +2786,7 @@ priv fn subr_file_symlink_p(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) 
 priv fn subr_make_directory(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len < 1 || arg_len > 2 { return sig_arity() }
     let v = vm.arg_stack[arg_base]
-    let .Some(path) = extract_lisp_str(vm, v) else { return sig_type(v) }
+    let .Some(path) = extract_lisp_str(vm, v) else { return sig_wrong_type_pred(mut vm, "stringp", v) }
     let parents = arg_len >= 2 && vm.arg_stack[arg_base + 1] != runtime.value.V_NIL
     let expanded = expand_file_path(vm, path, .None)
     let clean = strip_trailing_slashes(expanded)
@@ -2807,7 +2832,7 @@ priv fn subr_make_directory(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) 
 priv fn subr_delete_file(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
     if arg_len < 1 || arg_len > 2 { return sig_arity() }
     let v = vm.arg_stack[arg_base]
-    let .Some(path) = extract_lisp_str(vm, v) else { return sig_type(v) }
+    let .Some(path) = extract_lisp_str(vm, v) else { return sig_wrong_type_pred(mut vm, "stringp", v) }
     let expanded = expand_file_path(vm, path, .None)
     match try std.sys.Fs.remove(expanded) {
         .Ok(_) => .Ok(runtime.value.V_NIL),
@@ -2841,8 +2866,8 @@ priv fn subr_rename_file(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> 
     if arg_len < 2 || arg_len > 3 { return sig_arity() }
     let v1 = vm.arg_stack[arg_base]
     let v2 = vm.arg_stack[arg_base + 1]
-    let .Some(f1) = extract_lisp_str(vm, v1) else { return sig_type(v1) }
-    let .Some(f2) = extract_lisp_str(vm, v2) else { return sig_type(v2) }
+    let .Some(f1) = extract_lisp_str(vm, v1) else { return sig_wrong_type_pred(mut vm, "stringp", v1) }
+    let .Some(f2) = extract_lisp_str(vm, v2) else { return sig_wrong_type_pred(mut vm, "stringp", v2) }
     let ok_exists = arg_len >= 3 && vm.arg_stack[arg_base + 2] != runtime.value.V_NIL
     let e1 = expand_file_path(vm, f1, .None)
     let e2 = resolve_file_dest(e1, expand_file_path(vm, f2, .None))
@@ -2976,7 +3001,7 @@ pub fn dispatch(mut vm: runtime.gc.Vm, id: u16, arg_base: u64, arg_len: u64) -> 
         529 => subr_provide(mut vm, arg_base, arg_len),
         530 => subr_autoload(mut vm, arg_base, arg_len),
         531 => subr_eval_after_load(mut vm, arg_base, arg_len),
-        532 => subr_featurep(vm, arg_base, arg_len),
+        532 => subr_featurep(mut vm, arg_base, arg_len),
         533 => subr_locate_file(mut vm, arg_base, arg_len),
         534 => subr_file_exists_p(mut vm, arg_base, arg_len),
         535 => subr_file_readable_p(mut vm, arg_base, arg_len),
@@ -2988,7 +3013,7 @@ pub fn dispatch(mut vm: runtime.gc.Vm, id: u16, arg_base: u64, arg_len: u64) -> 
         541 => subr_file_name_nondirectory(mut vm, arg_base, arg_len),
         550 => subr_file_truename(mut vm, arg_base, arg_len),
         551 => subr_raw_directory_files(mut vm, arg_base, arg_len),
-        552 => subr_file_writable_p(vm, arg_base, arg_len),
+        552 => subr_file_writable_p(mut vm, arg_base, arg_len),
         553 => subr_file_symlink_p(mut vm, arg_base, arg_len),
         554 => subr_make_directory(mut vm, arg_base, arg_len),
         555 => subr_delete_file(mut vm, arg_base, arg_len),

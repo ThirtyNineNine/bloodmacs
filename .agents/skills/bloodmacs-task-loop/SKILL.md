@@ -136,7 +136,11 @@ python3 scripts/judge.py run --task NN --strict
 # Compare exact expected behavior against read-only GNU Emacs 32.0.50 oracle:
 ./artifacts/oracle/install/bin/emacs -Q --batch --eval '(prin1 ...)'
 
-# Full parity report (source of truth for README.md & RETRO):
+# Full machine-extracted engine & UI parity audit (ONLY valid source of overall parity % — NEVER invent "80%"!):
+python3 scripts/engine_parity_audit.py --details
+python3 scripts/engine_parity_audit.py --with-live
+
+# Full src-tests parity report (source of truth for README.md & RETRO):
 ./scripts/parity_report.sh
 ```
 

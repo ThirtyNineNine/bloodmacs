@@ -19,6 +19,14 @@ HARD GATE: Never assume an interactive feature or TUI fix works from batch unit 
 
 ## Mandatory Debug Protocol (4 Steps)
 
+0. **Run the machine-extracted C-engine & UI parity audit first (never guess missing UI/hook layers):**
+   ```sh
+   python3 /home/veschin/work/bloodmacs/scripts/engine_parity_audit.py --details
+   # Full live check including bench_gate and tui-smoke-suite:
+   python3 /home/veschin/work/bloodmacs/scripts/engine_parity_audit.py --with-live
+   ```
+   Never claim readiness or diagnose missing UI behavior from DEFUN counts alone; inspect the exact `xdisp_props_nw`, `xdisp_props_gui`, `loop_hooks_nw`, `loop_hooks_gui`, `c_callbacks`, `obarray_errors`, `obarray_defvars`, `frame_parameters`, and `config_features` layers.
+
 1. **Run the warmed-Emacs differential smoke suite (and calibrate oracle / planted-bad):**
    ```sh
    python3 /home/veschin/work/bloodmacs/.agents/skills/bloodmacs-debug/scripts/tui-smoke-suite.py --mode all --oracle-strict --table

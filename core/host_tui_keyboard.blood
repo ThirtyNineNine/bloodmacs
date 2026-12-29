@@ -2165,7 +2165,7 @@ priv fn keymap_parent_next(vm: runtime.gc.Vm, km: u64) -> u64 {
     runtime.value.V_NIL
 }
 
-priv fn unwrap_keyelt_val(vm: runtime.gc.Vm, v: u64) -> u64 {
+priv fn unwrap_keyelt_ex(vm: runtime.gc.Vm, v: u64, raw_menu_item: bool) -> u64 {
     if !runtime.value.is_cons(v) { return v }
     let h = vm.car_fast(v)
     if runtime.value.is_str(h) {
@@ -2176,6 +2176,9 @@ priv fn unwrap_keyelt_val(vm: runtime.gc.Vm, v: u64) -> u64 {
         return d
     }
     if is_sym_named(vm, h, "menu-item") {
+        if raw_menu_item {
+            return v
+        }
         let r1 = vm.cdr_fast(v)
         if runtime.value.is_cons(r1) {
             let r2 = vm.cdr_fast(r1)
@@ -2186,6 +2189,49 @@ priv fn unwrap_keyelt_val(vm: runtime.gc.Vm, v: u64) -> u64 {
         return runtime.value.V_NIL
     }
     v
+}
+
+priv fn eval_menu_item_filter(
+    mut vm: runtime.gc.Vm,
+    v: u64,
+    do_funcall: bool
+) -> Result<u64, runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if !runtime.value.is_cons(v) || !is_sym_named(vm, vm.car_fast(v), "menu-item") {
+        return .Ok(v)
+    }
+    let r1 = vm.cdr_fast(v)
+    if !runtime.value.is_cons(r1) {
+        return .Ok(runtime.value.V_NIL)
+    }
+    let r2 = vm.cdr_fast(r1)
+    if !runtime.value.is_cons(r2) {
+        return .Ok(runtime.value.V_NIL)
+    }
+    let def = vm.car_fast(r2)
+    let filter_fn = runtime.value.V_NIL
+    let plist = vm.cdr_fast(r2)
+    let steps: u32 = 0
+    while runtime.value.is_cons(plist) && steps < 64 {
+        let k = vm.car_fast(plist)
+        let tail = vm.cdr_fast(plist)
+        if !runtime.value.is_cons(tail) {
+            break
+        }
+        if is_sym_named(vm, k, ":filter") {
+            filter_fn = vm.car_fast(tail)
+            break
+        }
+        plist = vm.cdr_fast(tail)
+        steps += 1
+    }
+    if do_funcall && filter_fn != runtime.value.V_NIL {
+        let fargs: [u64; 1] = [def]
+        return match runtime.eval.funcall(mut vm, filter_fn, fargs) {
+            .Ok(rv) => .Ok(rv),
+            other => .Err(other),
+        }
+    }
+    .Ok(def)
 }
 
 priv fn event_head_of(vm: runtime.gc.Vm, ev: u64) -> u64 {
@@ -2216,6 +2262,17 @@ priv fn access_keymap_single(
     t_ok: bool,
     depth: u32
 ) -> Result<u64, runtime.control.Control> {
+    access_keymap_single_ex(mut vm, km0, raw_key, t_ok, depth, false)
+}
+
+priv fn access_keymap_single_ex(
+    mut vm: runtime.gc.Vm,
+    km0: u64,
+    raw_key: u64,
+    t_ok: bool,
+    depth: u32,
+    raw_menu_item: bool
+) -> Result<u64, runtime.control.Control> {
     if depth >= 32 { return .Ok(runtime.value.V_NIL) }
     let .Some(km) = resolve_keymap_val(vm, km0) else {
         return .Ok(runtime.value.V_NIL)
@@ -2242,24 +2299,24 @@ priv fn access_keymap_single(
             let found_v = runtime.value.V_UNBOUND
             if is_keymap_cons_val(vm, elt) {
                 // Composite sub-keymap element inside `(keymap MAP1 MAP2 ...)`!
-                let sub = access_keymap_single(mut vm, elt, key, t_ok, depth + 1)?
+                let sub = access_keymap_single_ex(mut vm, elt, key, t_ok, depth + 1, raw_menu_item)?
                 if sub != runtime.value.V_NIL {
                     found_v = sub
                 }
             } else if runtime.value.is_cons(elt) {
                 let ek = vm.car_fast(elt)
                 if ek == key {
-                    found_v = unwrap_keyelt_val(vm, vm.cdr_fast(elt))
+                    found_v = unwrap_keyelt_ex(vm, vm.cdr_fast(elt), raw_menu_item)
                     if found_v == runtime.value.V_NIL {
                         shadowed_nil = true
                     }
                 } else if t_ok && ek == runtime.value.V_T && first_def is .None {
-                    first_def = .Some(unwrap_keyelt_val(vm, vm.cdr_fast(elt)))
+                    first_def = .Some(unwrap_keyelt_ex(vm, vm.cdr_fast(elt), raw_menu_item))
                 }
             } else if valid_ct_char && core.host.is_vl_kind(vm, elt, .CharTable) {
                 let v = runtime.tables.char_table_ref_fast(vm, elt, ch_val.to_u64())
                 if v != runtime.value.V_NIL {
-                    found_v = unwrap_keyelt_val(vm, v)
+                    found_v = unwrap_keyelt_ex(vm, v, raw_menu_item)
                 }
             } else if is_char && ch_val >= 0 && is_vec_val(vm, elt) {
                 let vi = runtime.value.as_idx(elt)
@@ -2270,7 +2327,7 @@ priv fn access_keymap_single(
                     }
                     if vopt is .Some(v) {
                         if v != runtime.value.V_NIL {
-                            found_v = unwrap_keyelt_val(vm, v)
+                            found_v = unwrap_keyelt_ex(vm, v, raw_menu_item)
                         }
                     }
                 }
@@ -2499,7 +2556,8 @@ priv fn keyremap_step(
     fkey.end += 1
 
     let next = if resolve_keymap_val(vm, fkey.parent) is .Some(_) {
-        let raw_next = access_keymap_single(mut vm, fkey.map, key, true, 0)?
+        let raw_entry = access_keymap_single_ex(mut vm, fkey.map, key, true, 0, true)?
+        let raw_next = eval_menu_item_filter(mut vm, raw_entry, doit)?
         // Resolve symbol bound to array or keymap
         let resolved_next = raw_next
         if runtime.symbol.sym_id_of(resolved_next) is .Some(nsid) {
@@ -3033,6 +3091,19 @@ priv fn read_key_sequence_core(
             set_sym_val(mut vm, "last-nonmenu-event", key)
             let single_start = cmd_keys.len().to_i64() - t
             set_sym_val(mut vm, SYM_SINGLE_START, runtime.value.mk_fix(if single_start < 0 { 0 } else { single_start }))
+
+            // Sync `this-command-keys` before `input-decode-map` / key translation filters
+            // (e.g. `evil-esc` reads `(this-single-command-keys)` expecting `[27]`).
+            if (indec.end < t && resolve_keymap_val(vm, indec.parent) is .Some(_))
+                || (fkey.end < t && resolve_keymap_val(vm, fkey.parent) is .Some(_))
+                || (keytran.end < t && resolve_keymap_val(vm, keytran.parent) is .Some(_))
+            {
+                let ck_sync: Vec<u64> = Vec.with_capacity(cmd_keys.len())
+                for ci in 0..cmd_keys.len() {
+                    ck_sync.push(cmd_keys[ci])
+                }
+                if set_cmd_keys_vec(mut vm, move ck_sync) is .Err(sig) { return .Err(sig) }
+            }
 
             // 1. `input-decode-map`
             let max_in = if t > mock_input { t } else { mock_input }

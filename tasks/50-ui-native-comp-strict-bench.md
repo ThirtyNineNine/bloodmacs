@@ -2,7 +2,7 @@
 id: "50"
 title: "UI native Elisp compilation (comp.c) & bench_gate --strict-all 66/66 < 1.0x"
 priority: "P0"
-status: active
+status: blocked
 value: "Enable native Elisp compilation (comp.c) and verify 66/66 bench_gate workloads stay faster than byte-compiled GNU Emacs 32.0.50"
 depends_on: ["G48"]
 gate_out: "G50"
@@ -45,3 +45,7 @@ Implement native Elisp compilation (`comp.c` DEFUNs, `.eln`/native codegen + asy
 ## Verification evidence
 
 pending
+
+## Blocker
+
+Deferred to Wave 4 (real x86-64 AOT) while Wave 1 Task 72 gates fake LIMPLE AOT behind BLOODMACS_ENABLE_LIMPLE_COMP=1
