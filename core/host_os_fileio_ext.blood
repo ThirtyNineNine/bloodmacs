@@ -327,10 +327,20 @@ priv fn env_from_list(vm: runtime.gc.Vm, name: str) -> Option<str> {
 }
 
 // Expand FILE against `default-directory' and $HOME (expand-file-name).
+priv fn strip_emacs_file_quote_ext(p: str) -> str {
+    if p.starts_with("/:") {
+        let bs: [u8] = p
+        std.text.from_utf8_lossy(bs[2..bs.len()])
+    } else {
+        p.clone()
+    }
+}
+
 priv fn expand_path(vm: runtime.gc.Vm, file: str) -> str {
-    let def_dir: str = var_str(vm, "default-directory")
+    let f = strip_emacs_file_quote_ext(file)
+    let def_dir: str = strip_emacs_file_quote_ext(var_str(vm, "default-directory"))
     let home: str = env_from_list(vm, "HOME") ?? ""
-    os_layer.fileio.expand_file_name(file, def_dir, home)
+    os_layer.fileio.expand_file_name(f, def_dir, home)
 }
 
 priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
@@ -1569,7 +1579,14 @@ priv fn p_set_visited_file_modtime(mut vm: runtime.gc.Vm, arg_base: u64, arg_len
                 }
                 .Ok(runtime.value.V_NIL)
             },
-            .Err(e) => file_error(mut vm, "file-error", "Getting attributes", e, [target]),
+            .Err(_) => {
+                // 1:1 GNU Emacs `fileio.c:Fset_visited_file_modtime`: missing file clears modtime, returns nil.
+                let ci = cur.to_u64()
+                if ci < vm.host[0].buffers.bufs.len() {
+                    vm.host[0].buffers.bufs[ci].visited_mod_ns = -1
+                }
+                .Ok(runtime.value.V_NIL)
+            },
         }
     } else if runtime.value.is_fix(v) {
         let flag: i64 = runtime.value.as_fix(v)
@@ -2171,6 +2188,22 @@ priv fn try_dispatch_fnh_ext(
             match core.host_os.fast_find_file_name_handler(mut vm, fn2, op_sym) {
                 .Ok(h2) => { handler = h2 },
                 other => return .Some(other),
+            }
+        }
+    }
+    if handler == runtime.value.V_NIL && runtime.value.is_str(fn1) {
+        if core.host.extract_str(vm, fn1) is .Some(fn1_s) {
+            if !fn1_s.starts_with("/") && !fn1_s.starts_with("~") {
+                if runtime.obarray.intern_soft_str(vm, "default-directory") is .Some(dd_sym) {
+                    if runtime.obarray.symbol_value(vm, dd_sym) is .Ok(dd_v) {
+                        if runtime.value.is_str(dd_v) {
+                            match core.host_os.fast_find_file_name_handler(mut vm, dd_v, op_sym) {
+                                .Ok(hd) => { handler = hd },
+                                other => return .Some(other),
+                            }
+                        }
+                    }
+                }
             }
         }
     }

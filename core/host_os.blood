@@ -3230,6 +3230,20 @@ priv fn subr_set_file_times(
     if arg_len < 1 || arg_len > 3 { return core.host.wrong_arity() }
     let fname_v = vm.arg_stack[arg_base]
     let .Some(fname) = core.host.extract_str(vm, fname_v) else { return core.host.wrong_type(fname_v) }
+    // 1:1 GNU Emacs `fileio.c:Fset_file_times`: consult `file-name-handler-alist` first.
+    if runtime.obarray.intern_str(mut vm, "set-file-times") is .Ok(op_sym) {
+        match fast_find_file_name_handler(mut vm, fname_v, op_sym) {
+            .Ok(fh) => {
+                if fh != runtime.value.V_NIL {
+                    let hargs: Vec<u64> = Vec.with_capacity(arg_len + 1)
+                    hargs.push(op_sym)
+                    for j in 0..arg_len { hargs.push(vm.arg_stack[arg_base + j]) }
+                    return runtime.eval.funcall(mut vm, fh, hargs.view_of())
+                }
+            },
+            sig => return sig,
+        }
+    }
     let expanded = expand_path(vm, fname)
     let nofollow = arg_len >= 3 && is_sym_named(vm, vm.arg_stack[arg_base + 2], "nofollow")
 
@@ -3256,7 +3270,7 @@ priv fn subr_set_file_times(
     }
     match res {
         .Ok(()) => .Ok(runtime.value.V_T),
-        .Err(_) => .Ok(runtime.value.V_NIL),
+        .Err(e) => sig_io_err(mut vm, "Setting file times", expanded, e),
     }
 }
 
@@ -8059,7 +8073,8 @@ priv fn is_clean_abs_path(s: str) -> bool {
     true
 }
 
-priv fn resolve_callproc_prog(vm: runtime.gc.Vm, prog: str) -> str needs { std.sys.Fs } {
+priv fn resolve_callproc_prog(vm: runtime.gc.Vm, prog_in: str) -> str needs { std.sys.Fs } {
+    let prog = strip_emacs_file_quote(prog_in)
     let pbs: [u8] = prog
     let slash_ch: u8 = '/'
     if std.bytes.find_byte(pbs, 0, pbs.len(), slash_ch) < pbs.len() {
@@ -8491,7 +8506,8 @@ priv fn find_proc_idx_any(mut vm: runtime.gc.Vm, v: u64) -> Option<u64> {
     .None
 }
 
-priv fn resolve_prog_via_exec_path(vm: runtime.gc.Vm, prog: str) -> str needs { std.sys.Fs } {
+priv fn resolve_prog_via_exec_path(vm: runtime.gc.Vm, prog_in: str) -> str needs { std.sys.Fs } {
+    let prog = strip_emacs_file_quote(prog_in)
     if prog.contains("/") { return prog.clone() }
     let ep = get_var_val(vm, "exec-path")
     let cur = ep
@@ -9821,6 +9837,30 @@ priv fn spawn_host_process(
     stderr_v: u64
 ) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     core.host.ensure_host(mut vm)
+    // 1:1 GNU Emacs `process.c:Fmake_process`: validate `default-directory` exists & is a dir.
+    let raw_dd_v = get_var_val(vm, "default-directory")
+    if core.host.extract_str(vm, raw_dd_v) is .Some(raw_dd) && !raw_dd.is_empty() {
+        let exp_dd = if is_clean_abs_path(raw_dd) { raw_dd.clone() } else { expand_path(vm, raw_dd) }
+        match try std.sys.Fs.stat(exp_dd) {
+            .Ok(st) => {
+                if !(st.kind is .Dir) {
+                    let stat_path = match try std.sys.Fs.resolve(exp_dd) {
+                        .Ok(rp) => rp,
+                        .Err(_) => exp_dd.clone(),
+                    }
+                    match try std.sys.Fs.stat(stat_path) {
+                        .Ok(st2) => {
+                            if !(st2.kind is .Dir) {
+                                return sig_file_err(mut vm, runtime.symbol.SYM_FILE_ERROR, "Setting current directory", raw_dd)
+                            }
+                        },
+                        .Err(e2) => return sig_io_err(mut vm, "Setting current directory", raw_dd, e2),
+                    }
+                }
+            },
+            .Err(e) => return sig_io_err(mut vm, "Setting current directory", raw_dd, e),
+        }
+    }
     let resolved_prog = resolve_prog_via_exec_path(vm, prog)
 
     // Handle `:stderr` (nil = mix with stdout; pipe process = use its write end; buffer/string = auxiliary pipe process).
@@ -10357,9 +10397,24 @@ priv fn subr_delete_process(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) 
     .Ok(runtime.value.V_NIL)
 }
 
-priv fn subr_process_list(mut vm: runtime.gc.Vm, arg_len: u64) -> runtime.control.Control {
+priv fn subr_process_list(mut vm: runtime.gc.Vm, arg_len: u64) -> runtime.control.Control needs { abi.bridge.AbiBridge } {
     if arg_len != 0 { return core.host.wrong_arity() }
     if vm.host.is_empty() { return .Ok(runtime.value.V_NIL) }
+    // Non-blocking WNOHANG reap of already-exited child processes (1:1 GNU Emacs SIGCHLD)
+    let np = vm.host[0].processes.len()
+    for pi in 0..np {
+        if vm.host[0].processes[pi].status == "run" && vm.host[0].processes[pi].os_pid > 0 {
+            let ospid = vm.host[0].processes[pi].os_pid
+            let wkind: i32 = 0
+            let wcode: i32 = 0
+            let wrc = abi.bridge.AbiBridge.waitpid_proc(ospid, 0, mut wkind, mut wcode)
+            if wrc > 0 {
+                vm.host[0].processes[pi].os_pid = 0
+                vm.host[0].processes[pi].exit_code = wcode
+                vm.host[0].processes[pi].status = if wkind == 1 { "signal" } else { "exit" }
+            }
+        }
+    }
     let acc = runtime.value.V_NIL
     let i = vm.host[0].processes.len()
     while i > 0 {

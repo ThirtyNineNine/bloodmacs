@@ -7204,7 +7204,7 @@ priv fn exec_inline_subr(
             let df = if eff_nargs == 3 { stack[arg_start + 2] } else { runtime.value.V_NIL }
             return runtime.tables.gethash_fast(vm, stack[arg_start + 1], stack[arg_start], df)
         },
-        136 => if eff_nargs == 1 {
+        136 => if eff_nargs == 1 && !has_custom_dyn_obarray(vm) {
             let s_v = stack[arg_start]
             if runtime.value.is_str(s_v) {
                 let s_i = runtime.value.as_idx(s_v)
@@ -8185,7 +8185,7 @@ priv fn exec_inline_subr(
                 }
             }
         },
-        137 => if eff_nargs == 1 {
+        137 => if eff_nargs == 1 && !has_custom_dyn_obarray(vm) {
             let s_v = stack[arg_start]
             if runtime.value.is_str(s_v) {
                 let s_i = runtime.value.as_idx(s_v)
@@ -13374,4 +13374,28 @@ priv fn exec_closure_depth_inner(
     let res = exec_bytecode_loop(mut vm, mut cache, meta_idx, [], depth + 1)
     runtime.eval.spec_unwind_to(mut vm, spec_mark)
     res
+}
+
+priv fn has_custom_dyn_obarray(vm: runtime.gc.Vm) -> bool {
+    match runtime.obarray.intern_soft_str(vm, "obarray") {
+        .Some(osym) => match runtime.symbol.sym_id_of(osym) {
+            .Some(osid) => {
+                let osi = osid.to_u64()
+                if osi < vm.syms.len() && (vm.syms[osi].flags & runtime.symbol.SYM_BOUND) != 0 {
+                    let v = vm.syms[osi].val
+                    if runtime.value.is_veclike(v) {
+                        let vi = runtime.value.as_idx(v)
+                        if vi < vm.veclikes.len() {
+                            match vm.veclikes[vi] {
+                                .Record(elems) => elems.len() >= 2 && runtime.value.is_veclike(elems[1]),
+                                _ => false,
+                            }
+                        } else { false }
+                    } else { false }
+                } else { false }
+            },
+            .None => false,
+        },
+        .None => false,
+    }
 }

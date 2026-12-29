@@ -2884,9 +2884,12 @@ priv fn read_key_sequence_core(
                     .Err(sig) => return .Err(sig),
                 }
 
-                // 1:1 GNU Emacs `keyboard.c:read_key_sequence` meta-prefix-char expansion:
-                // When an event `MOD_META | base` (e.g. `M-RET` = 134217741) is not directly bound,
-                // split it into `[meta-prefix-char, base]` (i.e. `[27, 13]`) so `ESC RET` bindings match!
+                // 1:1 GNU Emacs `keyboard.c:read_key_sequence` meta-prefix-char lookup:
+                // When an event `MOD_META | base` (e.g. `M-x` = 134217848, `M-RET` = 134217741)
+                // is not directly bound, check `ESC` -> `base` first: if `ESC` is a prefix map
+                // with a binding for `base`, resolve directly in 1 event so `(this-command-keys-vector)`
+                // stays `[134217848]` (len 1) and `last-command-event` stays `134217848`!
+                // Only split into `[ESC, base]` when `base` is not bound under `ESC` (for translation maps).
                 if new_binding == runtime.value.V_NIL && runtime.value.is_fix(key) {
                     let kv = runtime.value.as_fix(key).to_u64()
                     if (kv & MOD_META.to_u64()) != 0u64 && (READ_KEY_ELTS.to_i64() - t) > 1 {
@@ -2898,17 +2901,29 @@ priv fn read_key_sequence_core(
                             .Err(sig) => return .Err(sig),
                         }
                         if esc_b != runtime.value.V_NIL {
-                            // Shift any remaining mock_input events right by 1 to insert `base_key` at `t + 1`
-                            let shift_i = mock_input
-                            while shift_i > t + 1 && shift_i < READ_KEY_ELTS.to_i64() {
-                                keybuf[shift_i.to_u64()] = keybuf[(shift_i - 1).to_u64()]
-                                shift_i -= 1
+                            let direct_meta_b = if resolve_keymap_val(vm, esc_b) is .Some(_) {
+                                match access_keymap_single(mut vm, esc_b, base_key, true, 0) {
+                                    .Ok(b2) => b2,
+                                    .Err(sig) => return .Err(sig),
+                                }
+                            } else {
+                                runtime.value.V_NIL
                             }
-                            keybuf[t.to_u64()] = esc_key
-                            keybuf[(t + 1).to_u64()] = base_key
-                            mock_input = if mock_input > t + 1 { mock_input + 1 } else { t + 2 }
-                            key = esc_key
-                            new_binding = esc_b
+                            if direct_meta_b != runtime.value.V_NIL {
+                                new_binding = direct_meta_b
+                            } else {
+                                // Shift any remaining mock_input events right by 1 to insert `base_key` at `t + 1`
+                                let shift_i = mock_input
+                                while shift_i > t + 1 && shift_i < READ_KEY_ELTS.to_i64() {
+                                    keybuf[shift_i.to_u64()] = keybuf[(shift_i - 1).to_u64()]
+                                    shift_i -= 1
+                                }
+                                keybuf[t.to_u64()] = esc_key
+                                keybuf[(t + 1).to_u64()] = base_key
+                                mock_input = if mock_input > t + 1 { mock_input + 1 } else { t + 2 }
+                                key = esc_key
+                                new_binding = esc_b
+                            }
                         }
                     }
                 }
