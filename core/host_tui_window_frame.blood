@@ -359,6 +359,15 @@ pub fn dispatch(
         },
         1956 => {
             if arg_len != 2 { return core.host.wrong_arity() }
+            core.host_ui.safe_run_hook_by_name(mut vm, "x-pre-popup-menu-hook")
+            core.host_ui.safe_run_hook_by_name(mut vm, "menu-bar-update-hook")
+            core.host_ui.safe_run_hook_by_name(mut vm, "activate-menubar-hook")
+            if get_sym_val_opt(vm, "x-popup-menu-function") is .Some(xpmf) {
+                if xpmf != runtime.value.V_NIL {
+                    let xargs: [u64; 2] = [vm.arg_stack[arg_base], vm.arg_stack[arg_base + 1]]
+                    return runtime.eval.funcall(mut vm, xpmf, xargs)
+                }
+            }
             .Ok(runtime.value.V_NIL)
         },
 
@@ -1075,7 +1084,7 @@ priv fn subr_split_window_internal(
     mut vm: runtime.gc.Vm,
     arg_base: u64,
     arg_len: u64,
-) -> runtime.control.Control {
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len < 1 || arg_len > 5 { return core.host.wrong_arity() }
     let old_arg = vm.arg_stack[arg_base]
     let w = match resolve_valid_win(mut vm, old_arg) {
@@ -1192,6 +1201,7 @@ priv fn subr_split_window_internal(
     vec_set(mut vm, new_meta, WM_NEW_TOTAL, runtime.value.mk_fix(req_size.to_i64()))
     vec_set(mut vm, new_meta, WM_NEW_NORM, norm_new_v)
     let _ = bump_window_use_clock(mut vm, new_id)
+    core.host_ui.safe_run_hook_by_name(mut vm, "window-state-change-hook")
 
     match get_or_alloc_window_handle(mut vm, new_id) {
         .Ok(h) => .Ok(h),
@@ -1302,7 +1312,7 @@ priv fn subr_select_window(
     mut vm: runtime.gc.Vm,
     arg_base: u64,
     arg_len: u64,
-) -> runtime.control.Control {
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len < 1 || arg_len > 2 { return core.host.wrong_arity() }
     let w_arg = vm.arg_stack[arg_base]
     let norecord = arg_len >= 2 && vm.arg_stack[arg_base + 1] != runtime.value.V_NIL
@@ -1358,6 +1368,8 @@ priv fn subr_select_window(
         let want = w.window_point + 1
         let clamped = if want < pmin { pmin } else if want > pmax { pmax } else { want }
         let _ = vm.host[0].buffers.goto_char(clamped)
+        core.host_ui.safe_run_hook_by_name(mut vm, "mouse-leave-buffer-hook")
+        core.host_ui.safe_run_hook_by_name(mut vm, "window-state-change-hook")
     }
     match get_or_alloc_window_handle(mut vm, w.id) {
         .Ok(h) => .Ok(h),
@@ -1420,7 +1432,7 @@ priv fn subr_delete_window_internal(
     mut vm: runtime.gc.Vm,
     arg_base: u64,
     arg_len: u64,
-) -> runtime.control.Control {
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len > 1 { return core.host.wrong_arity() }
     let w_arg = if arg_len == 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
     let w = match resolve_live_win(mut vm, w_arg) {
@@ -1479,6 +1491,7 @@ priv fn subr_delete_window_internal(
             }
         }
     }
+    core.host_ui.safe_run_hook_by_name(mut vm, "window-state-change-hook")
     .Ok(runtime.value.V_NIL)
 }
 
@@ -1487,7 +1500,7 @@ priv fn subr_set_window_buffer(
     mut vm: runtime.gc.Vm,
     arg_base: u64,
     arg_len: u64,
-) -> runtime.control.Control {
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len < 2 || arg_len > 3 { return core.host.wrong_arity() }
     let w = match resolve_live_win(mut vm, vm.arg_stack[arg_base]) {
         .Ok(win) => win,
@@ -1513,6 +1526,7 @@ priv fn subr_set_window_buffer(
     if w.id == vm.host[0].frame.windows.selected_window {
         vm.host[0].buffers.record_buffer(bid)
     }
+    core.host_ui.safe_run_hook_by_name(mut vm, "window-state-change-hook")
     .Ok(runtime.value.V_NIL)
 }
 
@@ -3546,26 +3560,41 @@ priv fn subr_make_frame_invisible(mut vm: runtime.gc.Vm, arg_base: u64, arg_len:
 }
 
 // 1930 / 1931: (mouse-pixel-position) / (mouse-position)
-priv fn subr_mouse_position(mut vm: runtime.gc.Vm, arg_len: u64, pixel: bool) -> runtime.control.Control {
+priv fn subr_mouse_position(
+    mut vm: runtime.gc.Vm,
+    arg_len: u64,
+    pixel: bool,
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len != 0 { return core.host.wrong_arity() }
     if ensure_primary_frame(mut vm) is .Err(sig) { return sig }
     let key_name = if pixel { "internal--mouse-pixel-pos" } else { "internal--mouse-pos" }
-    if get_sym_val_opt(vm, key_name) is .Some(v) {
-        if v != runtime.value.V_NIL { return .Ok(v) }
+    let raw_pos: u64 = if get_sym_val_opt(vm, key_name) is .Some(v) && v != runtime.value.V_NIL {
+        v
+    } else {
+        let sf = selected_frame_id(vm)
+        let fh = match get_or_alloc_frame_handle(mut vm, sf) {
+            .Ok(h) => h,
+            .Err(sig) => return sig,
+        }
+        let tail = match vm.alloc_cons(runtime.value.V_NIL, runtime.value.V_NIL) {
+            .Ok(c) => c,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+        match vm.alloc_cons(fh, tail) {
+            .Ok(c) => c,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
     }
-    let sf = selected_frame_id(vm)
-    let fh = match get_or_alloc_frame_handle(mut vm, sf) {
-        .Ok(h) => h,
-        .Err(sig) => return sig,
+    // 1:1 GNU Emacs `frame.c:Fmouse_position`: apply `mouse-position-function` if non-nil.
+    if !pixel {
+        if get_sym_val_opt(vm, "mouse-position-function") is .Some(mpf) {
+            if mpf != runtime.value.V_NIL {
+                let margs: [u64; 1] = [raw_pos]
+                return runtime.eval.funcall(mut vm, mpf, margs)
+            }
+        }
     }
-    let tail = match vm.alloc_cons(runtime.value.V_NIL, runtime.value.V_NIL) {
-        .Ok(c) => c,
-        .Err(he) => return runtime.control.sig_of_heap_err(he),
-    }
-    match vm.alloc_cons(fh, tail) {
-        .Ok(c) => .Ok(c),
-        .Err(he) => runtime.control.sig_of_heap_err(he),
-    }
+    .Ok(raw_pos)
 }
 
 // 1932: (mouse-position-in-root-frame)

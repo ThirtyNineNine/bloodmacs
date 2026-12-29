@@ -32,17 +32,17 @@ Status: `[ ]` pending, `[-]` active, `[x]` done, `[!]` blocked.
   Bad paths: Ensure tty_frame_200x60 and tty_longline_500k do not regress in bench_gate. (`TZ.md` FR-06, FR-09, NFR-01, NFR-03, NFR-09).
 - [x] 102 RETRO-N2A: profile scratch bytecode decoder, surgical BcCache, and JIT-2 inline QOP_CONS before QOP_CALL IC -- `tasks/102-gate-retro-n2a-jit2-inline-cons.toml` -- G95 -> G102 -- inline fail_cases
   Bad paths: Confirm macroexpand_all_1k drops below 100% and alloc-tests/bytecomp-tests pass 100%. (`TZ.md` FR-01, FR-02, NFR-01, NFR-03, NFR-05, NFR-09).
-- [-] 103 Wire all 7 remaining -nw interactive loop hooks (loop_hooks_nw 7/14 -> 14/14 = 100%) -- `tasks/103-impl-nw-loop-remaining-7-hooks.toml` -- G88 -> G103 -- inline fail_cases
+- [x] 103 Wire all 7 remaining -nw interactive loop hooks (loop_hooks_nw 7/14 -> 14/14 = 100%) -- `tasks/103-impl-nw-loop-remaining-7-hooks.toml` -- G88 -> G103 -- inline fail_cases
   Bad paths: Buffer switch, window selection change, and focus-in/out events in live -nw session with erroring hook function (`TZ.md` FR-06, FR-09, NFR-01).
-- [-] 104 Wire C-invoked hooks (c_hooks_all 9/23 -> >=18/23) and replace live UI/OS no-op stubs -- `tasks/104-impl-c-hooks-and-live-ui-os-stubs.toml` -- G88 -> G104 -- inline fail_cases
+- [x] 104 Wire C-invoked hooks (c_hooks_all 9/23 -> >=18/23) and replace live UI/OS no-op stubs -- `tasks/104-impl-c-hooks-and-live-ui-os-stubs.toml` -- G88 -> G104 -- inline fail_cases
   Bad paths: Triggering post-gc-hook, window-state-change-hook, internal-lisp-face-empty-p, and frame-or-buffer-changed-p (`TZ.md` FR-05, FR-06, FR-09, NFR-01).
-- [-] 105 Wire remaining C-invoked *-function(s) callbacks (c_callbacks 11/25 -> >=20/25) -- `tasks/105-impl-c-callbacks-load-message-coding.toml` -- G88 -> G105 -- inline fail_cases
+- [x] 105 Wire remaining C-invoked *-function(s) callbacks (c_callbacks 11/25 -> >=20/25) -- `tasks/105-impl-c-callbacks-load-message-coding.toml` -- G88 -> G105 -- inline fail_cases
   Bad paths: Custom load-path-filter-function and set-message-function bound during load and message (`TZ.md` FR-01, FR-05, FR-06, NFR-01).
-- [ ] 106 RETRO-P5: audit loop_hooks_nw 100%, c_hooks_all >=78%, c_callbacks >=80%, and stub elimination -- `tasks/106-gate-retro-p5-hooks-callbacks-stubs.toml` -- G103, G104, G105 -> G106 -- inline fail_cases
+- [x] 106 RETRO-P5: audit loop_hooks_nw 100%, c_hooks_all >=78%, c_callbacks >=80%, and stub elimination -- `tasks/106-gate-retro-p5-hooks-callbacks-stubs.toml` -- G103, G104, G105 -> G106 -- inline fail_cases
   Bad paths: Verify zero ERT or bench_gate regressions from newly wired C-hooks and callbacks. (`TZ.md` FR-01, FR-05, FR-06, NFR-01, NFR-09, NFR-10).
-- [-] 107 Deep design + verified objdump PoC: Native AOT x86-64 compiler + relocatable .eln/.beln cache (replacing fake LIMPLE) -- `tasks/107-probe-native-aot-x64-compiler-design-poc.toml` -- G88 -> G107 -- inline fail_cases
+- [x] 107 Deep design + verified objdump PoC: Native AOT x86-64 compiler + relocatable .eln/.beln cache (replacing fake LIMPLE) -- `tasks/107-probe-native-aot-x64-compiler-design-poc.toml` -- G88 -> G107 -- inline fail_cases
   Bad paths: Must preserve 100% exact GC rooting, dynamic specpdl unwinds, condition-case/catch handlers, fset redefinition safety, and comp-tests.el semantics without libgccjit. (`TZ.md` FR-02, FR-10, NFR-01, NFR-03, NFR-05).
-- [-] 108 Deep design + PoC: Live re-entrant (redisplay)/sit-for/which-key + full unified xdisp (display, overlays, invisible) -- `tasks/108-probe-xdisp-live-redisplay-design-poc.toml` -- G89 -> G108 -- inline fail_cases
+- [x] 108 Deep design + PoC: Live re-entrant (redisplay)/sit-for/which-key + full unified xdisp (display, overlays, invisible) -- `tasks/108-probe-xdisp-live-redisplay-design-poc.toml` -- G89 -> G108 -- inline fail_cases
   Bad paths: Must keep tty_frame_200x60 <= 45% and tty_longline_500k <= 45% while avoiding re-entrant borrow conflicts when Elisp calls (redisplay) inside read-key-sequence or sit-for. (`TZ.md` FR-03, FR-06, FR-09, FR-12, NFR-01, NFR-03).
 - [-] 109 Deep root-cause probe + PoC: .bdmp v2 COW mmap arena, bench_gate 66/66 tails, and 6 Doom -nw module bugs -- `tasks/109-probe-bdmp-v2-bench66-and-doom-bugs.toml` -- G88 -> G109 -- inline fail_cases
   Bad paths: Every root cause must be backed by a live Oracle vs Bloodmacs differential repro command, never guesswork. (`TZ.md` FR-01, FR-06, FR-07, FR-09, NFR-01, NFR-03).

@@ -719,17 +719,17 @@ priv fn is_keymap_val(mut vm: runtime.gc.Vm, v: u64) -> bool needs { std.sys.Fs,
     }
 }
 
-priv fn run_window_size_change_hooks(mut vm: runtime.gc.Vm) -> Option<u8> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
-    if get_sym_val_or_nil(vm, "window-size-change-functions") == runtime.value.V_NIL {
+priv fn run_hook_with_frame_arg(mut vm: runtime.gc.Vm, hook_name: str) -> Option<u8> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if get_sym_val_or_nil(vm, hook_name) == runtime.value.V_NIL {
         return .None
     }
     if is_sym_fbound(vm, "run-hook-with-args") is .Some(rhwa) {
-        if runtime.obarray.intern_soft_str(vm, "window-size-change-functions") is .Some(wscf) {
+        if runtime.obarray.intern_soft_str(vm, hook_name) is .Some(hsym) {
             if is_sym_fbound(vm, "selected-frame") is .Some(sf_sym) {
                 let no_sf: [u64; 0] = []
                 match runtime.eval.funcall(mut vm, sf_sym, no_sf) {
                     .Ok(fr_v) => {
-                        let wargs: [u64; 2] = [wscf, fr_v]
+                        let wargs: [u64; 2] = [hsym, fr_v]
                         match runtime.eval.funcall(mut vm, rhwa, wargs) {
                             .Ok(_) => (),
                             .Exit(code) => return .Some(code),
@@ -745,21 +745,120 @@ priv fn run_window_size_change_hooks(mut vm: runtime.gc.Vm) -> Option<u8> needs 
     .None
 }
 
+priv fn is_ignore_sym(vm: runtime.gc.Vm, v: u64) -> bool {
+    if runtime.symbol.sym_id_of(v) is .Some(sid) {
+        let si = sid.to_u64()
+        return si < vm.sym_names.len() && vm.sym_names[si] == "ignore"
+    }
+    false
+}
+
 priv fn run_pre_redisplay_hooks(mut vm: runtime.gc.Vm) -> Option<u8> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
-    if get_sym_val_or_nil(vm, "pre-redisplay-functions") == runtime.value.V_NIL {
+    if get_sym_val_or_nil(vm, "inhibit-redisplay") != runtime.value.V_NIL {
         return .None
     }
-    if is_sym_fbound(vm, "run-hook-with-args") is .Some(rhwa) {
-        if runtime.obarray.intern_soft_str(vm, "pre-redisplay-functions") is .Some(prf) {
-            let pargs: [u64; 2] = [prf, runtime.value.V_NIL]
-            match runtime.eval.funcall(mut vm, rhwa, pargs) {
-                .Ok(_) => (),
+    if get_sym_val_or_nil(vm, "pre-redisplay-functions") != runtime.value.V_NIL {
+        if is_sym_fbound(vm, "run-hook-with-args") is .Some(rhwa) {
+            if runtime.obarray.intern_soft_str(vm, "pre-redisplay-functions") is .Some(prf) {
+                let pargs: [u64; 2] = [prf, runtime.value.V_NIL]
+                match runtime.eval.funcall(mut vm, rhwa, pargs) {
+                    .Ok(_) => (),
+                    .Exit(code) => return .Some(code),
+                    _ => { runtime.eval.clear_signal_state(mut vm) },
+                }
+            }
+        }
+    }
+    let prfn = get_sym_val_or_nil(vm, "pre-redisplay-function")
+    if prfn != runtime.value.V_NIL && !is_ignore_sym(vm, prfn) {
+        let fr_arg: u64 = runtime.value.V_NIL
+        if is_sym_fbound(vm, "selected-frame") is .Some(sf_sym) {
+            let no_sf: [u64; 0] = []
+            match runtime.eval.funcall(mut vm, sf_sym, no_sf) {
+                .Ok(fv) => { fr_arg = fv },
                 .Exit(code) => return .Some(code),
                 _ => { runtime.eval.clear_signal_state(mut vm) },
             }
         }
+        let parg1: [u64; 1] = [fr_arg]
+        match runtime.eval.funcall(mut vm, prfn, parg1) {
+            .Ok(_) => (),
+            .Exit(code) => return .Some(code),
+            _ => { runtime.eval.clear_signal_state(mut vm) },
+        }
     }
     .None
+}
+
+priv fn run_focus_hooks(mut vm: runtime.gc.Vm, gained: bool) -> Option<u8> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let hname: str = if gained { "focus-in-hook" } else { "focus-out-hook" }
+    match run_hook_if_nonnil(mut vm, hname) {
+        .Ok(_) => (),
+        .Exit(code) => return .Some(code),
+        _ => { runtime.eval.clear_signal_state(mut vm) },
+    }
+    let afcf = get_sym_val_or_nil(vm, "after-focus-change-function")
+    if afcf != runtime.value.V_NIL && !is_ignore_sym(vm, afcf) {
+        let no_a: [u64; 0] = []
+        match runtime.eval.funcall(mut vm, afcf, no_a) {
+            .Ok(_) => (),
+            .Exit(code) => return .Some(code),
+            _ => { runtime.eval.clear_signal_state(mut vm) },
+        }
+    }
+    .None
+}
+
+priv fn snapshot_window_buffers(vm: runtime.gc.Vm) -> Vec<u64> {
+    let leaves = vm.host[0].frame.windows.live_leaf_ids()
+    let out: Vec<u64> = Vec.with_capacity(leaves.len())
+    for i in 0..leaves.len() {
+        let wid = leaves[i]
+        let bid: u32 = match vm.host[0].frame.windows.get_window(wid) {
+            .Some(w) => w.buf_id,
+            .None => editor.buffer.BUF_NONE,
+        }
+        out.push((wid.to_u64() << 32) | bid.to_u64())
+    }
+    out
+}
+
+priv fn window_buffers_differ(prev: [u64], curr: [u64]) -> bool {
+    if prev.len() != curr.len() { return true }
+    for i in 0..prev.len() {
+        if prev[i] != curr[i] { return true }
+    }
+    false
+}
+
+priv fn extract_tty_focus_events(raw: [u8], mut filtered: Vec<u8>) -> (bool, bool, bool) {
+    let n = raw.len()
+    let has_focus = false
+    let last_gained = false
+    let i: u64 = 0
+    while i + 2 < n {
+        if raw[i] == 27u8 && raw[i + 1] == 91u8 && (raw[i + 2] == 73u8 || raw[i + 2] == 79u8) {
+            has_focus = true
+            last_gained = raw[i + 2] == 73u8
+            break
+        }
+        i += 1
+    }
+    if !has_focus {
+        return (false, false, false)
+    }
+    filtered.clear()
+    let j: u64 = 0
+    while j < n {
+        if j + 2 < n && raw[j] == 27u8 && raw[j + 1] == 91u8 && (raw[j + 2] == 73u8 || raw[j + 2] == 79u8) {
+            last_gained = raw[j + 2] == 73u8
+            j += 3
+            continue
+        }
+        filtered.push(raw[j])
+        j += 1
+    }
+    (true, last_gained, !filtered.is_empty())
 }
 
 priv fn run_nw_loop(
@@ -770,8 +869,11 @@ priv fn run_nw_loop(
     let echo_msg = initial_echo.clone()
     let content_buf = std.bytes.Bytes.with_capacity(4096)
     let rbuf: [u8; 256] = [0; 256]
+    let filtered_buf: Vec<u8> = Vec.with_capacity(64)
     let tty_evs: Vec<u32> = Vec.with_capacity(64)
     let use_truecolor = detect_truecolor()
+    let last_sel_win: u32 = vm.host[0].frame.windows.selected_window
+    let last_win_bufs: Vec<u64> = snapshot_window_buffers(vm)
 
     while true {
         // Keep buffered batch stdio empty so `(message ...)` never accumulates RAM
@@ -787,7 +889,18 @@ priv fn run_nw_loop(
         if nc != sess.eng.current.cols || nr != sess.eng.current.rows {
             sess.resize(nc, nr)
             vm.host[0].frame.resize(nc, nr)
-            if run_window_size_change_hooks(mut vm) is .Some(code) { return code }
+            if run_hook_with_frame_arg(mut vm, "window-size-change-functions") is .Some(code) { return code }
+        }
+
+        let now_sel_win = vm.host[0].frame.windows.selected_window
+        if now_sel_win != last_sel_win {
+            last_sel_win = now_sel_win
+            if run_hook_with_frame_arg(mut vm, "window-selection-change-functions") is .Some(code) { return code }
+        }
+        let now_win_bufs = snapshot_window_buffers(vm)
+        if window_buffers_differ(last_win_bufs.view_of(), now_win_bufs.view_of()) {
+            last_win_bufs = now_win_bufs
+            if run_hook_with_frame_arg(mut vm, "window-buffer-change-functions") is .Some(code) { return code }
         }
 
         if run_pre_redisplay_hooks(mut vm) is .Some(code) { return code }
@@ -807,8 +920,23 @@ priv fn run_nw_loop(
             let nread = abi.bridge.AbiBridge.poll_read_fd(0i32, 50i32, mut rbuf, mut eof_flag)
             if nread > 0 {
                 let nr_u = nread.to_u64()
+                let focus_res = extract_tty_focus_events(rbuf[0..nr_u], mut filtered_buf)
+                if focus_res.0 {
+                    if run_focus_hooks(mut vm, focus_res.1) is .Some(code) { return code }
+                    if !focus_res.2 {
+                        if run_pre_redisplay_hooks(mut vm) is .Some(code) { return code }
+                        if !render_vm_frame(mut vm, mut sess, echo_msg, mut content_buf, use_truecolor) {
+                            return 0
+                        }
+                        continue
+                    }
+                }
                 tty_evs.clear()
-                let _ = ui.tty.decode_tty_bytes_raw(rbuf[0..nr_u], mut tty_evs)
+                if focus_res.0 {
+                    let _ = ui.tty.decode_tty_bytes_raw(filtered_buf.view_of(), mut tty_evs)
+                } else {
+                    let _ = ui.tty.decode_tty_bytes_raw(rbuf[0..nr_u], mut tty_evs)
+                }
                 if !tty_evs.is_empty() {
                     let lisp_evs: Vec<u64> = Vec.with_capacity(tty_evs.len())
                     for k in 0..tty_evs.len() {
@@ -827,7 +955,7 @@ priv fn run_nw_loop(
             if ic != sess.eng.current.cols || ir != sess.eng.current.rows {
                 sess.resize(ic, ir)
                 vm.host[0].frame.resize(ic, ir)
-                if run_window_size_change_hooks(mut vm) is .Some(code) { return code }
+                if run_hook_with_frame_arg(mut vm, "window-size-change-functions") is .Some(code) { return code }
                 if run_pre_redisplay_hooks(mut vm) is .Some(code) { return code }
                 if !render_vm_frame(mut vm, mut sess, echo_msg, mut content_buf, use_truecolor) {
                     return 0
@@ -907,6 +1035,21 @@ priv fn run_nw_loop(
         if orig_cmd == runtime.value.V_NIL {
             let live_seq = vm.roots_stack[rmark]
             vm.roots_stack.truncate(rmark)
+            if seq_elems.len() == 1 {
+                if runtime.symbol.sym_id_of(seq_elems[0]) is .Some(ev_sid) {
+                    let ev_si = ev_sid.to_u64()
+                    if ev_si < vm.sym_names.len() {
+                        if vm.sym_names[ev_si] == "focus-in" {
+                            if run_focus_hooks(mut vm, true) is .Some(code) { return code }
+                            continue
+                        }
+                        if vm.sym_names[ev_si] == "focus-out" {
+                            if run_focus_hooks(mut vm, false) is .Some(code) { return code }
+                            continue
+                        }
+                    }
+                }
+            }
             let desc = format_key_desc(mut vm, live_seq)
             clear_prefix_state(mut vm)
             echo_msg = "${desc} is undefined"
@@ -1104,6 +1247,14 @@ pub fn run_nw(
     defer sess.leave_alt_screen_quiet()
 
     set_sym_special(mut vm, "bloodmacs--nw-tty-active", runtime.value.V_T)
+    match run_hook_if_nonnil(mut vm, "tty-setup-hook") {
+        .Ok(_) => (),
+        .Exit(code) => {
+            set_sym_special(mut vm, "bloodmacs--nw-tty-active", runtime.value.V_NIL)
+            return code
+        },
+        _ => { runtime.eval.clear_signal_state(mut vm) },
+    }
     let exit_code = run_nw_loop(mut vm, mut sess, initial_echo)
     set_sym_special(mut vm, "bloodmacs--nw-tty-active", runtime.value.V_NIL)
     exit_code

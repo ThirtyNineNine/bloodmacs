@@ -3180,6 +3180,31 @@ priv fn subr_redisplay(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> ru
 // 2013: `message` Upgrade (1:1 `editfns.c:Fmessage` respecting `messages-buffer-name`)
 // =========================================================================
 
+priv fn is_callable_xdisp_cb(vm: runtime.gc.Vm, v: u64) -> bool {
+    if v == runtime.value.V_NIL || v == runtime.value.V_UNBOUND { return false }
+    if runtime.symbol.sym_id_of(v) is .Some(sid) {
+        let si = sid.to_u64()
+        return si < vm.syms.len() && (vm.syms[si].flags & runtime.symbol.SYM_FBOUND) != 0
+    }
+    true
+}
+
+priv fn run_hook_if_set(mut vm: runtime.gc.Vm, hook_name: str) needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let .Some(hook_sym) = runtime.obarray.intern_soft_str(vm, hook_name) else { return }
+    let has_hook = match runtime.obarray.symbol_value(vm, hook_sym) {
+        .Ok(v) => v != runtime.value.V_NIL,
+        .Err(_) => false,
+    }
+    if !has_hook { return }
+    if runtime.obarray.intern_soft_str(vm, "run-hooks") is .Some(rh_sym) {
+        let rargs: [u64; 1] = [hook_sym]
+        match runtime.eval.funcall(mut vm, rh_sym, rargs) {
+            .Ok(_) => (),
+            _ => { runtime.eval.clear_signal_state(mut vm) },
+        }
+    }
+}
+
 priv fn subr_message(
     mut vm: runtime.gc.Vm,
     arg_base: u64,
@@ -3187,8 +3212,47 @@ priv fn subr_message(
 ) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len < 1 { return core.host.wrong_arity() }
     if vm.arg_stack[arg_base] == runtime.value.V_NIL {
-        if !vm.host.is_empty() {
-            vm.host[0].frame.clear_echo()
+        let should_clear = true
+        // 1:1 GNU Emacs `xdisp.c:13682-13692`: invoke `clear-message-function` if callable.
+        // Zero-overhead fast path when bound to nil.
+        let cmf = match get_sym_val_opt(vm, "clear-message-function") {
+            .Some(v) => v,
+            .None => runtime.value.V_NIL,
+        }
+        if cmf != runtime.value.V_NIL && is_callable_xdisp_cb(vm, cmf) {
+            let in_cmf = match get_sym_val_opt(vm, "--bloodmacs-in-clear-msg--") {
+                .Some(v) => v != runtime.value.V_NIL,
+                .None => false,
+            }
+            if !in_cmf {
+                let cmf_sm = vm.specpdl.len().to_u32()
+                if runtime.obarray.intern_str(mut vm, "--bloodmacs-in-clear-msg--") is .Ok(gs) {
+                    if runtime.symbol.sym_id_of(gs) is .Some(gsid) {
+                        runtime.specpdl.specpdl_bind(mut vm, gsid, runtime.value.V_T)
+                    }
+                }
+                let empty: [u64; 0] = []
+                let cmf_res = runtime.eval.funcall(mut vm, cmf, empty)
+                runtime.specpdl.specpdl_unwind_to(mut vm, cmf_sm)
+                match cmf_res {
+                    .Ok(v) => {
+                        if is_sym_named(vm, v, "dont-clear-message") {
+                            should_clear = false
+                        }
+                    },
+                    .Exit(code) => return .Exit(code),
+                    _ => { runtime.eval.clear_signal_state(mut vm) },
+                }
+            }
+        }
+        if should_clear {
+            let had_echo = !vm.host.is_empty() && !vm.host[0].frame.echo_area.is_empty()
+            if !vm.host.is_empty() {
+                vm.host[0].frame.clear_echo()
+            }
+            if had_echo {
+                run_hook_if_set(mut vm, "echo-area-clear-hook")
+            }
         }
         return .Ok(runtime.value.V_NIL)
     }
@@ -3200,6 +3264,45 @@ priv fn subr_message(
     }
     if !is_live_str(vm, sv) {
         return .Ok(sv)
+    }
+
+    // 1:1 GNU Emacs `xdisp.c:13601-13614`: invoke `set-message-function` if callable.
+    // Zero-overhead fast path when bound to nil.
+    let smf = match get_sym_val_opt(vm, "set-message-function") {
+        .Some(v) => v,
+        .None => runtime.value.V_NIL,
+    }
+    if smf != runtime.value.V_NIL && is_callable_xdisp_cb(vm, smf) {
+        let in_smf = match get_sym_val_opt(vm, "--bloodmacs-in-set-msg--") {
+            .Some(v) => v != runtime.value.V_NIL,
+            .None => false,
+        }
+        if !in_smf {
+            let smf_rmark = vm.roots_stack.len()
+            vm.roots_stack.push(sv)
+            vm.roots_stack.push(smf)
+            let smf_sm = vm.specpdl.len().to_u32()
+            if runtime.obarray.intern_str(mut vm, "--bloodmacs-in-set-msg--") is .Ok(gs) {
+                if runtime.symbol.sym_id_of(gs) is .Some(gsid) {
+                    runtime.specpdl.specpdl_bind(mut vm, gsid, runtime.value.V_T)
+                }
+            }
+            let sargs: [u64; 1] = [vm.roots_stack[smf_rmark]]
+            let smf_res = runtime.eval.funcall(mut vm, vm.roots_stack[smf_rmark + 1], sargs)
+            runtime.specpdl.specpdl_unwind_to(mut vm, smf_sm)
+            vm.roots_stack.truncate(smf_rmark)
+            match smf_res {
+                .Ok(mv) => {
+                    if is_live_str(vm, mv) {
+                        sv = mv
+                    } else if mv == runtime.value.V_NIL {
+                        return .Ok(runtime.value.V_NIL)
+                    }
+                },
+                .Exit(code) => return .Exit(code),
+                _ => { runtime.eval.clear_signal_state(mut vm) },
+            }
+        }
     }
 
     let si = runtime.value.as_idx(sv)

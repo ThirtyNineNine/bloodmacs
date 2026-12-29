@@ -11,6 +11,7 @@ namespace runtime.load
 
 priv const VAR_LOADING_FILES: str = "--bloodmacs-loading-files--"
 priv const VAR_REQUIRING_FEATURES: str = "--bloodmacs-requiring-features--"
+priv const VAR_IN_LSFF: str = "--bloodmacs-in-lsff--"
 
 // =========================================================================
 // Registration (Zero Heap Allocations!)
@@ -72,6 +73,78 @@ pub fn register(mut vm: runtime.gc.Vm) {
     // Internal dynamic cycle-tracking stacks (automatically GC-rooted & specpdl-unwound!)
     init_special(mut vm, VAR_LOADING_FILES, runtime.value.V_NIL)
     init_special(mut vm, VAR_REQUIRING_FEATURES, runtime.value.V_NIL)
+    init_special(mut vm, VAR_IN_LSFF, runtime.value.V_NIL)
+}
+
+priv fn is_callable_cb(vm: runtime.gc.Vm, v: u64) -> bool {
+    if v == runtime.value.V_NIL || v == runtime.value.V_UNBOUND { return false }
+    if runtime.symbol.sym_id_of(v) is .Some(sid) {
+        let si = sid.to_u64()
+        return si < vm.syms.len() && (vm.syms[si].flags & runtime.symbol.SYM_FBOUND) != 0
+    }
+    true
+}
+
+priv fn build_str_list(mut vm: runtime.gc.Vm, items: [str]) -> Result<u64, runtime.pool.HeapError> {
+    let acc = runtime.value.V_NIL
+    let rmark = vm.roots_stack.len()
+    vm.roots_stack.push(acc)
+    let i = items.len()
+    while i > 0 {
+        i -= 1
+        let sv = match alloc_lisp_str(mut vm, items[i]) {
+            .Ok(v) => v,
+            .Err(he) => {
+                vm.roots_stack.truncate(rmark)
+                return .Err(he)
+            },
+        }
+        let cur_acc = vm.roots_stack[rmark]
+        let cell = match vm.alloc_cons(sv, cur_acc) {
+            .Ok(c) => c,
+            .Err(he) => {
+                vm.roots_stack.truncate(rmark)
+                return .Err(he)
+            },
+        }
+        vm.roots_stack[rmark] = cell
+    }
+    let out = vm.roots_stack[rmark]
+    vm.roots_stack.truncate(rmark)
+    .Ok(out)
+}
+
+/// Invokes `select-safe-coding-system-function` when bound and non-nil;
+/// returns `default_cs_v` directly with zero allocation when `nil`.
+pub fn maybe_select_safe_coding_system(
+    mut vm: runtime.gc.Vm,
+    from_v: u64,
+    to_v: u64,
+    default_cs_v: u64,
+    accept_default_cs_v: u64,
+    file_v: u64,
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let fn_v = get_var_val(vm, "select-safe-coding-system-function")
+    if !is_callable_cb(vm, fn_v) {
+        return .Ok(default_cs_v)
+    }
+    let rmark = vm.roots_stack.len()
+    vm.roots_stack.push(fn_v)
+    vm.roots_stack.push(from_v)
+    vm.roots_stack.push(to_v)
+    vm.roots_stack.push(default_cs_v)
+    vm.roots_stack.push(accept_default_cs_v)
+    vm.roots_stack.push(file_v)
+    let args5: [u64; 5] = [
+        vm.roots_stack[rmark + 1],
+        vm.roots_stack[rmark + 2],
+        vm.roots_stack[rmark + 3],
+        vm.roots_stack[rmark + 4],
+        vm.roots_stack[rmark + 5],
+    ]
+    let res = runtime.eval.funcall(mut vm, vm.roots_stack[rmark], args5)
+    vm.roots_stack.truncate(rmark)
+    res
 }
 
 // =========================================================================
@@ -1149,12 +1222,12 @@ priv fn find_candidate_in_base(base: str, suffixes: [str], prefer_newer: bool) -
 }
 
 priv fn resolve_load_file(
-    vm: runtime.gc.Vm,
+    mut vm: runtime.gc.Vm,
     file_str: str,
     nosuffix: bool,
     must_suffix: bool,
     direct_only: bool
-) -> Option<str> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+) -> Result<Option<str>, runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     let suffixes = collect_load_suffixes(vm, file_str, nosuffix, must_suffix)
     let prefer_newer = get_var_val(vm, "load-prefer-newer") != runtime.value.V_NIL
     let is_abs = direct_only
@@ -1162,16 +1235,56 @@ priv fn resolve_load_file(
         || file_str.starts_with("~")
     if is_abs {
         let exp_direct = expand_file_path(vm, file_str, .None)
-        return find_candidate_in_base(exp_direct, suffixes.view_of(), prefer_newer)
+        return .Ok(find_candidate_in_base(exp_direct, suffixes.view_of(), prefer_newer))
     }
     if file_str.starts_with("./") || file_str.starts_with("../") {
         let exp_rel = expand_file_path(vm, file_str, .None)
         if find_candidate_in_base(exp_rel, suffixes.view_of(), prefer_newer) is .Some(found) {
-            return .Some(found)
+            return .Ok(.Some(found))
         }
     }
 
     let lp = get_var_val(vm, "load-path")
+    // 1:1 GNU Emacs `lread.c:1207-1208`: invoke `load-path-filter-function` if callable.
+    // Zero-overhead fast path when bound to nil.
+    let lp_filter = get_var_val(vm, "load-path-filter-function")
+    if lp_filter != runtime.value.V_NIL && is_callable_cb(vm, lp_filter) {
+        let rmark = vm.roots_stack.len()
+        vm.roots_stack.push(lp_filter)
+        vm.roots_stack.push(lp)
+        let fv = match alloc_lisp_str(mut vm, file_str) {
+            .Ok(v) => v,
+            .Err(he) => {
+                vm.roots_stack.truncate(rmark)
+                return .Err(runtime.control.sig_of_heap_err(he))
+            },
+        }
+        vm.roots_stack.push(fv)
+        let sv = match build_str_list(mut vm, suffixes.view_of()) {
+            .Ok(v) => v,
+            .Err(he) => {
+                vm.roots_stack.truncate(rmark)
+                return .Err(runtime.control.sig_of_heap_err(he))
+            },
+        }
+        vm.roots_stack.push(sv)
+        let live_filter = vm.roots_stack[rmark]
+        let live_lp = vm.roots_stack[rmark + 1]
+        let live_fv = vm.roots_stack[rmark + 2]
+        let live_sv = vm.roots_stack[rmark + 3]
+        let fargs: [u64; 3] = [live_lp, live_fv, live_sv]
+        let fres = runtime.eval.funcall(mut vm, live_filter, fargs)
+        vm.roots_stack.truncate(rmark)
+        match fres {
+            .Ok(filtered_lp) => {
+                if filtered_lp == runtime.value.V_NIL || runtime.value.is_cons(filtered_lp) {
+                    lp = filtered_lp
+                }
+            },
+            other => return .Err(other),
+        }
+    }
+
     let cur = lp
     let slow = lp
     let step: u64 = 0
@@ -1191,7 +1304,7 @@ priv fn resolve_load_file(
         }
         if base_opt is .Some(base) {
             if find_candidate_in_base(base, suffixes.view_of(), prefer_newer) is .Some(found) {
-                return .Some(found)
+                return .Ok(.Some(found))
             }
         }
         cur = vm.cdr_fast(cur)
@@ -1201,7 +1314,7 @@ priv fn resolve_load_file(
             if cur == slow { break }
         }
     }
-    .None
+    .Ok(.None)
 }
 
 // =========================================================================
@@ -1541,11 +1654,16 @@ priv fn load_internal(
     mut vm: runtime.gc.Vm,
     file_str: str,
     noerror: bool,
+    nomessage: bool,
     nosuffix: bool,
     must_suffix: bool,
     direct_only: bool
 ) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
-    let .Some(resolved_path) = resolve_load_file(vm, file_str, nosuffix, must_suffix, direct_only) else {
+    let resolved_opt = match resolve_load_file(mut vm, file_str, nosuffix, must_suffix, direct_only) {
+        .Ok(opt) => opt,
+        .Err(sig) => return sig,
+    }
+    let .Some(resolved_path) = resolved_opt else {
         if noerror { return .Ok(runtime.value.V_NIL) }
         return sig_file_missing(mut vm, "Cannot open load file", file_str)
     }
@@ -1636,6 +1754,75 @@ priv fn load_internal(
         || (n >= 8 && src[0] == 'B' && src[1] == 'M' && src[2] == 'E' && src[3] == 'L'
             && src[4] == 'N' && src[5] == '0' && src[6] == '0' && src[7] == '1')
     let is_elc = !is_so && !is_eln && n >= 4 && src[0] == ';' && src[1] == 'E' && src[2] == 'L' && src[3] == 'C'
+
+    // 1:1 GNU Emacs `lread.c:1401-1418`: delegate source (.el) loading to `load-source-file-function`
+    // when non-nil and callable, with reentrancy guard to prevent infinite recursion.
+    // Zero-overhead fast path when nil.
+    if !is_so && !is_eln && !is_elc {
+        let lsff = get_var_val(vm, "load-source-file-function")
+        if lsff != runtime.value.V_NIL
+            && get_var_val(vm, VAR_IN_LSFF) == runtime.value.V_NIL
+            && is_callable_cb(vm, lsff)
+        {
+            let lsff_rmark = vm.roots_stack.len()
+            vm.roots_stack.push(lsff)
+            vm.roots_stack.push(path_v)
+            let orig_file_v = match alloc_lisp_str(mut vm, file_str) {
+                .Ok(v) => v,
+                .Err(he) => {
+                    vm.roots_stack.truncate(lsff_rmark)
+                    runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
+                    let _ = vm.root_pop(.Stack)
+                    let _ = vm.root_pop(.Stack)
+                    return runtime.control.sig_of_heap_err(he)
+                },
+            }
+            vm.roots_stack.push(orig_file_v)
+            specbind_named(mut vm, VAR_IN_LSFF, runtime.value.V_T)
+            let live_lsff = vm.roots_stack[lsff_rmark]
+            let live_path = vm.roots_stack[lsff_rmark + 1]
+            let live_file = vm.roots_stack[lsff_rmark + 2]
+            let largs: [u64; 4] = [live_path, live_file, bool_val(noerror), bool_val(nomessage)]
+            let lsff_res = runtime.eval.funcall(mut vm, live_lsff, largs)
+            if lsff_res is .Ok(_) {
+                let live_path_after = vm.roots_stack[lsff_rmark + 1]
+                warn_unescaped_char_literals_if_any(mut vm, src, live_path_after)
+            }
+            vm.roots_stack.truncate(lsff_rmark)
+            runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
+            let _ = vm.root_pop(.Stack)
+            let _ = vm.root_pop(.Stack)
+            return lsff_res
+        }
+    }
+
+    // 1:1 GNU Emacs `lread.c:1054-1066,1521`: when loading a source file directly (not via
+    // `load-source-file-function`) and there is no explicit lexical-binding cookie, query
+    // `internal--get-default-lexical-binding-function` with the filename. Zero overhead when nil.
+    if !is_so && !is_eln && !is_elc && detect_lexical_cookie(src) is .None {
+        let dlbf = get_var_val(vm, "internal--get-default-lexical-binding-function")
+        if dlbf != runtime.value.V_NIL && is_callable_cb(vm, dlbf) {
+            let lrmark = vm.roots_stack.len()
+            vm.roots_stack.push(path_v)
+            vm.roots_stack.push(dlbf)
+            let dargs: [u64; 1] = [vm.roots_stack[lrmark]]
+            match runtime.eval.funcall(mut vm, vm.roots_stack[lrmark + 1], dargs) {
+                .Ok(lv) => {
+                    let eff_lex = if lv != runtime.value.V_NIL { runtime.value.V_T } else { runtime.value.V_NIL }
+                    runtime.eval.spec_bind_dyn(mut vm, runtime.symbol.SYM_LEXICAL_BINDING, eff_lex)
+                },
+                other => {
+                    vm.roots_stack.truncate(lrmark)
+                    runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
+                    let _ = vm.root_pop(.Stack)
+                    let _ = vm.root_pop(.Stack)
+                    return other
+                },
+            }
+            path_v = vm.roots_stack[lrmark]
+            vm.roots_stack.truncate(lrmark)
+        }
+    }
     let file_shorthands = if !is_so && !is_eln && !is_elc {
         detect_local_shorthands(mut vm, src)
     } else {
@@ -1988,7 +2175,7 @@ pub fn do_autoload(mut vm: runtime.gc.Vm, sym_v: u64, autoload_def: u64) -> runt
     let orig_flags = vm.syms[si].flags
     vm.root_push(.Stack, autoload_def)
 
-    let load_res = load_internal(mut vm, file_str, false, false, false, false)
+    let load_res = load_internal(mut vm, file_str, false, false, false, false, false)
     match load_res {
         .Ok(_) => (),
         other => {
@@ -2025,9 +2212,10 @@ priv fn subr_load(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime
     let file_v = vm.arg_stack[arg_base]
     let .Some(file_str) = extract_lisp_str(vm, file_v) else { return sig_wrong_type_pred(mut vm, "stringp", file_v) }
     let noerror = arg_len >= 2 && vm.arg_stack[arg_base + 1] != runtime.value.V_NIL
+    let nomessage = arg_len >= 3 && vm.arg_stack[arg_base + 2] != runtime.value.V_NIL
     let nosuffix = arg_len >= 4 && vm.arg_stack[arg_base + 3] != runtime.value.V_NIL
     let must_suffix = arg_len >= 5 && vm.arg_stack[arg_base + 4] != runtime.value.V_NIL
-    load_internal(mut vm, file_str, noerror, nosuffix, must_suffix, false)
+    load_internal(mut vm, file_str, noerror, nomessage, nosuffix, must_suffix, false)
 }
 
 // 521: (load-file FILE)
@@ -2036,7 +2224,7 @@ priv fn subr_load_file(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> ru
     let file_v = vm.arg_stack[arg_base]
     let .Some(file_str) = extract_lisp_str(vm, file_v) else { return sig_wrong_type_pred(mut vm, "stringp", file_v) }
     let expanded = expand_file_path(vm, file_str, .None)
-    load_internal(mut vm, expanded, false, true, false, true)
+    load_internal(mut vm, expanded, false, false, true, false, true)
 }
 
 // 522: (require FEATURE &optional FILENAME NOERROR)
@@ -2086,7 +2274,7 @@ priv fn subr_require(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runt
     let spec_mark = vm.specpdl.len().to_u32()
     specbind_named(mut vm, VAR_REQUIRING_FEATURES, new_reqs)
 
-    let load_res = load_internal(mut vm, file_str, noerror, false, must_suffix, false)
+    let load_res = load_internal(mut vm, file_str, noerror, false, false, must_suffix, false)
     runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
 
     match load_res {

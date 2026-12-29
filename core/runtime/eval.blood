@@ -8195,20 +8195,46 @@ priv fn subr_eval_buffer(
         let lb_val = match runtime.load.detect_lexical_cookie(raw.view_of()) {
             .Some(lb) => if lb { runtime.value.V_T } else { runtime.value.V_NIL },
             .None => {
-                // 1:1 `lread.c:1063`: `Fdefault_toplevel_value (Qlexical_binding)`
-                let top_v = vm.host[0].buffers.default_value(runtime.symbol.SYM_LEXICAL_BINDING) ?? runtime.value.V_NIL
-                for sk in 0..vm.specpdl.len() {
-                    if vm.specpdl[sk].sym_id == runtime.symbol.SYM_LEXICAL_BINDING {
-                        let ov = vm.specpdl[sk].old_val
-                        if ov != runtime.value.V_UNBOUND && (vm.specpdl[sk].old_flags & runtime.symbol.SYM_BOUND) != 0 {
-                            top_v = ov
-                        } else {
-                            top_v = runtime.value.V_NIL
-                        }
-                        break
+                // 1:1 `lread.c:1062-1065,2413`: call `internal--get-default-lexical-binding-function`
+                // with `buf` if non-nil, else `Fdefault_toplevel_value (Qlexical_binding)`.
+                let dlbf = get_internal_sym_val(vm, "internal--get-default-lexical-binding-function")
+                if dlbf != runtime.value.V_NIL {
+                    let dl_rmark = vm.roots_stack.len()
+                    vm.roots_stack.push(dlbf)
+                    let dargs: [u64; 1] = [vm.roots_stack[rmark]]
+                    match funcall(mut vm, vm.roots_stack[dl_rmark], dargs) {
+                        .Ok(lv) => {
+                            vm.roots_stack.truncate(dl_rmark)
+                            lv
+                        },
+                        other => {
+                            vm.roots_stack.truncate(dl_rmark)
+                            spec_unwind_to_with_watchers(mut vm, spec_mark)
+                            vm.roots_stack.truncate(rmark)
+                            let before_r = vm.host[0].buffers.current_buf
+                            vm.host[0].buffers.save_excursion_restore(saved_exc)
+                            let after_r = vm.host[0].buffers.current_buf
+                            if before_r != after_r {
+                                switch_buffer_locals_eval(mut vm, before_r, after_r)
+                            }
+                            return other
+                        },
                     }
+                } else {
+                    let top_v = vm.host[0].buffers.default_value(runtime.symbol.SYM_LEXICAL_BINDING) ?? runtime.value.V_NIL
+                    for sk in 0..vm.specpdl.len() {
+                        if vm.specpdl[sk].sym_id == runtime.symbol.SYM_LEXICAL_BINDING {
+                            let ov = vm.specpdl[sk].old_val
+                            if ov != runtime.value.V_UNBOUND && (vm.specpdl[sk].old_flags & runtime.symbol.SYM_BOUND) != 0 {
+                                top_v = ov
+                            } else {
+                                top_v = runtime.value.V_NIL
+                            }
+                            break
+                        }
+                    }
+                    top_v
                 }
-                top_v
             },
         }
         spec_bind_dyn(mut vm, runtime.symbol.SYM_LEXICAL_BINDING, lb_val)

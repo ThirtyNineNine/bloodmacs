@@ -488,3 +488,38 @@ Replacing all hand-written readiness estimates, `scripts/engine_parity_audit.py`
 - **Axis 3 (Course Correction & Next Focus):**
   - Bottleneck confirmed by `engine_parity_audit.py`: **`xdisp_props_nw` (`3/28 = 10.7%`)** -> immediate execution of **Tasks `90`–`92`** (`display (space :align-to/:width)` + string replacements -> `dashboard_centered` & `dashboard_buttons_and_hints` GREEN; overlays `before-string`/`after-string`/`priority`; `invisible`/`margins`/`line-prefix`/`wrap-prefix` + GUI unify).
   - **Task `96` (`jit_x64.blood`, `bytecode.blood`)** remains active `[-]` until `el-bytecomp` clears `< 0.80x` (currently `bc_fib_24=15%`, `bc_self_compiled=21%`, `bench_gate=58/66 geomean=52%`, `el-bytecomp=46.96 ms vs 42.69 ms Oracle .eln = 1.10x` — next step: inline `QOP_SWITCH (112)` + JIT fast subrs `131/124/125` + bump-slab `jit_alloc` to eliminate 258 `mmap`/`mprotect` syscalls).
+
+
+---
+
+## 16. Task 106 — `RETRO-P5` Hooks, Callbacks, Stub Elimination & Deep Architecture Probes Audit (`BP-08`)
+
+### 16.1 Machine-Extracted Parity Trajectory (`python3 scripts/engine_parity_audit.py`)
+
+| Parity Layer | `RETRO-P2` (`26d4de3`) | Post-Batch `103`–`105` | Delta (`P2 -> P5`) |
+|---|---:|---:|---:|
+| `loop_hooks_nw` (Interactive loop hooks in `-nw`) | `7/14 (50.0%)` | **`14/14 (100.0%)`** | **`+50.0%`** (`+7` hooks) |
+| `c_hooks_all` (C-invoked `*-hook` calls) | `9/23 (39.1%)` | **`18/23 (78.3%)`** | **`+39.2%`** (`+9` hooks) |
+| `c_callbacks` (C-invoked `*-function(s)`) | `11/25 (44.0%)` | **`20/25 (80.0%)`** | **`+36.0%`** (`+9` callbacks) |
+| `obarray_defvars` | `2884/2920 (98.8%)` | **`2884/2920 (98.8%)`** | `0.0%` |
+| `xdisp_props_nw` / `xdisp_props_gui` | `3/28 (10.7%)` | `3/28 (10.7%)` | Next wave (`90`–`92`, `110`) |
+| **TOTAL COMPOSITE PARITY (13 layers)** | **`71.8%`** | **`81.5%`** | **`+9.7%`** (`+36.5%` from `45.0%` start) |
+
+### 16.2 Three-Axis Audit of Helium Tasks `103`–`105` and Neon Probes `107`–`108` (`BP-10`)
+- **Axis 1 (Engineering & Zero-Trust Review — all independently `ACCEPT`ed):**
+  - **Task `103` (`cli/nw_loop.blood`):** All 7 remaining `-nw` interactive loop hooks (`pre-redisplay-function`, `window-buffer-change-functions`, `window-selection-change-functions`, `focus-in-hook`, `focus-out-hook`, `after-focus-change-function`, `tty-setup-hook`) wired with `clear_signal_state` error trapping, `.Exit` propagation, and re-entrancy guards (`loop_hooks_nw = 14/14 = 100.0%`).
+  - **Task `104` (`core/host_ui.blood`, `core/host_tui_window_frame.blood`, `core/host_os.blood`, `core/runtime/subr_data.blood`, `core/host.blood`, `cli/main.blood`):** Wired `post-gc-hook` (live `sid 165` in `subr_data.blood`), `after-pdump-load-hook` (`cli/main.blood:823`), `activate-mark-hook`, `window-state-change-hook`, `menu-bar-update-hook`, `suspend-hook`/`suspend-resume-hook`, `mouse-leave-buffer-hook`, `delayed-warnings-hook` (`c_hooks_all = 18/23 = 78.3%`), and replaced 8 live no-op stubs (`discard-input`, `force-mode-line-update`, `redraw-frame`, `frame-or-buffer-changed-p` via private `bloodmacs--fobc-state`, `internal-lisp-face-empty-p`, `internal-merge-in-global-face`, `backtrace-frames`, `daemon-initialized`) with full GC rooting.
+  - **Task `105` (`core/runtime/load.blood`, `core/runtime/eval.blood`, `core/host_tui_xdisp.blood`, `core/host_os.blood`, `core/host_tui_window_frame.blood`):** Wired `load-path-filter-function`, `load-source-file-function`, `internal--get-default-lexical-binding-function` (in both `eval-buffer` and direct `load`, 1:1 with `lread.c:1054-1066, 1521, 2413`), `set-message-function`, `clear-message-function`, `echo-area-clear-hook`, `select-safe-coding-system-function`, `write-region-post-annotation-function` (including unibyte fast path & `with-temp-file` nil bounds), `mouse-position-function`, and `x-popup-menu-function` (`c_callbacks = 20/25 = 80.0%`, zero dead helpers).
+  - **Task `107` (`docs/rnd/2026-12-29-native-aot-x64-design.md`):** Empirical bailout audit of `el-bytecomp` + `objdump`-verified C/x86-64 PoC proving 14.8x faster strict W^X dual-mapped 256 KiB bump-slab (`0.028 ms` vs `0.407 ms`), `15.02 ns` re-entrant `BmJitFiber` host trampoline surviving live `Vec` reallocs, and `4.98 ns` native `QOP_VARBIND + QOP_SWITCH + QOP_UNBIND` to replace fake LIMPLE in Tasks `113`–`115` and unblock Task `50`.
+  - **Task `108` (`docs/rnd/2026-12-29-xdisp-live-redisplay-design.md`):** Live Oracle `*doom*` inspection proving `line-prefix=(space :align-to (- center 39))` centering, 4-part `which-key` (`SPC`) root cause (`this-command-keys`, `timer-idle-list`/`current-idle-time`, `echo-keystrokes`, live `HostState.live_disp` + `std.mem.take` re-entrant `(redisplay)`/`sit-for`), and ready-to-implement Blood 0.0.22 unified `xdisp` blueprint for Tasks `90`, `110`, `91`, `92`.
+- **Axis 2 (Oracle, ERT & `bench_gate` Verification):**
+  - `emacs/test/src/lread-tests.el`: **`55/55 PASS`** (0 unexpected).
+  - `emacs/test/src/data-tests.el`: **`64/64 PASS`** (0 unexpected, 1 expected failure).
+  - `emacs/test/src/fileio-tests.el`: **`17/17 PASS`** (0 unexpected, 4 DOS/W32 skipped).
+  - Vanilla `-Q -nw` strict smoke: **`9/9 PASS`** (`boot_ms=207.42 ms`, `rich_sgr=8`, `unique_sgr=6`).
+  - Honest `bench_gate`: **`GATE: PASS`** (`geomean = 52% <= 80%`, `55/66 < 1.0x`, `RSS = 91.2 / 122.9 MiB`, `bc_fib_24 = 15%`, `bc_self_compiled = 21%`, `tty_scroll_10k = 32%`).
+  - `scripts/judge.py verify-freeze`: **PASS** (`3` scripts intact).
+- **Axis 3 (Course Confirmation — Immediate Next Wave):**
+  - **Track A (`Task 90` -> `110` -> `91` -> `92` -> `111`):** Implement Architect B's unified `xdisp` (`display` + `line-prefix` -> `dashboard_centered` PASS) and live re-entrant `(redisplay)`/`which-key` -> `doom_leader_spc` PASS, lifting `xdisp_props_nw/gui` from `10.7% -> >= 71.4%` and Doom `-nw` to `19/19 PASS`.
+  - **Track B (`Task 113` / `96` -> `114` -> `115` / `50`):** Implement Architect A's full-coverage x86-64 AOT codegen (bump-slab, 256B `BmJitCtx` + `BmJitFiber`, native `QOP_VARBIND/UNBIND`, `QOP_SWITCH`, Tier-1 C-subrs) + persistent `.beln`/`.bdmp` Segment 8 + real `native_comp.blood` replacing fake LIMPLE (`NATIVE_COMP 20/20`, `el-bytecomp < 0.75x`).
+

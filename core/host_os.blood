@@ -524,8 +524,11 @@ pub fn dispatch(
         981 => core.host_editor_edit.subr_set_category_table(mut vm, arg_base, arg_len),
         982 => subr_charset_after(mut vm, arg_base, arg_len),
         983 => {
-            // (daemon-initialized) -> nil in non-daemon mode
+            // (daemon-initialized) -> notify daemon initialization and run server-after-make-frame-hook if active
             if arg_len != 0 { return core.host.wrong_arity() }
+            if get_var_val(vm, "daemon-mode") != runtime.value.V_NIL {
+                core.host_ui.safe_run_hook_by_name(mut vm, "server-after-make-frame-hook")
+            }
             .Ok(runtime.value.V_NIL)
         },
         984 => subr_invocation_name(mut vm, arg_len),
@@ -2384,6 +2387,15 @@ priv fn subr_write_region(
                         vm.host[0].buffers.set_modified(false)
                     }
                 }
+                // 1:1 GNU Emacs `fileio.c:5826`: invoke `write-region-post-annotation-function` on unibyte fast path too.
+                let wrpa_fast = get_var_val(vm, "write-region-post-annotation-function")
+                if wrpa_fast != runtime.value.V_NIL {
+                    let no_a: [u64; 0] = []
+                    match runtime.eval.funcall(mut vm, wrpa_fast, no_a) {
+                        .Ok(_) => (),
+                        other => return other,
+                    }
+                }
                 return .Ok(runtime.value.V_NIL)
             }
         }
@@ -2412,6 +2424,31 @@ priv fn subr_write_region(
         get_var_val(vm, "buffer-file-coding-system")
     } else {
         runtime.value.V_NIL
+    }
+    // 1:1 GNU Emacs `fileio.c:5710`: consult `select-safe-coding-system-function` when non-nil,
+    // multibyte buffer, and `coding-system-for-write` is nil. Resolve `nil` start/end to `point-min`/`point-max`.
+    if cs_for_write == runtime.value.V_NIL && !is_str_src && wbuf_mb {
+        let sscs_fn = get_var_val(vm, "select-safe-coding-system-function")
+        if sscs_fn != runtime.value.V_NIL {
+            let eff_start_v = if start_v == runtime.value.V_NIL {
+                runtime.value.mk_fix(vm.host[0].buffers.point_min().to_i64())
+            } else {
+                start_v
+            }
+            let eff_end_v = if start_v == runtime.value.V_NIL || end_v == runtime.value.V_NIL {
+                runtime.value.mk_fix(vm.host[0].buffers.point_max().to_i64())
+            } else {
+                end_v
+            }
+            match runtime.load.maybe_select_safe_coding_system(mut vm, eff_start_v, eff_end_v, bfcs_v, runtime.value.V_NIL, fname_v) {
+                .Ok(sel_cs) => {
+                    if sel_cs != runtime.value.V_NIL {
+                        bfcs_v = sel_cs
+                    }
+                },
+                other => return other,
+            }
+        }
     }
     if cs_for_write == runtime.value.V_NIL && bfcs_v != runtime.value.V_NIL {
         if core.host_os_coding_ext.check_coding_system_pub(mut vm, bfcs_v) is .Err(sig) {
@@ -2556,10 +2593,18 @@ priv fn subr_write_region(
         }
     }
 
+    // 1:1 GNU Emacs `fileio.c:5826`: invoke `write-region-post-annotation-function` when bound & non-nil.
+    let wrpa = get_var_val(vm, "write-region-post-annotation-function")
+    if wrpa != runtime.value.V_NIL {
+        let no_a: [u64; 0] = []
+        match runtime.eval.funcall(mut vm, wrpa, no_a) {
+            .Ok(_) => (),
+            other => return other,
+        }
+    }
+
     .Ok(runtime.value.V_NIL)
 }
-
-// 803: (directory-files DIRECTORY &optional FULL MATCH NOSORT COUNT)
 priv fn subr_directory_files(
     mut vm: runtime.gc.Vm,
     arg_base: u64,
@@ -7689,6 +7734,12 @@ priv fn subr_invocation_directory(mut vm: runtime.gc.Vm, arg_len: u64) -> runtim
         }
     }
     core.host.alloc_str_ctrl(mut vm, "/usr/local/bin/")
+}
+
+pub fn run_after_pdump_load_hook(
+    mut vm: runtime.gc.Vm,
+) needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    core.host_ui.safe_run_hook_by_name(mut vm, "after-pdump-load-hook")
 }
 
 priv fn subr_dump_emacs_portable(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {

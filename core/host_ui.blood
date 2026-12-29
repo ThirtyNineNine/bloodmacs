@@ -4047,6 +4047,10 @@ priv fn subr_read_event(
     if pop_unread_command_event(mut vm) is .Some(ev) {
         return .Ok(ev)
     }
+    if (get_sym_val_opt(vm, "mark-active") ?? runtime.value.V_NIL) != runtime.value.V_NIL {
+        safe_run_hook_by_name(mut vm, "activate-mark-hook")
+    }
+    safe_run_hook_by_name(mut vm, "delayed-warnings-hook")
     let is_batch = match get_sym_val_opt(vm, "noninteractive") {
         .Some(v) => v != runtime.value.V_NIL,
         .None => false,
@@ -5552,6 +5556,202 @@ priv fn subr_char_table_subtype(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) 
 }
 
 // =========================================================================
+// C-invoked hook helpers (`safe_run_hooks` semantics — errors do not abort)
+// =========================================================================
+
+pub fn safe_run_hook_by_name(
+    mut vm: runtime.gc.Vm,
+    name: str,
+) needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let .Some(hsym) = runtime.obarray.intern_soft_str(vm, name) else { return }
+    let .Some(hsid0) = runtime.symbol.sym_id_of(hsym) else { return }
+    let hsid = runtime.eval.resolve_var_alias(vm, hsid0)
+    let hsi = hsid.to_u64()
+    if hsi >= vm.syms.len() || (vm.syms[hsi].flags & runtime.symbol.SYM_BOUND) == 0 { return }
+    let hval = vm.syms[hsi].val
+    if hval == runtime.value.V_NIL { return }
+    let root_mark = vm.roots_stack.len()
+    core.host_editor_edit.push_hook_list_roots(mut vm, hval, hsid, true)
+    let fn_count = vm.roots_stack.len() - root_mark
+    let empty_args: Vec<u64> = Vec.new()
+    for i in 0..fn_count {
+        let fn_v = vm.roots_stack[root_mark + i]
+        match runtime.eval.funcall(mut vm, fn_v, empty_args.view_of()) {
+            .Ok(_) => (),
+            _ => { runtime.eval.clear_signal_state(mut vm) },
+        }
+    }
+    vm.roots_stack.truncate(root_mark)
+}
+
+pub fn run_post_gc_hook_safe(
+    mut vm: runtime.gc.Vm,
+) needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if (get_sym_val_opt(vm, "bloodmacs--in-post-gc-hook") ?? runtime.value.V_NIL) != runtime.value.V_NIL {
+        return
+    }
+    set_internal_sym(mut vm, "bloodmacs--in-post-gc-hook", runtime.value.V_T)
+    safe_run_hook_by_name(mut vm, "post-gc-hook")
+    set_internal_sym(mut vm, "bloodmacs--in-post-gc-hook", runtime.value.V_NIL)
+}
+
+priv fn subr_backtrace_frames(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+) -> runtime.control.Control {
+    if arg_len > 1 { return core.host.wrong_arity() }
+    let base_v = if arg_len == 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
+    let total = vm.bt_frames.len()
+    if total == 0 { return .Ok(runtime.value.V_NIL) }
+    let top_idx = total
+    if base_v != runtime.value.V_NIL {
+        let found = false
+        let scan = total
+        while scan > 0 {
+            scan -= 1
+            if vm.bt_frames[scan].fun == base_v {
+                top_idx = scan + 1
+                found = true
+                break
+            }
+        }
+        if !found { return .Ok(runtime.value.V_NIL) }
+    }
+    let rmark = vm.roots_stack.len()
+    vm.roots_stack.push(runtime.value.V_NIL)
+    for i in 0..top_idx {
+        let fr_off = vm.bt_frames[i].arg_off.to_u64()
+        let fr_cnt = vm.bt_frames[i].arg_len.to_u64()
+        let fr_evald = vm.bt_frames[i].evald
+        let fr_fun = vm.bt_frames[i].fun
+        let r_frame = vm.roots_stack.len()
+        vm.roots_stack.push(fr_fun)
+        vm.roots_stack.push(runtime.value.V_NIL)
+        if !fr_evald && fr_cnt == 1 {
+            if fr_off < vm.bt_args.len() { vm.roots_stack[r_frame + 1] = vm.bt_args[fr_off] }
+        } else {
+            let j = fr_cnt
+            while j > 0 {
+                j -= 1
+                let pos = fr_off + j
+                if pos < vm.bt_args.len() {
+                    let arg_v = vm.bt_args[pos]
+                    let acc_cur = vm.roots_stack[r_frame + 1]
+                    match vm.alloc_cons(arg_v, acc_cur) {
+                        .Ok(c) => { vm.roots_stack[r_frame + 1] = c },
+                        .Err(he) => { vm.roots_stack.truncate(rmark); return runtime.control.sig_of_heap_err(he) },
+                    }
+                }
+            }
+        }
+        let evald_v = core.host.bool_val(fr_evald)
+        let args_rooted = vm.roots_stack[r_frame + 1]
+        let c3 = match vm.alloc_cons(args_rooted, runtime.value.V_NIL) {
+            .Ok(c) => c,
+            .Err(he) => { vm.roots_stack.truncate(rmark); return runtime.control.sig_of_heap_err(he) },
+        }
+        vm.roots_stack[r_frame + 1] = c3
+        let fun_rooted = vm.roots_stack[r_frame]
+        let c2 = match vm.alloc_cons(fun_rooted, vm.roots_stack[r_frame + 1]) {
+            .Ok(c) => c,
+            .Err(he) => { vm.roots_stack.truncate(rmark); return runtime.control.sig_of_heap_err(he) },
+        }
+        vm.roots_stack[r_frame + 1] = c2
+        let frame_v = match vm.alloc_cons(evald_v, vm.roots_stack[r_frame + 1]) {
+            .Ok(c) => c,
+            .Err(he) => { vm.roots_stack.truncate(rmark); return runtime.control.sig_of_heap_err(he) },
+        }
+        vm.roots_stack.truncate(r_frame)
+        let tail = vm.roots_stack[rmark]
+        match vm.alloc_cons(frame_v, tail) {
+            .Ok(node) => { vm.roots_stack[rmark] = node },
+            .Err(he) => { vm.roots_stack.truncate(rmark); return runtime.control.sig_of_heap_err(he) },
+        }
+    }
+    let out = vm.roots_stack[rmark]
+    vm.roots_stack.truncate(rmark)
+    .Ok(out)
+}
+
+priv fn subr_frame_or_buffer_changed_p(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+) -> runtime.control.Control {
+    if arg_len > 1 { return core.host.wrong_arity() }
+    core.host.ensure_host(mut vm)
+    // 1:1 GNU Emacs `xdisp.c:Fframe_or_buffer_changed_p`: when VARIABLE is omitted/nil,
+    // keep state private so `(boundp 'frame-or-buffer-changed-p)` remains nil, and track
+    // the selected window's buffer (not `current-buffer`, so `with-temp-buffer` returns nil).
+    let var_sym = if arg_len == 1 && vm.arg_stack[arg_base] != runtime.value.V_NIL {
+        vm.arg_stack[arg_base]
+    } else {
+        match runtime.obarray.intern_str(mut vm, "bloodmacs--fobc-state") {
+            .Ok(s) => s,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+    }
+    let .Some(vsid) = runtime.symbol.sym_id_of(var_sym) else {
+        return core.host.wrong_type(var_sym)
+    }
+    let cur_fid: i64 = if get_sym_val_opt(vm, "internal--selected-frame-id") is .Some(fv) {
+        if runtime.value.is_fix(fv) {
+            let n = runtime.value.as_fix(fv)
+            if n >= 0 { n } else { 0 }
+        } else { 0 }
+    } else { 0 }
+    let sel_w = vm.host[0].frame.windows.selected_window
+    let cur_wid = sel_w.to_i64()
+    let win_bid = match vm.host[0].frame.windows.get_window(sel_w) {
+        .Some(w) => if w.buf_id != editor.buffer.BUF_NONE && vm.host[0].buffers.is_alive(w.buf_id) {
+            w.buf_id
+        } else {
+            vm.host[0].buffers.current_buf
+        },
+        .None => vm.host[0].buffers.current_buf,
+    }
+    let win_cnt = vm.host[0].frame.windows.live_leaf_ids().len().to_i64()
+    let v_fid = runtime.value.mk_fix(cur_fid)
+    let v_wid = runtime.value.mk_fix(cur_wid)
+    let v_bid = runtime.value.mk_fix(win_bid.to_i64())
+    let v_cnt = runtime.value.mk_fix(win_cnt)
+    let vsi = vsid.to_u64()
+    if vsi < vm.syms.len() && (vm.syms[vsi].flags & runtime.symbol.SYM_BOUND) != 0 {
+        let state = vm.syms[vsi].val
+        if runtime.value.is_veclike(state) {
+            let vi = runtime.value.as_idx(state)
+            if vi < vm.veclikes.len() {
+                if vm.veclikes[vi] is .Vector(elems) {
+                    if elems.len() == 4
+                        && elems[0] == v_fid
+                        && elems[1] == v_wid
+                        && elems[2] == v_bid
+                        && elems[3] == v_cnt
+                    {
+                        return .Ok(runtime.value.V_NIL)
+                    }
+                }
+            }
+        }
+    }
+    let vec: Vec<u64> = Vec.with_capacity(4)
+    vec.push(v_fid)
+    vec.push(v_wid)
+    vec.push(v_bid)
+    vec.push(v_cnt)
+    let state_v = match vm.alloc_vector(move vec) {
+        .Ok(v) => v,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    if vsi < vm.syms.len() {
+        vm.syms[vsi].val = state_v
+        vm.syms[vsi].flags = vm.syms[vsi].flags | runtime.symbol.SYM_BOUND
+    }
+    .Ok(runtime.value.V_T)
+}
+
+// =========================================================================
 // Flat u16 Dispatcher (`sid` in 1000..=1199)
 // =========================================================================
 
@@ -6157,6 +6357,16 @@ pub fn dispatch(
         },
         1080 => {
             if arg_len != 0 { return core.host.wrong_arity() }
+            // Clear unread input event queues and pending kbd macro buffer.
+            set_internal_sym(mut vm, "unread-command-events", runtime.value.V_NIL)
+            set_internal_sym(mut vm, "unread-input-method-events", runtime.value.V_NIL)
+            core.host.ensure_host(mut vm)
+            vm.host[0].kbd_macro_buf.clear()
+            vm.host[0].kbd_macro_end = 0
+            if !vm.host[0].frame.echo_area.is_empty() {
+                vm.host[0].frame.echo_area = ""
+                safe_run_hook_by_name(mut vm, "echo-area-clear-hook")
+            }
             .Ok(runtime.value.V_NIL)
         },
         1081 => {
@@ -6165,6 +6375,9 @@ pub fn dispatch(
         },
         1082 => {
             if arg_len > 1 { return core.host.wrong_arity() }
+            set_internal_sym(mut vm, "bloodmacs--nw-tty-dirty", runtime.value.V_T)
+            safe_run_hook_by_name(mut vm, "menu-bar-update-hook")
+            safe_run_hook_by_name(mut vm, "activate-menubar-hook")
             .Ok(runtime.value.V_T)
         },
         1083 => subr_pos_visible_in_window_p(mut vm, arg_base, arg_len),
@@ -6268,6 +6481,7 @@ pub fn dispatch(
             if arg_len != 0 { return core.host.wrong_arity() }
             let _ = vm.gc_collect()
             core.host.after_gc_hook(mut vm)
+            run_post_gc_hook_safe(mut vm)
             .Ok(runtime.value.V_NIL)
         },
         1118 => {
@@ -6281,10 +6495,7 @@ pub fn dispatch(
             if !runtime.value.is_fix(n_v) { return core.host.wrong_type(n_v) }
             .Ok(runtime.value.V_NIL)
         },
-        1120 => {
-            if arg_len > 1 { return core.host.wrong_arity() }
-            .Ok(runtime.value.V_NIL)
-        },
+        1120 => subr_backtrace_frames(mut vm, arg_base, arg_len),
         1121 => subr_internal_set_lisp_face_attribute(mut vm, arg_base, arg_len),
         1122 => subr_internal_lisp_face_p(mut vm, arg_base, arg_len),
         1123 => subr_face_list(mut vm, arg_base, arg_len),
@@ -6619,7 +6830,63 @@ pub fn dispatch(
             if arg_len < 2 { return core.host.wrong_arity() }
             .Ok(vm.arg_stack[arg_base + 1])
         },
-        1155 => .Ok(runtime.value.V_NIL), // internal-merge-in-global-face
+        1155 => {
+            // (internal-merge-in-global-face FACE FRAME)
+            if arg_len != 2 { return core.host.wrong_arity() }
+            let face = vm.arg_stack[arg_base]
+            if runtime.symbol.sym_id_of(face) is .None { return core.host.wrong_type(face) }
+            let def_alist = match ensure_face_alist_for(mut vm, true) {
+                .Ok(a) => a,
+                .Err(sig) => return sig,
+            }
+            let live_alist = match ensure_face_alist_for(mut vm, false) {
+                .Ok(a) => a,
+                .Err(sig) => return sig,
+            }
+            let def_pl = alist_get_eq(vm, def_alist, face) ?? runtime.value.V_NIL
+            let live_pl = alist_get_eq(vm, live_alist, face) ?? runtime.value.V_NIL
+            if def_pl == runtime.value.V_NIL {
+                return .Ok(runtime.value.V_NIL)
+            }
+            let unspec = match runtime.obarray.intern_str(mut vm, "unspecified") {
+                .Ok(u) => u,
+                .Err(he) => return runtime.control.sig_of_heap_err(he),
+            }
+            let rmark = vm.roots_stack.len()
+            vm.roots_stack.push(live_alist)
+            vm.roots_stack.push(def_pl)
+            vm.roots_stack.push(live_pl)
+            vm.roots_stack.push(unspec)
+            vm.roots_stack.push(face)
+            let steps: u32 = 0
+            while runtime.value.is_cons(vm.roots_stack[rmark + 1]) && steps < 512 {
+                let cur = vm.roots_stack[rmark + 1]
+                let k = vm.car_fast(cur)
+                let rest = vm.cdr_fast(cur)
+                if !runtime.value.is_cons(rest) { break }
+                let dv = vm.car_fast(rest)
+                let nxt = vm.cdr_fast(rest)
+                vm.roots_stack[rmark + 1] = nxt
+                let merged = vm.roots_stack[rmark + 2]
+                let u_val = vm.roots_stack[rmark + 3]
+                let lv = plist_get_eq(vm, merged, k) ?? u_val
+                if lv == u_val && dv != u_val {
+                    if plist_put_val(mut vm, merged, k, dv) is .Ok(np) {
+                        vm.roots_stack[rmark + 2] = np
+                    }
+                }
+                steps += 1
+            }
+            let live_a_r = vm.roots_stack[rmark]
+            let merged_r = vm.roots_stack[rmark + 2]
+            let face_r = vm.roots_stack[rmark + 4]
+            let set_res = alist_set_eq(mut vm, live_a_r, face_r, merged_r)
+            vm.roots_stack.truncate(rmark)
+            if set_res is .Ok(upd) {
+                set_internal_sym(mut vm, "internal--face-alist", upd)
+            }
+            .Ok(runtime.value.V_NIL)
+        },
         1156 => .Ok(runtime.value.V_NIL), // face-font
         1157 => {
             // (internal-get-lisp-face-attribute SYMBOL KEYWORD &optional FRAME)
@@ -6677,7 +6944,37 @@ pub fn dispatch(
             }
             .Ok(runtime.value.V_NIL)
         },
-        1159 => .Ok(runtime.value.V_NIL), // internal-lisp-face-empty-p
+        1159 => {
+            // (internal-lisp-face-empty-p FACE &optional FRAME)
+            if arg_len < 1 || arg_len > 2 { return core.host.wrong_arity() }
+            let face = vm.arg_stack[arg_base]
+            let frame_v = if arg_len >= 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
+            let is_def = frame_v == runtime.value.V_T
+            let alist = match ensure_face_alist_for(mut vm, is_def) {
+                .Ok(a) => a,
+                .Err(sig) => return sig,
+            }
+            let pl = alist_get_eq(vm, alist, face) ?? runtime.value.V_NIL
+            if pl == runtime.value.V_NIL {
+                return .Ok(runtime.value.V_T)
+            }
+            let unspec = match runtime.obarray.intern_str(mut vm, "unspecified") {
+                .Ok(u) => u,
+                .Err(he) => return runtime.control.sig_of_heap_err(he),
+            }
+            let cur = pl
+            let steps: u32 = 0
+            while runtime.value.is_cons(cur) && steps < 512 {
+                let rest = vm.cdr_fast(cur)
+                if !runtime.value.is_cons(rest) { break }
+                if vm.car_fast(rest) != unspec {
+                    return .Ok(runtime.value.V_NIL)
+                }
+                cur = vm.cdr_fast(rest)
+                steps += 1
+            }
+            .Ok(runtime.value.V_T)
+        },
         1160 => {
             // (face-attributes-as-vector PLIST) -> 19-slot vector of `unspecified`
             let u = match runtime.obarray.intern_str(mut vm, "unspecified") {
@@ -7197,7 +7494,7 @@ pub fn dispatch(
             .Ok(runtime.value.V_NIL)
         },
         1196 => runtime.eval.subr_backtrace_frame_internal(mut vm, arg_base, arg_len), // backtrace-frame--internal
-        1197 => .Ok(runtime.value.V_NIL), // frame-or-buffer-changed-p
+        1197 => subr_frame_or_buffer_changed_p(mut vm, arg_base, arg_len),
         1198 => {
             // (assoc-string KEY LIST &optional CASE-FOLD) — 1:1 `fns.c:Fassoc_string`
             if arg_len < 2 || arg_len > 3 { return core.host.wrong_arity() }
@@ -7244,7 +7541,12 @@ pub fn dispatch(
             }
             .Ok(runtime.value.V_NIL)
         },
-        1199 => .Ok(runtime.value.V_NIL), // redraw-frame
+        1199 => {
+            // (redraw-frame &optional FRAME)
+            if arg_len > 1 { return core.host.wrong_arity() }
+            set_internal_sym(mut vm, "bloodmacs--nw-tty-dirty", runtime.value.V_T)
+            .Ok(runtime.value.V_NIL)
+        },
 
         _ => .Signal { sym: runtime.symbol.SYM_VOID_FUNCTION, data: runtime.symbol.sym_val_of(sid.to_u32()) },
     }
@@ -7582,6 +7884,10 @@ priv fn subr_read_from_minibuffer(
     if !pbs.is_empty() {
         let _ = abi.bridge.AbiBridge.write_stdout_raw(pbs.view_of())
     }
+    if (get_sym_val_opt(vm, "mark-active") ?? runtime.value.V_NIL) != runtime.value.V_NIL {
+        safe_run_hook_by_name(mut vm, "activate-mark-hook")
+    }
+    safe_run_hook_by_name(mut vm, "delayed-warnings-hook")
     let lbuf: [u8; 8192] = [0; 8192]
     let llen: u64 = 0
     let rrc = abi.bridge.AbiBridge.read_stdin_line(mut lbuf, mut llen)
