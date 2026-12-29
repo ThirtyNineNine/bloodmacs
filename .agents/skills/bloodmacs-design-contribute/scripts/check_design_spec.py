@@ -127,6 +127,17 @@ VAGUE_THEN_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Catches ambiguous behavioral disjunctions in Then steps:
+#   - reporting "err_code" or splitting / falling / returning / retrying
+#   - with "err_a" or "err_b" (two distinct snake_case error/status codes)
+AMBIGUOUS_THEN_OR_RE = re.compile(
+    r'(?:"[a-z][a-z0-9]*_[a-z0-9_]+"(?:\s+or\s+(?:"[a-z][a-z0-9]*_[a-z0-9_]+"|(?:splitting|falling|returning|retrying|skipping|truncating)\b)))',
+    re.IGNORECASE,
+)
+
+EMPTY_SHA256_PREFIX = "e3b0c44298fc1c14"
+FULL_HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
 UI_STEP_LEAK_RE = re.compile(
     r"\b(?:css selector|xpath|dom node|clicks pixel|pixel coordinates)\b",
     re.IGNORECASE,
@@ -160,14 +171,194 @@ class ScenarioInfo:
     examples_row_count: int = 0
 
 
-def load_lenses_registry(repo_root: Path) -> tuple[set[str], list[str]]:
+def load_lenses_registry(repo_root: Path) -> tuple[set[str], list[str], set[str], dict[str, dict]]:
     lpath = repo_root / "docs" / "design" / "lenses.yaml"
     if not lpath.is_file():
-        return set(), []
+        return set(), [], set(), {}
     doc = yaml.safe_load(lpath.read_text(encoding="utf-8")) or {}
-    lenses = set((doc.get("lenses") or {}).keys())
+    lenses_map = doc.get("lenses") or {}
+    lenses = set(lenses_map.keys())
     mandatory = list(doc.get("mandatory_structured_base") or ["json", "yaml"])
-    return lenses, mandatory
+    mandatory_bindings = set(doc.get("mandatory_binding_lenses") or ["treemap", "graph", "chart", "pie", "analytics", "diff"])
+    schemas = {k: (v.get("binding_schema") or {}) for k, v in lenses_map.items() if isinstance(v, dict)}
+    return lenses, mandatory, mandatory_bindings, schemas
+
+
+def resolve_output_path(oex: object, path_expr: str) -> tuple[bool, object]:
+    if path_expr == "$":
+        return True, oex
+    cur = oex
+    for part in path_expr.split("."):
+        if isinstance(cur, dict) and part in cur:
+            cur = cur[part]
+        else:
+            return False, None
+    return True, cur
+
+
+def check_hash_hygiene(obj: object, yname: str, cid: str, findings: list[Finding]) -> None:
+    if isinstance(obj, dict):
+        byte_len = obj.get("byte_length")
+        fp_alg = str(obj.get("fingerprint_alg", "")).lower()
+        for k, v in obj.items():
+            kl = str(k).lower()
+            if isinstance(v, str) and (kl == "sha256" or kl.endswith("_sha256") or (kl == "fingerprint" and "sha256" in fp_alg)):
+                raw_hex = v[7:] if v.lower().startswith("sha256:") else v
+                if not FULL_HEX64_RE.match(raw_hex):
+                    findings.append(
+                        Finding(
+                            "FAKE_HASH_EXAMPLE",
+                            yname,
+                            f"Capability '{cid}' field '{k}' has truncated/invalid SHA-256 '{v}' (expected full 64-char hex digest).",
+                        )
+                    )
+                elif raw_hex.lower().startswith(EMPTY_SHA256_PREFIX) and isinstance(byte_len, (int, float)) and byte_len > 0:
+                    findings.append(
+                        Finding(
+                            "FAKE_HASH_EXAMPLE",
+                            yname,
+                            f"Capability '{cid}' field '{k}' uses empty-string SHA-256 digest while byte_length={byte_len} > 0.",
+                        )
+                    )
+            else:
+                check_hash_hygiene(v, yname, cid, findings)
+    elif isinstance(obj, list):
+        for item in obj:
+            check_hash_hygiene(item, yname, cid, findings)
+
+
+def check_lens_bindings(
+    yname: str,
+    cid: str,
+    lenses: list,
+    oex: object,
+    mandatory_bindings: set[str],
+    binding_schemas: dict[str, dict],
+    findings: list[Finding],
+    *,
+    enforce_mandatory: bool,
+) -> None:
+    if not isinstance(oex, dict):
+        return
+    meta = oex.get("meta")
+    lb = meta.get("lens_bindings") if isinstance(meta, dict) else None
+    if lb is not None and not isinstance(lb, dict):
+        findings.append(Finding("LENS_BINDING_CONTRACT_INVALID", yname, f"Capability '{cid}' meta.lens_bindings must be a mapping."))
+        return
+    lb_map = lb or {}
+
+    if enforce_mandatory:
+        for l in lenses:
+            if l in mandatory_bindings and l not in lb_map:
+                findings.append(
+                    Finding(
+                        "LENS_BINDING_MISSING",
+                        yname,
+                        f"Capability '{cid}' declares visual/relational lens '{l}' but omits meta.lens_bindings.{l}.",
+                    )
+                )
+
+    for lname, bmap in lb_map.items():
+        if not isinstance(bmap, dict):
+            findings.append(Finding("LENS_BINDING_CONTRACT_INVALID", yname, f"Capability '{cid}' meta.lens_bindings.{lname} must be a mapping."))
+            continue
+        schema = binding_schemas.get(lname) or {}
+        req_keys = schema.get("required") or []
+        for rk in req_keys:
+            if rk not in bmap or not bmap[rk]:
+                findings.append(
+                    Finding(
+                        "LENS_BINDING_CONTRACT_INVALID",
+                        yname,
+                        f"Capability '{cid}' meta.lens_bindings.{lname} missing required key '{rk}' (per lenses.yaml).",
+                    )
+                )
+        any_of = schema.get("any_of") or []
+        if any_of:
+            if not any(all(k in bmap and bmap[k] for k in grp) for grp in any_of):
+                opts = " OR ".join("+".join(g) for g in any_of)
+                findings.append(
+                    Finding(
+                        "LENS_BINDING_CONTRACT_INVALID",
+                        yname,
+                        f"Capability '{cid}' meta.lens_bindings.{lname} must satisfy one of: {opts}.",
+                    )
+                )
+
+        # Verify every *_path resolves inside output_example
+        resolved: dict[str, object] = {}
+        for bk, bv in bmap.items():
+            if bk.endswith("_path") and isinstance(bv, str):
+                ok, target = resolve_output_path(oex, bv)
+                if not ok:
+                    findings.append(
+                        Finding(
+                            "LENS_BINDING_PATH_BROKEN",
+                            yname,
+                            f"Capability '{cid}' meta.lens_bindings.{lname}.{bk}='{bv}' does not exist in output_example.",
+                        )
+                    )
+                else:
+                    resolved[bk] = target
+
+        # Verify domain-blind structural field contracts on resolved targets
+        if lname == "treemap" and "items_path" in resolved:
+            tgt = resolved["items_path"]
+            wf = str(bmap.get("weight_field") or schema.get("default_weight_field") or "weight_numeric")
+            rows = tgt if isinstance(tgt, list) else ([tgt] if isinstance(tgt, dict) else [])
+            if not rows or not all(isinstance(r, dict) and isinstance(r.get(wf), (int, float)) and not isinstance(r.get(wf), bool) and r.get(wf) >= 0 for r in rows):
+                findings.append(
+                    Finding(
+                        "LENS_BINDING_CONTRACT_INVALID",
+                        yname,
+                        f"Capability '{cid}' treemap items at '{bmap.get('items_path')}' must contain non-negative numeric '{wf}'.",
+                    )
+                )
+        elif lname == "pie" and "slices_path" in resolved:
+            tgt = resolved["slices_path"]
+            vf = str(bmap.get("value_field") or schema.get("default_value_field") or "value_numeric")
+            if not isinstance(tgt, list) or not tgt or not all(
+                isinstance(r, dict) and "label" in r and isinstance(r.get(vf), (int, float)) and not isinstance(r.get(vf), bool) and r.get(vf) >= 0
+                for r in tgt
+            ):
+                findings.append(
+                    Finding(
+                        "LENS_BINDING_CONTRACT_INVALID",
+                        yname,
+                        f"Capability '{cid}' pie slices at '{bmap.get('slices_path')}' must be a list of {{label, {vf} >= 0}}.",
+                    )
+                )
+        elif lname == "chart":
+            if "series_path" in resolved:
+                tgt = resolved["series_path"]
+                if not isinstance(tgt, list) or not tgt or not all(isinstance(s, dict) and "name" in s and isinstance(s.get("points"), list) for s in tgt):
+                    findings.append(
+                        Finding(
+                            "LENS_BINDING_CONTRACT_INVALID",
+                            yname,
+                            f"Capability '{cid}' chart series at '{bmap.get('series_path')}' must be a list of {{name, points}}.",
+                        )
+                    )
+            if "buckets_path" in resolved:
+                tgt = resolved["buckets_path"]
+                if not isinstance(tgt, list) or not tgt or not all(isinstance(b, dict) and "min" in b and "max" in b and "count" in b for b in tgt):
+                    findings.append(
+                        Finding(
+                            "LENS_BINDING_CONTRACT_INVALID",
+                            yname,
+                            f"Capability '{cid}' chart buckets at '{bmap.get('buckets_path')}' must be a list of {{min, max, count}}.",
+                        )
+                    )
+        elif lname == "graph":
+            for k in ("nodes_path", "edges_path"):
+                if k in resolved and not isinstance(resolved[k], list):
+                    findings.append(
+                        Finding(
+                            "LENS_BINDING_CONTRACT_INVALID",
+                            yname,
+                            f"Capability '{cid}' graph '{k}' must resolve to a list.",
+                        )
+                    )
 
 
 def load_generic_failure_tags(repo_root: Path) -> set[str]:
@@ -685,6 +876,16 @@ def parse_and_check_gherkin(
                 m_vague = VAGUE_THEN_RE.search(body)
                 if m_vague:
                     findings.append(Finding("GHERKIN_VAGUE_THEN", fname, f"Unresolved/vague Then assertion ('{m_vague.group(0)}'): {body[:80]}", lno))
+                m_amb = AMBIGUOUS_THEN_OR_RE.search(body)
+                if m_amb:
+                    findings.append(
+                        Finding(
+                            "GHERKIN_OR_AMBIGUITY",
+                            fname,
+                            f"Ambiguous 'or' disjunction in Then assertion ('{m_amb.group(0)}'); commit to one behavior or split into Scenario Outline Examples.",
+                            lno,
+                        )
+                    )
             m_ui = UI_STEP_LEAK_RE.search(body)
             if m_ui:
                 findings.append(Finding("GHERKIN_UI_COUPLED", fname, f"Low-level UI coupling ('{m_ui.group(0)}') in step; describe observable behavior instead.", lno))
@@ -776,7 +977,7 @@ def validate_yaml_specs(
     repo_root: Path,
     findings: list[Finding],
 ) -> dict:
-    valid_lenses, mandatory_base = load_lenses_registry(repo_root)
+    valid_lenses, mandatory_base, mandatory_bindings, binding_schemas = load_lenses_registry(repo_root)
     generic_tags = load_generic_failure_tags(repo_root)
     general_ids = load_general_yaml_ids(repo_root)
 
@@ -879,6 +1080,8 @@ def validate_yaml_specs(
             elif oex is not None:
                 findings.append(Finding("YAML_OUTPUT_EXAMPLE_THIN", yname, f"Capability '{cid}' output_example must be a structured mapping or list of mappings."))
 
+            check_hash_hygiene(oex, yname, cid, findings)
+
             ccap = str(cap.get("contract_cap", ""))
             if valid_contract_caps and ccap and ccap not in valid_contract_caps:
                 findings.append(Finding("YAML_UNKNOWN_CAP", yname, f"Capability '{cid}' references unknown contract_cap '{ccap}'."))
@@ -892,6 +1095,16 @@ def validate_yaml_specs(
                     for req_lens in mandatory_base:
                         if req_lens not in lenses:
                             findings.append(Finding("MISSING_MANDATORY_LENS", yname, f"Structured Inspector capability '{cid}' must include mandatory base lens '{req_lens}'."))
+                check_lens_bindings(
+                    yname,
+                    cid,
+                    lenses,
+                    oex,
+                    mandatory_bindings,
+                    binding_schemas,
+                    findings,
+                    enforce_mandatory=(vector == "inspector"),
+                )
 
             refs = cap.get("gherkin_refs") or []
             has_local_scen = False
@@ -933,6 +1146,28 @@ def validate_yaml_specs(
                     )
                 )
 
+    # Check for silent TLS downgrade (e.g., base uses *-https-* while qol drops to *-http-*)
+    if base_yname in loaded and qol_yname in loaded:
+        base_https_prefixes: set[str] = set()
+        for cap in loaded[base_yname].get("capabilities") or []:
+            if isinstance(cap, dict) and isinstance(cap.get("native_example"), dict):
+                prot = str(cap["native_example"].get("protocol") or "").lower()
+                if "-https-" in prot:
+                    base_https_prefixes.add(prot.split("-https-", 1)[0])
+        for cap in loaded[qol_yname].get("capabilities") or []:
+            if isinstance(cap, dict) and isinstance(cap.get("native_example"), dict):
+                prot = str(cap["native_example"].get("protocol") or "").lower()
+                if "-http-" in prot:
+                    pref = prot.split("-http-", 1)[0]
+                    if pref in base_https_prefixes:
+                        findings.append(
+                            Finding(
+                                "PROTOCOL_TRANSPORT_DRIFT",
+                                qol_yname,
+                                f"Capability '{cap.get('id')}' downgrades protocol to '{prot}' while {base_yname} uses '{pref}-https-*'.",
+                            )
+                        )
+
     # Role balance check across base + qol
     if loaded:
         if len(role_counts) < MIN_DISTINCT_ROLES:
@@ -947,7 +1182,7 @@ def validate_yaml_specs(
 
 def validate_general_layer(repo_root: Path) -> dict:
     findings: list[Finding] = []
-    valid_lenses, mandatory_base = load_lenses_registry(repo_root)
+    valid_lenses, mandatory_base, mandatory_bindings, binding_schemas = load_lenses_registry(repo_root)
     generic_tags = load_generic_failure_tags(repo_root)
     common_dir = repo_root / "docs" / "design" / "common"
     general_files = sorted(common_dir.glob("general_*.yaml"))
@@ -980,6 +1215,17 @@ def validate_general_layer(repo_root: Path) -> dict:
                 for req_lens in mandatory_base:
                     if req_lens not in (cap.get("lenses") or []):
                         findings.append(Finding("MISSING_MANDATORY_LENS", p.name, f"General Inspector '{cid}' missing '{req_lens}'."))
+            check_lens_bindings(
+                p.name,
+                cid,
+                cap.get("lenses") or [],
+                cap.get("output_example"),
+                mandatory_bindings,
+                binding_schemas,
+                findings,
+                enforce_mandatory=False,
+            )
+            check_hash_hygiene(cap.get("output_example"), p.name, cid, findings)
             for ref in cap.get("gherkin_refs") or []:
                 if "#" not in ref:
                     findings.append(Finding("BROKEN_GHERKIN_REF", p.name, f"Malformed ref '{ref}' in '{cid}'."))
@@ -1277,6 +1523,61 @@ def run_self_test(repo_root: Path) -> int:
                 encoding="utf-8",
             ),
             {"ENGLISH_ONLY"},
+        ),
+        (
+            "missing_mandatory_lens_binding",
+            lambda d: (d / "qol_inspector.yaml").write_text(
+                golden_files["qol_inspector.yaml"].replace('          pie: { slices_path: "stats.status.top_k" }\n', "", 1),
+                encoding="utf-8",
+            ),
+            {"LENS_BINDING_MISSING"},
+        ),
+        (
+            "broken_lens_binding_path",
+            lambda d: (d / "qol_inspector.yaml").write_text(
+                golden_files["qol_inspector.yaml"].replace("stats.total_amount.histogram", "stats.nonexistent.histogram", 1),
+                encoding="utf-8",
+            ),
+            {"LENS_BINDING_PATH_BROKEN"},
+        ),
+        (
+            "invalid_graph_binding_missing_edges",
+            lambda d: (d / "qol_inspector.yaml").write_text(
+                golden_files["qol_inspector.yaml"].replace("graph: { nodes_path: \"nodes\", edges_path: \"edges\" }", "graph: { nodes_path: \"nodes\" }", 1),
+                encoding="utf-8",
+            ),
+            {"LENS_BINDING_CONTRACT_INVALID"},
+        ),
+        (
+            "gherkin_then_or_ambiguity",
+            lambda d: (d / "scenarios.feature").write_text(
+                golden_files["scenarios.feature"]
+                + "\n  @bad @UC-01\n  Scenario: Ambiguous or behavior\n    Given a read-only PostgreSQL session is open\n    When the user submits an oversized query\n    Then the Inspector reports \"limit_exceeded\" or splitting into chunks\n    And prior cached samples remain intact\n",
+                encoding="utf-8",
+            ),
+            {"GHERKIN_OR_AMBIGUITY"},
+        ),
+        (
+            "truncated_sha256_hash",
+            lambda d: (d / "base_inspector.yaml").write_text(
+                golden_files["base_inspector.yaml"].replace('user_mapping_secret: "<redacted>"', 'user_mapping_secret: "<redacted>", sha256: "8c11a2"', 1),
+                encoding="utf-8",
+            ),
+            {"FAKE_HASH_EXAMPLE"},
+        ),
+        (
+            "protocol_https_to_http_drift",
+            lambda d: (
+                (d / "base_inspector.yaml").write_text(
+                    golden_files["base_inspector.yaml"].replace("protocol: sql-ro", "protocol: pg-https-ro", 1),
+                    encoding="utf-8",
+                ),
+                (d / "qol_inspector.yaml").write_text(
+                    golden_files["qol_inspector.yaml"].replace("protocol: sql-ro", "protocol: pg-http-ro", 1),
+                    encoding="utf-8",
+                ),
+            ),
+            {"PROTOCOL_TRANSPORT_DRIFT"},
         ),
     ]
 

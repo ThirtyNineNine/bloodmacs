@@ -65,7 +65,13 @@ capabilities:
     output_example:
       rows:
         - { queryid: "7419283741209834", delta_calls: 12400, delta_total_ms: 48210.4, mean_ms: 3.88, temp_blks_written: 1280 }
-      meta: { extension_required: "pg_stat_statements", lens_bindings: { table: { rows_path: "rows" } } }
+      series:
+        - { name: "delta_total_ms", points: [{ x: "7419283741209834", y: 48210.4 }] }
+      meta:
+        extension_required: "pg_stat_statements"
+        lens_bindings:
+          table: { rows_path: "rows" }
+          chart: { series_path: "series" }
     safety_limits:
       - "Degrades explicitly to extension_not_installed when pg_stat_statements is absent or unreadable."
     gherkin_refs:
@@ -129,7 +135,12 @@ capabilities:
       items:
         - { id: "pg-primary-01", label: "Primary DB + WAL", weight_numeric: 842726885376, retained_slot_wal_bytes: 18253611008 }
         - { id: "pg-replica-02", label: "Replica-02 DB + WAL", weight_numeric: 842190441472, retained_slot_wal_bytes: 0 }
-      meta: { lens_bindings: { treemap: { items_path: "items", weight_field: "weight_numeric" } } }
+      series:
+        - { name: "total_bytes", points: [{ x: "pg-primary-01", y: 842726885376 }, { x: "pg-replica-02", y: 842190441472 }] }
+      meta:
+        lens_bindings:
+          treemap: { items_path: "items", weight_field: "weight_numeric" }
+          chart: { series_path: "series" }
     safety_limits:
       - "Uses catalog size functions and LSN diffs; never requires OS SSH root access unless explicitly configured."
     gherkin_refs:
@@ -199,7 +210,12 @@ capabilities:
     output_example:
       rows:
         - { schema_name: "public", table_name: "events", xid_age: 1620000000, wraparound_pct: 75.44, mxid_age: 412000 }
-      meta: { lens_bindings: { table: { rows_path: "rows" } } }
+      series:
+        - { name: "wraparound_pct", points: [{ x: "public.events", y: 75.44 }] }
+      meta:
+        lens_bindings:
+          table: { rows_path: "rows" }
+          chart: { series_path: "series" }
     safety_limits:
       - "Pure pg_class catalog lookup with 0 table scans."
     gherkin_refs:
@@ -258,7 +274,12 @@ capabilities:
         - { sequencename: "legacy_ticket_id_seq", data_type: "integer", used_pct: 89.41 }
       stale_analyze_tables:
         - { table: "public.events", n_mod_since_analyze: 8400000, last_autoanalyze: "2026-11-30T03:00:00Z" }
-      meta: { lens_bindings: { table: { rows_path: "at_risk_sequences" } } }
+      series:
+        - { name: "sequence_used_pct", points: [{ x: "legacy_ticket_id_seq", y: 89.41 }] }
+      meta:
+        lens_bindings:
+          table: { rows_path: "at_risk_sequences" }
+          chart: { series_path: "series" }
     safety_limits:
       - "Reads pg_sequences and pg_stat_user_tables without calling nextval()."
     gherkin_refs:
@@ -290,7 +311,12 @@ capabilities:
       default_partition_rows: 48200
       max_to_median_size_ratio: 9.4
       tables_without_pk: ["staging.raw_clicks"]
-      meta: { lens_bindings: { table: { rows_path: "$" } } }
+      series:
+        - { name: "partition_rows", points: [{ x: "orders_2026_12", y: 1200000 }, { x: "orders_default", y: 48200 }] }
+      meta:
+        lens_bindings:
+          table: { rows_path: "$" }
+          chart: { series_path: "series" }
     safety_limits:
       - "Catalog-only partition inspection; zero row scans on child partitions."
     gherkin_refs:
@@ -350,7 +376,17 @@ capabilities:
       rls_enabled_without_policies: ["public.tenant_secrets"]
       effective_access:
         - { role: "bi_reader", table: "public.customers", columns: ["id", "country"], denied_columns: ["tax_id"], via: ["analytics_group"] }
-      meta: { lens_bindings: { graph: { nodes_path: "effective_access" } } }
+      nodes:
+        - { id: "role:bi_reader", label: "bi_reader", role: "login_role" }
+        - { id: "role:analytics_group", label: "analytics_group", role: "group_role" }
+        - { id: "tbl:public.customers", label: "public.customers", role: "table" }
+      edges:
+        - { from: "role:bi_reader", to: "role:analytics_group", kind: "member_of" }
+        - { from: "role:analytics_group", to: "tbl:public.customers", kind: "select_columns" }
+      meta:
+        lens_bindings:
+          table: { rows_path: "effective_access" }
+          graph: { nodes_path: "nodes", edges_path: "edges" }
     safety_limits:
       - "Cycle-safe recursive pg_auth_members walk; never queries pg_authid."
     gherkin_refs:
@@ -378,6 +414,9 @@ capabilities:
     output_example:
       source: "pg_stats"
       last_analyze: "2026-12-28T18:10:00Z"
+      schema:
+        - { name: "status", type: "text" }
+        - { name: "total_amount", type: "numeric(20,6)" }
       stats:
         status:
           null_frac: 0.0
@@ -386,6 +425,11 @@ capabilities:
             - { label: "paid", value_numeric: 72000, ratio: 0.72 }
             - { label: "pending", value_numeric: 21000, ratio: 0.21 }
             - { label: "other", value_numeric: 7000, ratio: 0.07 }
+        total_amount:
+          histogram:
+            - { min: 0, max: 100, count: 52000 }
+            - { min: 100, max: 1000, count: 38000 }
+            - { min: 1000, max: 50000, count: 10000 }
       meta:
         lens_bindings:
           pie: { slices_path: "stats.status.top_k" }
@@ -414,12 +458,23 @@ capabilities:
         -- Bounded sample of JSONB payloads (<= SAMPLE_SIZE rows, lazy-capped per cell)
         SELECT id, metadata FROM public.orders WHERE metadata IS NOT NULL LIMIT 100;
     output_example:
+      schema:
+        - { name: "$.shipping.address.zip", type: "union(string,null)" }
+        - { name: "$.items[].price", type: "union(number,string)" }
+      stats:
+        sample_size: 100
+        type_drift_paths: 1
       jsonb_paths:
         - { path: "$.shipping.address.zip", types: ["string", "null"], presence_ratio: 0.94 }
         - { path: "$.items[].price", types: ["number", "string"], presence_ratio: 1.0, type_drift: true }
       anomalies:
         - { kind: "trailing_whitespace", column: "country_code", affected_in_sample: 3 }
-      meta: { sampled: true, sample_size: 100 }
+      meta:
+        sampled: true
+        sample_size: 100
+        lens_bindings:
+          table: { rows_path: "jsonb_paths" }
+          analytics: { schema_path: "schema", stats_path: "stats" }
     safety_limits:
       - "Runs strictly on bounded samples with lazy cell size cap; flags type drift across records."
     gherkin_refs:

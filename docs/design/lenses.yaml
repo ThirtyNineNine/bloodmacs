@@ -1,12 +1,19 @@
 # Global Reusable Lens Registry (Single Source of Truth)
-# Lenses are 100% domain-agnostic: each lens declares its exact `required_input_contract`.
-# Technology Inspectors emit data + `meta.lens_bindings` satisfying those contracts.
+# Lenses are 100% domain-agnostic: each lens declares its exact `required_input_contract`
+# and canonical `binding_schema` for `meta.lens_bindings.<lens>`.
 # Mandatory minimum for every non-binary, non-raw-stream Inspector capability: [json, yaml].
 
 version: 1
 mandatory_structured_base:
   - json
   - yaml
+mandatory_binding_lenses:
+  - treemap
+  - graph
+  - chart
+  - pie
+  - analytics
+  - diff
 
 lenses:
   json:
@@ -35,6 +42,7 @@ lenses:
     streaming: true
     persistent_fork: true
     required_input_contract: "{columns: [{name, type}], rows: Stream<Map>}"
+    binding_schema: { required: [rows_path] }
     description: "Streaming editable grid with frozen keys, NULL vs empty string distinction, and Mutator compatibility."
 
   card:
@@ -42,6 +50,7 @@ lenses:
     streaming: true
     persistent_fork: true
     required_input_contract: "{record: Map, meta?: {identity, types}}"
+    binding_schema: { required: [record_path] }
     description: "Single-record key-value projection preserving logical item identity."
 
   tree:
@@ -49,6 +58,7 @@ lenses:
     streaming: true
     persistent_fork: true
     required_input_contract: "{nodes: [{id, parent_id?, label, has_children, meta?}]}"
+    binding_schema: { required: [nodes_path] }
     description: "Collapsible hierarchical tree with lazy child expansion and selection marks."
 
   miller:
@@ -56,20 +66,23 @@ lenses:
     streaming: true
     persistent_fork: true
     required_input_contract: "{path: [Segment], levels: [[{id, label, kind}]]}"
+    binding_schema: { required: [levels_path], optional: [path_path] }
     description: "Multi-column Miller hierarchy projection with sibling preview."
 
   treemap:
     category: analytical-visual
     streaming: true
     persistent_fork: false
-    required_input_contract: "{items: [{id, parent_id?, label, weight_numeric >= 0}]}"
-    description: "Proportional area map for sizes, bloat, disk usage, and storage footprint."
+    required_input_contract: "{items: [{id?, parent_id?, label?, weight_numeric >= 0}]} (or projected numeric weight_field >= 0)"
+    binding_schema: { required: [items_path], optional: [weight_field, id_field, label_field, parent_field], default_weight_field: weight_numeric }
+    description: "Proportional area map for sizes, bloat, disk usage, and storage footprint. Never combine incommensurable units (e.g., RAM and Disk) in one treemap."
 
   graph:
     category: relational-visual
     streaming: true
     persistent_fork: true
     required_input_contract: "{nodes: [{id, label, role?, metrics?}], edges: [{from, to, kind?, weight?}]}"
+    binding_schema: { required: [nodes_path, edges_path] }
     description: "Directed topology, dependency, FK, or blocker-chain graph with typed nodes and edges."
 
   chart:
@@ -77,13 +90,15 @@ lenses:
     streaming: true
     persistent_fork: true
     required_input_contract: "{series: [{name, points: [{x, y}]}] | buckets: [{min, max, count}]}"
+    binding_schema: { any_of: [[series_path], [buckets_path]] }
     description: "Time-series, line, bar, and histogram charts over precomputed stats or delta rings."
 
   pie:
     category: analytical-visual
     streaming: true
     persistent_fork: false
-    required_input_contract: "{slices: [{label, value_numeric >= 0, ratio?}]}"
+    required_input_contract: "{slices: [{label, value_numeric >= 0, ratio?}]} (or projected numeric value_field >= 0)"
+    binding_schema: { required: [slices_path], optional: [value_field, label_field], default_value_field: value_numeric }
     description: "Proportional part-to-whole categorical breakdown fed by Inspector frequency/top-K stats."
 
   analytics:
@@ -91,6 +106,7 @@ lenses:
     streaming: true
     persistent_fork: true
     required_input_contract: "{schema: [{name, type}], stats: MetaStats, sample_rows?: Stream<Map>}"
+    binding_schema: { required: [schema_path, stats_path], optional: [sample_rows_path] }
     description: "Domain-blind analytical workspace with sliders, checkboxes, toggles, and multi-chart panels driven by Inspector stats."
 
   timeline:
@@ -98,27 +114,31 @@ lenses:
     streaming: true
     persistent_fork: true
     required_input_contract: "{events: [{id, start_ts, end_ts?, group_id?, label, meta?}]}"
+    binding_schema: { required: [events_path] }
     description: "Chronological waterfall and event timeline grouped by trace, session, or transaction."
 
   stream:
     category: stream-base
     streaming: true
     persistent_fork: true
-    required_input_contract: "Unbounded ordered Stream<Record | Line> with monotonic sequence or timestamp."
-    description: "Native fallback lens for unbounded live event/log streams with pause, tail, and bounded ring buffer."
+    required_input_contract: "Unbounded ordered Stream<Record | Line> with monotonic sequence or timestamp and optional channel ('stdout' | 'stderr' | custom)."
+    binding_schema: { required: [records_path], optional: [channel_field] }
+    description: "Native fallback lens for unbounded live event/log streams with pause, tail, dual-channel separation, and bounded ring buffer."
 
   hex:
     category: binary-base
     streaming: true
     persistent_fork: true
     required_input_contract: "{offset: uint64, bytes: ByteSlice, total_bytes?: uint64}"
+    binding_schema: { required: [bytes_path], optional: [offset_path] }
     description: "Native fallback lens for arbitrary binary/RAM slices with offset ruler and structural decode overlay."
 
   diff:
     category: comparison
     streaming: true
     persistent_fork: true
-    required_input_contract: "{left: TypedData, right: TypedData, base?: TypedData, hunks?: [Hunk]}"
+    required_input_contract: "{left: TypedData, right: TypedData, base?: TypedData, hunks?: [Hunk]} | Supervisor snapshot refs {left_ref, right_ref, base_ref?}"
+    binding_schema: { any_of: [[left_ref, right_ref], [left_path, right_path], [hunks_path]] }
     description: "Unified inline, side-by-side, and 3-way merge diff projection with hunk-level decisions."
 
   code:
@@ -126,6 +146,7 @@ lenses:
     streaming: true
     persistent_fork: true
     required_input_contract: "{text: String, language?: String, source_map?: [SpanMapping]}"
+    binding_schema: { required: [text_path], optional: [language_field] }
     description: "Syntax-aware source, DDL, and query lens with optional source-mapping bridge."
 
   document:
@@ -133,6 +154,7 @@ lenses:
     streaming: true
     persistent_fork: true
     required_input_contract: "{blocks: [DocumentBlock] | raw_markup: String, format: String}"
+    binding_schema: { any_of: [[blocks_path], [raw_markup_path]] }
     description: "Rendered reader/preview lens for Markdown, Org, HTML, PDF, and Office payloads."
 
   whiteboard:
@@ -140,4 +162,5 @@ lenses:
     streaming: true
     persistent_fork: true
     required_input_contract: "{canvas_nodes: [{id, bounds?, payload}], links?: [{from, to}], overlay_ref?: Canvas}"
+    binding_schema: { required: [canvas_nodes_path], optional: [links_path] }
     description: "Freeform interactive diagram canvas and transparent visual overlay diff with persistent branch lineage."

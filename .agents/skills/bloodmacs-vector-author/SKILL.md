@@ -14,7 +14,7 @@ Script path (run from repo root):
 
 | Date | Scope |
 |---|---|
-| 2026-12-28 | Owner-side local skill for authoring and evolving Vector Base Contracts (`docs/design/vectors/<vector>/CONTRACT.md`) consumed by `bloodmacs-design-contribute`. |
+| 2026-12-29 | Added canonical `docs/design/domains/` path check and 1:1 `backlog/` slug sync enforcement in `check_vector_contract.py` (6 planted defects). |
 
 ## Mandatory 6-Step Vector Design Loop
 
@@ -46,7 +46,7 @@ Follow this sequence whenever launching a new vector or absorbing `[CONTRACT-GAP
 3. **Completion criterion:** every `INV-NN` can be falsified by a concrete Gherkin `@bad`/`@scale`/`@security` scenario.
 
 ### Step 5 — Seed Domain Backlog & Open Research Gaps
-1. Populate **`## Domain Bounty Queue`** with `>= 4` concrete contributor-ready domains (slug, scope summary, and real competitors to audit).
+1. Populate **`## Domain Bounty Queue`** with `>= 4` concrete contributor-ready domains whose slugs match `docs/design/backlog/<slug>/` (or `docs/design/domains/<slug>/`) 1:1, and point submissions strictly to `docs/design/domains/<slug>/` (never stale `docs/design/proposals/`).
 2. Populate **`## Open Contract Questions`** with any honest unresolved `[GAP-NN]` items where contributors should do comparative research rather than guess.
 3. For an `Active` vector, ensure at least one golden reference example exists or is linked before announcing the vector publicly.
 

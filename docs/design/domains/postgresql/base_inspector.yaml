@@ -68,7 +68,9 @@ capabilities:
         - { name: "work_mem", setting: "16384", unit: "kB", source: "configuration file", pending_restart: false }
       meta:
         uri: "pg://prod-orders/pg_settings"
-        lens_bindings: { table: { rows_path: "rows" } }
+        lens_bindings:
+          table: { rows_path: "rows" }
+          diff: { left_ref: "$pg_settings_boot", right_ref: "$pg_settings_current" }
     safety_limits:
       - "Catalog read only; zero table scans; redacts superuser-only settings when inaccessible."
     gherkin_refs:
@@ -209,7 +211,11 @@ capabilities:
       view_count: 12
       total_bytes: 794128947200
       comment: "Core transactional schema"
-      meta: { uri: "pg://prod-orders/db/orders_prod/schema/public" }
+      meta:
+        uri: "pg://prod-orders/db/orders_prod/schema/public"
+        lens_bindings:
+          card: { record_path: "$" }
+          treemap: { items_path: "$", weight_field: "total_bytes" }
     safety_limits:
       - "Sums only relations permitted to the role; inaccessible relations increment denied_object_count."
     gherkin_refs:
@@ -338,7 +344,11 @@ capabilities:
       partitions:
         - { partition_name: "orders_2026_12", bound_expr: "FOR VALUES FROM ('2026-12-01') TO ('2027-01-01')", est_rows: 1200000, total_bytes: 820000000 }
         - { partition_name: "orders_default", bound_expr: "DEFAULT", est_rows: 48200, total_bytes: 34000000 }
-      meta: { uri: "pg://prod-orders/db/orders_prod/public/orders/partitions" }
+      meta:
+        uri: "pg://prod-orders/db/orders_prod/public/orders/partitions"
+        lens_bindings:
+          table: { rows_path: "partitions" }
+          treemap: { items_path: "partitions", weight_field: "total_bytes" }
     safety_limits:
       - "Streams partition catalog rows incrementally; handles 1,000+ partitions without blocking."
     gherkin_refs:
@@ -421,7 +431,11 @@ capabilities:
     output_example:
       indexes:
         - { table_name: "orders", index_name: "idx_orders_status_created", method: "btree", indisvalid: true, size_bytes: 412876800, idx_scan: 1942811 }
-      meta: { uri: "pg://prod-orders/db/orders_prod/schema/public/indexes" }
+      meta:
+        uri: "pg://prod-orders/db/orders_prod/schema/public/indexes"
+        lens_bindings:
+          table: { rows_path: "indexes" }
+          treemap: { items_path: "indexes", weight_field: "size_bytes" }
     safety_limits:
       - "Catalog and pg_stat_user_indexes read only."
     gherkin_refs:
@@ -476,9 +490,16 @@ capabilities:
     output_example:
       constraints:
         - { conname: "fk_order_items_orders", contype: "f", source_table: "public.order_items", target_table: "public.orders", definition: "FOREIGN KEY (tenant_id, order_id) REFERENCES public.orders(tenant_id, id) ON DELETE CASCADE" }
+      nodes:
+        - { id: "public.order_items", label: "public.order_items", role: "child_table" }
+        - { id: "public.orders", label: "public.orders", role: "parent_table" }
+      edges:
+        - { from: "public.order_items", to: "public.orders", kind: "fk_order_items_orders" }
       meta:
         uri: "pg://prod-orders/db/orders_prod/schema/public/constraints"
-        lens_bindings: { graph: { edges_from: "source_table", edges_to: "target_table" } }
+        lens_bindings:
+          table: { rows_path: "constraints" }
+          graph: { nodes_path: "nodes", edges_path: "edges" }
     safety_limits:
       - "Zero row scans; feeds both forward/reverse FK traversal and ER graph lenses."
     gherkin_refs:
@@ -502,7 +523,10 @@ capabilities:
     output_example:
       nodes: [{ id: "public.orders", label: "orders" }, { id: "analytics.mv_daily_revenue", label: "mv_daily_revenue" }]
       edges: [{ from: "analytics.mv_daily_revenue", to: "public.orders", kind: "normal_dep" }]
-      meta: { uri: "pg://prod-orders/db/orders_prod/public/orders/dependencies" }
+      meta:
+        uri: "pg://prod-orders/db/orders_prod/public/orders/dependencies"
+        lens_bindings:
+          graph: { nodes_path: "nodes", edges_path: "edges" }
     safety_limits:
       - "Reads pg_depend catalog only."
     gherkin_refs:
@@ -632,7 +656,16 @@ capabilities:
     output_example:
       servers:
         - { srvname: "warehouse_fdw", fdwname: "postgres_fdw", foreign_table: "ext.dim_customers", user_mapping_secret: "<redacted>" }
-      meta: { uri: "pg://prod-orders/db/orders_prod/fdw" }
+      nodes:
+        - { id: "fdw:warehouse_fdw", label: "warehouse_fdw (postgres_fdw)", role: "foreign_server" }
+        - { id: "tbl:ext.dim_customers", label: "ext.dim_customers", role: "foreign_table" }
+      edges:
+        - { from: "tbl:ext.dim_customers", to: "fdw:warehouse_fdw", kind: "backed_by" }
+      meta:
+        uri: "pg://prod-orders/db/orders_prod/fdw"
+        lens_bindings:
+          table: { rows_path: "servers" }
+          graph: { nodes_path: "nodes", edges_path: "edges" }
     safety_limits:
       - "Redacts password/token options in user mappings before emitting output."
     gherkin_refs:
@@ -656,7 +689,16 @@ capabilities:
     output_example:
       roles:
         - { rolname: "bi_reader", rolsuper: false, rolbypassrls: false, rolcanlogin: true, rolconnlimit: 20 }
-      meta: { uri: "pg://prod-orders/roles" }
+      nodes:
+        - { id: "role:bi_reader", label: "bi_reader", role: "login_role" }
+        - { id: "role:analytics_group", label: "analytics_group", role: "group_role" }
+      edges:
+        - { from: "role:bi_reader", to: "role:analytics_group", kind: "member_of" }
+      meta:
+        uri: "pg://prod-orders/roles"
+        lens_bindings:
+          table: { rows_path: "roles" }
+          graph: { nodes_path: "nodes", edges_path: "edges" }
     safety_limits:
       - "Reads pg_roles only (never pg_authid password hashes)."
     gherkin_refs:
@@ -884,7 +926,15 @@ capabilities:
       origin_uri: "pg://prod-orders/db/orders_prod/public/order_items#pk=7,991"
       target_uri: "pg://prod-orders/db/orders_prod/public/orders#pk=7,991"
       reverse_candidates: ["public.orders", "public.invoices", "public.audit_events"]
-      meta: { eager_child_scans: 0 }
+      nodes:
+        - { id: "public.order_items#7,991", label: "order_items (7, 991)", role: "origin" }
+        - { id: "public.orders#7,991", label: "orders (7, 991)", role: "target" }
+      edges:
+        - { from: "public.order_items#7,991", to: "public.orders#7,991", kind: "fk_forward" }
+      meta:
+        eager_child_scans: 0
+        lens_bindings:
+          graph: { nodes_path: "nodes", edges_path: "edges" }
     safety_limits:
       - "Reverse FK enumerates pg_constraint first with 0 child scans; NULL or deleted targets return explicit non-destructive notices."
     gherkin_refs:

@@ -82,7 +82,7 @@ def parse_contract_metadata(text: str) -> dict:
     }
 
 
-def validate_contract(path: Path) -> dict:
+def validate_contract(path: Path, repo_root: Path | None = None) -> dict:
     findings: list[Finding] = []
     if not path.is_file():
         return {
@@ -104,6 +104,15 @@ def validate_contract(path: Path) -> dict:
         m = PLACEHOLDER_RE.search(line)
         if m:
             findings.append(Finding("NO_PLACEHOLDERS", fname, f"Unresolved placeholder '{m.group(0)}'.", idx))
+        if "docs/design/proposals/" in line:
+            findings.append(
+                Finding(
+                    "STALE_PROPOSALS_PATH",
+                    fname,
+                    "Stale path 'docs/design/proposals/' found; use canonical 'docs/design/domains/<slug>/'.",
+                    idx,
+                )
+            )
 
     for idx, line in enumerate(lines, start=1):
         for pat, desc in TECH_LEAK_PATTERNS:
@@ -152,6 +161,7 @@ def validate_contract(path: Path) -> dict:
 
     # Check bounty table rows under Domain Bounty Queue
     bounty_rows = 0
+    bounty_slugs: list[tuple[int, str]] = []
     in_bounty = False
     idx = 0
     while idx < len(lines):
@@ -164,6 +174,9 @@ def validate_contract(path: Path) -> dict:
             j = idx + 2
             while j < len(lines) and lines[j].strip().startswith("|"):
                 bounty_rows += 1
+                m_slug = re.match(r"^\s*\|\s*`([a-z0-9-]+)`\s*\|", lines[j])
+                if m_slug:
+                    bounty_slugs.append((j + 1, m_slug.group(1)))
                 j += 1
             idx = j
             continue
@@ -171,6 +184,25 @@ def validate_contract(path: Path) -> dict:
 
     if bounty_rows < MIN_BOUNTIES:
         findings.append(Finding("BOUNTIES_LOW", fname, f"Found {bounty_rows} domain bounty row(s); minimum is {MIN_BOUNTIES}."))
+
+    # Verify backlog/domains slug sync for active technology-bound vectors (inspector, mutator)
+    if repo_root is not None and meta["status"] == "active" and meta["vector"] in ("inspector", "mutator"):
+        backlog_root = repo_root / "docs" / "design" / "backlog"
+        domains_root = repo_root / "docs" / "design" / "domains"
+        if backlog_root.is_dir():
+            valid_slugs = {p.name for p in backlog_root.iterdir() if p.is_dir() and p.name != "lenses"}
+            if domains_root.is_dir():
+                valid_slugs |= {p.name for p in domains_root.iterdir() if p.is_dir()}
+            for lno, slug in bounty_slugs:
+                if slug not in valid_slugs:
+                    findings.append(
+                        Finding(
+                            "BOUNTY_SLUG_UNSYNCED",
+                            fname,
+                            f"Bounty slug '{slug}' does not match any folder in docs/design/backlog/ or docs/design/domains/.",
+                            lno,
+                        )
+                    )
 
     return {
         "ok": len(findings) == 0,
@@ -193,7 +225,7 @@ def run_self_test(repo_root: Path) -> int:
         return 1
 
     for c in contracts:
-        res = validate_contract(c)
+        res = validate_contract(c, repo_root)
         if not res["ok"]:
             print(f"SELF-TEST FAIL: Contract {c} failed validation:", file=sys.stderr)
             for f in res["findings"]:
@@ -202,13 +234,14 @@ def run_self_test(repo_root: Path) -> int:
         m = res["metadata"]
         print(f"  [PASS] contract '{m['vector']}' ({m['status']}, {len(m['cap_defs'])} CAPs, {len(m['inv_defs'])} INVs, {m['bounty_rows']} bounties)")
 
-    sample_text = contracts[0].read_text(encoding="utf-8")
+    inspector_contract = vectors_dir / "inspector" / "CONTRACT.md"
+    sample_text = (inspector_contract if inspector_contract.is_file() else contracts[0]).read_text(encoding="utf-8")
 
     def mutate(name: str, new_text: str, expected: Iterable[str]) -> bool:
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "CONTRACT.md"
             p.write_text(new_text, encoding="utf-8")
-            res = validate_contract(p)
+            res = validate_contract(p, repo_root)
             codes = {f["code"] for f in res["findings"]}
             exp = set(expected)
             if res["ok"] or not (codes & exp):
@@ -223,11 +256,13 @@ def run_self_test(repo_root: Path) -> int:
             mutate("tech_leak_elisp", sample_text + "\nUses Elisp defun and pkg/ui internally.\n", {"TECH_AGNOSTIC"}),
             mutate("cyrillic_leak", sample_text + "\nЗаметка на русском.\n", {"ENGLISH_ONLY"}),
             mutate("too_few_invs", re.sub(r"INV-\d+", "RULE-X", sample_text), {"INV_COUNT_LOW"}),
+            mutate("stale_proposals_path", sample_text + "\nSubmit under docs/design/proposals/inspector/foo/.\n", {"STALE_PROPOSALS_PATH"}),
+            mutate("unsynced_bounty_slug", sample_text.replace("| `sqlite` |", "| `nonexistent-slug` |", 1), {"BOUNTY_SLUG_UNSYNCED"}),
         ]
     )
     if not ok:
         return 2
-    print(f"SELF-TEST PASS: {len(contracts)} vector contract(s) + 4/4 planted defects verified.")
+    print(f"SELF-TEST PASS: {len(contracts)} vector contract(s) + 6/6 planted defects verified.")
     return 0
 
 
@@ -256,7 +291,7 @@ def main(argv: list[str]) -> int:
         parser.print_help(sys.stderr)
         return 1
 
-    results = [validate_contract(t) for t in targets]
+    results = [validate_contract(t, repo_root) for t in targets]
     all_ok = all(r["ok"] for r in results)
 
     if args.json:

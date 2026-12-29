@@ -18,7 +18,7 @@ This document defines decision authorities, entry conditions, substantive review
 
 A design PR enters substantive maintainer review **only** when all four conditions hold:
 
-1. Bundle lives at `docs/design/domains/<technology>/` (or `docs/design/proposals/<vector>/<slug>/`) inside an `Active` vector (`inspector`, `mutator`, `generator`, or `lens`).
+1. Bundle lives at `docs/design/domains/<technology>/` inside an `Active` vector (`inspector`, `mutator`, `generator`, or `lens`).
 2. Contains the structured YAML capability specs (`base_<vector>.yaml` and `qol_<vector>.yaml` with real native examples, outputs, `lenses.yaml` refs, and `gherkin_refs`) plus `use-cases.md`, `competitors.md`, and `scenarios.feature`.
 3. `python3 .agents/skills/bloodmacs-design-contribute/scripts/check_design_spec.py <dir>` exits `0`.
 4. Closed empty slot file(s) are removed from `docs/design/backlog/` in the same PR, and PR description includes checker output plus any `[CONTRACT-GAP-NN]` / `[GAP-NN]` items.

@@ -14,7 +14,7 @@ Script path (run from repo root):
 
 | Date | Scope |
 |---|---|
-| 2026-12-28 | Relentless Track A contributor skill with enforced YAML depth (`>= 10` base, `>= 5` QoL), `developer`/`analyst` role balance, `@bad >= 2 * @happy`, zero domain `[GAP-NN]`, anti-padding check, and mandatory hostile self-audit before handoff. |
+| 2026-12-29 | Upgraded validator (27 planted defects) and hostile audit: strict `lenses.yaml` `meta.lens_bindings` path/schema validation, full 64-hex hash hygiene, `Then` `or`-ambiguity ban, TLS protocol consistency, QoL Input->Output proof, secondary secret leak audit, and single-runtime unit purity. |
 
 ## Mandatory 7-Step Relentless Design Loop
 
@@ -34,8 +34,8 @@ Execute all 7 steps in strict order. If the contributor gives vague answers, pus
 1. Set `extends: common/general_<vector>_base.yaml` (and `general_<vector>_qol.yaml` + `base_ref: base_<vector>.yaml`).
 2. Break `base_<vector>.yaml` into **100% atomic native operations** (`1.1`, `1.2`, `2.1`, `2.2`, ...) covering the full technology surface — never lump unrelated operations into one vague entry.
 3. Balance `roles:` across **primary daily users first** (`developer >= 3` and `analyst >= 2` capabilities mandatory, alongside `devops`/`dba`/`architect`/`etl`/`auditor`).
-4. Every entry MUST contain concrete non-trivial `native_example` (`>= 30` chars real SQL/API/CLI/protocol), structured `output_example` (`>= 2` fields + `meta.lens_bindings` for `pie`/`chart`/`graph`/`analytics` so Lenses stay domain-blind), valid `lenses` from `lenses.yaml` (`[json, yaml]` mandatory for structured Inspector items), `safety_limits`, and `gherkin_refs`.
-5. **NEVER write prose `corner_cases:` in YAML.** Link real Gherkin via `gherkin_refs` (`common/generic-failures.feature#<GEN>`, `scenarios.feature#<LOCAL>`, `self#<ID>`, `base_<vector>.yaml#<ID>`, `common/general_*.yaml#<ID>`). At least `70%` of QoL entries must link local domain Gherkin scenarios.
+4. Every entry MUST contain concrete non-trivial `native_example` (`>= 30` chars real SQL/API/CLI/protocol, consistent TLS protocol across `base` and `qol`), structured `output_example` (`>= 2` fields + schema-valid `meta.lens_bindings` matching `docs/design/lenses.yaml` `binding_schema` for every `treemap`/`graph`/`chart`/`pie`/`analytics`/`diff` lens, with every `*_path` resolving inside `output_example`), valid `lenses` from `lenses.yaml` (`[json, yaml]` mandatory for structured Inspector items), `safety_limits`, and `gherkin_refs`.
+5. **NEVER write prose `corner_cases:` in YAML.** Link real Gherkin via `gherkin_refs` (`common/generic-failures.feature#<GEN>`, `scenarios.feature#<LOCAL>`, `self#<ID>`, `base_<vector>.yaml#<ID>`, `common/general_*.yaml#<ID>`). At least `70%` of QoL entries must link local domain Gherkin scenarios. Never emit truncated/fake `sha256` digests (full 64-char hex only; never empty-string SHA-256 on non-zero length).
 
 ### Step 4 — Strict Use Cases & Binary DoD (`use-cases.md`)
 1. Include `**Vector:** <vector>` and `## Scope`, `## Non-Goals`, `## Actors`, `## Contract Mapping` (100% `CAP-NN` + `INV-NN`), `## Use Cases`, `## Assumptions`, `## Contract Gaps`.
@@ -48,12 +48,14 @@ Execute all 7 steps in strict order. If the contributor gives vague answers, pus
 3. Every `@bad` scenario MUST assert BOTH visible refusal/error AND preserved state (`>= 2` `Then`/`And` lines).
 
 ### Step 6 — Mandatory Hostile Principal-Engineer Audit (NO SKIPPING)
-Stop and attack your own bundle ruthlessly before running the final gate. Check ALL 5 axes and fix every gap found:
-1. **Protocol Traps:** Did you cover the nastiest real failures of this technology (pooling, wire/bind limits, poison pills, destructive peeks, encoding/NaN/Infinity, stale cursors, partial/column permissions, rate limits, auth expiry)?
-2. **Primary Users:** Would a senior Developer and a Data Analyst using this tool daily find their top 5 real workflows covered in depth?
-3. **Zero Fake Expertise:** Is every query/command in `native_example` syntactically valid and genuinely read-only (for Inspector)? Did you eliminate every `[GAP-NN]`?
-4. **Domain-Blind Lenses:** Does every `pie`/`chart`/`graph`/`analytics` capability emit `meta.lens_bindings` matching `docs/design/lenses.yaml`?
-5. **Catch Power:** Could every `@bad` scenario actually fail a buggy real implementation (zero padding, zero trivial rewrites)?
+Stop and attack your own bundle ruthlessly before running the final gate. Check ALL 7 axes and fix every gap found:
+1. **Protocol Traps & Raw Transport Failures:** Did you cover both application errors AND raw transport failures (silent TCP EOF / dropped watch streams, API version downgrade on older servers, pooling, wire/bind limits, poison pills, destructive peeks, encoding/NaN/Infinity, stale cursors, partial/column permissions, rate limits, auth expiry)?
+2. **QoL Input -> Output Proof:** Is every single field emitted in every QoL `output_example` actually derivable from the upstream queries listed in its own `native_example` (zero hallucinated cluster-wide outputs from single-namespace queries)?
+3. **Full Leak Surface & Decompression Hygiene:** Did you redact secondary secret surfaces (`args`/`command`, `annotations`/`last-applied-configuration`, embedded manifests, wire metadata headers like `PartialObjectMetadata`) with full 64-hex hashes, AND specify numeric limits + `@bad` scenarios for decompression bombs (zip-bomb) and 10 MiB single-line log OOM?
+4. **Complete RO Surface:** Did you refuse EVERY mutating verb (`POST`/`PUT`/`PATCH`/`DELETE`) plus proxy/tunnel/exec subresources and side-effecting read-like commands?
+5. **Unit Purity & Single-Runtime Isolation:** Does every `treemap`/`pie`/`chart`/`graph`/`analytics`/`diff` capability emit valid `meta.lens_bindings` matching `lenses.yaml` WITHOUT mixing incommensurable units (e.g., RAM + Disk) on one chart? For composite domains, does every capability work cleanly when the sibling runtime is absent?
+6. **Primary Users & Zero Fake Expertise:** Would a senior Developer and a Data Analyst find their top 5 real workflows covered in depth? Is every `native_example` syntactically valid, consistent in transport (`https` never downgraded to `http` in `qol`), and free of `[GAP-NN]`?
+7. **Catch Power & Zero `or` Ambiguity:** Could every `@bad` scenario actually fail a buggy real implementation (zero `or` disjunctions in `Then`, multi-failure cases split into `Scenario Outline` tables, zero padding)?
 
 ### Step 7 — Hard Validator Gate & Backlog Closure
 1. Run `python3 .agents/skills/bloodmacs-design-contribute/scripts/check_design_spec.py docs/design/domains/<technology>` until exit code is `0`.
@@ -69,6 +71,8 @@ Stop and attack your own bundle ruthlessly before running the final gate. Check 
 | `DIM_BAD_RATIO` / `GHERKIN_STEP_DUPLICATE` | Too few `@bad` (`< 2x @happy`) or copy-paste padding | Write distinct real production failure modes (protocol, auth, limits, drift) |
 | `UNRESOLVED_DOMAIN_GAP` | Offloaded `[GAP-NN]` domain question to maintainer | Research the technology and specify the right behavior directly |
 | `YAML_NATIVE_EXAMPLE_THIN` / `UNKNOWN_LENS` | Toy stub query or invalid lens ID | Provide real protocol query/command (`>= 30` chars) and valid `lenses.yaml` IDs |
+| `LENS_BINDING_MISSING` / `LENS_BINDING_PATH_BROKEN` / `LENS_BINDING_CONTRACT_INVALID` | Missing or broken `meta.lens_bindings` against `lenses.yaml` | Add exact `meta.lens_bindings` matching `lenses.yaml` `binding_schema` and verify every `*_path` resolves in `output_example` |
+| `GHERKIN_OR_AMBIGUITY` / `FAKE_HASH_EXAMPLE` / `PROTOCOL_TRANSPORT_DRIFT` | Ambiguous `or` in `Then`, truncated `sha256`, or `https`->`http` drift | Commit to one deterministic outcome (or use `Scenario Outline`), use full 64-hex digests, and keep TLS protocols consistent across `base` and `qol` |
 
 ## Session mistakes
 

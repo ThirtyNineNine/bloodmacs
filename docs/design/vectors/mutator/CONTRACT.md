@@ -86,13 +86,15 @@ Every domain spec's `scenarios.feature` MUST prove 100% of these invariants with
 
 ## 7. Domain Bounty Queue
 
+Pick one bounded domain below (or any empty `*_mutator.yaml` slot in [`docs/design/backlog/`](../../backlog/README.md)) and submit under `docs/design/domains/<domain-slug>/`:
+
 | Domain Slug | Paired Inspector & Write Surface | Real Competitors to Audit |
 |---|---|---|
-| `postgresql-mutator` | Transactional cell/row `UPDATE`/`DELETE`/`INSERT`, missing-PK refusal, `ON DELETE CASCADE` blast radius, DDL/irreversible `TRUNCATE`/`DROP`, chained SQL rollback | DataGrip, DBeaver, pgAdmin, `psql` |
-| `os-mutator` | Bulk file rename/move/copy/chmod/delete (trash vs permanent), archive repack, OS process signals (`SIGTERM`/`SIGKILL`/`renice`) with conflict preview | `wdired` / `oil.nvim`, Ranger, Midnight Commander, `htop` |
-| `container-orchestrator-mutator` | Docker start/stop/remove, K8s `scale`, `rollout restart`, `ConfigMap`/`Secret` diff-edit, pod delete, `exec` guard, revision-based compensating rollback | `k9s`, Lens Desktop, ArgoCD UI, `kubectl` |
-| `kafka-broker-mutator` | Produce synthetic/edited messages, dead-letter queue (DLQ) replay with idempotency warnings, consumer-group offset reset/seek (compensatable vs irreversible produce) | Conduktor, AKHQ, Offset Explorer, `kcat` |
-| `api-request-mutator` | Sending non-idempotent `POST`/`PUT`/`PATCH`/`DELETE`/gRPC calls, env variable/vault injection, `prod` guard, request/response history, shadow-to-staging dry-run | Postman, Insomnia, Bruno, `curl` |
+| `postgresql` | Transactional cell/row `UPDATE`/`DELETE`/`INSERT`, missing-PK refusal, `ON DELETE CASCADE` blast radius, DDL/irreversible `TRUNCATE`/`DROP`, chained SQL rollback | DataGrip, DBeaver, pgAdmin, `psql` |
+| `os-linux-macos-windows` | Bulk file rename/move/copy/chmod/delete (trash vs permanent), archive repack, OS process signals (`SIGTERM`/`SIGKILL`/`renice`) with conflict preview | `wdired` / `oil.nvim`, Ranger, Midnight Commander, `htop` |
+| `docker-kubernetes` | Docker start/stop/remove, K8s `scale`, `rollout restart`, `ConfigMap`/`Secret` diff-edit, pod delete, `exec` guard, revision-based compensating rollback | `k9s`, Headlamp, Lens Desktop, ArgoCD UI, `kubectl` |
+| `kafka` | Produce synthetic/edited messages, dead-letter queue (DLQ) replay with idempotency warnings, consumer-group offset reset/seek (compensatable vs irreversible produce) | Conduktor, AKHQ, Offset Explorer, `kcat` |
+| `openapi-rest` | Sending non-idempotent `POST`/`PUT`/`PATCH`/`DELETE` calls, env variable/vault injection, `prod` guard, request/response history, shadow-to-staging dry-run | Postman, Insomnia, Bruno, `curl` |
 
 ---
 
