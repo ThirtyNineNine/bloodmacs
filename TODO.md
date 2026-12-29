@@ -86,3 +86,19 @@
 - [ ] 54 UI cross-OS adapters (macOS Cocoa/NS & Windows W32) & rollback verification -- `tasks/54-ui-cross-os-macos-windows-adapters.md` -- G52 -> G54 -- `scenarios/54-ui-cross-os-macos-windows-adapters.feature`
 - [ ] 59 RETRO-9 (Live PGTK GUI & Full GNU Emacs 32.0.50 Readiness Audit) -- `tasks/59-retro-9-live-pgtk-gui-full-readiness-audit.md` -- G53, G54, G58 -> G59 -- `scenarios/59-retro-9-live-pgtk-gui-full-readiness-audit.feature`
 - [ ] 55 WAVE-EXIT UI Checkpoint & Final Cutover: 6,914 ERT, live PGTK GUI, --strict-all < 1.0x, rollback & release -- `tasks/55-wave-exit-ui-final-cutover.md` -- G53, G54, G59 -> G55 -- `scenarios/55-wave-exit-ui-final-cutover.feature`
+
+---
+
+## M1 Recovery — Wave 0 Detailed (`60`–`65`, Rolling Detail per RDD BP-02)
+
+> **Rolling Wave Rule (`BP-02`):** only Wave 0 (`60`–`65`) is detailed into leaf `tasks/*.toml` files right now. Future waves (Performance & CLI, Unified Display & `-nw`, Daily Modes & Wayland GUI, Birth Defects) will be sliced strictly from real measured judge & probe output at each `WAVE-EXIT` gate — zero speculative future tasks.
+> **Audited Debt Cross-Reference (`BP-03`):** historical `[x]` marks on `45`, `47`, `48`, `56`, `57`, `58` are preserved to keep the closed Wave 2–3 DAG acyclic under `todo.py validate`; their interactive/parity gaps (`48` `reopen`, `45`/`47`/`57`/`58` `wire`, `56` `keep`) are tracked explicitly in `docs/audits/2026-12-29-perf-and-tui-audit.md` (§6.1 and §9.3) and governed by the M1 Recovery Waves below.
+
+### Wave 0 — Anti-Theater Audit, Calibrated Real User Judge & Helium PoC #1 (`60`–`65`)
+
+- [x] 60 Anti-theater audit of closed TUI/GUI gates (45,47,48,56-58) and README birth defects -- `tasks/60-probe-anti-theater-audit.toml` -- G48 -> G60 -- inline fail_cases
+- [x] 61 Design 3-layer Real User Judge (GUARD + TARGET + BENCH) and planted-bad calibration -- `tasks/61-probe-real-user-judge-design.toml` -- G60 -> G61 -- inline fail_cases
+- [x] 62 Extend tui-smoke-suite.py to 15+ scenarios with system Emacs Doom oracle and --planted-bad calibration -- `tasks/62-impl-calibrate-tui-smoke-judge.toml` -- G61 -> G62 -- inline fail_cases
+- [x] 63 Root-cause probe of bdoom doctor (:all) crash and straight 9-package startup rebuilds -- `tasks/63-probe-doctor-and-straight-root-cause.toml` -- G60 -> G63 -- inline fail_cases
+- [x] 64 RETRO-W0: audit reopened debt, calibrated Real User Judge, and Helium PoC #1 3-axis score -- `tasks/64-gate-retro-w0-judge-and-helium-poc.toml` -- G62, G63 -> G64 -- inline fail_cases
+- [x] 65 WAVE-EXIT 0: freeze Real User Judge contract and unlock Wave 1 performance execution -- `tasks/65-gate-wave-exit-0.toml` -- G64 -> G65 -- inline fail_cases
