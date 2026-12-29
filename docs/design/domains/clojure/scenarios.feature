@@ -38,6 +38,13 @@ Feature: Clojure Language Pack — Editor-DBMS Static X-Ray, Safe Runtime, Refac
       | unbalanced_parens    | ram://fork/src/orders/core.clj | clj.symbols  | partial_file_ast_unavailable                |
       | dynamic_sql_table    | src/orders/repo.clj#L52        | clj.io_ops   | external_table_name_runtime_only            |
 
+  @edge @UC-01 @INV-02 @INV-08 @CLJ-PROTO-01
+  Scenario: Bidirectional protocol and multimethod graph includes extend-protocol and reify while flagging dynamic extend
+    Given "orders.ports/PaymentGateway" has 1 static "defrecord" implementation, 1 "reify" site, and 1 runtime "(extend ...)" call
+    When the user or AI agent queries protocol implementations in "clj.symbols" and "clj.refs"
+    Then the Language Pack emits both static implementations in "[json, yaml, edn, graph, table]" with valid "meta.lens_bindings.graph"
+    And surfaces the runtime "(extend ...)" call as an explicit "unresolved_dynamic" item with "unresolved_count: 1"
+
   @edge @UC-01 @INV-02 @CLJ-DIALECT-01
   Scenario: Switching active dialect on a .cljc file updates branch-specific symbols and diagnostics
     Given a shared file "src/orders/schema.cljc" contains reader conditionals for ":clj", ":cljs", and ":bb"

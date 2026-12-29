@@ -1,6 +1,6 @@
 ---
 name: bloodmacs-design-contribute
-description: "Use when designing or reviewing a Bloodmacs Track A analytical domain proposal under an active vector (Inspector, Mutator, Generator, or Lens), researching competitors and their failures, writing strict use cases with DoD, or generating exhaustive Gherkin 3 specs."
+description: "Use when designing or reviewing a Bloodmacs Track A analytical domain proposal under an active vector (Inspector, Mutator, Generator, Lens, or Language Pack), researching competitors and their failures, writing strict use cases with DoD, or generating exhaustive Gherkin 3 specs."
 ---
 
 # Bloodmacs Design Contributor Skill (Relentless Analytical Quality Gate)
@@ -14,6 +14,7 @@ Script path (run from repo root):
 
 | Date | Scope |
 |---|---|
+| 2026-12-29 | Added Vector 6 `language-pack` support (`flamegraph` lens binding check, 28th planted defect, golden `clojure` + `java` + `typescript` + `go` reference bundles) and Language-Pack hostile audit rules in Step 6. |
 | 2026-12-29 | Upgraded validator (27 planted defects) and hostile audit: strict `lenses.yaml` `meta.lens_bindings` path/schema validation, full 64-hex hash hygiene, `Then` `or`-ambiguity ban, TLS protocol consistency, QoL Input->Output proof, secondary secret leak audit, and single-runtime unit purity. |
 
 ## Mandatory 7-Step Relentless Design Loop
@@ -22,7 +23,7 @@ Execute all 7 steps in strict order. If the contributor gives vague answers, pus
 
 ### Step 1 — Claim Backlog Slot & Load Foundations
 1. Pick an empty slot from `docs/design/backlog/` (`find docs/design/backlog -type f -empty | sort`).
-2. Read: `docs/design/vectors/<vector>/CONTRACT.md` (`Status: Active`), `docs/design/common/general_<vector>_{base,qol}.yaml`, `docs/design/lenses.yaml`, `docs/design/common/generic-failures.feature`, and reference `docs/design/domains/postgresql/`.
+2. Read: `docs/design/vectors/<vector>/CONTRACT.md` (`Status: Active`), `docs/design/common/general_<vector>_{base,qol}.yaml`, `docs/design/lenses.yaml`, `docs/design/common/generic-failures.feature`, and golden references (`docs/design/domains/postgresql/` for `inspector`; `docs/design/domains/clojure/` for `language-pack`).
 3. Target folder: `docs/design/domains/<technology>/`.
 
 ### Step 2 — Competitor Failure Research (`competitors.md`) FIRST
@@ -34,7 +35,7 @@ Execute all 7 steps in strict order. If the contributor gives vague answers, pus
 1. Set `extends: common/general_<vector>_base.yaml` (and `general_<vector>_qol.yaml` + `base_ref: base_<vector>.yaml`).
 2. Break `base_<vector>.yaml` into **100% atomic native operations** (`1.1`, `1.2`, `2.1`, `2.2`, ...) covering the full technology surface — never lump unrelated operations into one vague entry.
 3. Balance `roles:` across **primary daily users first** (`developer >= 3` and `analyst >= 2` capabilities mandatory, alongside `devops`/`dba`/`architect`/`etl`/`auditor`).
-4. Every entry MUST contain concrete non-trivial `native_example` (`>= 30` chars real SQL/API/CLI/protocol, consistent TLS protocol across `base` and `qol`), structured `output_example` (`>= 2` fields + schema-valid `meta.lens_bindings` matching `docs/design/lenses.yaml` `binding_schema` for every `treemap`/`graph`/`chart`/`pie`/`analytics`/`diff` lens, with every `*_path` resolving inside `output_example`), valid `lenses` from `lenses.yaml` (`[json, yaml]` mandatory for structured Inspector items), `safety_limits`, and `gherkin_refs`.
+4. Every entry MUST contain concrete non-trivial `native_example` (`>= 30` chars real SQL/API/CLI/protocol, consistent TLS protocol across `base` and `qol`), structured `output_example` (`>= 2` fields + schema-valid `meta.lens_bindings` matching `docs/design/lenses.yaml` `binding_schema` for every `treemap`/`graph`/`chart`/`pie`/`analytics`/`diff`/`flamegraph` lens, with every `*_path` resolving inside `output_example`), valid `lenses` from `lenses.yaml` (`[json, yaml]` mandatory for structured Inspector and Language Pack items), `safety_limits`, and `gherkin_refs`.
 5. **NEVER write prose `corner_cases:` in YAML.** Link real Gherkin via `gherkin_refs` (`common/generic-failures.feature#<GEN>`, `scenarios.feature#<LOCAL>`, `self#<ID>`, `base_<vector>.yaml#<ID>`, `common/general_*.yaml#<ID>`). At least `70%` of QoL entries must link local domain Gherkin scenarios. Never emit truncated/fake `sha256` digests (full 64-char hex only; never empty-string SHA-256 on non-zero length).
 
 ### Step 4 — Strict Use Cases & Binary DoD (`use-cases.md`)
@@ -53,9 +54,10 @@ Stop and attack your own bundle ruthlessly before running the final gate. Check 
 2. **QoL Input -> Output Proof:** Is every single field emitted in every QoL `output_example` actually derivable from the upstream queries listed in its own `native_example` (zero hallucinated cluster-wide outputs from single-namespace queries)?
 3. **Full Leak Surface & Decompression Hygiene:** Did you redact secondary secret surfaces (`args`/`command`, `annotations`/`last-applied-configuration`, embedded manifests, wire metadata headers like `PartialObjectMetadata`) with full 64-hex hashes, AND specify numeric limits + `@bad` scenarios for decompression bombs (zip-bomb) and 10 MiB single-line log OOM?
 4. **Complete RO Surface:** Did you refuse EVERY mutating verb (`POST`/`PUT`/`PATCH`/`DELETE`) plus proxy/tunnel/exec subresources and side-effecting read-like commands?
-5. **Unit Purity & Single-Runtime Isolation:** Does every `treemap`/`pie`/`chart`/`graph`/`analytics`/`diff` capability emit valid `meta.lens_bindings` matching `lenses.yaml` WITHOUT mixing incommensurable units (e.g., RAM + Disk) on one chart? For composite domains, does every capability work cleanly when the sibling runtime is absent?
-6. **Primary Users & Zero Fake Expertise:** Would a senior Developer and a Data Analyst find their top 5 real workflows covered in depth? Is every `native_example` syntactically valid, consistent in transport (`https` never downgraded to `http` in `qol`), and free of `[GAP-NN]`?
+5. **Unit Purity & Single-Runtime Isolation:** Does every `treemap`/`pie`/`chart`/`graph`/`analytics`/`diff`/`flamegraph` capability emit valid `meta.lens_bindings` matching `lenses.yaml` WITHOUT mixing incommensurable units (e.g., RAM + Disk, or `pct_cpu` + `alloc_bytes`, or `ns/op` + `B/op`) on one chart/flamegraph? For composite or multi-dialect domains (e.g., `docker-kubernetes`, `.cljc`, `ESM`/`CJS`, build tags), does every capability stay isolated per active runtime/dialect?
+6. **Primary Users & Zero Fake Expertise:** Would a senior Developer and a Data Analyst find their top 5 real workflows covered in depth? Is every `native_example` syntactically valid, consistent in transport (`https`/`tls` never downgraded to `http` in `qol`), and free of `[GAP-NN]`?
 7. **Catch Power & Zero `or` Ambiguity:** Could every `@bad` scenario actually fail a buggy real implementation (zero `or` disjunctions in `Then`, multi-failure cases split into `Scenario Outline` tables, zero padding)?
+8. **Language Pack Specifics (Mandatory when `Vector: language-pack`):** Did you enforce fail-closed Workspace Trust (`0` build scripts/macros/plugins on untrusted open), explicit `unresolved_dynamic` / `unresolved_count` transparency preventing false zeroes, `O(window)` lazy/cyclic runtime value protection, `0`-disk-dirt ephemeral playgrounds and speculative fork isolation, binary/commit/source-map identity verification on live process attach, non-STW production safety with auto-TTL tracepoint removal, and secondary secret redaction (`ex-data`, JVM `-D`, `process.env`, `os.Environ()`, DSNs)?
 
 ### Step 7 — Hard Validator Gate & Backlog Closure
 1. Run `python3 .agents/skills/bloodmacs-design-contribute/scripts/check_design_spec.py docs/design/domains/<technology>` until exit code is `0`.

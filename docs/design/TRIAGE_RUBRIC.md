@@ -18,10 +18,10 @@ This document defines decision authorities, entry conditions, substantive review
 
 A design PR enters substantive maintainer review **only** when all four conditions hold:
 
-1. Bundle lives at `docs/design/domains/<technology>/` inside an `Active` vector (`inspector`, `mutator`, `generator`, or `lens`).
+1. Bundle lives at `docs/design/domains/<technology>/` inside an `Active` vector (`inspector`, `mutator`, `generator`, `lens`, or `language-pack`).
 2. Contains the structured YAML capability specs (`base_<vector>.yaml` and `qol_<vector>.yaml` with real native examples, outputs, `lenses.yaml` refs, and `gherkin_refs`) plus `use-cases.md`, `competitors.md`, and `scenarios.feature`.
 3. `python3 .agents/skills/bloodmacs-design-contribute/scripts/check_design_spec.py <dir>` exits `0`.
-4. Closed empty slot file(s) are removed from `docs/design/backlog/` in the same PR, and PR description includes checker output plus any `[CONTRACT-GAP-NN]` / `[GAP-NN]` items.
+4. Closed empty slot file(s) are removed from `docs/design/backlog/` in the same PR, and PR description includes checker output plus any genuine platform-level `[CONTRACT-GAP-NN]` items (zero unresolved domain `[GAP-NN]` items).
 
 If any entry condition fails, the PR receives an immediate **`RETURN`** without deep review.
 
@@ -54,4 +54,4 @@ If any entry condition fails, the PR receives an immediate **`RETURN`** without 
 
 Both validators enforce two-sided calibration (`--self-test`):
 - `check_vector_contract.py --self-test`: every live `CONTRACT.md` passes (`EXIT 0`), and all planted defective contracts fail (`EXIT 2`).
-- `check_design_spec.py --self-test`: the golden bundle (`docs/design/domains/postgresql/`) passes (`EXIT 0`), and all planted defective bundles (including broken `lenses.yaml` ID, missing `json`/`yaml`, broken `gherkin_refs` / `self#` ref, unmapped `CAP-NN`, uncovered `@INV-NN`, Preview-wave submission, vague DoD, and Emacs/Blood leakage) fail (`EXIT 2`).
+- `check_design_spec.py --self-test`: the golden bundles (`docs/design/domains/postgresql/` for `inspector` and `docs/design/domains/clojure/` for `language-pack`) pass (`EXIT 0`), and all `28` planted defective bundles (including broken `lenses.yaml` ID, missing `json`/`yaml`, missing/broken `flamegraph`/`graph`/`pie`/`chart` bindings, broken `gherkin_refs` / `self#` ref, unmapped `CAP-NN`, uncovered `@INV-NN`, Preview-wave submission, vague DoD, `or`-ambiguous `Then`, truncated SHA-256, TLS downgrade, and Emacs/Blood leakage) fail (`EXIT 2`).

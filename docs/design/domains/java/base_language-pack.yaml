@@ -1,0 +1,599 @@
+# Java Base Language Pack Specification (100% Open-Source Enterprise Coverage, Atomic Operations)
+version: 1
+technology: java
+vector: language-pack
+kind: base_language-pack
+extends: common/general_language-pack_base.yaml
+contract_ref: docs/design/vectors/language-pack/CONTRACT.md
+
+capabilities:
+  # --- 1. Discovery, Multi-JDK Toolchains & Workspace Trust ---
+  - id: "1.1"
+    group: "1. Discovery, Multi-JDK Toolchains & Workspace Trust"
+    title: "Discover multi-module Maven (pom.xml) and Gradle (build.gradle.kts) workspaces and JDK toolchains under fail-closed Workspace Trust"
+    roles: [developer, architect, sre, ai_agent]
+    contract_cap: CAP-01
+    lenses: [json, yaml, card, tree]
+    native_example:
+      protocol: java-static-discover
+      call: "discover_java_workspace(root='fs://local/payments-platform', trust_state='untrusted')"
+    output_example:
+      root: "fs://local/payments-platform"
+      trust_state: "untrusted"
+      build_processes_started: 0
+      apt_processors_executed: 0
+      manifests:
+        - { file: "pom.xml", tool: "maven", modules: ["payments-api", "payments-core", "payments-worker"], release_target: "21" }
+        - { file: "services/ledger/build.gradle.kts", tool: "gradle", toolchain_jdk: "21" }
+      nodes:
+        - { id: "root", label: "payments-platform", has_children: true }
+        - { id: "mod:api", parent_id: "root", label: "payments-api (pom.xml)", has_children: false }
+        - { id: "mod:core", parent_id: "root", label: "payments-core (pom.xml)", has_children: false }
+      meta:
+        uri: "java://payments-platform/"
+        mode: "static_ro_only"
+        read_only: true
+    safety_limits:
+      - "Untrusted repositories execute 0 Maven plugins, 0 Gradle scripts, 0 annotation processors, and 0 JVM launches."
+    gherkin_refs:
+      - "common/general_language-pack_base.yaml#LPB1.1"
+      - "common/generic-failures.feature#GEN-FS-01"
+      - "scenarios.feature#JAVA-TRUST-01"
+
+  - id: "1.2"
+    group: "1. Discovery, Multi-JDK Toolchains & Workspace Trust"
+    title: "Switch active JDK --release target (17/21/25) and Maven/Spring profiles (dev/staging/prod) isolating per-profile facts"
+    roles: [developer, architect, sre, ai_agent]
+    contract_cap: CAP-01
+    lenses: [json, yaml, table]
+    native_example:
+      protocol: java-profile-context
+      call: "set_java_context(root='fs://local/payments-platform', release_target='21', spring_profiles=['dev'], maven_profiles=['local-h2'])"
+    output_example:
+      release_target: "21"
+      active_spring_profiles: ["dev"]
+      active_maven_profiles: ["local-h2"]
+      cached_profiles: ["dev", "staging", "prod"]
+      active_beans:
+        - { bean_id: "devClockBean", fqcn: "com.acme.payments.config.DevClockConfig", profile_expr: "@Profile(\"dev\")" }
+      excluded_profiles: ["staging", "prod"]
+      meta:
+        uri: "java://payments-platform/?release=21&profile=dev"
+        confidence: "exact"
+    safety_limits:
+      - "Isolates per-profile @Bean definitions and --release API availability so prod-only beans never pollute dev diagnostics."
+    gherkin_refs:
+      - "self#1.1"
+      - "scenarios.feature#JAVA-PROFILE-01"
+
+  # --- 2. Cheap Static Stub Indexing & Deterministic Project X-Ray ---
+  - id: "2.1"
+    group: "2. Cheap Static Stub Indexing & Deterministic Project X-Ray"
+    title: "Build incremental static stub index over Java types, Spring/JPA/Kafka annotations, and unsaved ram:// forks"
+    roles: [developer, analyst, architect, ai_agent]
+    contract_cap: CAP-02
+    lenses: [json, yaml, table]
+    native_example:
+      protocol: java-static-index
+      call: "index_java_stubs(root='fs://local/payments-platform', release_target='21', include_ram_forks=true)"
+    output_example:
+      modules_indexed: 3
+      types_indexed: 2480
+      ram_forks_indexed: ["ram://lens-fork/payments-core/src/main/java/com/acme/payments/OrderService.java"]
+      rows:
+        - { fqcn: "com.acme.payments.OrderController#createOrder", kind: "method", annotations: ["@RestController", "@PostMapping(\"/v1/orders\")"], confidence: "exact" }
+        - { fqcn: "com.acme.payments.OrderEntity", kind: "jpa_entity", annotations: ["@Entity", "@Table(name=\"orders\")"], confidence: "exact" }
+        - { fqcn: "com.acme.payments.RetryConsumer#onRetry", kind: "method", annotations: ["@KafkaListener(topics=\"orders.retry\")"], confidence: "exact" }
+        - { fqcn: "com.acme.payments.SettlementJob#reconcile", kind: "method", annotations: ["@Scheduled(cron=\"0 */5 * * * *\")"], confidence: "exact" }
+      meta:
+        ram_bytes_used: 39845888
+        dbms_tables_published: ["java.symbols", "java.refs", "java.beans", "java.endpoints"]
+        unresolved_count: 0
+    safety_limits:
+      - "Indexes AST skeletons incrementally within <= 128 MiB static RAM floor for 500k LOC without OSGi caches or full javac warmup."
+    gherkin_refs:
+      - "common/general_language-pack_base.yaml#LPB2.1"
+      - "common/generic-failures.feature#GEN-SCALE-01"
+      - "scenarios.feature#JAVA-XRAY-01"
+      - "scenarios.feature#JAVA-SCALE-01"
+
+  - id: "2.2"
+    group: "2. Cheap Static Stub Indexing & Deterministic Project X-Ray"
+    title: "Audit Maven/Gradle module graph, Spring @Bean/@Service wiring cycles, and unreachable bean/method candidates"
+    roles: [developer, architect, ai_agent]
+    contract_cap: CAP-02
+    lenses: [json, yaml, graph, table]
+    native_example:
+      protocol: java-dep-graph
+      call: "inspect_java_topology(root='fs://local/payments-platform', detect_module_cycles=true, detect_bean_cycles=true, detect_dead_symbols=true)"
+    output_example:
+      nodes:
+        - { id: "bean:OrderController", label: "OrderController", role: "entrypoint" }
+        - { id: "bean:OrderService", label: "OrderService", role: "service" }
+        - { id: "bean:OrderRepository", label: "OrderRepository", role: "repository" }
+      edges:
+        - { from: "bean:OrderController", to: "bean:OrderService", kind: "constructor_inject" }
+        - { from: "bean:OrderService", to: "bean:OrderRepository", kind: "constructor_inject" }
+      module_cycles: []
+      bean_cycles: []
+      dead_candidates:
+        - { fqcn: "com.acme.payments.LegacyTaxService#computeV1", confidence: "exact", blocked_by_unresolved: false }
+      meta:
+        unresolved_count: 0
+        lens_bindings:
+          graph: { nodes_path: "nodes", edges_path: "edges" }
+    safety_limits:
+      - "Never marks a bean or method as confirmed dead when reflection, unexpanded APT, or XML/YAML wiring exists in scope."
+    gherkin_refs:
+      - "self#2.1"
+      - "scenarios.feature#JAVA-XRAY-01"
+      - "scenarios.feature#JAVA-UNRES-01"
+
+  # --- 3. Lazy Semantic Refinement, Bytecode Decompilation & Honest Uncertainty ---
+  - id: "3.1"
+    group: "3. Lazy Semantic Refinement, Bytecode Decompilation & Honest Uncertainty"
+    title: "Surface Lombok/MapStruct APT gaps, reflection sites, dynamic Criteria/QueryDSL SQL, and Spring AOP self-invocation traps"
+    roles: [developer, architect, ai_agent]
+    contract_cap: CAP-03
+    lenses: [json, yaml, table]
+    native_example:
+      protocol: java-uncertainty
+      call: "query_java_unresolved(root='fs://local/payments-platform', include_aop_traps=true, include_ram_forks=true)"
+    output_example:
+      unresolved_items:
+        - { uri: "java://payments-core/com/acme/payments/OrderDto.java#L9", kind: "unexpanded_apt_lombok", annotation: "@Data @Builder", impact: "generated_getters_builders_unknown_until_trusted_apt" }
+        - { uri: "java://payments-core/com/acme/payments/PluginLoader.java#L41", kind: "reflection_dynamic", raw_expr: "Class.forName(pluginClassName)", impact: "reflective_instantiation_blocks_dead_code_and_safe_delete" }
+        - { uri: "java://payments-core/com/acme/payments/OrderSearchRepo.java#L63", kind: "dynamic_criteria_sql", raw_expr: "criteriaBuilder.createQuery(dynamicEntity)", impact: "external_table_predicate_runtime_only" }
+      aop_proxy_traps:
+        - { uri: "java://payments-core/com/acme/payments/OrderService.java#L88", kind: "spring_aop_self_invocation", annotation: "@Transactional", caller: "createBatch", callee: "this.saveSingle", confidence: "exact" }
+      meta:
+        unresolved_count: 3
+        aop_trap_count: 1
+        confidence: "structural"
+        silent_false_zero_prevented: true
+    safety_limits:
+      - "Attaches explicit unresolved_count and confidence to every java.* DBMS query so humans and AI never trust silent false zeroes."
+    gherkin_refs:
+      - "common/general_language-pack_base.yaml#LPB3.1"
+      - "common/generic-failures.feature#GEN-PARSE-01"
+      - "scenarios.feature#JAVA-UNRES-01"
+      - "scenarios.feature#JAVA-AOP-01"
+
+  - id: "3.2"
+    group: "3. Lazy Semantic Refinement, Bytecode Decompilation & Honest Uncertainty"
+    title: "Lazily run trusted Lombok/MapStruct APT expansion and decompile classpath .jar/.class bytecode in read-only mode"
+    roles: [developer, architect]
+    contract_cap: CAP-03
+    lenses: [json, yaml, code, diff]
+    native_example:
+      protocol: java-lazy-semantic
+      call: "expand_apt_trusted(root='fs://local/payments-platform', fqcn='com.acme.payments.OrderMapper') | decompile_bytecode_ro(jar='m2://org/springframework/spring-tx/6.2.1/spring-tx-6.2.1.jar', class='org.springframework.transaction.interceptor.TransactionAspectSupport')"
+    output_example:
+      apt_generated_fqcn: "com.acme.payments.OrderMapperImpl"
+      decompiled_target:
+        jar: "spring-tx-6.2.1.jar"
+        class: "org.springframework.transaction.interceptor.TransactionAspectSupport"
+        decompiler: "vineflower-ro"
+        read_only: true
+      hunks:
+        - { file: "apt-generated://com/acme/payments/OrderMapperImpl.java", before: "<unexpanded @Mapper>", after: "public OrderDto toDto(OrderEntity entity) { ... }" }
+      meta:
+        confidence: "exact"
+        trust_required_for_apt: true
+        max_jar_entry_uncompressed_bytes: 16777216
+        lens_bindings:
+          diff: { hunks_path: "hunks" }
+    safety_limits:
+      - "APT runs strictly lazily on trusted workspaces under RAM/CPU ceilings; JAR decompilation enforces 16 MiB zip-bomb entry caps."
+    gherkin_refs:
+      - "common/generic-failures.feature#GEN-TIMEOUT-01"
+      - "common/generic-failures.feature#GEN-CANCEL-01"
+      - "scenarios.feature#JAVA-TRUST-01"
+      - "scenarios.feature#JAVA-DECOMP-01"
+      - "scenarios.feature#JAVA-RUNTIME-FAULT-01"
+
+  # --- 4. Cross-Domain External Reference Hints ---
+  - id: "4.1"
+    group: "4. Cross-Domain External Reference Hints"
+    title: "Emit typed cross-domain hints for JPA @Entity/@Query, Kafka listeners/templates, @Value config, and Spring HTTP routes"
+    roles: [developer, analyst, architect, ai_agent]
+    contract_cap: CAP-04
+    lenses: [json, yaml, table, graph]
+    native_example:
+      protocol: java-cross-hints
+      call: "extract_java_external_hints(root='fs://local/payments-platform', profile='dev')"
+    output_example:
+      nodes:
+        - { id: "ep:post-orders", label: "POST /v1/orders", role: "openapi_route" }
+        - { id: "fn:OrderService#create", label: "OrderService#create", role: "java_method" }
+        - { id: "ext:pg/orders", label: "pg://dev/public/orders", role: "external_db" }
+        - { id: "ext:kafka/orders.created", label: "kafka://dev/orders.created", role: "external_broker" }
+        - { id: "ext:k8s/payments-cfg", label: "k8s://dev/configmap/payments#tax.rate", role: "external_config" }
+      edges:
+        - { from: "ep:post-orders", to: "fn:OrderService#create", kind: "http_route", resolution_status: "exact" }
+        - { from: "fn:OrderService#create", to: "ext:pg/orders", kind: "jpa_insert", resolution_status: "exact" }
+        - { from: "fn:OrderService#create", to: "ext:kafka/orders.created", kind: "kafka_produce", resolution_status: "exact" }
+        - { from: "fn:OrderService#create", to: "ext:k8s/payments-cfg", kind: "config_read", resolution_status: "exact" }
+      io_ops:
+        - { source_uri: "java://payments-core/OrderRepository.java#L22", raw_expr: "@Query(\"SELECT o FROM OrderEntity o WHERE o.status = :status\")", target_hint: "pg://dev/public/orders", resolution_status: "exact" }
+        - { source_uri: "java://payments-core/OrderEvents.java#L31", raw_expr: "kafkaTemplate.send(\"orders.created\", evt)", target_hint: "kafka://dev/orders.created", resolution_status: "exact" }
+        - { source_uri: "java://payments-core/TaxConfig.java#L14", raw_expr: "@Value(\"${payments.tax.rate}\")", target_hint: "yaml://application-dev.yml#payments.tax.rate", resolution_status: "exact" }
+      meta:
+        direct_inspector_coupling: false
+        unresolved_count: 0
+        lens_bindings:
+          graph: { nodes_path: "nodes", edges_path: "edges" }
+    safety_limits:
+      - "Never opens JDBC, Kafka, HTTP, or Kubernetes sockets; emits pure typed hints for Supervisor-orchestrated joins."
+    gherkin_refs:
+      - "common/general_language-pack_base.yaml#LPB4.1"
+      - "scenarios.feature#JAVA-XRAY-01"
+      - "scenarios.feature#JAVA-QL-01"
+
+  # --- 5. Transactional Multi-File Refactoring, Formatting & Scoped FIM ---
+  - id: "5.1"
+    group: "5. Transactional Multi-File Refactoring, Formatting & Scoped FIM"
+    title: "Dry-run and atomically commit Java Rename (getters/setters/JPQL/YAML/tests), Change Signature, Safe Delete, and Extract Interface"
+    roles: [developer, architect, ai_agent]
+    contract_cap: CAP-05
+    lenses: [json, yaml, diff, table]
+    native_example:
+      protocol: java-refactor-mutator
+      call: "dry_run_refactor(op='rename_field', target='com.acme.payments.OrderEntity#totalAmount', to='grossAmount', sync_accessors=true, sync_jpql=true, sync_yaml=true, merge_ram_forks=true)"
+    output_example:
+      plan_id: "plan-java-81"
+      reversibility_tier: "compensatable"
+      disk_bytes_written: 0
+      files_affected: 11
+      dirty_ram_forks_merged: ["ram://lens-fork/payments-core/src/main/java/com/acme/payments/OrderService.java"]
+      hunks:
+        - { file: "payments-core/src/main/java/com/acme/payments/OrderEntity.java", before: "private BigDecimal totalAmount; public BigDecimal getTotalAmount()", after: "private BigDecimal grossAmount; public BigDecimal getGrossAmount()" }
+        - { file: "payments-core/src/main/java/com/acme/payments/OrderRepository.java", before: "@Query(\"SELECT o FROM OrderEntity o WHERE o.totalAmount > :min\")", after: "@Query(\"SELECT o FROM OrderEntity o WHERE o.grossAmount > :min\")" }
+        - { file: "payments-core/src/main/resources/application.yml", before: "default-sort-field: totalAmount", after: "default-sort-field: grossAmount" }
+      meta:
+        optimistic_hash_checked: true
+        unresolved_blocking_count: 0
+        lens_bindings:
+          diff: { hunks_path: "hunks" }
+    safety_limits:
+      - "Writes 0 bytes on dry_run or SHA-256 hash conflict; blocks auto Safe Delete when reflection or Spring bean unresolved refs exist."
+    gherkin_refs:
+      - "common/general_language-pack_base.yaml#LPB5.1"
+      - "scenarios.feature#JAVA-REFACTOR-01"
+      - "scenarios.feature#JAVA-CONFLICT-01"
+      - "scenarios.feature#JAVA-REFACTOR-UNRES-01"
+
+  - id: "5.2"
+    group: "5. Transactional Multi-File Refactoring, Formatting & Scoped FIM"
+    title: "Format Java files with Spotless/Google-Java-Format CI rules and apply scoped FIM or new class/record inside a RAM fork"
+    roles: [developer, ai_agent]
+    contract_cap: CAP-05
+    lenses: [json, yaml, code, diff]
+    native_example:
+      protocol: java-fim-mutator
+      call: "apply_fim_in_fork(fork='ram://fork:tdd-discount', hole_id='hole:DiscountPolicy#apply', formatter='spotless-google-java-format', body='Objects.requireNonNull(order, \"order\"); return order.grossAmount().subtract(discount).max(BigDecimal.ZERO);')"
+    output_example:
+      fork: "ram://fork:tdd-discount"
+      disk_bytes_written: 0
+      compile_errors: 0
+      spotless_compliant: true
+      hunks:
+        - { file: "payments-core/src/main/java/com/acme/payments/DiscountPolicy.java", before: "throw new UnsupportedOperationException(\"@hole:DiscountPolicy#apply\");", after: "Objects.requireNonNull(order, \"order\"); return order.grossAmount().subtract(discount).max(BigDecimal.ZERO);" }
+      meta:
+        rollback_available: true
+        lens_bindings:
+          diff: { hunks_path: "hunks" }
+    safety_limits:
+      - "Verifies Java syntax, type-check, checked exceptions, and CI Spotless rules in RAM before permitting disk commit."
+    gherkin_refs:
+      - "self#5.1"
+      - "scenarios.feature#JAVA-FIM-01"
+
+  # --- 6. Policy-Gated Tests, JDWP Debugging & Safe Lazy Inspection ---
+  - id: "6.1"
+    group: "6. Policy-Gated Tests, JDWP Debugging & Safe Lazy Inspection"
+    title: "Execute targeted or full JUnit 5 and TestNG suites over RAM forks under local/dev streaming policy"
+    roles: [developer, sre, ai_agent]
+    contract_cap: CAP-06
+    lenses: [json, yaml, table, stream]
+    native_example:
+      protocol: java-junit-exec
+      call: "run_java_tests(fork='ram://fork:discount-v2', framework='junit5', selector='com.acme.payments.DiscountPolicyTest#clampsNegativeTotalToZero', timeout_ms=15000)"
+    output_example:
+      framework: "junit5"
+      total: 12
+      passed: 12
+      failed: 0
+      duration_ms: 680
+      records:
+        - { seq: 1, channel: "stdout", line: "JUnit Platform: 12 tests found, 12 succeeded, 0 failed." }
+      meta:
+        disk_bytes_written: 0
+        hotswap_drift_count: 0
+        cancelable: true
+    safety_limits:
+      - "Runs over isolated RAM fork build classes with immediate abort and bounded 64 KiB stdout/stacktrace line caps."
+    gherkin_refs:
+      - "common/general_language-pack_base.yaml#LPB6.1"
+      - "common/generic-failures.feature#GEN-CANCEL-01"
+      - "scenarios.feature#JAVA-JUNIT-01"
+      - "scenarios.feature#JAVA-SPEC-01"
+
+  - id: "6.2"
+    group: "6. Policy-Gated Tests, JDWP Debugging & Safe Lazy Inspection"
+    title: "Control JDWP debugging (breakpoints, stepping, frame evaluation, class HotSwap) under environment policy"
+    roles: [developer, sre]
+    contract_cap: CAP-06
+    lenses: [json, yaml, table, stream]
+    native_example:
+      protocol: java-jdwp-exec
+      call: "jdwp_control(session='jdwp://local:5005', env='local/dev', op='eval_frame', thread='http-nio-8080-exec-2', expr='order.grossAmount().toPlainString()')"
+    output_example:
+      policy_mode: "fast_local_dev"
+      history_step_id: "jdwp-step-021"
+      thread: "http-nio-8080-exec-2"
+      records:
+        - { seq: 1, channel: "stdout", line: "\"149.90\"" }
+      hotswap_supported: true
+      meta:
+        prod_jdwp_blocked: true
+        cancelable: true
+    safety_limits:
+      - "Permits step, eval, and HotSwap strictly in local/dev; fails closed with prod_policy_blocked on staging/prod profiles."
+    gherkin_refs:
+      - "common/general_language-pack_base.yaml#LPB6.1"
+      - "scenarios.feature#JAVA-PROD-BLOCK-01"
+      - "scenarios.feature#JAVA-JDWP-01"
+
+  - id: "6.3"
+    group: "6. Policy-Gated Tests, JDWP Debugging & Safe Lazy Inspection"
+    title: "Inspect live JVM collections, Streams, cyclic JPA graphs, and Hibernate lazy proxies safely in O(window)"
+    roles: [developer, analyst, ai_agent]
+    contract_cap: CAP-06
+    lenses: [json, yaml, table, tree]
+    native_example:
+      protocol: java-jdwp-ro-inspect
+      call: "inspect_jvm_value(session='jdwp://local:5005', ref='frame#0:ordersStream', sample_size=50, max_depth=4, trigger_hibernate_proxies=false)"
+    output_example:
+      jvm_class: "java.util.stream.ReferencePipeline$Head"
+      realized_count: 50
+      unrealized_tail: true
+      cycle_detected: false
+      hibernate_proxies_triggered: 0
+      items:
+        - { id: "7f9a1000-0000-4000-8000-000000000001", grossAmount: "149.90", status: "PAID", lineItems: { proxy_state: "uninitialized_hibernate_proxy" } }
+      next_chunk_handle: "lazy://jdwp-local/ordersStream/offset=50"
+      meta:
+        memory_bound: "O(window)"
+        side_effecting_getters_skipped: true
+    safety_limits:
+      - "Halts Stream/Iterable realization at sample_size, detects JPA bidirectional cycles at max_depth, and triggers 0 lazy Hibernate SQL queries in RO mode."
+    gherkin_refs:
+      - "common/generic-failures.feature#GEN-SCALE-01"
+      - "scenarios.feature#JAVA-LAZY-01"
+      - "scenarios.feature#JAVA-CYCLE-01"
+      - "scenarios.feature#JAVA-RUNTIME-FAULT-01"
+
+  # --- 7. Ephemeral In-Project Playground ---
+  - id: "7.1"
+    group: "7. Ephemeral In-Project Playground"
+    title: "Evaluate Java snippets in RAM via JShell or warm in-memory JavaCompiler + child URLClassLoader bound to Supervisor $var samples"
+    roles: [developer, analyst, ai_agent]
+    contract_cap: CAP-07
+    lenses: [json, yaml, code, table]
+    native_example:
+      protocol: java-playground
+      call: "eval_java_playground(classpath='target/classes', engine='in_memory_javac_child_classloader', bindings={'$pg_orders': 'ram://supervisor/$pg_orders'}, snippet='OrderFilters.findNegativeTotals($pg_orders)')"
+    output_example:
+      disk_bytes_written: 0
+      git_dirty: false
+      engine: "in_memory_javac_child_classloader"
+      child_classloader_unloaded: true
+      duration_ms: 18.5
+      result_preview:
+        - { orderId: "ORD-9012", grossAmount: "-12.50", currency: "EUR" }
+      promote_actions: ["promote_to_junit5_test", "promote_to_method", "discard"]
+      meta: { execution_mode: "ephemeral_ram_eval", session_journal_id: "play-step-009" }
+    safety_limits:
+      - "Writes 0 bytes to git working tree; isolates execution in a throwaway child URLClassLoader with hard timeout and heap caps."
+    gherkin_refs:
+      - "common/general_language-pack_qol.yaml#LPQ1.1"
+      - "scenarios.feature#JAVA-PLAY-01"
+      - "scenarios.feature#JAVA-PLAY-TIMEOUT-01"
+
+  # --- 8. Live JVM Process X-Ray & Safe Production Intrusion ---
+  - id: "8.1"
+    group: "8. Live JVM Process X-Ray & Safe Production Intrusion"
+    title: "Attach read-only to live JVM via jattach/JFR/async-profiler with JAR SHA-256 commit verification and non-STW flamegraph"
+    roles: [sre, developer, architect]
+    contract_cap: CAP-08
+    lenses: [json, yaml, flamegraph, table]
+    native_example:
+      protocol: java-live-attach-tls
+      call: "attach_jvm_profile_ro(target='k8s://prod/payments-pod-4c9a', profiler='async-profiler', event='cpu', duration_sec=10)"
+    output_example:
+      binary_identity:
+        runtime_commit: "7e2b91c"
+        workspace_commit: "7e2b91c"
+        jar_sha256: "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae"
+        source_match: "exact"
+      policy_enforced: { env: "prod", stw_jmap_blocked: true, jdwp_suspend_blocked: true, eval_blocked: true, hotswap_blocked: true }
+      frames:
+        - { id: "f1", name: "com.acme.payments.OrderController#createOrder", weight_numeric: 100.0, unit: "pct_cpu" }
+        - { id: "f2", parent_id: "f1", name: "com.acme.payments.OrderService#enrichLines", weight_numeric: 74.2, unit: "pct_cpu" }
+        - { id: "f3", parent_id: "f2", name: "org.hibernate.internal.SessionImpl#list", weight_numeric: 59.8, unit: "pct_cpu" }
+      meta:
+        unit_purity: "pct_cpu"
+        lens_bindings:
+          flamegraph: { frames_path: "frames", weight_field: "weight_numeric" }
+    safety_limits:
+      - "Verifies JAR/class SHA-256 and commit identity before line mapping; maintains strict single-unit purity on flamegraphs."
+    gherkin_refs:
+      - "common/general_language-pack_base.yaml#LPB7.1"
+      - "scenarios.feature#JAVA-PROD-BLOCK-01"
+      - "scenarios.feature#JAVA-COMMIT-MISMATCH-01"
+
+  - id: "8.2"
+    group: "8. Live JVM Process X-Ray & Safe Production Intrusion"
+    title: "Capture read-only HikariPool, JVM thread-state, and monitor deadlock snapshots without Stop-The-World heap dumps"
+    roles: [sre, developer, architect]
+    contract_cap: CAP-08
+    lenses: [json, yaml, graph, table]
+    native_example:
+      protocol: java-live-attach-tls
+      call: "snapshot_jvm_pools_and_locks(target='k8s://prod/payments-pod-4c9a', include_hikari=true, detect_deadlocks=true)"
+    output_example:
+      hikari_pools:
+        - { pool: "HikariPool-payments", active: 20, idle: 0, max: 20, threads_awaiting_connection: 14 }
+      deadlock_cycles_count: 1
+      nodes:
+        - { id: "thr:worker-11", label: "worker-11 (BLOCKED)", role: "jvm_thread" }
+        - { id: "thr:worker-14", label: "worker-14 (BLOCKED)", role: "jvm_thread" }
+      edges:
+        - { from: "thr:worker-11", to: "thr:worker-14", kind: "waits_for_monitor", lock: "LedgerLock@0x4a2f" }
+        - { from: "thr:worker-14", to: "thr:worker-11", kind: "waits_for_monitor", lock: "OrderLock@0x9b1c" }
+      meta:
+        stw_jmap_blocked: true
+        lens_bindings:
+          graph: { nodes_path: "nodes", edges_path: "edges" }
+    safety_limits:
+      - "Collects thread/JMX snapshots strictly read-only without triggering STW heap dumps or thread suspension."
+    gherkin_refs:
+      - "common/generic-failures.feature#GEN-RO-01"
+      - "scenarios.feature#JAVA-PROD-BLOCK-01"
+      - "scenarios.feature#JAVA-DEADLOCK-01"
+
+  - id: "8.3"
+    group: "8. Live JVM Process X-Ray & Safe Production Intrusion"
+    title: "Attach Arthas-style rate-limited auto-TTL non-breaking tracepoints with JAR SHA-256 verification and 64-hex secret redaction"
+    roles: [sre, developer]
+    contract_cap: CAP-08
+    lenses: [json, yaml, table, timeline]
+    native_example:
+      protocol: java-live-attach-tls
+      call: "attach_java_tracepoint(target='k8s://prod/payments-pod-4c9a', method='com.acme.payments.OrderService#createOrder', condition='args[0].grossAmount().intValue() > 10000', max_hits=10, max_bytes=65536, ttl_sec=30)"
+    output_example:
+      jar_sha256: "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae"
+      ttl_remaining_sec: 22
+      hits_captured: 2
+      auto_cleanup_guaranteed: true
+      events:
+        - id: "hit-2"
+          start_ts: "2026-12-29T20:15:02.114Z"
+          end_ts: "2026-12-29T20:15:02.159Z"
+          label: "OrderService#createOrder (45ms)"
+          meta:
+            grossAmount: "14200.00"
+            authorization_header: { redacted: true, byte_length: 72, fingerprint_alg: "sha256", fingerprint: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08" }
+            spring_datasource_password: { redacted: true, byte_length: 28, fingerprint_alg: "sha256", fingerprint: "fcde2b2edba56bf408601fb721fe9b5c338d10ee429ea04fae5511b68fbf8fb9" }
+      meta: { stw_blocked: true, reusable_as_supervisor_var: "$prod_hit_2" }
+    safety_limits:
+      - "Enforces max_hits, <= 64 KiB cap, auto-TTL removal on expiry or tunnel drop, and full 64-hex SHA-256 redaction of Authorization headers, Spring Environment, and -D JVM props."
+    gherkin_refs:
+      - "common/generic-failures.feature#GEN-NET-02"
+      - "scenarios.feature#JAVA-TRACE-01"
+      - "scenarios.feature#JAVA-SECRET-SEC-01"
+      - "scenarios.feature#JAVA-PROD-BLOCK-01"
+
+  # --- 9. Deterministic Synthesis (Bean Validation/Record/JPA/OpenAPI & JUnit 5 TDD) ---
+  - id: "9.1"
+    group: "9. Deterministic Synthesis (Bean Validation/Record/JPA/OpenAPI & JUnit 5 TDD)"
+    title: "Synthesize seed-deterministic valid and adversarial boundary fixtures from Java Records, Bean Validation, JPA, and OpenAPI"
+    roles: [developer, analyst, ai_agent]
+    contract_cap: CAP-09
+    lenses: [json, yaml, table]
+    native_example:
+      protocol: java-generator-fixtures
+      call: "generate_java_boundary_fixtures(type='com.acme.payments.CreateOrderRequest', annotations=['@NotNull', '@DecimalMin(\"0.00\")', '@Size(min=1,max=50)'], mode='adversarial_boundary', count=8, seed=42)"
+    output_example:
+      seed: 42
+      synthetic: true
+      fixtures:
+        - { case: "negative_gross_amount", payload: { currency: "EUR", grossAmount: "-0.01" }, expect_valid: false }
+        - { case: "zero_gross_amount", payload: { currency: "EUR", grossAmount: "0.00" }, expect_valid: true }
+        - { case: "null_currency", payload: { currency: null, grossAmount: "10.00" }, expect_valid: false }
+      meta: { zero_llm_required: true, deterministic: true }
+    safety_limits:
+      - "Checks Bean Validation constraint satisfiability upfront; fails fast on contradictory @Min/@Max bounds before generating fixture 1."
+    gherkin_refs:
+      - "common/general_generator_base.yaml#GENB1.1"
+      - "scenarios.feature#JAVA-GEN-UNSAT-01"
+      - "scenarios.feature#JAVA-GEN-01"
+
+  - id: "9.2"
+    group: "9. Deterministic Synthesis (Bean Validation/Record/JPA/OpenAPI & JUnit 5 TDD)"
+    title: "Generate runnable JUnit 5 Typed-Hole TDD harnesses reusing project test builders inside a verified RAM fork"
+    roles: [developer, ai_agent]
+    contract_cap: CAP-09
+    lenses: [json, yaml, diff, code]
+    native_example:
+      protocol: java-generator-tdd
+      call: "generate_junit5_tdd_hole(fork='ram://fork:tdd-discount', target='com.acme.payments.DiscountPolicy#apply', reuse_builders=['com.acme.payments.TestOrders#vipOrder'], auto_boundary=true, seed=7)"
+    output_example:
+      seed: 7
+      synthetic: true
+      disk_bytes_written: 0
+      typed_hole:
+        hole_id: "hole:DiscountPolicy#apply"
+        java_signature: "BigDecimal apply(OrderDto order, BigDecimal discount)"
+        bound_failing_tests: ["rejectsNullOrder", "clampsNegativeTotalToZero", "appliesVipTenPercent"]
+      hunks:
+        - { file: "payments-core/src/test/java/com/acme/payments/DiscountPolicyTest.java", before: "", after: "@Test void clampsNegativeTotalToZero() { ... }" }
+      meta:
+        zero_llm_required: true
+        lens_bindings:
+          diff: { hunks_path: "hunks" }
+    safety_limits:
+      - "Stages all JUnit 5 tests and @hole stubs inside a RAM fork with 0 disk writes and verifies initial tests fail red."
+    gherkin_refs:
+      - "common/general_language-pack_qol.yaml#LPQ3.1"
+      - "scenarios.feature#JAVA-GEN-01"
+
+  # --- 10. Unified DBMS Catalog Projection & Live Invariant Pins ---
+  - id: "10.1"
+    group: "10. Unified DBMS Catalog Projection & Live Invariant Pins"
+    title: "Publish java.symbols, java.refs, java.beans, java.endpoints, java.io_ops, and java.unresolved into the Supervisor DBMS catalog"
+    roles: [developer, analyst, architect, ai_agent]
+    contract_cap: CAP-10
+    lenses: [json, yaml, table]
+    native_example:
+      protocol: java-dbms-catalog
+      call: "query_java_catalog(domain='java', include_procedures=true)"
+    output_example:
+      tables: ["java.symbols", "java.refs", "java.beans", "java.endpoints", "java.io_ops", "java.unresolved"]
+      procedures: ["java.rename_field", "java.change_signature", "java.safe_delete", "java.apply_fim", "java.eval_playground", "java.run_junit5", "java.gen_tdd_hole"]
+      meta: { visual_lenses_required_for_ai: false, unresolved_count: 0 }
+    safety_limits:
+      - "Exposes typed schemas and Mutator procedures directly to AI QL RAG without requiring visual Lenses."
+    gherkin_refs:
+      - "common/general_language-pack_qol.yaml#LPQ4.1"
+      - "scenarios.feature#JAVA-QL-01"
+
+  - id: "10.2"
+    group: "10. Unified DBMS Catalog Projection & Live Invariant Pins"
+    title: "Evaluate debounced Live Invariant Pins (affected JUnit 5 tests, module/bean cycles, HotSwap drift, AOP traps)"
+    roles: [developer, architect, sre]
+    contract_cap: CAP-10
+    lenses: [json, yaml, table, chart]
+    native_example:
+      protocol: java-invariant-pins
+      call: "configure_java_invariant_pins(root='fs://local/payments-platform', debounce_ms=450, pins=['junit5:affected == green', 'module_cycles == 0', 'aop_self_calls == 0', 'hotswap_drift == 0'])"
+    output_example:
+      pins:
+        - { name: "junit5:affected == green", status: "pass", observed: "12/12" }
+        - { name: "module_cycles == 0", status: "pass", observed: 0 }
+        - { name: "aop_self_calls == 0", status: "pass", observed: 0 }
+        - { name: "hotswap_drift == 0", status: "pass", observed: 0 }
+      series:
+        - { name: "junit5_affected_duration_ms", points: [{ x: "run-1", y: 710 }, { x: "run-2", y: 680 }] }
+      meta:
+        unit_purity: "ms"
+        stale_runs_canceled: 3
+        lens_bindings:
+          chart: { series_path: "series" }
+    safety_limits:
+      - "Debounces rapid edits, cancels stale background runs automatically, and maintains strict single-unit purity on charts."
+    gherkin_refs:
+      - "common/generic-failures.feature#GEN-CANCEL-01"
+      - "scenarios.feature#JAVA-PINS-01"
+      - "scenarios.feature#JAVA-SPEC-01"

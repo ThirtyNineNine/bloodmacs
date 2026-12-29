@@ -1,6 +1,6 @@
 ---
 name: bloodmacs-vector-author
-description: "Use when the project owner wants to create, revise, or freeze a Bloodmacs P4+ design vector base contract (CONTRACT.md) for Inspector, Mutator, Generator, Lens, AI-Native, or a new architectural layer."
+description: "Use when the project owner wants to create, revise, or freeze a Bloodmacs P4+ design vector base contract (CONTRACT.md) for Inspector, Mutator, Generator, Lens, AI-Native, Language Pack, or a new architectural layer."
 ---
 
 # Bloodmacs Vector Author Skill (Owner Base Contract Design)
@@ -14,6 +14,7 @@ Script path (run from repo root):
 
 | Date | Scope |
 |---|---|
+| 2026-12-29 | Added Vector 6 `language-pack` (`CONTRACT.md`, `flamegraph` lens, Editor-DBMS dual-consumer Human/AI contract) and synced `language-pack` slug enforcement in `check_vector_contract.py`. |
 | 2026-12-29 | Added canonical `docs/design/domains/` path check and 1:1 `backlog/` slug sync enforcement in `check_vector_contract.py` (6 planted defects). |
 
 ## Mandatory 6-Step Vector Design Loop
@@ -21,7 +22,7 @@ Script path (run from repo root):
 Follow this sequence whenever launching a new vector or absorbing `[CONTRACT-GAP-NN]` findings from contributor PRs.
 
 ### Step 1 — Define Pure Abstraction Boundary & Wave Status
-1. State the vector's single responsibility in one sentence (e.g., `Inspector = Read-Only access + technology QoL`; `Mutator = write sidecar + ordered history`; `Generator = deterministic synthesis`; `Lens = reusable streaming projection + persistent fork`).
+1. State the vector's single responsibility in one sentence (e.g., `Inspector = Read-Only access + technology QoL`; `Mutator = write sidecar + ordered history`; `Generator = deterministic synthesis`; `Lens = reusable streaming projection + persistent fork`; `Language Pack = first-class programming-language Editor-DBMS citizen unifying static X-Ray, RAM forks, and live runtimes`).
 2. Declare metadata headers at the top of `docs/design/vectors/<vector>/CONTRACT.md`:
    - `**Vector:** <slug>`
    - `**Wave:** Wave 1 | Wave 2`

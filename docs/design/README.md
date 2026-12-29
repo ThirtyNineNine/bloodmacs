@@ -6,16 +6,18 @@ Bloodmacs separates platform architecture from domain research into **two explic
 docs/design/
 ├── lenses.yaml                           # Single source of truth for reusable Lenses (required_input_contract; base: json, yaml)
 ├── common/
-│   ├── generic-failures.feature          # Shared @GEN-* Gherkin failure scenarios referenced across all specs
-│   ├── general_inspector_{base,qol}.yaml # Universal Inspector base & QoL primitives (zero UI/editor leakage)
-│   ├── general_mutator_{base,qol}.yaml   # Universal Mutator base & QoL primitives
-│   ├── general_generator_{base,qol}.yaml # Universal Generator base & QoL primitives
-│   └── general_lens_{base,qol}.yaml      # Universal domain-blind Lens base & QoL primitives
-├── vectors/<vector>/CONTRACT.md          # Maintainer-authored Base Contracts (CAP-NN, INV-NN, Resource Floor)
-├── backlog/                              # Explicit empty 0-byte slot files (find docs/design/backlog -empty)
+│   ├── generic-failures.feature              # Shared @GEN-* Gherkin failure scenarios referenced across all specs
+│   ├── general_inspector_{base,qol}.yaml     # Universal Inspector base & QoL primitives (zero UI/editor leakage)
+│   ├── general_mutator_{base,qol}.yaml       # Universal Mutator base & QoL primitives
+│   ├── general_generator_{base,qol}.yaml     # Universal Generator base & QoL primitives
+│   ├── general_lens_{base,qol}.yaml          # Universal domain-blind Lens base & QoL primitives
+│   └── general_language-pack_{base,qol}.yaml # Universal Language Pack Editor-DBMS base & QoL primitives
+├── vectors/<vector>/CONTRACT.md              # Maintainer-authored Base Contracts (CAP-NN, INV-NN, Resource Floor)
+├── backlog/                                  # Explicit empty 0-byte slot files (find docs/design/backlog -empty)
 │   ├── <technology>/{base,qol}_{inspector,mutator,generator}.yaml
+│   ├── <language>/{base,qol}_language-pack.yaml
 │   └── lenses/<lens-id>.yaml
-└── domains/<technology>/                 # Completed/PR analytical design bundles (golden: domains/postgresql/)
+└── domains/<technology>/                     # Completed/PR analytical design bundles (golden: postgresql, clojure, java, typescript, go)
     ├── base_<vector>.yaml                # extends common/general_<vector>_base.yaml; atomic 100% native ops + gherkin_refs
     ├── qol_<vector>.yaml                 # extends common/general_<vector>_qol.yaml; multi-role QoL + lens_bindings + gherkin_refs
     ├── competitors.md                    # >= 3 real competitors + >= 2 reproducible failure modes each + matrix
@@ -56,7 +58,7 @@ docs/design/
 
 Every capability in `base_*.yaml` and `qol_*.yaml` links directly to reusable registries and real Gherkin scenarios (no prose `corner_cases` duplication):
 
-- **Lenses:** `lenses: [json, yaml, table, graph]` — every ID is machine-checked against [`lenses.yaml`](lenses.yaml); every non-binary/non-raw-stream Inspector item MUST include `json` and `yaml`.
+- **Lenses:** `lenses: [json, yaml, table, graph]` — every ID is machine-checked against [`lenses.yaml`](lenses.yaml); every non-binary/non-raw-stream Inspector and Language Pack item MUST include `json` and `yaml`.
 - **Shared generic failures:** `"common/generic-failures.feature#GEN-NET-02"` — verified against [`common/generic-failures.feature`](common/generic-failures.feature).
 - **Domain Gherkin scenarios:** `"scenarios.feature#PG-TOPO-01"` — verified against local `scenarios.feature`.
 - **Self & sibling YAML references:** `"self#1.1"` or `"base_inspector.yaml#4.1"` — verified against declared `id:` entries inside the target YAML file.
@@ -75,5 +77,5 @@ Every capability in `base_*.yaml` and `qol_*.yaml` links directly to reusable re
     docs/design/domains/<technology>
   ```
 - **Open Backlog:** [`backlog/README.md`](backlog/README.md) (`find docs/design/backlog -type f -empty | sort`)
-- **Golden Reference Bundles:** [`domains/postgresql/`](domains/postgresql/) (`inspector`) and [`domains/clojure/`](domains/clojure/) (`language-pack`)
+- **Golden Reference Bundles:** [`domains/postgresql/`](domains/postgresql/) (`inspector`) and [`domains/clojure/`](domains/clojure/), [`domains/java/`](domains/java/), [`domains/typescript/`](domains/typescript/), [`domains/go/`](domains/go/) (`language-pack`)
 - **Maintainer Triage Rules:** [`TRIAGE_RUBRIC.md`](TRIAGE_RUBRIC.md)

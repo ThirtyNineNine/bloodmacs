@@ -1362,10 +1362,20 @@ def run_self_test(repo_root: Path) -> int:
 
     golden_res = validate_bundle(golden, repo_root)
     if not golden_res["ok"]:
-        print("SELF-TEST FAIL: Golden bundle failed validation:", file=sys.stderr)
+        print("SELF-TEST FAIL: Golden postgresql bundle failed validation:", file=sys.stderr)
         for f in golden_res["findings"]:
             print(f"  - [{f['code']}] {f['file']}: {f['message']}", file=sys.stderr)
         return 2
+
+    golden_clj = repo_root / "docs" / "design" / "domains" / "clojure"
+    if golden_clj.is_dir():
+        clj_res = validate_bundle(golden_clj, repo_root)
+        if not clj_res["ok"]:
+            print("SELF-TEST FAIL: Golden clojure language-pack bundle failed validation:", file=sys.stderr)
+            for f in clj_res["findings"]:
+                print(f"  - [{f['code']}] {f['file']}: {f['message']}", file=sys.stderr)
+            return 2
+        print(f"  [PASS] golden clojure language-pack bundle passed -> {clj_res['summary']}")
 
     all_bundle_files = ("base_inspector.yaml", "qol_inspector.yaml", *REQUIRED_MD_FILES)
     golden_files = {name: (golden / name).read_text(encoding="utf-8") for name in all_bundle_files}
@@ -1593,12 +1603,20 @@ def run_self_test(repo_root: Path) -> int:
             ),
             {"PROTOCOL_TRANSPORT_DRIFT"},
         ),
+        (
+            "missing_flamegraph_lens_binding",
+            lambda d: (d / "qol_inspector.yaml").write_text(
+                golden_files["qol_inspector.yaml"].replace("[json, yaml, graph, table]", "[json, yaml, graph, table, flamegraph]", 1),
+                encoding="utf-8",
+            ),
+            {"LENS_BINDING_MISSING"},
+        ),
     ]
 
     all_ok = all(mutate_case(n, fn, exp) for n, fn, exp in checks)
     if not all_ok:
         return 2
-    print(f"SELF-TEST PASS: general layer (8 files) + golden postgresql + {len(checks)}/{len(checks)} planted defects verified.")
+    print(f"SELF-TEST PASS: general layer ({len(gen_res['files'])} files) + golden postgresql/clojure + {len(checks)}/{len(checks)} planted defects verified.")
     return 0
 
 

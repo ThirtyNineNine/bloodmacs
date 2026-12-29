@@ -1,0 +1,623 @@
+# TypeScript / JavaScript Base Language Pack Specification (100% Native Coverage, Atomic Operations)
+version: 1
+technology: typescript
+vector: language-pack
+kind: base_language-pack
+extends: common/general_language-pack_base.yaml
+contract_ref: docs/design/vectors/language-pack/CONTRACT.md
+
+capabilities:
+  # --- 1. Discovery, Multi-Target Context & Workspace Trust ---
+  - id: "1.1"
+    group: "1. Discovery, Multi-Target Context & Workspace Trust"
+    title: "Discover JS/TS monorepo manifests (package.json, pnpm-workspace.yaml, tsconfig.json refs, npm/pnpm/yarn/bun/deno) under fail-closed Workspace Trust"
+    roles: [developer, architect, sre, ai_agent]
+    contract_cap: CAP-01
+    lenses: [json, yaml, card, tree]
+    native_example:
+      protocol: ts-static-discover
+      call: "discover_ts_workspace(root='fs://local/commerce-mono', trust_state='untrusted')"
+    output_example:
+      root: "fs://local/commerce-mono"
+      trust_state: "untrusted"
+      node_processes_started: 0
+      scripts_executed: 0
+      package_manager: "pnpm"
+      runtimes_detected: ["node", "bun"]
+      manifests:
+        - { file: "package.json", type: "module", workspaces_ref: "pnpm-workspace.yaml" }
+        - { file: "tsconfig.json", composite_references: ["packages/domain", "apps/api", "apps/web"] }
+      nodes:
+        - { id: "root", label: "commerce-mono", has_children: true }
+        - { id: "pkg-api", parent_id: "root", label: "apps/api", has_children: false }
+      meta:
+        uri: "ts://commerce-mono/"
+        mode: "static_ro_only"
+        read_only: true
+    safety_limits:
+      - "Untrusted repositories execute 0 postinstall scripts, 0 ESLint/Vite/TS plugins, and 0 Node/Bun/Deno spawns until explicit trust elevation."
+    gherkin_refs:
+      - "common/general_language-pack_base.yaml#LPB1.1"
+      - "common/generic-failures.feature#GEN-FS-01"
+      - "scenarios.feature#TS-TRUST-01"
+
+  - id: "1.2"
+    group: "1. Discovery, Multi-Target Context & Workspace Trust"
+    title: "Switch active TypeScript tsconfig project reference, ESM/CJS module mode, and node/browser/edge target without discarding cached facts"
+    roles: [developer, architect, ai_agent]
+    contract_cap: CAP-01
+    lenses: [json, yaml, table]
+    native_example:
+      protocol: ts-context
+      call: "set_ts_target_context(root='fs://local/commerce-mono', tsconfig='apps/web/tsconfig.json', module_system='esm', runtime_target='browser')"
+    output_example:
+      tsconfig: "apps/web/tsconfig.json"
+      module_system: "esm"
+      runtime_target: "browser"
+      cached_targets: ["apps/api:node:esm", "apps/web:browser:esm", "packages/edge-auth:edge:esm"]
+      module_resolution: "Bundler"
+      active_lib_globals: ["DOM", "ES2023"]
+      meta:
+        uri: "ts://commerce-mono/apps/web?target=browser&module=esm"
+        confidence: "exact"
+    safety_limits:
+      - "Isolates per-tsconfig symbol and global lib layers so Node built-ins (fs, crypto) never leak into browser or edge target diagnostics."
+    gherkin_refs:
+      - "self#1.1"
+      - "scenarios.feature#TS-DIALECT-01"
+
+  # --- 2. Cheap Static Stub Index & Deterministic Project X-Ray ---
+  - id: "2.1"
+    group: "2. Cheap Static Stub Index & Deterministic Project X-Ray"
+    title: "Build incremental static Stub Index of symbols, types, exports, and JSX components across disk and ram:// forks within 128 MiB"
+    roles: [developer, analyst, architect, ai_agent]
+    contract_cap: CAP-02
+    lenses: [json, yaml, table]
+    native_example:
+      protocol: ts-static-index
+      call: "index_ts_stubs(root='fs://local/commerce-mono', include_ram_forks=true, max_ram_mib=128)"
+    output_example:
+      files_indexed: 51240
+      symbols_indexed: 284110
+      ram_forks_indexed: ["ram://lens-fork/apps/api/src/orders/service.ts"]
+      rows:
+        - { fqname: "apps/api/src/orders/service.ts#createOrder", kind: "function", exported: true, signature: "(input: CreateOrderInput) => Promise<Order>", confidence: "exact" }
+        - { fqname: "apps/web/src/components/OrderCard.tsx#OrderCard", kind: "tsx_component", exported: true, props_type: "OrderCardProps", confidence: "exact" }
+      meta:
+        ram_bytes_used: 98566144
+        dbms_tables_published: ["ts.symbols", "ts.refs"]
+        unresolved_count: 0
+    safety_limits:
+      - "Indexes declaration skeletons incrementally within <= 128 MiB RAM across 500k LOC without spawning tsserver or ESLint."
+    gherkin_refs:
+      - "common/general_language-pack_base.yaml#LPB2.1"
+      - "common/generic-failures.feature#GEN-SCALE-01"
+      - "scenarios.feature#TS-XRAY-01"
+      - "scenarios.feature#TS-SCALE-01"
+
+  - id: "2.2"
+    group: "2. Cheap Static Stub Index & Deterministic Project X-Ray"
+    title: "Inspect monorepo import graph, barrel-file (index.ts) re-export fan-out, circular imports, and unused export candidates"
+    roles: [developer, architect, ai_agent]
+    contract_cap: CAP-02
+    lenses: [json, yaml, graph, table]
+    native_example:
+      protocol: ts-import-graph
+      call: "inspect_ts_import_graph(root='fs://local/commerce-mono', detect_cycles=true, detect_barrels=true, detect_unused_exports=true)"
+    output_example:
+      nodes:
+        - { id: "mod:apps/api/routes/orders", label: "apps/api/src/routes/orders.ts", role: "entrypoint" }
+        - { id: "mod:packages/domain/index", label: "packages/domain/src/index.ts", role: "barrel" }
+        - { id: "mod:packages/domain/orders", label: "packages/domain/src/orders.ts", role: "domain" }
+      edges:
+        - { from: "mod:apps/api/routes/orders", to: "mod:packages/domain/index", kind: "esm_import" }
+        - { from: "mod:packages/domain/index", to: "mod:packages/domain/orders", kind: "barrel_reexport" }
+      circular_imports: []
+      heavy_barrels:
+        - { file: "packages/domain/src/index.ts", reexport_fanout: 47 }
+      unused_export_candidates:
+        - { fqname: "packages/domain/src/legacy.ts#computeLegacyVat", confidence: "exact", blocked_by_unresolved: false }
+      meta:
+        unresolved_count: 0
+        lens_bindings:
+          graph: { nodes_path: "nodes", edges_path: "edges" }
+    safety_limits:
+      - "Refuses to classify exports as confirmed unused when dynamic import(expr) or unresolved ambient references exist in scope."
+    gherkin_refs:
+      - "self#2.1"
+      - "scenarios.feature#TS-XRAY-01"
+      - "scenarios.feature#TS-UNRES-01"
+
+  - id: "2.3"
+    group: "2. Cheap Static Stub Index & Deterministic Project X-Ray"
+    title: "Extract static routes (Express/Fastify/NestJS/Next.js/tRPC), ORM schemas (Prisma/Drizzle/TypeORM), KafkaJS/BullMQ consumers, and process.env surface"
+    roles: [developer, analyst, architect, sre, ai_agent]
+    contract_cap: CAP-02
+    lenses: [json, yaml, table, graph]
+    native_example:
+      protocol: ts-surface-xray
+      call: "extract_ts_project_surface(root='fs://local/commerce-mono', frameworks=['fastify', 'trpc', 'nextjs', 'prisma', 'drizzle', 'kafkajs', 'bullmq'])"
+    output_example:
+      nodes:
+        - { id: "rt:post-orders", label: "POST /v1/orders", role: "http_route" }
+        - { id: "fn:createOrder", label: "apps/api/src/orders/service.ts#createOrder", role: "service" }
+        - { id: "orm:Order", label: "prisma:Order", role: "orm_model" }
+      edges:
+        - { from: "rt:post-orders", to: "fn:createOrder", kind: "route_handler" }
+        - { from: "fn:createOrder", to: "orm:Order", kind: "orm_write" }
+      routes:
+        - { framework: "fastify", method: "POST", path: "/v1/orders", handler: "apps/api/src/routes/orders.ts#postOrder" }
+        - { framework: "trpc", procedure: "orders.create", handler: "apps/api/src/trpc/orders.ts#create" }
+      consumers:
+        - { framework: "kafkajs", topic: "orders.created", handler: "apps/worker/src/consumers/orders.ts#onOrderCreated" }
+      env_surface:
+        - { key: "API_TIMEOUT_MS", file: "apps/api/src/config.ts#L12", secret: false }
+        - { key: "DATABASE_URL", file: "apps/api/src/config.ts#L18", secret: true, redacted_sentinel: { redacted: true, byte_length: 68, fingerprint_alg: "sha256", fingerprint: "6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b" } }
+      meta:
+        dbms_tables_published: ["ts.routes", "ts.io_ops"]
+        unresolved_count: 0
+        lens_bindings:
+          graph: { nodes_path: "nodes", edges_path: "edges" }
+    safety_limits:
+      - "Runs strictly read-only with 0 framework bootstrap execution; redacts secret env defaults with full 64-hex SHA-256."
+    gherkin_refs:
+      - "self#2.1"
+      - "scenarios.feature#TS-XRAY-01"
+      - "scenarios.feature#TS-SECRET-SEC-01"
+
+  # --- 3. Lazy Semantics, Source-Maps & Honest Uncertainty ---
+  - id: "3.1"
+    group: "3. Lazy Semantics, Source-Maps & Honest Uncertainty"
+    title: "Surface conditional-type depth limits, any/as-unknown-as casts, dynamic import(expr), eval/Proxy, and missing .d.ts declarations explicitly"
+    roles: [developer, architect, ai_agent]
+    contract_cap: CAP-03
+    lenses: [json, yaml, table]
+    native_example:
+      protocol: ts-uncertainty
+      call: "query_ts_unresolved(root='fs://local/commerce-mono', include_ram_forks=true)"
+    output_example:
+      unresolved_items:
+        - { uri: "ts://commerce-mono/packages/trpc/router.ts#L84", kind: "conditional_type_depth_exceeded", impact: "inferred_return_type_truncated_to_structural" }
+        - { uri: "ts://commerce-mono/apps/api/src/plugins/loader.ts#L29", kind: "dynamic_import_expr", raw_expr: "await import(pluginPath)", impact: "target_module_runtime_only" }
+        - { uri: "ts://commerce-mono/apps/api/src/orders/legacy.ts#L41", kind: "unsafe_double_cast_any", raw_expr: "payload as unknown as Order", impact: "type_soundness_bypassed" }
+      meta:
+        unresolved_count: 3
+        confidence: "structural"
+        silent_false_zero_prevented: true
+    safety_limits:
+      - "Never emits silent 0-reference or 0-error summaries when dynamic imports, any casts, missing .d.ts, or type depth limits exist."
+    gherkin_refs:
+      - "common/general_language-pack_base.yaml#LPB3.1"
+      - "common/generic-failures.feature#GEN-PARSE-01"
+      - "scenarios.feature#TS-UNRES-01"
+
+  - id: "3.2"
+    group: "3. Lazy Semantics, Source-Maps & Honest Uncertainty"
+    title: "Run bounded background tsserver/tsgo semantic checker with automatic graceful fallback to static_only on OOM or timeout"
+    roles: [developer, architect, sre]
+    contract_cap: CAP-03
+    lenses: [json, yaml, table, card]
+    native_example:
+      protocol: ts-semantic-worker
+      call: "check_ts_semantic(root='fs://local/commerce-mono', engine='tsgo', max_ram_mib=1024, timeout_ms=15000)"
+    output_example:
+      engine: "tsgo"
+      worker_state: "healthy"
+      degraded_mode: "none"
+      ram_peak_mib: 412
+      diagnostics:
+        - { file: "apps/api/src/orders/service.ts", line: 64, code: "TS2345", severity: "error", message: "Argument of type 'string | undefined' is not assignable to parameter of type 'string'." }
+      meta:
+        trust_required: true
+        confidence: "exact"
+        fallback_mode_on_oom: "static_only"
+    safety_limits:
+      - "Enforces hard worker RAM/CPU/timeout ceilings; kills runaway tsserver/tsgo workers and degrades to static_only without blocking input."
+    gherkin_refs:
+      - "common/generic-failures.feature#GEN-TIMEOUT-01"
+      - "common/generic-failures.feature#GEN-CANCEL-01"
+      - "scenarios.feature#TS-TSSERVER-OOM-01"
+
+  - id: "3.3"
+    group: "3. Lazy Semantics, Source-Maps & Honest Uncertainty"
+    title: "Resolve compiled .js, .js.map source-maps, and .d.ts declaration maps bidirectionally across dist/ and node_modules"
+    roles: [developer, sre, ai_agent]
+    contract_cap: CAP-03
+    lenses: [json, yaml, code, table]
+    native_example:
+      protocol: ts-sourcemap
+      call: "resolve_sourcemap_position(js_file='apps/api/dist/orders/service.js', line=142, col=18, max_map_bytes=16777216)"
+    output_example:
+      compiled_location: { file: "apps/api/dist/orders/service.js", line: 142, col: 18 }
+      source_location: { file: "apps/api/src/orders/service.ts", line: 64, col: 12 }
+      declaration_location: { file: "apps/api/dist/orders/service.d.ts", line: 14, col: 1 }
+      sourcemap_sha256: "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+      meta:
+        confidence: "exact"
+        max_uncompressed_map_bytes: 16777216
+    safety_limits:
+      - "Enforces decompression and max file size caps on .js.map payloads; surfaces corrupt or missing maps explicitly."
+    gherkin_refs:
+      - "common/generic-failures.feature#GEN-PARSE-01"
+      - "scenarios.feature#TS-SOURCEMAP-01"
+      - "scenarios.feature#TS-SOURCEMAP-CORRUPT-01"
+
+  # --- 4. Cross-Domain External Reference Hints ---
+  - id: "4.1"
+    group: "4. Cross-Domain External Reference Hints"
+    title: "Emit typed external hints for Prisma/Drizzle/SQL (pg://), KafkaJS (kafka://), OpenAPI/GraphQL/tRPC, and process.env (k8s://)"
+    roles: [developer, analyst, architect, ai_agent]
+    contract_cap: CAP-04
+    lenses: [json, yaml, table, graph]
+    native_example:
+      protocol: ts-cross-hints
+      call: "extract_ts_external_hints(root='fs://local/commerce-mono', profile='dev')"
+    output_example:
+      nodes:
+        - { id: "fn:createOrder", label: "apps/api/src/orders/service.ts#createOrder", role: "ts_fn" }
+        - { id: "ext:pg/orders", label: "pg://dev/public/orders", role: "external_db" }
+        - { id: "ext:kafka/orders.created", label: "kafka://dev/orders.created", role: "external_broker" }
+        - { id: "ext:k8s/database_url", label: "k8s://dev/orders-api/env/DATABASE_URL", role: "external_config" }
+      edges:
+        - { from: "fn:createOrder", to: "ext:pg/orders", kind: "prisma_create", resolution_status: "exact" }
+        - { from: "fn:createOrder", to: "ext:kafka/orders.created", kind: "kafka_produce", resolution_status: "exact" }
+        - { from: "fn:createOrder", to: "ext:k8s/database_url", kind: "env_read", resolution_status: "exact" }
+      io_ops:
+        - { source_uri: "ts://commerce-mono/apps/api/src/orders/service.ts#L52", raw_expr: "prisma.order.create({ data })", target_hint: "pg://dev/public/orders", resolution_status: "exact" }
+        - { source_uri: "ts://commerce-mono/apps/api/src/orders/service.ts#L60", raw_expr: "producer.send({ topic: 'orders.created', messages })", target_hint: "kafka://dev/orders.created", resolution_status: "exact" }
+      meta:
+        direct_inspector_coupling: false
+        unresolved_count: 0
+        lens_bindings:
+          graph: { nodes_path: "nodes", edges_path: "edges" }
+    safety_limits:
+      - "Zero direct DB, broker, HTTP, or K8s client imports; publishes pure target hints into Supervisor tables for cross-domain QL."
+    gherkin_refs:
+      - "common/general_language-pack_base.yaml#LPB4.1"
+      - "scenarios.feature#TS-XRAY-01"
+      - "scenarios.feature#TS-QL-01"
+
+  # --- 5. Transactional Multi-File Refactoring & Dual Code-Write Model ---
+  - id: "5.1"
+    group: "5. Transactional Multi-File Refactoring & Dual Code-Write Model"
+    title: "Dry-run and atomically commit multi-file symbol, React prop, and file renames across .ts/.tsx, barrels, tsconfig aliases, and Vitest specs"
+    roles: [developer, architect, ai_agent]
+    contract_cap: CAP-05
+    lenses: [json, yaml, diff, table]
+    native_example:
+      protocol: ts-refactor-mutator
+      call: "dry_run_ts_refactor(op='rename_symbol', target='packages/domain/src/orders.ts#Order.totalAmount', to='grossAmount', include_ram_forks=true, formatter='biome')"
+    output_example:
+      plan_id: "plan-ts-88"
+      reversibility_tier: "compensatable"
+      disk_bytes_written: 0
+      files_affected: 11
+      dirty_ram_forks_merged: ["ram://lens-fork/apps/web/src/components/OrderCard.tsx"]
+      hunks:
+        - { file: "packages/domain/src/orders.ts", before: "readonly totalAmount: bigint;", after: "readonly grossAmount: bigint;" }
+        - { file: "packages/domain/src/index.ts", before: "export { totalAmountSchema } from './orders';", after: "export { grossAmountSchema } from './orders';" }
+        - { file: "apps/web/src/components/OrderCard.tsx", before: "<span>{order.totalAmount}</span>", after: "<span>{order.grossAmount}</span>" }
+      meta:
+        optimistic_hash_checked: true
+        formatter_applied: "biome"
+        unresolved_blocking_count: 0
+        lens_bindings:
+          diff: { hunks_path: "hunks" }
+    safety_limits:
+      - "Writes 0 bytes to disk on dry_run or SHA-256 hash conflict; merges dirty ram:// forks and blocks safe_delete on unresolved refs."
+    gherkin_refs:
+      - "common/general_language-pack_base.yaml#LPB5.1"
+      - "scenarios.feature#TS-REFACTOR-01"
+      - "scenarios.feature#TS-CONFLICT-01"
+      - "scenarios.feature#TS-REFACTOR-UNRES-01"
+
+  - id: "5.2"
+    group: "5. Transactional Multi-File Refactoring & Dual Code-Write Model"
+    title: "Extract React/TSX component or custom hook and apply scoped FIM or new module-in-fork writes verified in RAM"
+    roles: [developer, ai_agent]
+    contract_cap: CAP-05
+    lenses: [json, yaml, code, diff]
+    native_example:
+      protocol: ts-fim-mutator
+      call: "apply_ts_fim_in_fork(fork='ram://fork:tdd-discount', hole_id='hole:packages/domain/src/pricing.ts#applyDiscount', body='return Math.max(0, subtotal - discount);')"
+    output_example:
+      fork: "ram://fork:tdd-discount"
+      disk_bytes_written: 0
+      parse_valid: true
+      type_errors: 0
+      circular_imports_added: 0
+      hunks:
+        - { file: "packages/domain/src/pricing.ts", before: "throw new Error('@hole:applyDiscount');", after: "return Math.max(0, subtotal - discount);" }
+      meta:
+        rollback_available: true
+        lens_bindings:
+          diff: { hunks_path: "hunks" }
+    safety_limits:
+      - "Verifies TSX/TS grammar, strict types, and barrel cycle invariants inside the RAM fork before allowing disk commit."
+    gherkin_refs:
+      - "self#5.1"
+      - "scenarios.feature#TS-FIM-01"
+
+  # --- 6. Policy-Gated Execution, Tests, V8 DAP & Live HMR Drift ---
+  - id: "6.1"
+    group: "6. Policy-Gated Execution, Tests, V8 DAP & Live HMR Drift"
+    title: "Execute targeted Vitest, Jest, or Playwright suites over RAM forks under environment policy with instant abort"
+    roles: [developer, sre, ai_agent]
+    contract_cap: CAP-06
+    lenses: [json, yaml, table, stream]
+    native_example:
+      protocol: ts-test-exec
+      call: "run_ts_tests(runner='vitest', fork='ram://fork:pricing-v2', filter='packages/domain/src/pricing.test.ts', env='local/dev', timeout_ms=10000)"
+    output_example:
+      runner: "vitest"
+      policy_mode: "fast_local_dev"
+      total: 18
+      passed: 18
+      failed: 0
+      duration_ms: 315
+      records:
+        - { seq: 1, channel: "stdout", line: "PASS packages/domain/src/pricing.test.ts (18 tests) 315ms" }
+      meta:
+        disk_bytes_written: 0
+        cancelable: true
+        prod_gate_enforced: true
+    safety_limits:
+      - "Runs over isolated RAM overlays with hard CPU/timeout caps and immediate cancellation; blocks arbitrary test execution on prod."
+    gherkin_refs:
+      - "common/general_language-pack_base.yaml#LPB6.1"
+      - "common/generic-failures.feature#GEN-CANCEL-01"
+      - "scenarios.feature#TS-SPEC-01"
+
+  - id: "6.2"
+    group: "6. Policy-Gated Execution, Tests, V8 DAP & Live HMR Drift"
+    title: "Inspect live JS/TS runtime values lazily in O(window) via V8 Inspector DAP guarding generators, Proxies, BigInt/NaN/Infinity, and cycles"
+    roles: [developer, analyst, ai_agent]
+    contract_cap: CAP-06
+    lenses: [json, yaml, table, tree]
+    native_example:
+      protocol: ts-v8-dap-ro
+      call: "inspect_v8_object(session='v8dap://local:9229', object_id='obj#44', sample_size=50, max_depth=4, invoke_proxy_getters=false)"
+    output_example:
+      js_type: "AsyncGenerator"
+      realized_count: 50
+      unrealized_tail: true
+      cycle_detected: false
+      proxy_getters_invoked: 0
+      items:
+        - { id: "ord_101", amount_bigint: "14990n", ratio: "NaN", discount: null, note: "<undefined>" }
+      next_chunk_handle: "lazy://v8dap-local/obj#44/offset=50"
+      meta:
+        memory_bound: "O(window)"
+        prod_eval_blocked: true
+    safety_limits:
+      - "Realizes at most sample_size items in O(window) memory; skips side-effecting Proxy getters in RO mode and truncates 10 MiB console lines to 64 KiB."
+    gherkin_refs:
+      - "common/generic-failures.feature#GEN-SCALE-01"
+      - "scenarios.feature#TS-LAZY-01"
+      - "scenarios.feature#TS-CYCLE-01"
+      - "scenarios.feature#TS-V8-FAULT-01"
+
+  - id: "6.3"
+    group: "6. Policy-Gated Execution, Tests, V8 DAP & Live HMR Drift"
+    title: "Detect Disk-vs-Live-HMR and ESM/CJS Module-Cache drift in running Node, Bun, or Vite dev servers"
+    roles: [developer, ai_agent]
+    contract_cap: CAP-06
+    lenses: [json, yaml, table, diff]
+    native_example:
+      protocol: ts-hmr-drift
+      call: "diff_disk_vs_module_cache(root='fs://local/commerce-mono', session='v8dap://local:9229', include_ram_forks=true)"
+    output_example:
+      stale_modules:
+        - { module_url: "file:///apps/api/src/orders/pricing.ts", module_system: "esm", runtime_sha256: "4e07408562bedb8b60ce05c1decfe3ad16b72230967de01f640b7e4729b49fce", disk_sha256: "d4735e3a265e16eee03f59718b9b5d03019c07d8b6c51f90da3a666eec13ab35", fix_handle: "ts.mutator.reload_module" }
+      hunks:
+        - { file: "apps/api/src/orders/pricing.ts", before: "export const TAX_RATE = 0.18;", after: "export const TAX_RATE = 0.20;" }
+      meta:
+        drift_count: 1
+        auto_reloaded: false
+        lens_bindings:
+          diff: { hunks_path: "hunks" }
+    safety_limits:
+      - "Purely read-only hash comparison by default; reloads live modules only after explicit Mutator invocation."
+    gherkin_refs:
+      - "self#6.2"
+      - "scenarios.feature#TS-DRIFT-01"
+
+  # --- 7. Ephemeral In-Project Playground ---
+  - id: "7.1"
+    group: "7. Ephemeral In-Project Playground"
+    title: "Run zero-git-dirt RAM playground TypeScript code in warm Node/Bun runner bound to project types and Supervisor $var samples"
+    roles: [developer, analyst, ai_agent]
+    contract_cap: CAP-07
+    lenses: [json, yaml, code, table]
+    native_example:
+      protocol: ts-playground
+      call: "eval_ts_playground(runtime='bun', bindings={'$pg_orders': 'ram://supervisor/$pg_orders'}, imports=['packages/domain/src/pricing.ts'], expr='$pg_orders.filter(o => o.total < 0n)', timeout_ms=5000)"
+    output_example:
+      disk_bytes_written: 0
+      git_dirty: false
+      duration_ms: 4.8
+      result_preview:
+        - { id: "ord_901", total_bigint: "-250n" }
+      promote_actions: ["promote_to_vitest", "promote_to_module", "discard"]
+      meta:
+        execution_mode: "warm_ram_overlay"
+        session_journal_id: "ts-eval-0019"
+    safety_limits:
+      - "Leaves 0 untracked or modified repository files on disk; runs on whichever project runtime (node, bun, or deno) is installed without requiring sibling runtimes, and interrupts synchronous infinite loops cleanly on timeout or cancel."
+    gherkin_refs:
+      - "common/general_language-pack_qol.yaml#LPQ1.1"
+      - "scenarios.feature#TS-PLAY-01"
+      - "scenarios.feature#TS-PLAY-TIMEOUT-01"
+
+  # --- 8. Live Node/Bun Process X-Ray & Safe Production Intrusion ---
+  - id: "8.1"
+    group: "8. Live Node/Bun Process X-Ray & Safe Production Intrusion"
+    title: "Attach read-only to a live Node/Bun process over TLS with commit + .js.map verification, non-STW V8 flamegraph, and event-loop lag snapshot"
+    roles: [sre, developer, architect]
+    contract_cap: CAP-08
+    lenses: [json, yaml, flamegraph, table]
+    native_example:
+      protocol: ts-live-attach-tls
+      call: "attach_node_ro(target='k8s://prod/orders-api-6c8d', profiler='v8_cpu_sampling', duration_sec=10, include_event_loop=true)"
+    output_example:
+      build_identity:
+        runtime_commit: "b72e91f"
+        workspace_commit: "b72e91f"
+        sourcemap_sha256: "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+        source_match: "exact"
+      policy_enforced: { env: "prod", stw_heap_snapshot_blocked: true, runtime_evaluate_blocked: true, pause_blocked: true }
+      event_loop: { p99_lag_ms: 48.2, active_handles: 134, active_requests: 19 }
+      frames:
+        - { id: "f1", name: "fastify.routeHandler (/v1/orders)", weight_numeric: 100.0, unit: "pct_cpu" }
+        - { id: "f2", parent_id: "f1", name: "orders/service.ts#createOrder", weight_numeric: 74.5, unit: "pct_cpu" }
+        - { id: "f3", parent_id: "f2", name: "zod/parseOrderPayload", weight_numeric: 46.2, unit: "pct_cpu" }
+      meta:
+        unit_purity: "pct_cpu"
+        lens_bindings:
+          flamegraph: { frames_path: "frames", weight_field: "weight_numeric" }
+    safety_limits:
+      - "Verifies build commit and .js.map SHA-256 before mapping .ts lines; never mixes CPU and heap units on one flamegraph."
+    gherkin_refs:
+      - "common/general_language-pack_base.yaml#LPB7.1"
+      - "scenarios.feature#TS-PROD-BLOCK-01"
+      - "scenarios.feature#TS-COMMIT-MISMATCH-01"
+
+  - id: "8.2"
+    group: "8. Live Node/Bun Process X-Ray & Safe Production Intrusion"
+    title: "Install bounded auto-TTL non-breaking Node/Bun tracepoints with 64-hex SHA-256 redaction of process.env, auth headers, JWTs, and cookies"
+    roles: [sre, developer]
+    contract_cap: CAP-08
+    lenses: [json, yaml, table, timeline]
+    native_example:
+      protocol: ts-live-attach-tls
+      call: "attach_ts_tracepoint(target='k8s://prod/orders-api-6c8d', fn='apps/api/src/orders/service.ts#createOrder', when='args[0].items.length > 50', max_hits=10, max_bytes=65536, ttl_sec=30)"
+    output_example:
+      ttl_remaining_sec: 22
+      hits_captured: 2
+      auto_cleanup_guaranteed: true
+      hits:
+        - hit_id: 2
+          ts: "2026-12-29T20:51:04.210Z"
+          duration_ms: 41.7
+          captured_fields:
+            item_count: 64
+            req_authorization: { redacted: true, byte_length: 128, fingerprint_alg: "sha256", fingerprint: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08" }
+            jwt_cookie: { redacted: true, byte_length: 184, fingerprint_alg: "sha256", fingerprint: "a665a45920422f9d417e4867efdc4fb8a04a1f3fff1fa07e998e86f7f7a27ae3" }
+      meta:
+        stw_blocked: true
+        reusable_as_supervisor_var: "$prod_ts_hit_2"
+    safety_limits:
+      - "Enforces max_hits, <= 64 KiB cap, auto-TTL removal on expiry or tunnel drop, and 64-char hex SHA-256 redaction on all secret surfaces."
+    gherkin_refs:
+      - "common/generic-failures.feature#GEN-NET-02"
+      - "scenarios.feature#TS-TRACE-01"
+      - "scenarios.feature#TS-SECRET-SEC-01"
+      - "scenarios.feature#TS-PROD-BLOCK-01"
+
+  # --- 9. Deterministic Synthesis (Zod/TypeBox/OpenAPI/Prisma & TDD) ---
+  - id: "9.1"
+    group: "9. Deterministic Synthesis (Zod/TypeBox/OpenAPI/Prisma & TDD)"
+    title: "Synthesize seed-deterministic valid and adversarial boundary JSON/TS fixtures (NaN, Infinity, BigInt, undefined/null, __proto__) from Zod, TypeBox, OpenAPI, or Prisma"
+    roles: [developer, analyst, ai_agent]
+    contract_cap: CAP-09
+    lenses: [json, yaml, table]
+    native_example:
+      protocol: ts-generator-schema
+      call: "generate_ts_boundary_fixtures(schema_ref='packages/domain/src/schema.ts#CreateOrderSchema', dialect='zod', mode='adversarial_boundary', count=12, seed=42)"
+    output_example:
+      seed: 42
+      synthetic: true
+      fixtures:
+        - { case: "nan_amount", value: { amount: "NaN" }, expect_valid: false }
+        - { case: "infinity_amount", value: { amount: "Infinity" }, expect_valid: false }
+        - { case: "bigint_max_safe", value: { amount: "9007199254740993n" }, expect_valid: true }
+        - { case: "undefined_vs_null", value: { coupon: null, note: "<undefined>" }, expect_valid: false }
+        - { case: "prototype_pollution", value: { "__proto__": { isAdmin: true } }, expect_valid: false }
+      meta:
+        zero_llm_required: true
+        deterministic: true
+    safety_limits:
+      - "Checks schema satisfiability upfront; fails fast on contradictory bounds before emitting fixture 1."
+    gherkin_refs:
+      - "common/general_generator_base.yaml#GENB1.1"
+      - "scenarios.feature#TS-GEN-01"
+      - "scenarios.feature#TS-GEN-UNSAT-01"
+
+  - id: "9.2"
+    group: "9. Deterministic Synthesis (Zod/TypeBox/OpenAPI/Prisma & TDD)"
+    title: "Generate runnable Vitest Typed-Hole TDD harnesses reusing project factories and compile declarative Supervisor pipelines into typed TypeScript"
+    roles: [developer, analyst, ai_agent]
+    contract_cap: CAP-09
+    lenses: [json, yaml, diff, code]
+    native_example:
+      protocol: ts-generator-tdd
+      call: "generate_vitest_tdd_hole(fork='ram://fork:tdd-discount', fn='packages/domain/src/pricing.ts#applyDiscount', schema='DiscountInput', reuse_factories=['packages/domain/test/factories.ts#makeOrder'], seed=7)"
+    output_example:
+      seed: 7
+      synthetic: true
+      disk_bytes_written: 0
+      typed_hole:
+        hole_id: "hole:packages/domain/src/pricing.ts#applyDiscount"
+        ts_signature: "(order: Order, pct: number) => bigint"
+        bound_failing_tests: ["rejects NaN discount", "clamps discount at 0n", "applies 10pct VIP discount"]
+      hunks:
+        - { file: "packages/domain/src/pricing.test.ts", before: "", after: "it('rejects NaN discount', () => { expect(() => applyDiscount(makeOrder(), Number.NaN)).toThrow(); });" }
+      meta:
+        zero_llm_required: true
+        lens_bindings:
+          diff: { hunks_path: "hunks" }
+    safety_limits:
+      - "Stages all generated files inside a RAM fork with 0 disk writes and verifies initial tests fail deterministically."
+    gherkin_refs:
+      - "common/general_language-pack_qol.yaml#LPQ3.1"
+      - "scenarios.feature#TS-GEN-01"
+      - "scenarios.feature#TS-GEN-UNSAT-01"
+
+  # --- 10. Unified DBMS Catalog & Live Invariant Pins ---
+  - id: "10.1"
+    group: "10. Unified DBMS Catalog & Live Invariant Pins"
+    title: "Publish TypeScript DBMS tables (ts.symbols, ts.refs, ts.routes, ts.io_ops, ts.unresolved, ts.module_drift) and procedures for AI QL RAG"
+    roles: [developer, analyst, architect, ai_agent]
+    contract_cap: CAP-10
+    lenses: [json, yaml, table]
+    native_example:
+      protocol: ts-dbms-catalog
+      call: "query_ts_catalog(domain='ts', include_procedures=true)"
+    output_example:
+      tables: ["ts.symbols", "ts.refs", "ts.routes", "ts.io_ops", "ts.unresolved", "ts.module_drift"]
+      procedures: ["ts.rename_symbol", "ts.extract_component", "ts.apply_fim", "ts.eval_playground", "ts.run_vitest", "ts.gen_tdd_hole"]
+      meta:
+        visual_lenses_required_for_ai: false
+        unresolved_count: 0
+    safety_limits:
+      - "Publishes typed schemas directly to Supervisor DBMS so AI agents execute QL without loading visual Lenses or raw file dumps."
+    gherkin_refs:
+      - "common/general_language-pack_qol.yaml#LPQ4.1"
+      - "scenarios.feature#TS-QL-01"
+
+  - id: "10.2"
+    group: "10. Unified DBMS Catalog & Live Invariant Pins"
+    title: "Evaluate continuous debounced Live Invariant Pins (affected Vitest tests, circular imports, barrel fan-out, HMR drift)"
+    roles: [developer, architect, sre]
+    contract_cap: CAP-10
+    lenses: [json, yaml, table, chart]
+    native_example:
+      protocol: ts-invariant-pins
+      call: "configure_ts_invariant_pins(root='fs://local/commerce-mono', debounce_ms=400, pins=['vitest:affected == green', 'circular_imports == 0', 'module_drift == 0'])"
+    output_example:
+      pins:
+        - { name: "vitest:affected == green", status: "pass", observed: "18/18" }
+        - { name: "circular_imports == 0", status: "pass", observed: 0 }
+        - { name: "module_drift == 0", status: "pass", observed: 0 }
+      series:
+        - { name: "vitest_affected_ms", points: [{ x: "run-1", y: 340 }, { x: "run-2", y: 315 }] }
+      meta:
+        unit_purity: "ms"
+        stale_runs_canceled: 3
+        lens_bindings:
+          chart: { series_path: "series" }
+    safety_limits:
+      - "Debounces rapid edits and cancels stale background Vitest or graph scans automatically under CPU/RAM ceilings."
+    gherkin_refs:
+      - "common/generic-failures.feature#GEN-CANCEL-01"
+      - "scenarios.feature#TS-PINS-01"

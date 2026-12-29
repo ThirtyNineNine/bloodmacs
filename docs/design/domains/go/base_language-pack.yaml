@@ -1,0 +1,630 @@
+# Go Base Language Pack Specification (100% Native Coverage, Atomic Operations)
+version: 1
+technology: go
+vector: language-pack
+kind: base_language-pack
+extends: common/general_language-pack_base.yaml
+contract_ref: docs/design/vectors/language-pack/CONTRACT.md
+
+capabilities:
+  # --- 1. Discovery, Build-Tag Context & Workspace Trust ---
+  - id: "1.1"
+    group: "1. Discovery, Build-Tag Context & Workspace Trust"
+    title: "Discover go.mod, go.work, vendor/, Go toolchain, and build-tag matrices under fail-closed Workspace Trust"
+    roles: [developer, architect, sre, ai_agent]
+    contract_cap: CAP-01
+    lenses: [json, yaml, card, tree]
+    native_example:
+      protocol: go-static-discover
+      call: "discover_go_workspace(root='fs://local/orders-platform', trust_state='untrusted')"
+    output_example:
+      root: "fs://local/orders-platform"
+      trust_state: "untrusted"
+      go_generate_executed: 0
+      cgo_compilers_spawned: 0
+      manifests:
+        - { file: "go.work", go_version: "1.23.4", modules: ["./services/orders", "./services/billing", "./libs/money"] }
+        - { file: "services/orders/go.mod", module: "orders-platform/services/orders", vendor_present: true }
+      build_targets_detected: ["linux/amd64:!cgo", "darwin/arm64", "integration"]
+      nodes:
+        - { id: "root", label: "orders-platform", has_children: true }
+        - { id: "m1", parent_id: "root", label: "go.work", has_children: false }
+      meta:
+        uri: "go://orders-platform/"
+        mode: "static_ro_only"
+        read_only: true
+    safety_limits:
+      - "Untrusted repositories execute 0 go generate directives, 0 cgo compiler spawns, and 0 go mod downloads."
+    gherkin_refs:
+      - "common/general_language-pack_base.yaml#LPB1.1"
+      - "common/generic-failures.feature#GEN-FS-01"
+      - "scenarios.feature#GO-TRUST-01"
+
+  - id: "1.2"
+    group: "1. Discovery, Build-Tag Context & Workspace Trust"
+    title: "Switch active GOOS, GOARCH, and //go:build constraint context without discarding cached target facts"
+    roles: [developer, architect, ai_agent]
+    contract_cap: CAP-01
+    lenses: [json, yaml, table]
+    native_example:
+      protocol: go-build-context
+      call: "set_go_build_context(root='fs://local/orders-platform', goos='darwin', goarch='arm64', tags=['!cgo'])"
+    output_example:
+      active_context: { goos: "darwin", goarch: "arm64", cgo_enabled: false, tags: ["!cgo"] }
+      cached_contexts: ["linux/amd64:!cgo", "darwin/arm64:!cgo"]
+      active_files:
+        - { file: "internal/netpoll/kqueue_darwin.go", build_expr: "//go:build darwin && arm64" }
+      excluded_files: ["internal/netpoll/epoll_linux.go"]
+      meta:
+        uri: "go://orders-platform/?goos=darwin&goarch=arm64"
+        confidence: "exact"
+    safety_limits:
+      - "Isolates per-target symbol layers so Linux-only syscalls never pollute darwin/arm64 diagnostics."
+    gherkin_refs:
+      - "self#1.1"
+      - "scenarios.feature#GO-BUILDTAG-01"
+
+  # --- 2. Cheap Static Stub Index & Project X-Ray ---
+  - id: "2.1"
+    group: "2. Cheap Static Stub Index & Project X-Ray"
+    title: "Index Go packages, symbols, receivers, generics, struct tags, and HTTP/gRPC handlers across disk and ram:// forks"
+    roles: [developer, analyst, architect, ai_agent]
+    contract_cap: CAP-02
+    lenses: [json, yaml, table]
+    native_example:
+      protocol: go-static-index
+      call: "index_go_stubs(root='fs://local/orders-platform', goos='linux', goarch='amd64', include_ram_forks=true)"
+    output_example:
+      packages_indexed: 64
+      symbols_indexed: 2840
+      ram_forks_indexed: ["ram://lens-fork/internal/orders/service.go"]
+      handlers:
+        - { framework: "chi", route: "POST /v1/orders", handler: "internal/api.(*OrderHandler).CreateOrder", line: 44 }
+        - { framework: "grpc", route: "orders.v1.OrderService/CreateOrder", handler: "internal/grpc.(*Server).CreateOrder", line: 28 }
+      rows:
+        - { fqname: "internal/orders.(*Service).CreateOrder", kind: "method", signature: "(ctx context.Context, req CreateReq) (Order, error)", confidence: "exact" }
+      meta:
+        ram_bytes_used: 31457280
+        dbms_tables_published: ["go.symbols", "go.refs", "go.handlers"]
+        unresolved_count: 0
+    safety_limits:
+      - "Indexes AST skeletons incrementally within <= 128 MiB static RAM floor for 500k LOC without invoking gopls or full compilation."
+    gherkin_refs:
+      - "common/general_language-pack_base.yaml#LPB2.1"
+      - "common/generic-failures.feature#GEN-SCALE-01"
+      - "scenarios.feature#GO-XRAY-01"
+      - "scenarios.feature#GO-SCALE-01"
+
+  - id: "2.2"
+    group: "2. Cheap Static Stub Index & Project X-Ray"
+    title: "Build Go package import graph with illegal import-cycle detection and vendor/ boundary audit"
+    roles: [developer, architect, ai_agent]
+    contract_cap: CAP-02
+    lenses: [json, yaml, graph, table]
+    native_example:
+      protocol: go-import-graph
+      call: "inspect_go_import_graph(root='fs://local/orders-platform', include_ram_forks=true, detect_cycles=true)"
+    output_example:
+      nodes:
+        - { id: "pkg:cmd/orders-api", label: "cmd/orders-api", role: "entrypoint" }
+        - { id: "pkg:internal/orders", label: "internal/orders", role: "domain" }
+        - { id: "pkg:internal/billing", label: "internal/billing", role: "domain" }
+      edges:
+        - { from: "pkg:cmd/orders-api", to: "pkg:internal/orders", kind: "import" }
+        - { from: "pkg:internal/orders", to: "pkg:internal/billing", kind: "import" }
+      import_cycles: []
+      vendor_packages_count: 48
+      meta:
+        unresolved_count: 0
+        lens_bindings:
+          graph: { nodes_path: "nodes", edges_path: "edges" }
+    safety_limits:
+      - "Flags illegal Go import cycles immediately on RAM fork edits without discarding unaffected package facts."
+    gherkin_refs:
+      - "self#2.1"
+      - "scenarios.feature#GO-XRAY-01"
+      - "scenarios.feature#GO-CYCLE-01"
+
+  - id: "2.3"
+    group: "2. Cheap Static Stub Index & Project X-Ray"
+    title: "Compute Go implicit interface satisfaction graph (Interface <-> Concrete Structs) across go.work modules"
+    roles: [developer, architect, ai_agent]
+    contract_cap: CAP-02
+    lenses: [json, yaml, graph, table]
+    native_example:
+      protocol: go-interface-graph
+      call: "inspect_go_interfaces(root='fs://local/orders-platform', include_ram_forks=true, include_pointer_receivers=true)"
+    output_example:
+      nodes:
+        - { id: "iface:internal/orders.OrderRepository", label: "OrderRepository", role: "interface" }
+        - { id: "struct:internal/repo.PgxOrderStore", label: "*PgxOrderStore", role: "concrete_struct" }
+        - { id: "struct:internal/repo.MemoryOrderStore", label: "*MemoryOrderStore", role: "concrete_struct" }
+      edges:
+        - { from: "struct:internal/repo.PgxOrderStore", to: "iface:internal/orders.OrderRepository", kind: "implements_implicit", confidence: "exact" }
+        - { from: "struct:internal/repo.MemoryOrderStore", to: "iface:internal/orders.OrderRepository", kind: "implements_implicit", confidence: "exact" }
+      meta:
+        dbms_tables_published: ["go.interfaces"]
+        unresolved_count: 0
+        lens_bindings:
+          graph: { nodes_path: "nodes", edges_path: "edges" }
+    safety_limits:
+      - "Matches method sets (value vs pointer receivers) statically across go.work modules without running the Go compiler."
+    gherkin_refs:
+      - "self#2.1"
+      - "scenarios.feature#GO-XRAY-01"
+
+  # --- 3. Lazy Semantic Refinement & Honest Uncertainty ---
+  - id: "3.1"
+    group: "3. Lazy Semantic Refinement & Honest Uncertainty"
+    title: "Surface cgo, reflect.Value/Fx/Dig DI, ungenerated //go:generate, any assertions, and dynamic SQL explicitly"
+    roles: [developer, architect, ai_agent]
+    contract_cap: CAP-03
+    lenses: [json, yaml, table]
+    native_example:
+      protocol: go-uncertainty
+      call: "query_go_unresolved(root='fs://local/orders-platform', include_ram_forks=true)"
+    output_example:
+      unresolved_items:
+        - { uri: "go://orders-platform/internal/crypto/wrapper.go#L8", kind: "cgo_import_c", impact: "c_symbol_layout_unknown_without_cgo" }
+        - { uri: "go://orders-platform/cmd/orders-api/wire_fx.go#L29", kind: "reflect_fx_di", impact: "runtime_di_wiring_unresolved_statically" }
+        - { uri: "go://orders-platform/internal/repo/orders.go#L61", kind: "dynamic_sql_string", raw_expr: "fmt.Sprintf(\"SELECT * FROM %s\", tbl)", impact: "external_table_name_runtime_only" }
+      meta:
+        unresolved_count: 3
+        confidence: "structural"
+        silent_false_zero_prevented: true
+    safety_limits:
+      - "Every query against go.* tables emits unresolved_count in meta so neither human nor AI acts on silent false zeroes."
+    gherkin_refs:
+      - "common/general_language-pack_base.yaml#LPB3.1"
+      - "common/generic-failures.feature#GEN-PARSE-01"
+      - "scenarios.feature#GO-UNRES-01"
+
+  - id: "3.2"
+    group: "3. Lazy Semantic Refinement & Honest Uncertainty"
+    title: "Run bounded lazy go/types semantic type-checking on trusted workspaces with static-only OOM fallback"
+    roles: [developer, architect]
+    contract_cap: CAP-03
+    lenses: [json, yaml, table, code]
+    native_example:
+      protocol: go-types-worker
+      call: "refine_go_types(root='fs://local/orders-platform', packages=['./internal/orders/...'], mem_limit_mib=512)"
+    output_example:
+      worker_state: "ready"
+      mem_used_mib: 148
+      diagnostics:
+        - { file: "internal/orders/service.go", line: 72, severity: "error", code: "type_mismatch", message: "cannot use req.Amount (int64) as MoneyCents" }
+      text: "func (s *Service) CreateOrder(ctx context.Context, req CreateReq) (Order, error)"
+      meta:
+        confidence: "exact"
+        fallback_mode: "static_only"
+        trust_required: true
+    safety_limits:
+      - "Runs strictly on trusted workspaces under explicit memory/CPU ceilings and degrades to static_only on worker crash or OOM."
+    gherkin_refs:
+      - "common/generic-failures.feature#GEN-CANCEL-01"
+      - "scenarios.feature#GO-TRUST-01"
+      - "scenarios.feature#GO-LSP-OOM-01"
+
+  # --- 4. Cross-Domain Reference Hints ---
+  - id: "4.1"
+    group: "4. Cross-Domain Reference Hints"
+    title: "Emit typed external hints for pgx/sqlc/GORM SQL, Sarama/Franz-go Kafka, HTTP/gRPC routes, and os.Getenv/Viper"
+    roles: [developer, analyst, architect, ai_agent]
+    contract_cap: CAP-04
+    lenses: [json, yaml, table, graph]
+    native_example:
+      protocol: go-cross-hints
+      call: "extract_go_io_hints(root='fs://local/orders-platform', profile='dev')"
+    output_example:
+      nodes:
+        - { id: "fn:internal/orders.(*Service).CreateOrder", label: "Service.CreateOrder", role: "go_method" }
+        - { id: "ext:pg/orders", label: "pg://dev/public/orders", role: "external_db" }
+        - { id: "ext:kafka/orders.created", label: "kafka://dev/orders.created", role: "external_broker" }
+        - { id: "ext:k8s/ORDERS_TAX_RATE", label: "k8s://dev/config/ORDERS_TAX_RATE", role: "external_config" }
+      edges:
+        - { from: "fn:internal/orders.(*Service).CreateOrder", to: "ext:pg/orders", kind: "pgx_insert", resolution_status: "exact" }
+        - { from: "fn:internal/orders.(*Service).CreateOrder", to: "ext:kafka/orders.created", kind: "franz_produce", resolution_status: "exact" }
+        - { from: "fn:internal/orders.(*Service).CreateOrder", to: "ext:k8s/ORDERS_TAX_RATE", kind: "env_read", resolution_status: "exact" }
+      io_ops:
+        - { source_uri: "go://orders-platform/internal/repo/orders.go#L38", raw_expr: "INSERT INTO orders (id, total_cents) VALUES ($1, $2)", target_hint: "pg://dev/public/orders", resolution_status: "exact" }
+        - { source_uri: "go://orders-platform/internal/mq/producer.go#L22", raw_expr: "kgo.Record{Topic: \"orders.created\"}", target_hint: "kafka://dev/orders.created", resolution_status: "exact" }
+        - { source_uri: "go://orders-platform/internal/api/routes.go#L19", raw_expr: "r.Post(\"/v1/orders\", h.CreateOrder)", target_hint: "openapi-rest://dev/POST/v1/orders", resolution_status: "exact" }
+      meta:
+        direct_inspector_coupling: false
+        unresolved_count: 0
+        lens_bindings:
+          graph: { nodes_path: "nodes", edges_path: "edges" }
+    safety_limits:
+      - "Zero direct database, broker, or Kubernetes network calls; emits pure Supervisor-joinable hints with resolution_status."
+    gherkin_refs:
+      - "common/general_language-pack_base.yaml#LPB4.1"
+      - "scenarios.feature#GO-XRAY-01"
+      - "scenarios.feature#GO-QL-01"
+
+  # --- 5. Transactional Multi-File Refactoring, Formatting & Scoped FIM ---
+  - id: "5.1"
+    group: "5. Transactional Multi-File Refactoring, Formatting & Scoped FIM"
+    title: "Dry-run and commit atomic multi-file renames across implicit interface implementations and json/db struct tags"
+    roles: [developer, architect, ai_agent]
+    contract_cap: CAP-05
+    lenses: [json, yaml, diff, table]
+    native_example:
+      protocol: go-refactor-mutator
+      call: "dry_run_go_refactor(op='rename_symbol', target='internal/orders.Order.TotalCents', to='GrossCents', update_struct_tags=['json', 'db'], merge_ram_forks=true)"
+    output_example:
+      plan_id: "plan-go-18"
+      reversibility_tier: "compensatable"
+      disk_bytes_written: 0
+      files_affected: 11
+      dirty_ram_forks_merged: ["ram://lens-fork/internal/orders/store.go"]
+      hunks:
+        - { file: "internal/api/dto.go", before: "TotalCents int64 `json:\"total_cents\" db:\"total_cents\"`", after: "GrossCents int64 `json:\"gross_cents\" db:\"gross_cents\"`" }
+        - { file: "internal/orders/store.go", before: "func (s *PgxOrderStore) FetchTotal(id string) int64", after: "func (s *PgxOrderStore) FetchGross(id string) int64" }
+      meta:
+        optimistic_hash_checked: true
+        unresolved_blocking_count: 0
+        lens_bindings:
+          diff: { hunks_path: "hunks" }
+    safety_limits:
+      - "Writes 0 bytes to disk on dry_run or SHA-256 conflict; refuses auto safe_delete if reflect/ungenerated references exist."
+    gherkin_refs:
+      - "common/general_language-pack_base.yaml#LPB5.1"
+      - "scenarios.feature#GO-REFACTOR-01"
+      - "scenarios.feature#GO-CONFLICT-01"
+      - "scenarios.feature#GO-REFACTOR-UNRES-01"
+
+  - id: "5.2"
+    group: "5. Transactional Multi-File Refactoring, Formatting & Scoped FIM"
+    title: "Generate deterministic interface stubs, move Go packages with import rewrites, and apply CI-exact gofmt/goimports"
+    roles: [developer, architect, ai_agent]
+    contract_cap: CAP-05
+    lenses: [json, yaml, diff, code]
+    native_example:
+      protocol: go-refactor-mutator
+      call: "stage_go_structural_op(op='implement_interface', receiver='s *PgxOrderStore', iface='internal/orders.OrderRepository', format='goimports')"
+    output_example:
+      plan_id: "plan-go-19"
+      reversibility_tier: "compensatable"
+      disk_bytes_written: 0
+      formatter: "goimports"
+      text: "func (s *PgxOrderStore) CreateOrder(ctx context.Context, req CreateReq) (Order, error) { panic(\"not implemented\") }"
+      hunks:
+        - { file: "internal/repo/pgx_store.go", before: "", after: "func (s *PgxOrderStore) CreateOrder(ctx context.Context, req CreateReq) (Order, error)" }
+      meta:
+        ci_format_exact: true
+        lens_bindings:
+          diff: { hunks_path: "hunks" }
+    safety_limits:
+      - "Stages stubs, package moves, and formatting strictly in a RAM fork with optimistic hash checks prior to disk commit."
+    gherkin_refs:
+      - "self#5.1"
+      - "scenarios.feature#GO-REFACTOR-01"
+
+  - id: "5.3"
+    group: "5. Transactional Multi-File Refactoring, Formatting & Scoped FIM"
+    title: "Apply scoped FIM function-body fills or create a new Go package inside a verified RAM fork"
+    roles: [developer, ai_agent]
+    contract_cap: CAP-05
+    lenses: [json, yaml, code, diff]
+    native_example:
+      protocol: go-fim-mutator
+      call: "apply_go_fim_in_fork(fork='ram://fork:tdd-discount', hole_id='hole:internal/pricing/ApplyDiscount', body='if order == nil { return Order{}, ErrNilOrder }')"
+    output_example:
+      fork: "ram://fork:tdd-discount"
+      disk_bytes_written: 0
+      parse_valid: true
+      unused_imports: 0
+      import_cycles: 0
+      text: "if order == nil { return Order{}, ErrNilOrder }"
+      hunks:
+        - { file: "internal/pricing/discount.go", before: "panic(\"@hole:internal/pricing/ApplyDiscount\")", after: "if order == nil { return Order{}, ErrNilOrder }" }
+      meta:
+        rollback_available: true
+        lens_bindings:
+          diff: { hunks_path: "hunks" }
+    safety_limits:
+      - "Rejects syntax errors, unused Go imports, and illegal import cycles inside the RAM fork before disk commit."
+    gherkin_refs:
+      - "self#5.1"
+      - "scenarios.feature#GO-FIM-01"
+
+  # --- 6. First-Class Hybrid Go REPL, Safe Inspection & Targeted Tests ---
+  - id: "6.1"
+    group: "6. First-Class Hybrid Go REPL, Safe Inspection & Targeted Tests"
+    title: "Evaluate Go expressions via Gear 1 instant yaegi REPL with automatic Gear 2 go test -overlay escalation"
+    roles: [developer, analyst, ai_agent]
+    contract_cap: CAP-06
+    lenses: [json, yaml, stream, table]
+    native_example:
+      protocol: go-hybrid-repl
+      call: "eval_go_hybrid(env='local/dev', gear='auto', imports=['orders-platform/internal/pricing'], expr='pricing.Clamp[int64](1500, 0, 1000)', timeout_ms=5000)"
+    output_example:
+      gear_selected: "go_overlay_harness"
+      escalation_reason: "generics_and_internal_package"
+      policy_mode: "fast_local_dev"
+      history_step_id: "go-repl-0014"
+      duration_ms: 48.2
+      disk_bytes_written: 0
+      git_dirty: false
+      records:
+        - { seq: 1, channel: "stdout", line: "int64(1000)" }
+      meta: { cancelable: true, prod_eval_blocked: true }
+    safety_limits:
+      - "Executes pure-Go in < 10 ms via yaegi and escalates generics/cgo/internal to RAM -overlay harness with 0 git dirt."
+    gherkin_refs:
+      - "common/general_language-pack_base.yaml#LPB6.1"
+      - "scenarios.feature#GO-REPL-GEAR1-01"
+      - "scenarios.feature#GO-REPL-GEAR2-01"
+      - "scenarios.feature#GO-PLAY-TIMEOUT-01"
+
+  - id: "6.2"
+    group: "6. First-Class Hybrid Go REPL, Safe Inspection & Targeted Tests"
+    title: "Inspect live Go slices, maps, buffered channels, and cyclic pointer graphs lazily in O(window)"
+    roles: [developer, analyst, ai_agent]
+    contract_cap: CAP-06
+    lenses: [json, yaml, table, tree]
+    native_example:
+      protocol: go-runtime-ro-inspect
+      call: "inspect_go_value(session='overlay://local/run-14', expr='ordersSlice', sample_size=50, max_depth=4)"
+    output_example:
+      go_type: "[]orders.Order"
+      total_len: 1000000
+      realized_count: 50
+      unrealized_tail: true
+      cycle_detected: false
+      channel_non_destructive_len: 12
+      items:
+        - { id: "ord-0001", total_cents: 14990, ratio_f64: "NaN" }
+      next_chunk_handle: "lazy://go-local/run-14/offset=50"
+      meta:
+        memory_bound: "O(window)"
+        ieee754_specials_preserved: true
+    safety_limits:
+      - "Never receives from channels during RO inspection, caps slice realization to sample_size, and marks pointer cycles at max_depth."
+    gherkin_refs:
+      - "common/generic-failures.feature#GEN-SCALE-01"
+      - "scenarios.feature#GO-LAZY-01"
+      - "scenarios.feature#GO-CYCLE-PTR-01"
+
+  - id: "6.3"
+    group: "6. First-Class Hybrid Go REPL, Safe Inspection & Targeted Tests"
+    title: "Execute targeted go test -run, go test -race, and go test -bench -benchmem over RAM -overlay forks"
+    roles: [developer, sre, ai_agent]
+    contract_cap: CAP-06
+    lenses: [json, yaml, table, stream]
+    native_example:
+      protocol: go-test-overlay
+      call: "run_go_test(fork='ram://fork:pricing-v2', pkg='./internal/pricing', run='TestAllocate', race=true, bench='BenchmarkAllocate', benchmem=true)"
+    output_example:
+      command: "go test -overlay=<ram> -run TestAllocate -race -bench BenchmarkAllocate -benchmem ./internal/pricing"
+      passed: 24
+      failed: 0
+      data_races: 0
+      bench_ns_per_op: 142
+      bench_allocs_per_op: 2
+      records:
+        - { seq: 1, channel: "stdout", line: "PASS ok orders-platform/internal/pricing 0.412s" }
+      meta: { disk_bytes_written: 0, cancelable: true }
+    safety_limits:
+      - "Supports immediate abort, caps single-line stdout at 64 KiB, and isolates overlay outputs from the working tree."
+    gherkin_refs:
+      - "common/generic-failures.feature#GEN-CANCEL-01"
+      - "scenarios.feature#GO-TEST-PIN-01"
+      - "scenarios.feature#GO-RACE-PIN-01"
+      - "scenarios.feature#GO-REPL-FAULT-01"
+
+  - id: "6.4"
+    group: "6. First-Class Hybrid Go REPL, Safe Inspection & Targeted Tests"
+    title: "Attach interactive Delve REPL and goroutine debugger on paused local/dev processes under strict environment policy"
+    roles: [developer, sre]
+    contract_cap: CAP-06
+    lenses: [json, yaml, stream, table]
+    native_example:
+      protocol: go-delve-dap
+      call: "delve_eval_frame(session='dlv://127.0.0.1:2345', env='local/dev', goroutine_id=42, frame=0, expr='req.CustomerID')"
+    output_example:
+      policy_mode: "fast_local_dev"
+      goroutine_id: 42
+      go_type: "string"
+      records:
+        - { seq: 1, channel: "stdout", line: "\"cust-99104\"" }
+      meta: { prod_ptrace_blocked: true, cancelable: true }
+    safety_limits:
+      - "Strictly restricted to local/dev targets; fails closed with prod_policy_blocked on staging/prod profiles."
+    gherkin_refs:
+      - "common/generic-failures.feature#GEN-RO-01"
+      - "scenarios.feature#GO-PROD-BLOCK-01"
+      - "scenarios.feature#GO-REPL-FAULT-01"
+
+  # --- 7. Ephemeral In-Project -overlay Playground ---
+  - id: "7.1"
+    group: "7. Ephemeral In-Project -overlay Playground"
+    title: "Run zero-git-dirt Go playground experiments via -overlay bound to project packages and Supervisor $var samples"
+    roles: [developer, analyst, ai_agent]
+    contract_cap: CAP-07
+    lenses: [json, yaml, code, table]
+    native_example:
+      protocol: go-playground-overlay
+      call: "eval_go_playground(fork='ram://playground/1', bindings={'$pg_orders': 'ram://supervisor/$pg_orders'}, pkg='orders-platform/internal/pricing', expr='FilterHighValue($pg_orders, 10000)')"
+    output_example:
+      disk_bytes_written: 0
+      git_dirty: false
+      duration_ms: 6.4
+      text: "FilterHighValue($pg_orders, 10000)"
+      result_preview: [{ id: "ord-882", total_cents: 14990 }]
+      promote_actions: ["promote_to_table_test", "promote_to_func", "discard"]
+      meta: { execution_mode: "yaegi_instant", session_journal_id: "go-repl-0015" }
+    safety_limits:
+      - "Writes 0 bytes to the git working tree and creates 0 scratch *_test.go files unless explicitly promoted."
+    gherkin_refs:
+      - "common/general_language-pack_qol.yaml#LPQ1.1"
+      - "scenarios.feature#GO-REPL-GEAR1-01"
+      - "scenarios.feature#GO-REPL-GEAR2-01"
+      - "scenarios.feature#GO-PLAY-TIMEOUT-01"
+
+  # --- 8. Live Go Process X-Ray & Safe Production Intrusion ---
+  - id: "8.1"
+    group: "8. Live Go Process X-Ray & Safe Production Intrusion"
+    title: "Attach read-only over go-live-attach-tls verifying ReadBuildInfo VCS commit, DWARF/stripped state, and non-STW pprof flamegraph"
+    roles: [sre, developer, architect]
+    contract_cap: CAP-08
+    lenses: [json, yaml, flamegraph, table]
+    native_example:
+      protocol: go-live-attach-tls
+      call: "attach_go_process_ro(target='k8s://prod/orders-go-9c4b', profile='cpu', duration_sec=10, verify_build_info=true)"
+    output_example:
+      build_info: { go_version: "go1.23.4", vcs_revision: "8f3b21a", vcs_modified: false, workspace_commit: "8f3b21a", source_match: "exact" }
+      dwarf_available: false
+      symbol_source: "pclntab_and_pprof"
+      policy_enforced: { env: "prod_strict_ro", ptrace_halt_blocked: true, delve_eval_blocked: true }
+      frames:
+        - { id: "f1", name: "net/http.(*ServeMux).ServeHTTP", weight_numeric: 100.0, unit: "pct_cpu" }
+        - { id: "f2", parent_id: "f1", name: "internal/orders.(*Service).CreateOrder", weight_numeric: 78.5, unit: "pct_cpu" }
+        - { id: "f3", parent_id: "f2", name: "github.com/jackc/pgx/v5.(*Conn).Query", weight_numeric: 51.0, unit: "pct_cpu" }
+      meta:
+        unit_purity: "pct_cpu"
+        decompression_cap_bytes: 10485760
+        lens_bindings:
+          flamegraph: { frames_path: "frames", weight_field: "weight_numeric" }
+    safety_limits:
+      - "Verifies ReadBuildInfo VCS commit before line mapping; handles stripped -s -w binaries via pclntab; enforces 10 MiB gzip decompression cap."
+    gherkin_refs:
+      - "common/general_language-pack_base.yaml#LPB7.1"
+      - "scenarios.feature#GO-PROD-BLOCK-01"
+      - "scenarios.feature#GO-COMMIT-MISMATCH-01"
+      - "scenarios.feature#GO-STRIPPED-01"
+      - "scenarios.feature#GO-REPL-FAULT-01"
+
+  - id: "8.2"
+    group: "8. Live Go Process X-Ray & Safe Production Intrusion"
+    title: "Capture rate-limited auto-TTL non-breaking eBPF/uprobe tracepoints with full 64-hex SHA-256 secret redaction"
+    roles: [sre, developer]
+    contract_cap: CAP-08
+    lenses: [json, yaml, table, timeline]
+    native_example:
+      protocol: go-live-attach-tls
+      call: "attach_go_uprobe(target='k8s://prod/orders-go-9c4b', symbol='internal/orders.(*Service).CreateOrder', max_hits=10, max_bytes=65536, ttl_sec=30)"
+    output_example:
+      ttl_remaining_sec: 22
+      hits_captured: 2
+      auto_cleanup_guaranteed: true
+      events:
+        - id: "hit-2"
+          start_ts: "2026-12-29T22:55:11.204Z"
+          label: "Service.CreateOrder (41.2 ms)"
+          args:
+            - { total_cents: 1250000 }
+            - { authorization_header: { redacted: true, byte_length: 72, fingerprint_alg: "sha256", fingerprint: "3a7bd3e2360a3d29eea436fcfb7e44c735d117c42d1c1835420b6b9942dd4f1b" } }
+            - { pgx_dsn: { redacted: true, byte_length: 68, fingerprint_alg: "sha256", fingerprint: "b5bb9d8014a0f9b1d61e21e796d78dccdf1352f23cd32812f4850b878ae4944c" } }
+      meta: { ptrace_halt_blocked: true, reusable_as_supervisor_var: "$prod_go_hit_2" }
+    safety_limits:
+      - "Enforces max_hits, <= 64 KiB cap, automatic probe detachment on TTL or tunnel drop, and 64-hex SHA-256 redaction on os.Environ, HTTP Auth, and pgx DSNs."
+    gherkin_refs:
+      - "common/generic-failures.feature#GEN-NET-02"
+      - "scenarios.feature#GO-TRACE-01"
+      - "scenarios.feature#GO-SECRET-SEC-01"
+      - "scenarios.feature#GO-PROD-BLOCK-01"
+
+  # --- 9. Deterministic Struct, Fixture & Table-Driven TDD Synthesis ---
+  - id: "9.1"
+    group: "9. Deterministic Struct, Fixture & Table-Driven TDD Synthesis"
+    title: "Synthesize seed-deterministic Go structs (json/db tags) and adversarial boundary fixtures from Supervisor schemas"
+    roles: [developer, analyst, ai_agent]
+    contract_cap: CAP-09
+    lenses: [json, yaml, code, table]
+    native_example:
+      protocol: go-generator-schema
+      call: "generate_go_structs_and_fixtures(schema='pg://dev/public/orders', tags=['json', 'db'], mode='adversarial_boundary', count=8, seed=42)"
+    output_example:
+      seed: 42
+      synthetic: true
+      text: "type Order struct { ID string `json:\"id\" db:\"id\"`; TotalCents int64 `json:\"total_cents\" db:\"total_cents\"` }"
+      fixtures:
+        - { case: "negative_cents", value: { total_cents: -1 }, expect_valid: false }
+        - { case: "max_int64", value: { total_cents: 9223372036854775807 }, expect_valid: true }
+        - { case: "invalid_utf8_bytes", value: { customer_name_hex: "fffe" }, expect_valid: false }
+      meta: { zero_llm_required: true, deterministic: true }
+    safety_limits:
+      - "Validates schema bounds upfront; fails fast on contradictory constraints before emitting fixture 1."
+    gherkin_refs:
+      - "common/general_generator_base.yaml#GENB1.1"
+      - "scenarios.feature#GO-GEN-01"
+      - "scenarios.feature#GO-GEN-UNSAT-01"
+
+  - id: "9.2"
+    group: "9. Deterministic Struct, Fixture & Table-Driven TDD Synthesis"
+    title: "Generate runnable table-driven testing.T Typed-Hole TDD suites reusing project test helpers in a RAM fork"
+    roles: [developer, ai_agent]
+    contract_cap: CAP-09
+    lenses: [json, yaml, diff, code]
+    native_example:
+      protocol: go-generator-tdd
+      call: "generate_go_table_tdd(fork='ram://fork:tdd-discount', fn='internal/pricing.ApplyDiscount', reuse_helpers=['internal/testkit.NewOrder'], auto_boundary=true, seed=7)"
+    output_example:
+      seed: 7
+      synthetic: true
+      disk_bytes_written: 0
+      text: "tests := []struct{ name string; in *Order; want Order; wantErr bool }{ ... }"
+      typed_hole:
+        hole_id: "hole:internal/pricing/ApplyDiscount"
+        bound_failing_cases: ["nil_order", "clamp_zero_cents", "vip_10pct_discount"]
+      hunks:
+        - { file: "internal/pricing/discount_test.go", before: "", after: "func TestApplyDiscount(t *testing.T) { tests := []struct{ name string; in *Order; want Order; wantErr bool }{ ... } }" }
+      meta:
+        zero_llm_required: true
+        lens_bindings:
+          diff: { hunks_path: "hunks" }
+    safety_limits:
+      - "Stages all generated table-driven tests and typed holes in a RAM fork with 0 disk writes and verifies initial tests fail."
+    gherkin_refs:
+      - "common/general_language-pack_qol.yaml#LPQ3.1"
+      - "scenarios.feature#GO-GEN-01"
+
+  # --- 10. Unified DBMS Catalog & Live Invariant Pins ---
+  - id: "10.1"
+    group: "10. Unified DBMS Catalog & Live Invariant Pins"
+    title: "Publish Go DBMS tables and typed Mutator procedures into the Supervisor catalog for zero-hallucination AI QL RAG"
+    roles: [developer, analyst, architect, ai_agent]
+    contract_cap: CAP-10
+    lenses: [json, yaml, table]
+    native_example:
+      protocol: go-dbms-catalog
+      call: "query_go_catalog(domain='go', include_procedures=true)"
+    output_example:
+      tables: ["go.symbols", "go.refs", "go.interfaces", "go.handlers", "go.io_ops", "go.unresolved", "go.goroutines"]
+      procedures: ["go.rename_symbol", "go.implement_interface", "go.apply_fim", "go.eval_hybrid", "go.run_test_race", "go.gen_table_tdd"]
+      meta: { visual_lenses_required_for_ai: false, unresolved_count: 0 }
+    safety_limits:
+      - "Publishes typed schemas so AI agents query via QL without visual Lenses or raw file scraping."
+    gherkin_refs:
+      - "common/general_language-pack_qol.yaml#LPQ4.1"
+      - "scenarios.feature#GO-QL-01"
+
+  - id: "10.2"
+    group: "10. Unified DBMS Catalog & Live Invariant Pins"
+    title: "Evaluate continuous debounced Live Invariant Pins (go test, -race, allocs/op <= N, import cycles)"
+    roles: [developer, architect, sre]
+    contract_cap: CAP-10
+    lenses: [json, yaml, table, chart]
+    native_example:
+      protocol: go-invariant-pins
+      call: "configure_go_invariant_pins(root='fs://local/orders-platform', debounce_ms=400, pins=['tests == green', 'zero_data_races == true', 'allocs_per_op <= 4', 'import_cycles == 0'])"
+    output_example:
+      pins:
+        - { name: "tests == green", status: "pass", observed: "24/24" }
+        - { name: "zero_data_races == true", status: "pass", observed: 0 }
+        - { name: "allocs_per_op <= 4", status: "pass", observed: 2 }
+        - { name: "import_cycles == 0", status: "pass", observed: 0 }
+      series:
+        - { name: "bench_ns_per_op", points: [{ x: "run-1", y: 168 }, { x: "run-2", y: 142 }] }
+      meta:
+        unit_purity: "ns_per_op"
+        stale_runs_canceled: 2
+        lens_bindings:
+          chart: { series_path: "series" }
+    safety_limits:
+      - "Debounces edits, cancels superseded runs automatically, and maintains strict single-unit purity on pin charts."
+    gherkin_refs:
+      - "common/generic-failures.feature#GEN-CANCEL-01"
+      - "scenarios.feature#GO-TEST-PIN-01"
+      - "scenarios.feature#GO-RACE-PIN-01"
