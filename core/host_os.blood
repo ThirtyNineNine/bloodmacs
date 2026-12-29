@@ -1825,6 +1825,31 @@ priv fn subr_insert_file_contents(
     }
 
     if !literally {
+        // 1:1 GNU Emacs `fileio.c:5196-5205`: call `after-insert-file-set-coding` so
+        // `buffer-file-coding-system` updates from `last-coding-system-used` even when `visit` is nil!
+        if runtime.obarray.intern_soft_str(vm, "after-insert-file-set-coding") is .Some(aifsc_sym) {
+            if runtime.symbol.sym_id_of(aifsc_sym) is .Some(asid) {
+                let asi = asid.to_u64()
+                if asi < vm.syms.len() && (vm.syms[asi].flags & runtime.symbol.SYM_FBOUND) != 0 {
+                    let cnt_arg0 = match make_u64_val(mut vm, inserted_count) {
+                        .Ok(v) => v,
+                        .Err(he) => return runtime.control.sig_of_heap_err(he),
+                    }
+                    let cargs0: [u64; 2] = [cnt_arg0, visit_v]
+                    match runtime.eval.funcall(mut vm, aifsc_sym, cargs0) {
+                        .Ok(rv) => {
+                            if runtime.value.is_fix(rv) {
+                                let ni = runtime.value.as_fix(rv)
+                                if ni >= 0 {
+                                    inserted_count = ni.to_u64()
+                                }
+                            }
+                        },
+                        sig => return sig,
+                    }
+                }
+            }
+        }
         let hooks = get_var_val(vm, "after-insert-file-functions")
         if hooks != runtime.value.V_NIL {
             let fns: Vec<u64> = Vec.with_capacity(4)
@@ -2839,7 +2864,9 @@ priv fn collect_file_completions(
         .Err(e) => return .Err((expanded_dir, e)),
     }
     let out: Vec<str> = Vec.with_capacity(entries.len() + 2)
-    if prefix.starts_with(".") {
+    // 1:1 GNU Emacs `dired.c:file_name_completion`: include "./" and "../" when matching
+    // empty prefix or dot prefix.
+    if prefix.is_empty() || prefix.starts_with(".") {
         if ascii_ci_starts_with("./", prefix, ignore_case) { out.push("./") }
         if ascii_ci_starts_with("../", prefix, ignore_case) { out.push("../") }
     }
@@ -2912,10 +2939,26 @@ priv fn subr_file_name_completion(
     if pred_v == runtime.value.V_NIL {
         cands = move raw_cands
     } else {
+        // 1:1 GNU Emacs `dired.c:542`: bind `default-directory` to `directory` (with trailing `/`)
+        // while invoking PREDICATE on relative entry names (e.g. `file-exists-p`).
+        let dir_as_dir = os_layer.fileio.file_name_as_directory(expand_path(vm, dir))
+        let dd_val = match alloc_str_res(mut vm, dir_as_dir) {
+            .Ok(v) => v,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+        let spec_mark = vm.specpdl.len().to_u32()
+        if runtime.obarray.intern_str(mut vm, "default-directory") is .Ok(dd_sym) {
+            if runtime.symbol.sym_id_of(dd_sym) is .Some(dd_sid) {
+                runtime.eval.spec_bind_dyn(mut vm, dd_sid, dd_val)
+            }
+        }
         for i in 0..raw_cands.len() {
             let cv = match alloc_str_res(mut vm, raw_cands[i]) {
                 .Ok(v) => v,
-                .Err(he) => return runtime.control.sig_of_heap_err(he),
+                .Err(he) => {
+                    runtime.eval.spec_unwind_to(mut vm, spec_mark)
+                    return runtime.control.sig_of_heap_err(he)
+                },
             }
             let cargs: [u64; 1] = [cv]
             match runtime.eval.funcall(mut vm, pred_v, cargs) {
@@ -2924,20 +2967,37 @@ priv fn subr_file_name_completion(
                         cands.push(raw_cands[i].clone())
                     }
                 },
-                other => return other,
+                other => {
+                    runtime.eval.spec_unwind_to(mut vm, spec_mark)
+                    return other
+                },
             }
         }
+        runtime.eval.spec_unwind_to(mut vm, spec_mark)
     }
 
     if cands.is_empty() {
         return .Ok(runtime.value.V_NIL)
     }
+    // 1:1 GNU Emacs `dired.c:file_name_completion`: ignore "./" and "../" when FILE is empty
+    // and non-dot matches exist.
+    let eff_cands: Vec<str> = if prefix.is_empty() {
+        let non_dot: Vec<str> = Vec.with_capacity(cands.len())
+        for ci in 0..cands.len() {
+            if cands[ci] != "./" && cands[ci] != "../" {
+                non_dot.push(cands[ci].clone())
+            }
+        }
+        if !non_dot.is_empty() { move non_dot } else { move cands }
+    } else {
+        move cands
+    }
     let ignore_case = get_var_val(vm, "read-file-name-completion-ignore-case") != runtime.value.V_NIL
         || get_var_val(vm, "completion-ignore-case") != runtime.value.V_NIL
-    if cands.len() == 1 && cands[0] == prefix {
+    if eff_cands.len() == 1 && eff_cands[0] == prefix {
         return .Ok(runtime.value.V_T)
     }
-    let lcp = longest_common_prefix(cands.view_of(), ignore_case)
+    let lcp = longest_common_prefix(eff_cands.view_of(), ignore_case)
     core.host.alloc_str_ctrl(mut vm, lcp)
 }
 
@@ -6901,6 +6961,76 @@ priv fn subr_coding_string_live(
         }
     }
     if cpl == runtime.value.V_NIL { return fast_res }
+    // Dynamic `utf-8` coding systems with `:pre-write-conversion` / `:post-read-conversion`
+    // (e.g. `utf-8-hfs` in `ucs-normalize.el`, 1:1 `coding.c:code_convert_string`).
+    if runtime.obarray.intern_soft_str(vm, ":coding-type") is .Some(ct_key) {
+        let ct_val = plist_get_eq(vm, cpl, ct_key)
+        if is_sym_named(vm, ct_val, "utf-8") {
+            let conv_fn = if is_encode {
+                match runtime.obarray.intern_soft_str(vm, ":pre-write-conversion") {
+                    .Some(pk) => plist_get_eq(vm, cpl, pk),
+                    .None => runtime.value.V_NIL,
+                }
+            } else {
+                match runtime.obarray.intern_soft_str(vm, ":post-read-conversion") {
+                    .Some(pk) => plist_get_eq(vm, cpl, pk),
+                    .None => runtime.value.V_NIL,
+                }
+            }
+            let si_u = runtime.value.as_idx(sv)
+            let src_u = vm.strings[si_u].bytes.clone()
+            let out_bytes: Vec<u8> = if conv_fn != runtime.value.V_NIL {
+                core.host.ensure_host(mut vm)
+                let saved_b = vm.host[0].buffers.current_buf
+                let tmp_b = vm.host[0].buffers.get_buffer_create_with_multibyte(" *code-converting-work*", true)
+                core.host_editor.switch_buffer_locals(mut vm, saved_b, tmp_b)
+                let _ = vm.host[0].buffers.set_buffer(tmp_b)
+                let tbi = tmp_b.to_u64()
+                vm.host[0].buffers.bufs[tbi].gap.multibyte = true
+                let pmin0 = vm.host[0].buffers.point_min()
+                let pmax0 = vm.host[0].buffers.point_max()
+                if pmax0 > pmin0 { let _ = vm.host[0].buffers.delete_region(pmin0, pmax0) }
+                let _ = vm.host[0].buffers.insert(src_u.view_of())
+                let _ = vm.host[0].buffers.goto_char(1)
+                let pmin1 = vm.host[0].buffers.point_min()
+                let pmax1 = vm.host[0].buffers.point_max()
+                let call_ctrl = if is_encode {
+                    let eargs: [u64; 2] = [runtime.value.mk_fix(pmin1.to_i64()), runtime.value.mk_fix(pmax1.to_i64())]
+                    runtime.eval.funcall(mut vm, conv_fn, eargs)
+                } else {
+                    let clen = if pmax1 >= pmin1 { pmax1 - pmin1 } else { 0 }
+                    let dargs: [u64; 1] = [runtime.value.mk_fix(clen.to_i64())]
+                    runtime.eval.funcall(mut vm, conv_fn, dargs)
+                }
+                let final_b = vm.host[0].buffers.current_buf
+                let pmin2 = vm.host[0].buffers.point_min()
+                let pmax2 = vm.host[0].buffers.point_max()
+                let res_v = match vm.host[0].buffers.buffer_substring_vec(pmin2, pmax2) {
+                    .Ok(v) => v,
+                    .Err(_) => Vec.new(),
+                }
+                if final_b != saved_b && vm.host[0].buffers.is_alive(saved_b) {
+                    core.host_editor.switch_buffer_locals(mut vm, final_b, saved_b)
+                    let _ = vm.host[0].buffers.set_buffer(saved_b)
+                }
+                if vm.host[0].buffers.is_alive(tmp_b) {
+                    let _ = vm.host[0].buffers.kill_buffer(tmp_b)
+                }
+                if !(call_ctrl is .Ok(_)) { return call_ctrl }
+                res_v
+            } else {
+                src_u
+            }
+            if runtime.obarray.intern_str(mut vm, "last-coding-system-used") is .Ok(lcsu) {
+                let _ = runtime.obarray.set_sym(mut vm, lcsu, cv)
+            }
+            let out_mb = !is_encode && !text.unicode_props.is_all_ascii(out_bytes.view_of())
+            return match vm.alloc_vec_bytes(move out_bytes, out_mb) {
+                .Ok(res) => .Ok(res),
+                .Err(he) => runtime.control.sig_of_heap_err(he),
+            }
+        }
+    }
     let .Some(cl_key) = runtime.obarray.intern_soft_str(vm, ":charset-list") else { return fast_res }
     let cl_val = plist_get_eq(vm, cpl, cl_key)
     let .Some(ac_key) = runtime.obarray.intern_soft_str(vm, ":ascii-compatible-p") else { return fast_res }

@@ -3391,6 +3391,24 @@ priv fn enter_real_minibuffer(
     // so do NOT double-increment `bloodmacs--recursion-depth`; record `old_rec_depth + new_depth`!
     let cur_cmd_loop_level: i64 = old_rec_depth + new_depth.to_i64()
     let old_cll_v = get_sym_val_opt(vm, "bloodmacs--minibuf-cmd-loop-levels") ?? runtime.value.V_NIL
+    // 1:1 GNU Emacs `minibuf.c:703`: save window configuration when `read-minibuffer-restore-windows` is non-nil.
+    let restore_wins = match get_sym_val_opt(vm, "read-minibuffer-restore-windows") {
+        .Some(v) => v != runtime.value.V_NIL,
+        .None => true,
+    }
+    let saved_wcfg = if restore_wins {
+        if runtime.obarray.intern_soft_str(vm, "current-window-configuration") is .Some(cwc_sym) {
+            let no_a: [u64; 0] = []
+            match runtime.eval.funcall(mut vm, cwc_sym, no_a) {
+                .Ok(wc) => wc,
+                _ => runtime.value.V_NIL,
+            }
+        } else {
+            runtime.value.V_NIL
+        }
+    } else {
+        runtime.value.V_NIL
+    }
     let spec_mark = vm.specpdl.len().to_u32()
 
     let rmark = vm.roots_stack.len()
@@ -3401,6 +3419,7 @@ priv fn enter_real_minibuffer(
     vm.roots_stack.push(keymap_v)   // +4
     vm.roots_stack.push(read_v)     // +5
     vm.roots_stack.push(old_cll_v)  // +6
+    vm.roots_stack.push(saved_wcfg) // +7
 
     if bind_comp_table_nil {
         if runtime.obarray.intern_str(mut vm, "minibuffer-completion-table") is .Ok(mct) {
@@ -3617,6 +3636,15 @@ priv fn enter_real_minibuffer(
         let meh_sym = intern_or_nil(mut vm, "minibuffer-exit-hook")
         let eh_args: [u64; 1] = [meh_sym]
         let _ = runtime.eval.funcall(mut vm, rh_exit, eh_args)
+    }
+    // 1:1 GNU Emacs `minibuf.c:703` (`restore_window_configuration` unwind): restore saved windows
+    // (e.g. deletes `*Completions*` opened during this minibuffer session).
+    let live_wcfg = vm.roots_stack[rmark + 7]
+    if live_wcfg != runtime.value.V_NIL {
+        if runtime.obarray.intern_soft_str(vm, "set-window-configuration") is .Some(swc_sym) {
+            let swc_args: [u64; 1] = [live_wcfg]
+            let _ = runtime.eval.funcall(mut vm, swc_sym, swc_args)
+        }
     }
     let rooted_out = vm.roots_stack[rc_rmark]
     if fallback_out is .Some(_) {
