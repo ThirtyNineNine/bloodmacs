@@ -1856,7 +1856,7 @@ priv fn resolve_db(mut vm: runtime.gc.Vm, v: u64) -> Result<libs.sqlite_bridge.S
         .Some(h) => h,
         .None => return .Err(sqlite_error(mut vm, "Database closed")),
     }
-    if !vm.host[0].sqlite.is_open(h) { return .Err(sqlite_error(mut vm, "Database closed")) }
+    if !vm.host[0].sqlite_native.is_open(h) { return .Err(sqlite_error(mut vm, "Database closed")) }
     .Ok(h)
 }
 
@@ -1873,8 +1873,7 @@ priv fn resolve_set(mut vm: runtime.gc.Vm, v: u64) -> Result<libs.sqlite_bridge.
         .None => return .Err(sqlite_error(mut vm, "Statement closed")),
     }
     let sh = libs.sqlite_bridge.SqliteSetHandle { id: h.id, gen: h.gen }
-    let si = h.id.to_u64()
-    if si >= vm.host[0].sqlite.sets.len() || !vm.host[0].sqlite.sets[si].alive || vm.host[0].sqlite.sets[si].gen != h.gen {
+    if !vm.host[0].sqlite_native.set_alive(sh) {
         return .Err(sqlite_error(mut vm, "Statement closed"))
     }
     .Ok(sh)
@@ -1907,42 +1906,46 @@ priv fn ret_type_of(vm: runtime.gc.Vm, v: u64) -> libs.sqlite_bridge.SqliteRetur
 }
 
 /// Takes the pool out of `vm.host[0]` (BIR `BorrowedDef` guard for nested `mut vm` calls).
-priv fn take_pool(mut vm: runtime.gc.Vm) -> libs.sqlite_bridge.SqlitePool {
-    std.mem.replace(mut vm.host[0].sqlite, libs.sqlite_bridge.SqlitePool.new())
+priv fn take_pool(mut vm: runtime.gc.Vm) -> libs.sqlite_native.NativeSqlitePool {
+    std.mem.replace(mut vm.host[0].sqlite_native, libs.sqlite_native.NativeSqlitePool.new())
 }
 
-priv fn put_pool(mut vm: runtime.gc.Vm, move pool: libs.sqlite_bridge.SqlitePool) {
-    vm.host[0].sqlite = move pool
+priv fn put_pool(mut vm: runtime.gc.Vm, move pool: libs.sqlite_native.NativeSqlitePool) {
+    vm.host[0].sqlite_native = move pool
 }
 
-/// 1:1 with `(sqlite-transaction DB)`: reloads file-backed DB from disk before snapshotting.
-priv fn subr_sqlite_transaction(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
+/// 1:1 with `(sqlite-transaction DB)`.
+priv fn subr_sqlite_transaction(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, abi.bridge.AbiBridge } {
     if arg_len != 1 { return core.host.wrong_arity() }
     let db_v = vm.arg_stack[arg_base]
     let h = match resolve_db(mut vm, db_v) {
         .Ok(h) => h,
         .Err(c) => return c,
     }
-    match vm.host[0].sqlite.transaction_persisted(h) {
+    match vm.host[0].sqlite_native.exec_simple(h, "begin") {
         .Ok(b) => .Ok(core.host.bool_val(b)),
         .Err(e) => sqlite_err_ctrl(mut vm, e),
     }
 }
 
 /// 1:1 with `(sqlite-open &optional FILE READONLY DISABLE-URI)`.
-priv fn subr_sqlite_open(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
+priv fn subr_sqlite_open(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len > 3 { return core.host.wrong_arity() }
     core.host.ensure_host(mut vm)
     let path_opt: Option<str> = if arg_len == 0 || vm.arg_stack[arg_base] == runtime.value.V_NIL {
         .None
     } else {
-        match core.host.extract_str(vm, vm.arg_stack[arg_base]) {
-            .Some(s) => .Some(s),
-            .None => return core.host.wrong_type(vm.arg_stack[arg_base]),
+        match runtime.load.fast_expand_file_name(mut vm, vm.arg_stack[arg_base], runtime.value.V_NIL) {
+            .Ok(ev) => match core.host.extract_str(vm, ev) {
+                .Some(s) => .Some(s),
+                .None => return core.host.wrong_type(vm.arg_stack[arg_base]),
+            },
+            other => return other,
         }
     }
     let readonly = arg_len >= 2 && vm.arg_stack[arg_base + 1] != runtime.value.V_NIL
-    let handle_opt = match vm.host[0].sqlite.open_with_mode(path_opt, readonly) {
+    let disable_uri = arg_len >= 3 && vm.arg_stack[arg_base + 2] != runtime.value.V_NIL
+    let handle_opt = match vm.host[0].sqlite_native.open_with_mode(path_opt, readonly, disable_uri) {
         .Ok(opt) => opt,
         .Err(e) => return sqlite_err_ctrl(mut vm, e),
     }
@@ -1959,7 +1962,7 @@ priv fn subr_sqlite_open(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> 
 }
 
 /// 1:1 with `(sqlite-select DB QUERY &optional VALUES RETURN-TYPE)` incl. `RETURN-TYPE = set`.
-priv fn subr_sqlite_select(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
+priv fn subr_sqlite_select(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, abi.bridge.AbiBridge } {
     if arg_len < 2 || arg_len > 4 { return core.host.wrong_arity() }
     let db_v = vm.arg_stack[arg_base]
     let h = match resolve_db(mut vm, db_v) {
@@ -1977,7 +1980,7 @@ priv fn subr_sqlite_select(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -
         .Rows
     }
     let pool = take_pool(mut vm)
-    let res = pool.select_persisted(mut vm, h, sql, params, ret_type)
+    let res = pool.select(mut vm, h, sql, params, ret_type)
     put_pool(mut vm, move pool)
     match res {
         .Ok(.Value(v)) => .Ok(v),
@@ -1994,7 +1997,7 @@ priv fn subr_sqlite_select(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -
 }
 
 /// 1:1 with `(sqlite-next SET)`: next row as a list, `nil` when the statement has finished.
-priv fn subr_sqlite_next(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
+priv fn subr_sqlite_next(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, abi.bridge.AbiBridge } {
     if arg_len != 1 { return core.host.wrong_arity() }
     let sh = match resolve_set(mut vm, vm.arg_stack[arg_base]) {
         .Ok(s) => s,
@@ -2010,7 +2013,7 @@ priv fn subr_sqlite_next(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> 
 }
 
 /// 1:1 with `(sqlite-columns SET)`: list of column name strings.
-priv fn subr_sqlite_columns(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
+priv fn subr_sqlite_columns(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, abi.bridge.AbiBridge } {
     if arg_len != 1 { return core.host.wrong_arity() }
     let sh = match resolve_set(mut vm, vm.arg_stack[arg_base]) {
         .Ok(s) => s,
@@ -2042,7 +2045,7 @@ priv fn subr_sqlite_more_p(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -
 }
 
 /// 1:1 with `(sqlite-finalize SET)`: frees the cursor resources and returns `t`.
-priv fn subr_sqlite_finalize(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
+priv fn subr_sqlite_finalize(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, abi.bridge.AbiBridge } {
     if arg_len != 1 { return core.host.wrong_arity() }
     let sh = match resolve_set(mut vm, vm.arg_stack[arg_base]) {
         .Ok(s) => s,
@@ -2088,13 +2091,12 @@ priv fn ext_name_allowed(name: [u8], allow: str) -> bool {
 
 /// 1:1 with `(sqlite-load-extension DB MODULE)`: `t` on load, `nil` when the module cannot be loaded.
 /// The native engine has no SQLite extension loader, so a loadable file yields `nil`.
-priv fn subr_sqlite_load_extension(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+priv fn subr_sqlite_load_extension(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len != 2 { return core.host.wrong_arity() }
     let h = match resolve_db(mut vm, vm.arg_stack[arg_base]) {
         .Ok(h) => h,
         .Err(c) => return c,
     }
-    let _ = h
     let m_v = vm.arg_stack[arg_base + 1]
     let .Some(module) = core.host.extract_str(vm, m_v) else {
         return core.host.wrong_type(m_v)
@@ -2121,8 +2123,14 @@ priv fn subr_sqlite_load_extension(mut vm: runtime.gc.Vm, arg_base: u64, arg_len
         if ext_name_allowed(name, SQLITE_EXT_ALLOWLIST[i]) { allowed = true }
     }
     if !allowed { return sqlite_error(mut vm, "Module name not on allowlist") }
-    // Loading is unsupported by the engine: report `nil` exactly like a failed `sqlite3_load_extension`.
-    .Ok(runtime.value.V_NIL)
+    let exp_path = match runtime.load.fast_expand_file_name(mut vm, m_v, runtime.value.V_NIL) {
+        .Ok(ev) => core.host.extract_str(vm, ev) ?? module.clone(),
+        other => return other,
+    }
+    match vm.host[0].sqlite_native.load_extension(h, exp_path) {
+        .Ok(b) => .Ok(core.host.bool_val(b)),
+        .Err(e) => sqlite_err_ctrl(mut vm, e),
+    }
 }
 
 // =========================================================================

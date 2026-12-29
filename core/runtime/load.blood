@@ -1824,64 +1824,62 @@ priv fn load_internal(
         .Err(he) => return runtime.control.sig_of_heap_err(he),
     }
 
-    // Collect any `(provide . feature)` entries committed during this load BEFORE running hooks
-    let provided_feats: Vec<u64> = Vec.with_capacity(4)
-    let pscan = if runtime.value.is_cons(entry) { vm.cdr_fast(entry) } else { runtime.value.V_NIL }
-    let psteps: u64 = 0
-    while runtime.value.is_cons(pscan) && psteps < 65536 {
-        let item = vm.car_fast(pscan)
-        if runtime.value.is_cons(item) {
-            let tag = vm.car_fast(item)
-            if runtime.symbol.sym_id_of(tag) is .Some(tsid) {
-                let ti = tsid.to_u64()
-                if ti < vm.syms.len() && vm.sym_names[ti] == "provide" {
-                    provided_feats.push(vm.cdr_fast(item))
-                }
-            }
-        }
-        pscan = vm.cdr_fast(pscan)
-        psteps += 1
-    }
-
-    // Run `after-load-alist` hooks and `after-load-functions` ONLY AFTER atomic commit!
+    // 1:1 GNU Emacs `lread.c:1539-1540`: invoke `do-after-load-evaluation` when fbound
+    // (runs regexp-keyed `after-load-alist` entries AND `after-load-functions`!).
+    // Feature-keyed `after-load-alist` entries already ran in `Fprovide` (1:1 `fns.c:3755`).
     let alf_path = if runtime.value.is_cons(entry) { vm.car_fast(entry) } else { runtime.value.V_NIL }
     let alf_rmark = vm.roots_stack.len()
     vm.roots_stack.push(alf_path)
-    match run_after_load_for_file(mut vm, norm_path, file_str) {
-        .Ok(_) => (),
-        other => {
-            vm.roots_stack.truncate(alf_rmark)
-            return other
-        },
+    let ran_elisp_dale = false
+    if alf_path != runtime.value.V_NIL {
+        if runtime.obarray.intern_soft_str(vm, "do-after-load-evaluation") is .Some(dale_sym) {
+            if runtime.symbol.sym_id_of(dale_sym) is .Some(dsid) {
+                let dsi = dsid.to_u64()
+                if dsi < vm.syms.len() && (vm.syms[dsi].flags & runtime.symbol.SYM_FBOUND) != 0 {
+                    ran_elisp_dale = true
+                    let dargs: [u64; 1] = [alf_path]
+                    match runtime.eval.funcall(mut vm, dale_sym, dargs) {
+                        .Ok(_) => (),
+                        other => {
+                            vm.roots_stack.truncate(alf_rmark)
+                            return other
+                        },
+                    }
+                }
+            }
+        }
     }
-    for pf in provided_feats {
-        match run_after_load_for_feature(mut vm, pf) {
+    if !ran_elisp_dale {
+        match run_after_load_for_file(mut vm, norm_path, file_str) {
             .Ok(_) => (),
             other => {
                 vm.roots_stack.truncate(alf_rmark)
                 return other
             },
         }
-    }
-    let live_alf_path = vm.roots_stack[alf_rmark]
-    vm.roots_stack.truncate(alf_rmark)
-    if live_alf_path != runtime.value.V_NIL {
-        if runtime.obarray.intern_soft_str(vm, "after-load-functions") is .Some(alf_sym) {
-            let has_alf = match runtime.obarray.symbol_value(vm, alf_sym) {
-                .Ok(v) => v != runtime.value.V_NIL,
-                .Err(_) => false,
-            }
-            if has_alf {
-                if runtime.obarray.intern_soft_str(vm, "run-hook-with-args") is .Some(rhwa_sym) {
-                    let alf_args: [u64; 2] = [alf_sym, live_alf_path]
-                    match runtime.eval.funcall(mut vm, rhwa_sym, alf_args) {
-                        .Ok(_) => (),
-                        other => return other,
+        let live_alf_path = vm.roots_stack[alf_rmark]
+        if live_alf_path != runtime.value.V_NIL {
+            if runtime.obarray.intern_soft_str(vm, "after-load-functions") is .Some(alf_sym) {
+                let has_alf = match runtime.obarray.symbol_value(vm, alf_sym) {
+                    .Ok(v) => v != runtime.value.V_NIL,
+                    .Err(_) => false,
+                }
+                if has_alf {
+                    if runtime.obarray.intern_soft_str(vm, "run-hook-with-args") is .Some(rhwa_sym) {
+                        let alf_args: [u64; 2] = [alf_sym, live_alf_path]
+                        match runtime.eval.funcall(mut vm, rhwa_sym, alf_args) {
+                            .Ok(_) => (),
+                            other => {
+                                vm.roots_stack.truncate(alf_rmark)
+                                return other
+                            },
+                        }
                     }
                 }
             }
         }
     }
+    vm.roots_stack.truncate(alf_rmark)
     .Ok(runtime.value.V_T)
 }
 
@@ -2123,13 +2121,9 @@ priv fn subr_provide(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runt
         if attach_current_load_list(mut vm, pair) is .Err(he) {
             return runtime.control.sig_of_heap_err(he)
         }
-        if in_load {
-            // Defer `after-load-alist` feature hooks until `load_internal` commits cleanly!
-            return .Ok(feature)
-        }
     }
 
-    // Outside of `load`, fire `after-load-alist` hooks registered for `feature` immediately
+    // 1:1 GNU Emacs `fns.c:3755`: fire `after-load-alist` hooks registered for `feature` immediately!
     match run_after_load_for_feature(mut vm, feature) {
         .Ok(_) => .Ok(feature),
         other => other,

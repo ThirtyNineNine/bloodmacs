@@ -707,14 +707,14 @@ priv fn resolve_sqlite_handle(mut vm: runtime.gc.Vm, v: u64) -> Result<libs.sqli
     }
 }
 
-priv fn subr_sqlite_available_p(arg_len: u64) -> runtime.control.Control {
+priv fn subr_sqlite_available_p(arg_len: u64) -> runtime.control.Control needs { abi.bridge.AbiBridge } {
     if arg_len != 0 { return core.host.wrong_arity() }
-    .Ok(core.host.bool_val(libs.sqlite_bridge.sqlite_available_p()))
+    .Ok(core.host.bool_val(libs.sqlite_native.available_p()))
 }
 
-priv fn subr_sqlite_version(mut vm: runtime.gc.Vm, arg_len: u64) -> runtime.control.Control {
+priv fn subr_sqlite_version(mut vm: runtime.gc.Vm, arg_len: u64) -> runtime.control.Control needs { abi.bridge.AbiBridge } {
     if arg_len != 0 { return core.host.wrong_arity() }
-    core.host.alloc_str_ctrl(mut vm, libs.sqlite_bridge.sqlite_version())
+    core.host.alloc_str_ctrl(mut vm, libs.sqlite_native.version_str())
 }
 
 priv fn subr_sqlitep(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
@@ -722,21 +722,27 @@ priv fn subr_sqlitep(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.
     .Ok(core.host.bool_val(core.host.is_vl_kind(vm, vm.arg_stack[arg_base], .Sqlite)))
 }
 
-priv fn subr_sqlite_open(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
+priv fn subr_sqlite_open(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len > 3 { return core.host.wrong_arity() }
     core.host.ensure_host(mut vm)
     let path_opt: Option<str> = if arg_len == 0 || vm.arg_stack[arg_base] == runtime.value.V_NIL {
         .None
     } else {
-        match core.host.extract_str(vm, vm.arg_stack[arg_base]) {
-            .Some(s) => .Some(s),
-            .None => return core.host.wrong_type(vm.arg_stack[arg_base]),
+        match runtime.load.fast_expand_file_name(mut vm, vm.arg_stack[arg_base], runtime.value.V_NIL) {
+            .Ok(ev) => match core.host.extract_str(vm, ev) {
+                .Some(s) => .Some(s),
+                .None => return core.host.wrong_type(vm.arg_stack[arg_base]),
+            },
+            other => return other,
         }
     }
-    let handle = match vm.host[0].sqlite.open(path_opt) {
-        .Ok(h) => h,
+    let readonly = arg_len >= 2 && vm.arg_stack[arg_base + 1] != runtime.value.V_NIL
+    let disable_uri = arg_len >= 3 && vm.arg_stack[arg_base + 2] != runtime.value.V_NIL
+    let handle_opt = match vm.host[0].sqlite_native.open_with_mode(path_opt, readonly, disable_uri) {
+        .Ok(opt) => opt,
         .Err(e) => return sqlite_err_ctrl(mut vm, e),
     }
+    let .Some(handle) = handle_opt else { return .Ok(runtime.value.V_NIL) }
     let uid = vm.host[0].next_sqlite_uid
     vm.host[0].next_sqlite_uid = uid + 1
     vm.host[0].sqlite_handles.insert(uid, handle)
@@ -746,18 +752,18 @@ priv fn subr_sqlite_open(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> 
     }
 }
 
-priv fn subr_sqlite_close(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+priv fn subr_sqlite_close(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { abi.bridge.AbiBridge } {
     if arg_len != 1 { return core.host.wrong_arity() }
     let db_v = vm.arg_stack[arg_base]
     let h = match resolve_sqlite_handle(mut vm, db_v) {
         .Ok(h) => h,
         .Err(c) => return c,
     }
-    let ok = vm.host[0].sqlite.close(h)
+    let ok = vm.host[0].sqlite_native.close(h)
     .Ok(core.host.bool_val(ok))
 }
 
-priv fn subr_sqlite_execute(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
+priv fn subr_sqlite_execute(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, abi.bridge.AbiBridge } {
     if arg_len < 2 || arg_len > 3 { return core.host.wrong_arity() }
     let db_v = vm.arg_stack[arg_base]
     let h = match resolve_sqlite_handle(mut vm, db_v) {
@@ -769,16 +775,16 @@ priv fn subr_sqlite_execute(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) 
         return core.host.wrong_type(q_v)
     }
     let params: Option<u64> = if arg_len == 3 { .Some(vm.arg_stack[arg_base + 2]) } else { .None }
-    let pool = std.mem.replace(mut vm.host[0].sqlite, libs.sqlite_bridge.SqlitePool.new())
+    let pool = std.mem.replace(mut vm.host[0].sqlite_native, libs.sqlite_native.NativeSqlitePool.new())
     let res = pool.execute(mut vm, h, sql, params)
-    vm.host[0].sqlite = pool
+    vm.host[0].sqlite_native = pool
     match res {
         .Ok(v) => .Ok(v),
         .Err(e) => sqlite_err_ctrl(mut vm, e),
     }
 }
 
-priv fn subr_sqlite_select(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+priv fn subr_sqlite_select(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { abi.bridge.AbiBridge } {
     if arg_len < 2 || arg_len > 4 { return core.host.wrong_arity() }
     let db_v = vm.arg_stack[arg_base]
     let h = match resolve_sqlite_handle(mut vm, db_v) {
@@ -811,9 +817,9 @@ priv fn subr_sqlite_select(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -
     } else {
         .Rows
     }
-    let pool = std.mem.replace(mut vm.host[0].sqlite, libs.sqlite_bridge.SqlitePool.new())
+    let pool = std.mem.replace(mut vm.host[0].sqlite_native, libs.sqlite_native.NativeSqlitePool.new())
     let res = pool.select(mut vm, h, sql, params, ret_type)
-    vm.host[0].sqlite = pool
+    vm.host[0].sqlite_native = pool
     match res {
         .Ok(.Value(v)) => .Ok(v),
         .Ok(.Set(_)) => sqlite_err_ctrl(mut vm, .Error { detail: "sqlite-select set return type requires set handle" }),
@@ -821,46 +827,46 @@ priv fn subr_sqlite_select(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -
     }
 }
 
-priv fn subr_sqlite_transaction(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+priv fn subr_sqlite_transaction(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { abi.bridge.AbiBridge } {
     if arg_len != 1 { return core.host.wrong_arity() }
     let db_v = vm.arg_stack[arg_base]
     let h = match resolve_sqlite_handle(mut vm, db_v) {
         .Ok(h) => h,
         .Err(c) => return c,
     }
-    match vm.host[0].sqlite.transaction(h) {
+    match vm.host[0].sqlite_native.exec_simple(h, "begin") {
         .Ok(b) => .Ok(core.host.bool_val(b)),
         .Err(e) => sqlite_err_ctrl(mut vm, e),
     }
 }
 
-priv fn subr_sqlite_commit(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
+priv fn subr_sqlite_commit(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, abi.bridge.AbiBridge } {
     if arg_len != 1 { return core.host.wrong_arity() }
     let db_v = vm.arg_stack[arg_base]
     let h = match resolve_sqlite_handle(mut vm, db_v) {
         .Ok(h) => h,
         .Err(c) => return c,
     }
-    match vm.host[0].sqlite.commit(h) {
+    match vm.host[0].sqlite_native.exec_simple(h, "commit") {
         .Ok(b) => .Ok(core.host.bool_val(b)),
         .Err(e) => sqlite_err_ctrl(mut vm, e),
     }
 }
 
-priv fn subr_sqlite_rollback(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+priv fn subr_sqlite_rollback(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { abi.bridge.AbiBridge } {
     if arg_len != 1 { return core.host.wrong_arity() }
     let db_v = vm.arg_stack[arg_base]
     let h = match resolve_sqlite_handle(mut vm, db_v) {
         .Ok(h) => h,
         .Err(c) => return c,
     }
-    match vm.host[0].sqlite.rollback(h) {
+    match vm.host[0].sqlite_native.exec_simple(h, "rollback") {
         .Ok(b) => .Ok(core.host.bool_val(b)),
         .Err(e) => sqlite_err_ctrl(mut vm, e),
     }
 }
 
-priv fn subr_sqlite_pragma(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
+priv fn subr_sqlite_pragma(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, abi.bridge.AbiBridge } {
     if arg_len != 2 { return core.host.wrong_arity() }
     let db_v = vm.arg_stack[arg_base]
     let h = match resolve_sqlite_handle(mut vm, db_v) {
@@ -871,13 +877,13 @@ priv fn subr_sqlite_pragma(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -
     let .Some(pragma) = core.host.extract_str(vm, p_v) else {
         return core.host.wrong_type(p_v)
     }
-    match vm.host[0].sqlite.pragma(h, pragma) {
+    match vm.host[0].sqlite_native.exec_simple(h, "PRAGMA ${pragma}") {
         .Ok(b) => .Ok(core.host.bool_val(b)),
         .Err(e) => sqlite_err_ctrl(mut vm, e),
     }
 }
 
-priv fn subr_sqlite_execute_batch(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
+priv fn subr_sqlite_execute_batch(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, abi.bridge.AbiBridge } {
     if arg_len != 2 { return core.host.wrong_arity() }
     let db_v = vm.arg_stack[arg_base]
     let h = match resolve_sqlite_handle(mut vm, db_v) {
@@ -888,7 +894,7 @@ priv fn subr_sqlite_execute_batch(mut vm: runtime.gc.Vm, arg_base: u64, arg_len:
     let .Some(stmts) = core.host.extract_str(vm, s_v) else {
         return core.host.wrong_type(s_v)
     }
-    match vm.host[0].sqlite.execute_batch(h, stmts) {
+    match vm.host[0].sqlite_native.exec_simple(h, stmts) {
         .Ok(b) => .Ok(core.host.bool_val(b)),
         .Err(e) => sqlite_err_ctrl(mut vm, e),
     }
