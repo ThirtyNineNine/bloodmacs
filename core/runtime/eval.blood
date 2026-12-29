@@ -2560,6 +2560,28 @@ priv fn apply_fun_fast(
     .Ok(runtime.value.V_NIL)
 }
 
+@inline(always)
+priv fn is_heap_val_gc(v: u64) -> bool {
+    (v & 3) != 2 && (v & 7) > 1
+}
+
+@inline(always)
+priv fn root_ctrl_push(mut vm: runtime.gc.Vm, ctrl: runtime.control.Control) {
+    match ctrl {
+        .Ok(v) => {
+            if is_heap_val_gc(v) { vm.roots_stack.push(v) }
+        },
+        .Throw { tag, val } => {
+            if is_heap_val_gc(tag) { vm.roots_stack.push(tag) }
+            if is_heap_val_gc(val) { vm.roots_stack.push(val) }
+        },
+        .Signal { data, .. } => {
+            if is_heap_val_gc(data) { vm.roots_stack.push(data) }
+        },
+        _ => (),
+    }
+}
+
 priv fn eval_let_fast(
     mut vm: runtime.gc.Vm,
     args: u64,
@@ -2657,7 +2679,12 @@ priv fn eval_let_fast(
     if res is .Signal { sym, .. } {
         snapshot_bt_enabled(mut vm, sym)
     }
-    spec_unwind_to_with_watchers(mut vm, spec_mark)
+    if vm.specpdl.len().to_u32() > spec_mark {
+        let rm = vm.roots_stack.len()
+        root_ctrl_push(mut vm, res)
+        spec_unwind_to_with_watchers(mut vm, spec_mark)
+        vm.roots_stack.truncate(rm)
+    }
     vm.lex_stack.truncate(lex_mark)
     res
 }
@@ -2760,7 +2787,12 @@ priv fn eval_let_star_fast(
     if res is .Signal { sym, .. } {
         snapshot_bt_enabled(mut vm, sym)
     }
-    spec_unwind_to_with_watchers(mut vm, spec_mark)
+    if vm.specpdl.len().to_u32() > spec_mark {
+        let rm = vm.roots_stack.len()
+        root_ctrl_push(mut vm, res)
+        spec_unwind_to_with_watchers(mut vm, spec_mark)
+        vm.roots_stack.truncate(rm)
+    }
     vm.lex_stack.truncate(lex_mark)
     res
 }
@@ -2790,7 +2822,10 @@ priv fn eval_condition_case_fast(
     let body_res = eval_fast(mut vm, bodyform, lex_base, depth + 1, is_lex)
     if body_res is .Signal { sym, data } {
         if has_active_handler_bind(vm) {
+            let hrm = vm.roots_stack.len()
+            if is_heap_val_gc(data) { vm.roots_stack.push(data) }
             body_res = maybe_run_handler_binds(mut vm, sym, data)
+            vm.roots_stack.truncate(hrm)
         }
     }
     runtime.control.handler_pop_to(mut vm, hmark)
@@ -2917,15 +2952,23 @@ priv fn eval_unwind_protect_fast(
         return body_res
     }
 
+    // GC-root both `cleanups` and `body_res` while cleanup forms execute (cleanup may trigger GC!).
+    let rmark = vm.roots_stack.len()
+    if is_heap_val_gc(cleanups) { vm.roots_stack.push(cleanups) }
+    root_ctrl_push(mut vm, body_res)
     let cur = cleanups
     while runtime.value.is_cons(cur) {
         let cf = vm.car_fast(cur)
         cur = vm.cdr_fast(cur)
         match eval_fast(mut vm, cf, lex_base, depth + 1, is_lex) {
             .Ok(_) => (),
-            other => return other,
+            other => {
+                vm.roots_stack.truncate(rmark)
+                return other
+            },
         }
     }
+    vm.roots_stack.truncate(rmark)
     if cur != runtime.value.V_NIL {
         return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: cur }
     }
@@ -3386,10 +3429,16 @@ priv fn eval_fast(
                         .Ok(v) => v,
                         other => return other,
                     }
+                    let pv_rm = vm.roots_stack.len()
+                    if is_heap_val_gc(syms_v) { vm.roots_stack.push(syms_v) }
                     let vals_v = match eval_fast(mut vm, vals_form, lex_base, cur_depth + 1, is_lex) {
                         .Ok(v) => v,
-                        other => return other,
+                        other => {
+                            vm.roots_stack.truncate(pv_rm)
+                            return other
+                        },
                     }
+                    if is_heap_val_gc(vals_v) { vm.roots_stack.push(vals_v) }
                     let spec_mark = vm.specpdl.len().to_u32()
                     let sc = syms_v
                     let vc = vals_v
@@ -3397,6 +3446,7 @@ priv fn eval_fast(
                     while runtime.value.is_cons(sc) && psteps < 65536 {
                         let sv = vm.car_fast(sc)
                         let .Some(psid) = runtime.symbol.sym_id_of(sv) else {
+                            vm.roots_stack.truncate(pv_rm)
                             spec_unwind_to_with_watchers(mut vm, spec_mark)
                             return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: sv }
                         }
@@ -3408,17 +3458,24 @@ priv fn eval_fast(
                             runtime.value.V_UNBOUND
                         }
                         if spec_bind_dyn_checked(mut vm, psid, pv) is .Some(err) {
+                            vm.roots_stack.truncate(pv_rm)
                             spec_unwind_to_with_watchers(mut vm, spec_mark)
                             return err
                         }
                         sc = vm.cdr_fast(sc)
                         psteps += 1
                     }
+                    vm.roots_stack.truncate(pv_rm)
                     let pres = eval_progn_fast(mut vm, pbody, lex_base, cur_depth + 1, is_lex)
                     if pres is .Signal { sym, .. } {
                         snapshot_bt_enabled(mut vm, sym)
                     }
-                    spec_unwind_to_with_watchers(mut vm, spec_mark)
+                    if vm.specpdl.len().to_u32() > spec_mark {
+                        let pv_rm2 = vm.roots_stack.len()
+                        root_ctrl_push(mut vm, pres)
+                        spec_unwind_to_with_watchers(mut vm, spec_mark)
+                        vm.roots_stack.truncate(pv_rm2)
+                    }
                     return pres
                 }
                 if sid == runtime.symbol.SYM_PROGN {
@@ -3451,15 +3508,21 @@ priv fn eval_fast(
                         .Ok(v) => v,
                         other => return other,
                     }
+                    let p1_rm = vm.roots_stack.len()
+                    if is_heap_val_gc(first_val) { vm.roots_stack.push(first_val) }
                     let cur = rest
                     while runtime.value.is_cons(cur) {
                         let f = vm.car_fast(cur)
                         cur = vm.cdr_fast(cur)
                         match eval_fast(mut vm, f, lex_base, cur_depth + 1, is_lex) {
                             .Ok(_) => (),
-                            other => return other,
+                            other => {
+                                vm.roots_stack.truncate(p1_rm)
+                                return other
+                            },
                         }
                     }
+                    vm.roots_stack.truncate(p1_rm)
                     if cur != runtime.value.V_NIL {
                         return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: cur }
                     }
