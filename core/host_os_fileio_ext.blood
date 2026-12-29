@@ -1858,7 +1858,8 @@ priv fn proc_attrs(mut vm: runtime.gc.Vm, pid: i64, f: [i64]) -> Result<Vec<u64>
             vals.push(runtime.value.V_NIL)
         },
     }
-    vals.push(sb(mut vm, proc_comm("/proc/${pid}/stat"))?)
+    let comm_str: str = proc_comm("/proc/${pid}/stat")
+    vals.push(sb(mut vm, comm_str.clone())?)
     vals.push(sb(mut vm, char_str(f[0]))?)
     vals.push(runtime.value.mk_fix(f[1]))
     vals.push(runtime.value.mk_fix(f[2]))
@@ -1890,7 +1891,9 @@ priv fn proc_attrs(mut vm: runtime.gc.Vm, pid: i64, f: [i64]) -> Result<Vec<u64>
         pmem = 100.0
     }
     vals.push(float_val(mut vm, pmem)?)
-    vals.push(sb(mut vm, proc_cmdline("/proc/${pid}/cmdline"))?)
+    let cmd_str: str = proc_cmdline("/proc/${pid}/cmdline")
+    let eff_args: str = if cmd_str.is_empty() { "[${comm_str}]" } else { cmd_str }
+    vals.push(sb(mut vm, eff_args)?)
     // The alist starts with the last key added, as in system_process_attributes.
     let pairs: Vec<u64> = Vec.with_capacity(nkeys)
     let k: u64 = nkeys
@@ -2064,13 +2067,29 @@ priv fn proc_cmdline(path: str) -> str needs { std.sys.Fs } {
     }
     let raw: Vec<u8> = ropt ?? Vec.new()
     let n: u64 = raw.len()
-    if n > 0 && raw[n - 1] == 0 {
+    while n > 0 && raw[n - 1] == 0 {
         n = n - 1
     }
+    if n == 0 {
+        return ""
+    }
+    let sp_b: u8 = ' '
+    let tab_b: u8 = '\t'
+    let nl_b: u8 = '\n'
+    let cr_b: u8 = '\r'
+    let bs_b: u8 = '\\'
     let out: Vec<u8> = Vec.with_capacity(n)
     let i: u64 = 0
     while i < n {
-        out.push(if raw[i] == 0 { ' ' } else { raw[i] })
+        let ch: u8 = raw[i]
+        if ch == 0 {
+            out.push(sp_b)
+        } else {
+            if ch == sp_b || ch == tab_b || ch == nl_b || ch == cr_b || ch == bs_b {
+                out.push(bs_b)
+            }
+            out.push(ch)
+        }
         i += 1
     }
     std.text.from_utf8_lossy(out.view_of())
