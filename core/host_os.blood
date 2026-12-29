@@ -9967,28 +9967,41 @@ priv fn spawn_host_process(
     stderr_v: u64
 ) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     core.host.ensure_host(mut vm)
-    // 1:1 GNU Emacs `process.c:Fmake_process`: validate `default-directory` exists & is a dir.
+    // 1:1 GNU Emacs `process.c:Fmake_process`: resolve `default-directory` via
+    // `unhandled-file-name-directory` (so magic handlers like `test-handler:/dir/` map to `"/"`
+    // while `file-name-non-special` unquotes `/:`), then validate it exists & is a dir.
     let raw_dd_v = get_var_val(vm, "default-directory")
-    if core.host.extract_str(vm, raw_dd_v) is .Some(raw_dd) && !raw_dd.is_empty() {
-        let exp_dd = if is_clean_abs_path(raw_dd) { raw_dd.clone() } else { expand_path(vm, raw_dd) }
-        match try std.sys.Fs.stat(exp_dd) {
-            .Ok(st) => {
-                if !(st.kind is .Dir) {
-                    let stat_path = match try std.sys.Fs.resolve(exp_dd) {
-                        .Ok(rp) => rp,
-                        .Err(_) => exp_dd.clone(),
+    if is_live_str(vm, raw_dd_v) {
+        let check_dd_v = if runtime.obarray.intern_soft_str(vm, "unhandled-file-name-directory") is .Some(ufnd_sym) {
+            let uargs: [u64; 1] = [raw_dd_v]
+            match runtime.eval.funcall(mut vm, ufnd_sym, uargs) {
+                .Ok(uv) => if is_live_str(vm, uv) { uv } else { raw_dd_v },
+                sig => return sig,
+            }
+        } else {
+            raw_dd_v
+        }
+        if core.host.extract_str(vm, check_dd_v) is .Some(raw_dd) && !raw_dd.is_empty() {
+            let exp_dd = if is_clean_abs_path(raw_dd) { raw_dd.clone() } else { expand_path(vm, raw_dd) }
+            match try std.sys.Fs.stat(exp_dd) {
+                .Ok(st) => {
+                    if !(st.kind is .Dir) {
+                        let stat_path = match try std.sys.Fs.resolve(exp_dd) {
+                            .Ok(rp) => rp,
+                            .Err(_) => exp_dd.clone(),
+                        }
+                        match try std.sys.Fs.stat(stat_path) {
+                            .Ok(st2) => {
+                                if !(st2.kind is .Dir) {
+                                    return sig_file_err(mut vm, runtime.symbol.SYM_FILE_ERROR, "Setting current directory", raw_dd)
+                                }
+                            },
+                            .Err(e2) => return sig_io_err(mut vm, "Setting current directory", raw_dd, e2),
+                        }
                     }
-                    match try std.sys.Fs.stat(stat_path) {
-                        .Ok(st2) => {
-                            if !(st2.kind is .Dir) {
-                                return sig_file_err(mut vm, runtime.symbol.SYM_FILE_ERROR, "Setting current directory", raw_dd)
-                            }
-                        },
-                        .Err(e2) => return sig_io_err(mut vm, "Setting current directory", raw_dd, e2),
-                    }
-                }
-            },
-            .Err(e) => return sig_io_err(mut vm, "Setting current directory", raw_dd, e),
+                },
+                .Err(e) => return sig_io_err(mut vm, "Setting current directory", raw_dd, e),
+            }
         }
     }
     let resolved_prog = resolve_prog_via_exec_path(vm, prog)
